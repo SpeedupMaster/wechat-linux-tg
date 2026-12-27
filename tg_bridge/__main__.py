@@ -10,7 +10,7 @@ import sys
 from telethon import TelegramClient, events
 
 from .client import WeChatdClient
-from .core import BridgeConfig, BridgeCore, load_config, parse_proxy_url
+from .core import PAY_CALLBACK_PREFIX, BridgeConfig, BridgeCore, load_config, parse_proxy_url
 from .login import NUMPAD_PREFIX
 from .store import Store
 
@@ -80,6 +80,17 @@ async def run_bridge(config: BridgeConfig) -> None:
             await event.answer()
         with contextlib.suppress(Exception):
             await event.edit(text, buttons=buttons, parse_mode="html")
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{PAY_CALLBACK_PREFIX}"))
+    async def _on_pay_claim(event: events.CallbackQuery.Event) -> None:
+        res = await core.handle_pay_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""))
 
     @bot.on(events.NewMessage())
     async def _on_bot_message(event: events.NewMessage.Event) -> None:

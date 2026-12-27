@@ -1109,3 +1109,91 @@ class DBWatcher:
                     self._wal_waiters.remove(waiter)
                 except ValueError:
                     pass
+
+    def _query_payment_claim_after(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        kind: str,
+    ) -> dict[str, Any] | None:
+        found = self._find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        try:
+            rows = self.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+        except Exception:
+            return None
+
+        norm_kind = kind.strip().lower()
+        for row in rows:
+            parsed = parse_wcdb_message(
+                dict(row),
+                thread_id,
+                self_wxid=self.self_wxid,
+                sender_name_resolver=self._resolve_sender_name,
+            )
+            data = parsed.get("data") or {}
+            msg_type = str(data.get("msg_type") or "")
+            text = str(data.get("text") or "")
+            payment = data.get("payment") if isinstance(data.get("payment"), dict) else {}
+
+            matched = False
+            if norm_kind == "transfer":
+                if payment.get("paysubtype") == 3 or any(k in text for k in ("已收款", "已接收", "你已收款")):
+                    matched = True
+            elif norm_kind == "red_packet":
+                if msg_type == "system" and any(k in text for k in ("领取了", "红包")):
+                    matched = True
+
+            if matched:
+                local_id = int(row["local_id"])
+                svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
+                svr_id = "" if svr_raw is None else str(svr_raw)
+                return {
+                    "confirmed": True,
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": f"{thread_id}:{local_id}",
+                    "summary": text or ("已确认收款" if norm_kind == "transfer" else "已领取红包"),
+                }
+        return None
+
+    async def wait_for_payment_claim(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        kind: str,
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Wait for a WCDB transfer-accepted (`paysubtype=3`) or red-packet-claimed (`10000`) row."""
+        hit = self._query_payment_claim_after(thread_id, after_local_id, kind=kind)
+        if hit is not None:
+            return hit
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            waiter = asyncio.Event()
+            self._wal_waiters.append(waiter)
+            try:
+                hit = self._query_payment_claim_after(thread_id, after_local_id, kind=kind)
+                if hit is not None:
+                    return hit
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=min(self.poll_interval, remaining))
+                except TimeoutError:
+                    pass
+            finally:
+                try:
+                    self._wal_waiters.remove(waiter)
+                except ValueError:
+                    pass

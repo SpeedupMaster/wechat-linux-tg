@@ -1343,3 +1343,163 @@ async def test_server_send_voice_json_multipart_and_unavailable_501(wechatd_env:
         assert list(staging_dir.iterdir()) == []
 
 
+# ============================================================================
+# 6. Manual 1v1 Red Packet & Transfer Claiming (AT-SPI2 + Pillow Orange Fallback + Modal Screenshot)
+# ============================================================================
+
+
+def test_atspi_and_pillow_orange_payment_bubble_and_modal_inspection() -> None:
+    from wechat_box.atspi_tree import (
+        find_orange_payment_bubble_pillow,
+        find_payment_bubble,
+        inspect_payment_modal,
+    )
+
+    tree = _make_main_chat_tree("老张")
+    tree.children.extend(
+        [
+            AtspiNode(role="panel", name="￥66.00 待你收款", bounds=(410, 260, 230, 82)),
+            AtspiNode(role="panel", name="￥88.00 待你收款", bounds=(410, 420, 230, 82)),
+        ]
+    )
+    # Must pick bottom-most matching bubble in message viewport
+    bubble = find_payment_bubble(tree, kind="transfer", hint_texts=["88.00"])
+    assert bubble is not None and bubble.center == (525, 461)
+
+    # Pure-Pillow canvas fallback: draw two WeChat orange cards (#FA9D3B) on a chat screenshot
+    canvas = Image.new("RGB", (1280, 800), (237, 237, 237))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((420, 220, 640, 295), fill=(250, 157, 59))
+    draw.rectangle((420, 450, 640, 525), fill=(250, 157, 59))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    pt = find_orange_payment_bubble_pillow(buf.getvalue())
+    assert pt is not None
+    assert 480 <= pt[0] <= 580 and 465 <= pt[1] <= 510
+
+    # Modal inspection: unsupported desktop notice vs actionable confirm button
+    restricted_modal = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[AtspiNode(role="dialog", name="提示", children=[AtspiNode(role="label", name="当前红包请在手机上查看")])],
+    )
+    res_un = inspect_payment_modal(restricted_modal, kind="red_packet")
+    assert res_un["state"] == "unsupported_on_desktop"
+
+    action_modal = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="dialog",
+                name="转账详情",
+                children=[AtspiNode(role="push button", name="确认收款", bounds=(580, 510, 120, 38))],
+            )
+        ],
+    )
+    res_act = inspect_payment_modal(action_modal, kind="transfer")
+    assert res_act["state"] == "actionable"
+    assert res_act["button"].center == (640, 529)
+
+
+async def test_ui_queue_and_server_claim_payment_flows(wechatd_env: dict[str, Any]) -> None:
+    base = wechatd_env["base_url"]
+    headers = wechatd_env["headers"]
+    atspi: FakeAtspiBackend = wechatd_env["atspi"]
+    x11: FakeX11Backend = wechatd_env["x11"]
+    watcher: FakeDBWatcher = wechatd_env["watcher"]
+
+    watcher.targets["wxid_zs"] = {
+        "thread_id": "wxid_zs",
+        "search_term": "老张",
+        "expected_titles": ["老张", "张三"],
+        "is_group": False,
+    }
+
+    async def _fake_wait_claim(
+        thread_id: str,
+        after_local_id: int,
+        *,
+        kind: str,
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        return {"confirmed": True, "local_id": after_local_id + 1, "svr_id": "99501", "summary": "[转账已收款] ￥88.00"}
+
+    watcher.wait_for_payment_claim = _fake_wait_claim  # type: ignore[attr-defined]
+
+    # 1. Group thread_id rejected with 400 group_payment_unsupported
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            f"{base}/v1/pay/claim",
+            headers=headers,
+            json={"thread_id": "room1@chatroom", "kind": "red_packet", "hint_texts": ["恭喜发财"]},
+        ) as r:
+            assert r.status == 400
+            err = await r.json()
+            assert err["error"] == "group_payment_unsupported"
+
+        # 2. 1v1 transfer claim: click bubble -> modal opens -> click "确认收款" -> Escape -> claimed!
+        base_tree = _make_main_chat_tree("老张")
+        base_tree.children.append(AtspiNode(role="panel", name="￥88.00 待你收款", bounds=(410, 420, 230, 82)))
+        atspi.root = base_tree
+
+        def _on_x11(op: str, payload: Any) -> None:
+            # Clicking bubble at (525, 461) opens transfer confirmation dialog
+            if op == "click" and payload[:2] == (525, 461):
+                modal_tree = _make_main_chat_tree("老张")
+                modal_tree.children.append(
+                    AtspiNode(
+                        role="dialog",
+                        name="转账",
+                        children=[AtspiNode(role="push button", name="确认收款", bounds=(580, 510, 120, 38))],
+                    )
+                )
+                atspi.root = modal_tree
+
+        atspi.allow_native_click = False
+        x11.on_event = _on_x11
+
+        async with session.post(
+            f"{base}/v1/pay/claim",
+            headers=headers,
+            json={"thread_id": "wxid_zs", "kind": "transfer", "svr_id": "50050", "hint_texts": ["￥88.00"]},
+        ) as r:
+            assert r.status == 200
+            res = await r.json()
+            assert res["ok"] is True
+            assert res["status"] == "claimed"
+            assert res["confirmed"] is True
+            assert "88.00" in res["summary"]
+            assert ("key_press", "Escape") in x11.events
+
+        # 3. 1v1 red packet where Linux WeChat pops up "请在手机上查看" -> returns unsupported_on_desktop + live PNG!
+        rp_tree = _make_main_chat_tree("老张")
+        rp_tree.children.append(AtspiNode(role="panel", name="大吉大利 微信红包", bounds=(410, 440, 230, 82)))
+        atspi.root = rp_tree
+
+        def _on_x11_restricted(op: str, payload: Any) -> None:
+            if op == "click" and payload[:2] == (525, 481):
+                m_tree = _make_main_chat_tree("老张")
+                m_tree.children.append(
+                    AtspiNode(
+                        role="dialog",
+                        name="微信红包",
+                        children=[AtspiNode(role="label", name="当前版本暂不支持，请在手机上查看")],
+                    )
+                )
+                atspi.root = m_tree
+
+        x11.on_event = _on_x11_restricted
+        async with session.post(
+            f"{base}/v1/pay/claim",
+            headers=headers,
+            json={"thread_id": "wxid_zs", "kind": "red_packet", "svr_id": "50052", "hint_texts": ["大吉大利"]},
+        ) as r:
+            assert r.status == 200
+            res = await r.json()
+            assert res["status"] == "unsupported_on_desktop"
+            assert res["confirmed"] is False
+            assert base64.b64decode(res["image_png_b64"]).startswith(b"\x89PNG")
+
+
+

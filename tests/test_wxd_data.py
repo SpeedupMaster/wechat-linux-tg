@@ -1103,3 +1103,120 @@ async def test_db_watcher_auto_discovers_self_wxid_and_nickname(tmp_path: Path) 
     finally:
         await watcher3.stop()
         pool3.close()
+
+
+async def test_parser_payment_claimable_metadata_and_watcher_claim_confirm(tmp_path: Path) -> None:
+    # 1. 1v1 incoming pending transfer (paysubtype=1) -> claimable=True
+    tr_in = parse_wcdb_message(
+        {
+            "local_id": 50,
+            "server_id": "50050",
+            "local_type": (2000 << 32) | 49,
+            "create_time": 1735000500,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>2000</type><title>微信转账</title>"
+                "<wcpayinfo><paysubtype>1</paysubtype><feedesc>￥88.00</feedesc>"
+                "<pay_memo>午餐AA</pay_memo><transcationid>tx_abc_01</transcationid></wcpayinfo>"
+                "</appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert tr_in["msg_type"] == "transfer"
+    assert tr_in["payment"]["claimable"] is True
+    assert tr_in["payment"]["paysubtype"] == 1
+    assert tr_in["payment"]["feedesc"] == "￥88.00"
+    assert tr_in["payment"]["transfer_id"] == "tx_abc_01"
+
+    # 2. 1v1 transfer receipt (paysubtype=3, already accepted) -> claimable=False!
+    tr_done = parse_wcdb_message(
+        {
+            "local_id": 51,
+            "server_id": "50051",
+            "local_type": (2000 << 32) | 49,
+            "create_time": 1735000501,
+            "is_sender": 1,
+            "message_content": (
+                "<msg><appmsg><type>2000</type><title>微信转账</title>"
+                "<wcpayinfo><paysubtype>3</paysubtype><feedesc>￥88.00</feedesc></wcpayinfo>"
+                "</appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert tr_done["payment"]["claimable"] is False
+    assert tr_done["payment"]["paysubtype"] == 3
+
+    # 3. 1v1 incoming red packet -> claimable=True; Group red packet -> claimable=False!
+    rp_dm = parse_wcdb_message(
+        {
+            "local_id": 52,
+            "server_id": "50052",
+            "local_type": (2001 << 32) | 49,
+            "create_time": 1735000502,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>2001</type><title>微信红包</title>"
+                "<wcpayinfo><sendertitle>大吉大利</sendertitle></wcpayinfo></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert rp_dm["payment"]["claimable"] is True
+    assert rp_dm["payment"]["title"] == "大吉大利"
+
+    rp_grp = parse_wcdb_message(
+        {
+            "local_id": 53,
+            "server_id": "50053",
+            "local_type": (2001 << 32) | 49,
+            "create_time": 1735000503,
+            "is_sender": 0,
+            "message_content": (
+                "wxid_bob:\n<msg><appmsg><type>2001</type><title>微信红包</title>"
+                "<wcpayinfo><sendertitle>群红包</sendertitle></wcpayinfo></appmsg></msg>"
+            ),
+        },
+        "998877@chatroom",
+    )["data"]
+    assert rp_grp["payment"]["claimable"] is False
+
+    # 4. DBWatcher.wait_for_payment_claim detects paysubtype=3 transfer receipt & 10000 red-packet notice
+    import hashlib
+
+    db_storage = tmp_path / "xwechat_files" / "wxid_me" / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    msg_db = db_storage / "message" / "message_0.db"
+    t_alice = f"Msg_{hashlib.md5(b'wxid_alice').hexdigest()}"
+    conn = sqlite3.connect(msg_db)
+    conn.execute("CREATE TABLE Name2Id (user_name TEXT)")
+    conn.execute("INSERT INTO Name2Id VALUES ('wxid_alice')")
+    conn.execute(
+        f'CREATE TABLE "{t_alice}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, '
+        "create_time INTEGER, is_sender INTEGER, message_content BLOB)"
+    )
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (10, "70010", 49, 1735000600, 1, ?)',
+        (
+            "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>3</paysubtype>"
+            "<feedesc>￥88.00</feedesc></wcpayinfo></appmsg></msg>",
+        ),
+    )
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (11, "70011", 10000, 1735000605, 0, "你领取了Alice的红包")'
+    )
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, tmp_path / "pay_ev.db", poll_interval=0.05)
+    try:
+        hit_tr = await watcher.wait_for_payment_claim("wxid_alice", 9, kind="transfer", timeout=0.5)
+        assert hit_tr is not None and hit_tr["confirmed"] is True and hit_tr["local_id"] == 10
+
+        hit_rp = await watcher.wait_for_payment_claim("wxid_alice", 10, kind="red_packet", timeout=0.5)
+        assert hit_rp is not None and hit_rp["confirmed"] is True and "领取了" in hit_rp["summary"]
+    finally:
+        await watcher.stop()
+        pool.close()

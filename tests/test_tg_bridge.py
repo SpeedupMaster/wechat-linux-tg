@@ -1506,3 +1506,167 @@ async def test_core_native_voice_multisegment_dedup_overlong_and_501_m4a_fallbac
     finally:
         await wechat.close()
         store.close()
+
+
+async def test_manual_payment_claim_buttons_group_suppression_and_screenshot_fallback(tmp_path: Path) -> None:
+    png_b64 = base64.b64encode(_make_png_bytes()).decode("ascii")
+    claim_calls: list[dict[str, Any]] = []
+    next_claim_resp: dict[str, Any] = {
+        "ok": True,
+        "status": "claimed",
+        "confirmed": True,
+        "summary": "[转账已收款] ￥88.00",
+        "image_png_b64": "",
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/pay/claim":
+            body = json.loads(req.content.decode("utf-8"))
+            claim_calls.append(body)
+            return httpx.Response(200, json=next_claim_resp)
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "pay_bridge.db")
+    store.owner = 42
+    store.link("wxid_alice", -100501, "Alice")
+    store.link("room1@chatroom", -100502, "👥 群聊")
+    bot = FakeBot()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    core = BridgeCore(_make_config(tmp_path), store, wechat, bot)
+
+    try:
+        # 1. 1v1 pending transfer -> HAS inline claim button!
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:10",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "50010",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "transfer",
+                    "text": "[转账] ￥88.00 - 午餐",
+                    "payment": {
+                        "kind": "transfer",
+                        "paysubtype": 1,
+                        "feedesc": "￥88.00",
+                        "memo": "午餐",
+                        "claimable": True,
+                    },
+                },
+            }
+        )
+        tr_msg = bot.sent_messages[-1]
+        assert tr_msg.get("buttons") is not None
+        tr_btn = tr_msg["buttons"][0][0]
+        cb_data_tr = (getattr(tr_btn, "data", None) or tr_btn.type.data).decode("utf-8")
+        assert cb_data_tr.startswith("wxpay:")
+
+        # 2. 1v1 already-accepted transfer receipt (paysubtype=3, claimable=False) -> NO button!
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:11",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "50011",
+                    "is_sender": True,
+                    "sender_name": "我",
+                    "msg_type": "transfer",
+                    "text": "[转账已收款] ￥88.00",
+                    "payment": {"kind": "transfer", "paysubtype": 3, "feedesc": "￥88.00", "claimable": False},
+                },
+            }
+        )
+        assert bot.sent_messages[-1].get("buttons") is None
+
+        # 3. Group red packet -> NO button + clear mobile-only note!
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "room1@chatroom:12",
+                    "thread_id": "room1@chatroom",
+                    "is_group": True,
+                    "svr_id": "50012",
+                    "is_sender": False,
+                    "sender_name": "Bob",
+                    "msg_type": "red_packet",
+                    "text": "[红包] 群发红包",
+                    "payment": {"kind": "red_packet", "title": "群发红包", "claimable": False},
+                },
+            }
+        )
+        grp_rp_msg = bot.sent_messages[-1]
+        assert grp_rp_msg.get("buttons") is None
+        assert "手机" in grp_rp_msg["text"]
+
+        # 4. Non-owner clicking button is rejected with zero wechatd calls
+        denied = await core.handle_pay_callback(
+            cb_data_tr,
+            sender_id=999,
+            chat_id=-100501,
+            msg_id=tr_msg["id"],
+        )
+        assert "无权" in denied["toast"]
+        assert len(claim_calls) == 0
+
+        # 5. Owner clicking transfer button -> claims in wechatd & edits TG card removing button!
+        ok_res = await core.handle_pay_callback(
+            cb_data_tr,
+            sender_id=42,
+            chat_id=-100501,
+            msg_id=tr_msg["id"],
+        )
+        assert ok_res["status"] == "claimed"
+        assert len(claim_calls) == 1 and claim_calls[0]["kind"] == "transfer"
+        assert len(bot.edited_messages) == 1
+        assert "✅" in bot.edited_messages[-1]["text"]
+        assert bot.edited_messages[-1].get("buttons") is None
+
+        # 6. 1v1 red packet where Linux WeChat returns unsupported_on_desktop + screenshot -> sends screenshot PNG!
+        await core.handle_event(
+            {
+                "id": 4,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:15",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "50015",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "red_packet",
+                    "text": "[红包] 恭喜发财",
+                    "payment": {"kind": "red_packet", "title": "恭喜发财", "claimable": True},
+                },
+            }
+        )
+        rp_msg = bot.sent_messages[-1]
+        rp_btn = rp_msg["buttons"][0][0]
+        cb_data_rp = (getattr(rp_btn, "data", None) or rp_btn.type.data).decode("utf-8")
+        next_claim_resp = {
+            "ok": True,
+            "status": "unsupported_on_desktop",
+            "confirmed": False,
+            "message": "当前版本暂不支持，请在手机上查看",
+            "image_png_b64": png_b64,
+        }
+        fb_res = await core.handle_pay_callback(
+            cb_data_rp,
+            sender_id=42,
+            chat_id=-100501,
+            msg_id=rp_msg["id"],
+        )
+        assert fb_res["status"] == "unsupported_on_desktop"
+        assert len(bot.sent_files) == 1
+        assert "手机" in (bot.sent_files[-1].get("caption") or "")
+    finally:
+        await wechat.close()
+        store.close()

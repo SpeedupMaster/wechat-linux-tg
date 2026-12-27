@@ -449,3 +449,20 @@ class WeChatdClient:
             files={"file": (safe_name, raw, "audio/wav")},
             timeout=120.0,
         )
+
+    async def claim_payment(
+        self,
+        thread_id: str,
+        kind: str,
+        *,
+        svr_id: str = "",
+        hint_texts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Trigger manual 1v1 red-packet opening or transfer receipt confirmation via `POST /v1/pay/claim`."""
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "kind": kind,
+            "svr_id": svr_id,
+            "hint_texts": hint_texts or [],
+        }
+        return await self._request_json("POST", "/v1/pay/claim", json_body=body, timeout=45.0)

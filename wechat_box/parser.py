@@ -360,6 +360,7 @@ def _base_payload(
     card: dict[str, Any] | None = None,
     location: dict[str, Any] | None = None,
     chat_history: dict[str, Any] | None = None,
+    payment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "msg_uid": f"{thread_id}:{local_id}",
@@ -381,6 +382,7 @@ def _base_payload(
         "card": card,
         "location": location,
         "chat_history": chat_history,
+        "payment": payment,
     }
 
 
@@ -754,10 +756,27 @@ def parse_wcdb_message(
         # 49/2000: Transfer
         if sub_type == 2000:
             pay = appmsg.find("wcpayinfo") if appmsg is not None else None
+            paysubtype = _safe_int(_xml_text(pay, "paysubtype"), 1)
             feedesc = _xml_text(pay, "feedesc")
             memo = _xml_text(pay, "pay_memo")
+            transfer_id = _xml_text(pay, "transferid") or _xml_text(pay, "transcationid")
+            if paysubtype == 3:
+                prefix_label = "[转账已收款]"
+            elif paysubtype == 4:
+                prefix_label = "[转账已退还]"
+            else:
+                prefix_label = "[转账]"
             parts = [p for p in (feedesc, memo) if p]
-            text = f"[转账] {' - '.join(parts)}" if parts else f"[转账] {des or title}".strip()
+            text = f"{prefix_label} {' - '.join(parts)}" if parts else f"{prefix_label} {des or title}".strip()
+            payment = {
+                "kind": "transfer",
+                "paysubtype": paysubtype,
+                "feedesc": feedesc,
+                "memo": memo,
+                "transfer_id": transfer_id,
+                "title": title or des,
+                "claimable": bool(not is_group and not is_sender and paysubtype in (0, 1)),
+            }
             payload = _base_payload(
                 thread_id=thread_id,
                 local_id=local_id,
@@ -769,6 +788,7 @@ def parse_wcdb_message(
                 msg_type="transfer",
                 text=text,
                 mentions=mentions,
+                payment=payment,
             )
             return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 
@@ -776,7 +796,18 @@ def parse_wcdb_message(
         if sub_type == 2001:
             pay = appmsg.find("wcpayinfo") if appmsg is not None else None
             rp_title = _xml_text(pay, "sendertitle") or _xml_text(pay, "receivertitle") or title or des
+            native_url = _xml_text(pay, "nativeurl") or _xml_text(appmsg, "url")
             text = f"[红包] {rp_title}".strip()
+            payment = {
+                "kind": "red_packet",
+                "paysubtype": 0,
+                "feedesc": "",
+                "memo": "",
+                "transfer_id": "",
+                "title": rp_title,
+                "native_url": native_url,
+                "claimable": bool(not is_group and not is_sender),
+            }
             payload = _base_payload(
                 thread_id=thread_id,
                 local_id=local_id,
@@ -788,6 +819,7 @@ def parse_wcdb_message(
                 msg_type="red_packet",
                 text=text,
                 mentions=mentions,
+                payment=payment,
             )
             return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 

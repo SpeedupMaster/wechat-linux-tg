@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import io
+import json
 import logging
 import os
 import re
+import secrets
 import time
 import tomllib
 from collections import OrderedDict
@@ -61,6 +64,7 @@ log = logging.getLogger(__name__)
 TOPIC_COLOR_DIRECT = 0x6FB9F0
 TOPIC_COLOR_GROUP = 0x8EEE98
 TOPIC_COLOR_OFFICIAL = 0xCB86DB
+PAY_CALLBACK_PREFIX = "wxpay:"
 
 _TRANSIENT_ERRORS = (FloodWaitError, ConnectionError, TimeoutError, OSError)
 _MENTION_RE = re.compile(r"@([^\s@]+)")
@@ -329,6 +333,9 @@ class BridgeCore:
 
         # Recent text snippets for outgoing reply quote context: (tg_chat, tg_msg) -> (sender_name, text)
         self._msg_snippets: dict[tuple[int, int], tuple[str, str]] = {}
+
+        # In-flight manual payment/red-packet callback tokens preventing double-tap races
+        self._pay_inflight: set[str] = set()
 
         self._stop_event = asyncio.Event()
 
@@ -944,13 +951,63 @@ class BridgeCore:
             return
 
         if msg_type == "transfer":
-            rendered = format_transfer(text, sender_name=sender_name, is_group=is_group, is_sender=is_sender)
+            payment = data.get("payment") if isinstance(data.get("payment"), dict) else {}
+            rendered = format_transfer(
+                text,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                payment=payment,
+            )
+            claimable = (
+                bool(payment.get("claimable"))
+                if "claimable" in payment
+                else bool(not is_group and not is_sender)
+            )
+            if claimable:
+                hints = [
+                    str(x)
+                    for x in (payment.get("feedesc"), payment.get("memo"), payment.get("title"), text)
+                    if str(x or "").strip()
+                ]
+                tok = self._register_pay_claim_token(
+                    thread_id=thread_id,
+                    kind="transfer",
+                    svr_id=svr_id,
+                    msg_uid=msg_uid,
+                    hint_texts=hints,
+                    base_html=rendered,
+                )
+                send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{PAY_CALLBACK_PREFIX}{tok}")]]
             sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
 
         if msg_type == "red_packet":
-            rendered = format_red_packet(text, sender_name=sender_name, is_group=is_group, is_sender=is_sender)
+            payment = data.get("payment") if isinstance(data.get("payment"), dict) else {}
+            rendered = format_red_packet(
+                text,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                payment=payment,
+            )
+            claimable = (
+                bool(payment.get("claimable"))
+                if "claimable" in payment
+                else bool(not is_group and not is_sender)
+            )
+            if claimable:
+                hints = [str(x) for x in (payment.get("title"), text) if str(x or "").strip()]
+                tok = self._register_pay_claim_token(
+                    thread_id=thread_id,
+                    kind="red_packet",
+                    svr_id=svr_id,
+                    msg_uid=msg_uid,
+                    hint_texts=hints,
+                    base_html=rendered,
+                )
+                send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{PAY_CALLBACK_PREFIX}{tok}")]]
             sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
@@ -1500,6 +1557,146 @@ class BridgeCore:
             filename=audio_name,
             caption=caption,
         )
+
+    # --- manual 1v1 red-packet & transfer claim callbacks -----------------
+    def _register_pay_claim_token(
+        self,
+        *,
+        thread_id: str,
+        kind: str,
+        svr_id: str,
+        msg_uid: str,
+        hint_texts: list[str],
+        base_html: str,
+    ) -> str:
+        tok = secrets.token_urlsafe(9)[:12]
+        record = {
+            "thread_id": thread_id,
+            "kind": kind,
+            "svr_id": svr_id,
+            "msg_uid": msg_uid,
+            "hint_texts": hint_texts[:6],
+            "base_html": base_html,
+            "claimed": False,
+        }
+        self.store.set(f"pay:{tok}", json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+        return tok
+
+    async def handle_pay_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle manual `[💸 确认收款]` / `[🧧 拆开红包]` inline button clicks from Telegram."""
+        raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw.startswith(PAY_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden", "toast": "⛔ 无权操作此收款/红包按钮"}
+
+        tok = raw[len(PAY_CALLBACK_PREFIX) :].strip()
+        raw_rec = self.store.get(f"pay:{tok}") if tok else None
+        if not raw_rec:
+            return {"status": "expired", "toast": "⚠️ 该操作记录不存在或已过期"}
+
+        try:
+            rec = json.loads(raw_rec)
+        except ValueError:
+            return {"status": "expired", "toast": "⚠️ 操作记录损坏"}
+
+        if rec.get("claimed"):
+            return {"status": "already_claimed", "toast": "✅ 该笔款项已处理"}
+
+        if tok in self._pay_inflight:
+            return {"status": "busy", "toast": "⏳ 正在微信界面点击中，请稍候…"}
+
+        self._pay_inflight.add(tok)
+        try:
+            res = await self.wechat.claim_payment(
+                str(rec["thread_id"]),
+                str(rec["kind"]),
+                svr_id=str(rec.get("svr_id") or ""),
+                hint_texts=list(rec.get("hint_texts") or []),
+            )
+            status = str(res.get("status") or "unknown")
+            base_html = str(rec.get("base_html") or "")
+
+            if status == "claimed":
+                rec["claimed"] = True
+                self.store.set(f"pay:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+                summary = escape_html(str(res.get("summary") or res.get("message") or "已成功领取"))
+                edit_fn = getattr(self.bot, "edit_message", None)
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(
+                            chat_id,
+                            msg_id,
+                            f"{base_html}\n✅ <b>已操作成功</b>：{summary}",
+                            buttons=None,
+                            parse_mode="html",
+                        )
+                return {"status": "claimed", "toast": "✅ 领取/收款成功"}
+
+            if status == "already_processed":
+                rec["claimed"] = True
+                self.store.set(f"pay:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+                note = escape_html(str(res.get("message") or "该笔款项已被处理"))
+                edit_fn = getattr(self.bot, "edit_message", None)
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(
+                            chat_id,
+                            msg_id,
+                            f"{base_html}\nℹ️ <b>状态</b>：{note}",
+                            buttons=None,
+                            parse_mode="html",
+                        )
+                return {"status": "already_processed", "toast": "ℹ️ 该笔款项已被处理"}
+
+            note = escape_html(str(res.get("message") or "请在手机微信查看或领取"))
+            img_b64 = str(res.get("image_png_b64") or "").strip()
+            if img_b64:
+                png_bytes = base64.b64decode(img_b64)
+                buf = io.BytesIO(png_bytes)
+                buf.name = "wechat_pay_modal.png"
+                await self.bot.send_file(
+                    chat_id,
+                    buf,
+                    caption=f"⚠️ <b>微信现场界面反馈</b>：{note}\n请在手机微信端完成操作。",
+                    reply_to=msg_id,
+                    parse_mode="html",
+                )
+            else:
+                await self.bot.send_message(
+                    chat_id,
+                    f"⚠️ <b>微信界面反馈</b>：{note}\n请在手机微信端完成操作。",
+                    reply_to=msg_id,
+                    parse_mode="html",
+                )
+            return {"status": status, "toast": "⚠️ 需在手机微信查看，已发送现场截图"}
+        except TargetMismatchError as exc:
+            await self.bot.send_message(
+                chat_id,
+                f"⛔ 操作已中止（防点错会话校验未通过）：<code>{escape_html(exc.message)}</code>",
+                reply_to=msg_id,
+                parse_mode="html",
+            )
+            return {"status": "target_mismatch", "toast": "⛔ 会话顶栏标题不匹配，已中止"}
+        except WeChatdError as exc:
+            await self.bot.send_message(
+                chat_id,
+                f"❌ 微信界面操作失败：<code>{escape_html(exc.message)}</code>",
+                reply_to=msg_id,
+                parse_mode="html",
+            )
+            return {"status": "error", "toast": f"❌ 操作失败：{exc.message[:40]}"}
+        finally:
+            self._pay_inflight.discard(tok)
 
     @staticmethod
     def _sender_display_name(sender: Any) -> str:

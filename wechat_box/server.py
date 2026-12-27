@@ -156,6 +156,7 @@ class WeChatdServer:
         app.router.add_post("/v1/send/text", self._handle_send_text)
         app.router.add_post("/v1/send/media", self._handle_send_media)
         app.router.add_post("/v1/send/voice", self._handle_send_voice)
+        app.router.add_post("/v1/pay/claim", self._handle_pay_claim)
         return app
 
     @web.middleware
@@ -618,6 +619,30 @@ class WeChatdServer:
         finally:
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+
+    async def _handle_pay_claim(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be valid JSON", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        thread_id = str(body.get("thread_id") or "").strip()
+        kind = str(body.get("kind") or "").strip()
+        svr_id = str(body.get("svr_id") or "").strip()
+        raw_hints = body.get("hint_texts")
+        hints: list[str] = []
+        if isinstance(raw_hints, list):
+            hints = [str(x) for x in raw_hints if str(x).strip()]
+
+        result = await self._ui_queue.claim_payment(
+            thread_id=thread_id,
+            kind=kind,
+            svr_id=svr_id,
+            hint_texts=hints,
+        )
+        return web.json_response(result)
 
     async def start(self) -> None:
         """Bind and start serving on Unix Domain Socket (if configured) or TCP host:port."""

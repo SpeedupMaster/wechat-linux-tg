@@ -479,6 +479,7 @@ class _E2EFakeBot:
         self._seq = 1000
         self.sent_messages: list[dict[str, Any]] = []
         self.sent_files: list[dict[str, Any]] = []
+        self.edited_messages: list[dict[str, Any]] = []
 
     async def get_me(self):
         from types import SimpleNamespace
@@ -498,6 +499,12 @@ class _E2EFakeBot:
         self._seq += 1
         self.sent_files.append({"id": self._seq, "chat_id": chat_id, "file": file, **kwargs})
         return SimpleNamespace(id=self._seq)
+
+    async def edit_message(self, chat_id: int, msg_id: int, text: str, **kwargs: Any):
+        from types import SimpleNamespace
+
+        self.edited_messages.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kwargs})
+        return SimpleNamespace(id=msg_id)
 
 
 def _create_e2e_wcdb(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -1130,6 +1137,165 @@ async def test_e2e_outbound_native_voice_bar_and_echo_dedup(tmp_path: Path) -> N
             await core.handle_event(ev)
         assert bot.sent_messages == []
         assert bot.sent_files == []
+    finally:
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+
+
+async def test_e2e_manual_1v1_transfer_claim_closed_loop(tmp_path: Path) -> None:
+    """Real E2E: WCDB 49/2000 -> TG inline button -> handle_pay_callback -> /v1/pay/claim -> UI click -> paysubtype=3 confirm -> TG card edited."""
+    import sqlite3
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-pay"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        bootstrap_from_zero=False,
+    )
+    t_alice = _e2e_msg_table("wxid_alice")
+
+    class _PayAtspi(_E2EFakeAtspi):
+        def __init__(self) -> None:
+            super().__init__("Alice")
+            self.modal_open = False
+
+        def get_wechat_root(self):
+            root = super().get_wechat_root()
+            root.children.append(AtspiNode(role="panel", name="￥128.00 待你收款", bounds=(410, 420, 230, 82)))
+            if self.modal_open:
+                root.children.append(
+                    AtspiNode(
+                        role="dialog",
+                        name="转账详情",
+                        children=[AtspiNode(role="push button", name="确认收款", bounds=(580, 510, 120, 38))],
+                    )
+                )
+            return root
+
+        def click_node(self, node) -> bool:
+            return False  # Force X11 coordinate clicks so we trace both clicks end-to-end!
+
+    atspi = _PayAtspi()
+    x11 = _E2EFakeX11()
+
+    orig_click = x11.click
+
+    async def _pay_click(x: int, y: int, button: int = 1, clicks: int = 1) -> None:
+        await orig_click(x, y, button)
+        if (x, y) == (525, 461):
+            atspi.modal_open = True
+        elif (x, y) == (640, 529):
+            atspi.modal_open = False
+            conn = sqlite3.connect(msg_db)
+            receipt_xml = (
+                "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>3</paysubtype>"
+                "<feedesc>￥128.00</feedesc></wcpayinfo></appmsg></msg>"
+            )
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (31, "98031", 49, 1735000310, 1, ?, NULL, NULL)',
+                (receipt_xml,),
+            )
+            conn.commit()
+            conn.close()
+
+    x11.click = _pay_click  # type: ignore[method-assign]
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 42
+    tg_chat = -1005550010
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    try:
+        # 1. Incoming 1v1 pending transfer lands in WCDB -> DBWatcher -> BridgeCore delivers TG card + inline button
+        conn = sqlite3.connect(msg_db)
+        in_xml = (
+            "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>1</paysubtype>"
+            "<feedesc>￥128.00</feedesc><pay_memo>项目尾款</pay_memo></wcpayinfo></appmsg></msg>"
+        )
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (30, "98030", 49, 1735000300, 0, ?, NULL, NULL)',
+            (in_xml,),
+        )
+        conn.commit()
+        conn.close()
+
+        await watcher.poll_once()
+        for ev in watcher.get_events_after(0):
+            await core.handle_event(ev)
+
+        assert len(bot.sent_messages) == 1
+        card_msg = bot.sent_messages[0]
+        assert card_msg.get("buttons") is not None
+        card_btn = card_msg["buttons"][0][0]
+        cb_data = (getattr(card_btn, "data", None) or card_btn.type.data).decode("utf-8")
+
+        # 2. Owner taps `[💸 确认收款]` in Telegram -> UI clicks bubble & modal button -> DB confirms paysubtype=3 -> TG card updated
+        cb_res = await core.handle_pay_callback(
+            cb_data,
+            sender_id=42,
+            chat_id=tg_chat,
+            msg_id=card_msg["id"],
+        )
+        assert cb_res["status"] == "claimed"
+        assert len(bot.edited_messages) == 1
+        assert "✅" in bot.edited_messages[0]["text"]
+        assert "128.00" in bot.edited_messages[0]["text"]
+        assert bot.edited_messages[0].get("buttons") is None
+        assert "Escape" in x11.keys_pressed
     finally:
         await client.close()
         store.close()

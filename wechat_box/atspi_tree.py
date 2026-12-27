@@ -782,6 +782,213 @@ def find_voice_button(root: AtspiNode) -> AtspiNode | None:
     return best
 
 
+_PAYMENT_UNSUPPORTED_KEYWORDS: tuple[str, ...] = (
+    "请在手机上查看",
+    "请在手机端",
+    "请使用手机微信",
+    "当前版本暂不支持",
+    "暂不支持在电脑",
+    "手机微信查看",
+    "view on phone",
+    "mobile only",
+)
+
+_PAYMENT_ALREADY_DONE_KEYWORDS: tuple[str, ...] = (
+    "已收款",
+    "已存入零钱",
+    "已被接收",
+    "已退还",
+    "手慢了",
+    "红包派完了",
+    "已被领完",
+    "已过期",
+)
+
+_TRANSFER_ACTION_LABELS: tuple[str, ...] = (
+    "确认收款",
+    "收款",
+    "立即收款",
+    "confirm receipt",
+)
+
+_RED_PACKET_ACTION_LABELS: tuple[str, ...] = (
+    "开",
+    "開",
+    "拆红包",
+    "拆开",
+    "open",
+)
+
+
+def find_payment_bubble(
+    root: AtspiNode,
+    *,
+    kind: str,
+    hint_texts: Sequence[str] = (),
+) -> AtspiNode | None:
+    """Locate the most recent (bottom-most) red-packet or transfer bubble in the chat message pane."""
+    specific_hints: list[str] = []
+    for raw in hint_texts:
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        specific_hints.append(clean.lower())
+        stripped_amt = clean.lstrip("￥¥ ").strip().lower()
+        if stripped_amt and stripped_amt not in specific_hints:
+            specific_hints.append(stripped_amt)
+
+    generic_hints = ("转账", "待你收款", "收款") if kind == "transfer" else ("红包", "微信红包", "恭喜发财")
+    scored: list[tuple[int, int, AtspiNode]] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        # Right-hand chat message list viewport (below header, above composer)
+        if node.x < 300 or node.y < 85 or node.bottom > 625:
+            continue
+        combined = f"{node.name} {node.text}".strip().lower()
+        if not combined:
+            continue
+        if specific_hints and any(h in combined for h in specific_hints):
+            scored.append((2, node.y, node))
+        elif any(g in combined for g in generic_hints):
+            scored.append((1, node.y, node))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return scored[0][2]
+
+
+def find_orange_payment_bubble_pillow(
+    screen_png: bytes,
+    *,
+    viewport: tuple[int, int, int, int] = (320, 95, 1240, 615),
+) -> tuple[int, int] | None:
+    """Pure-Pillow fallback locating the bottom-most WeChat orange (#FA9D3B) payment card bubble."""
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left = max(0, min(w - 1, viewport[0]))
+    top = max(0, min(h - 1, viewport[1]))
+    right = max(left + 1, min(w, viewport[2]))
+    bottom = max(top + 1, min(h, viewport[3]))
+    raw = img.tobytes()
+
+    step = 4
+    matching_rows: list[tuple[int, int, int, int]] = []  # (y, min_x, max_x, count)
+    for y in range(top, bottom, step):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(left, right, step):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if r >= 215 and 125 <= g <= 185 and 30 <= b <= 105 and (r - g) >= 50 and (g - b) >= 45:
+                xs.append(x)
+        if len(xs) >= 12 and (xs[-1] - xs[0]) >= 100:
+            matching_rows.append((y, xs[0], xs[-1], len(xs)))
+
+    if len(matching_rows) < 8:
+        return None
+
+    # Group contiguous orange rows into bubble clusters and pick the bottom-most valid card
+    clusters: list[list[tuple[int, int, int, int]]] = []
+    cur: list[tuple[int, int, int, int]] = [matching_rows[0]]
+    for row_info in matching_rows[1:]:
+        if row_info[0] - cur[-1][0] <= step * 3:
+            cur.append(row_info)
+        else:
+            clusters.append(cur)
+            cur = [row_info]
+    clusters.append(cur)
+
+    valid_clusters = [c for c in clusters if (c[-1][0] - c[0][0]) >= 36]
+    if not valid_clusters:
+        return None
+    chosen = valid_clusters[-1]
+    mid_y = (chosen[0][0] + chosen[-1][0]) // 2
+    min_x = min(r[1] for r in chosen)
+    max_x = max(r[2] for r in chosen)
+    return ((min_x + max_x) // 2, mid_y)
+
+
+def inspect_payment_modal(root: AtspiNode | None, *, kind: str) -> dict[str, Any]:
+    """Inspect an open red-packet or transfer popup dialog in the AT-SPI2 tree."""
+    if root is None:
+        return {"state": "unknown", "message": "", "button": None}
+
+    # Prefer inspecting explicit dialog/alert/modal subtrees first if present
+    dialogs = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"dialog", "alert", "frame", "window"} and n is not root
+    ]
+    search_roots = dialogs if dialogs else [root]
+    texts: list[str] = []
+    for sr in search_roots:
+        texts.extend(_collect_visible_texts(sr))
+
+    for txt in texts:
+        tl = txt.lower()
+        if any(k in tl for k in _PAYMENT_UNSUPPORTED_KEYWORDS):
+            return {"state": "unsupported_on_desktop", "message": txt, "button": None}
+
+    for txt in texts:
+        tl = txt.lower()
+        if any(k in tl for k in _PAYMENT_ALREADY_DONE_KEYWORDS):
+            return {"state": "already_processed", "message": txt, "button": None}
+
+    action_labels = _TRANSFER_ACTION_LABELS if kind == "transfer" else _RED_PACKET_ACTION_LABELS
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role not in {"push button", "button", "label", "icon", "panel"}:
+                continue
+            label = node.display_text.strip()
+            if not label:
+                continue
+            ll = label.lower()
+            if any(ll == act or (len(act) >= 2 and act in ll) for act in action_labels):
+                return {"state": "actionable", "message": label, "button": node}
+
+    return {"state": "unknown", "message": "", "button": None}
+
+
+def find_payment_modal_button_pillow(screen_png: bytes, *, kind: str) -> tuple[int, int] | None:
+    """Pure-Pillow fallback locating green '收款' button or gold circular '開' button in centered modal."""
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left, top = int(w * 0.25), int(h * 0.25)
+    right, bottom = int(w * 0.75), int(h * 0.88)
+    raw = img.tobytes()
+
+    xs_all: list[int] = []
+    ys_all: list[int] = []
+    for y in range(top, bottom, 3):
+        row_off = y * w * 3
+        for x in range(left, right, 3):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if kind == "transfer":
+                # WeChat primary green (#07C160)
+                if g >= 165 and r <= 50 and b <= 125 and (g - r) >= 120:
+                    xs_all.append(x)
+                    ys_all.append(y)
+            else:
+                # WeChat red-packet gold '開' button (#EBCD9A)
+                if r >= 205 and 175 <= g <= 225 and 115 <= b <= 175 and (r - b) >= 40:
+                    xs_all.append(x)
+                    ys_all.append(y)
+
+    if len(xs_all) < 35:
+        return None
+    cx = sum(xs_all) // len(xs_all)
+    cy = sum(ys_all) // len(ys_all)
+    return (cx, cy)
+
+
 def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:
     tw, th = template_gray.size
     crop = screen_gray.crop((x, y, x + tw, y + th))

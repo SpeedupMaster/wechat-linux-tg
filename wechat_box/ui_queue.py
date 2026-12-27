@@ -17,7 +17,7 @@ import contextlib
 import io
 import logging
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +29,15 @@ from wechat_box.atspi_tree import (
     detect_login_state,
     find_chat_input_box,
     find_mention_popup_candidates,
+    find_orange_payment_bubble_pillow,
+    find_payment_bubble,
+    find_payment_modal_button_pillow,
     find_relogin_or_qr_target,
     find_search_candidates,
     find_search_input,
     find_send_button,
     find_voice_button,
+    inspect_payment_modal,
     match_template_pillow,
     read_active_chat_title,
     titles_match,
@@ -44,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 ERROR_STATUS_MAP: dict[str, int] = {
     "bad_request": 400,
+    "group_payment_unsupported": 400,
     "unauthorized": 401,
     "not_found": 404,
     "target_not_found": 404,
@@ -653,5 +658,145 @@ class UIQueue:
                     "svr_id": svr_id,
                     "msg_uid": msg_uid,
                 }
+        finally:
+            self._queued_count -= 1
+
+    async def claim_payment(
+        self,
+        thread_id: str,
+        kind: str,
+        *,
+        svr_id: str = "",
+        hint_texts: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Manually open a 1v1 red packet or confirm a 1v1 transfer, returning screenshot fallback if restricted."""
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        norm_kind = (kind or "").strip().lower()
+        if norm_kind not in {"transfer", "red_packet"}:
+            raise UIQueueError("bad_request", f"Unsupported payment kind: {kind!r}")
+        if clean_tid.endswith("@chatroom"):
+            raise UIQueueError(
+                "group_payment_unsupported",
+                "官方桌面端微信不支持拆群聊红包，请在手机微信领取",
+            )
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(clean_tid)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact: {clean_tid}")
+                if target.get("is_group"):
+                    raise UIQueueError(
+                        "group_payment_unsupported",
+                        "官方桌面端微信不支持拆群聊红包，请在手机微信领取",
+                    )
+
+                before_local_id = int(self._watcher.get_max_local_id(clean_tid))
+                root = await self._ensure_active_chat(target)
+
+                bubble_node = find_payment_bubble(root, kind=norm_kind, hint_texts=hint_texts)
+                bubble_coords: tuple[int, int] | None = (
+                    bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
+                )
+                if bubble_coords is None and bubble_node is None:
+                    pre_screen = await self._x11.capture_screen_png()
+                    bubble_coords = find_orange_payment_bubble_pillow(pre_screen)
+                    if bubble_coords is None:
+                        return {
+                            "ok": True,
+                            "status": "manual_check_required",
+                            "confirmed": False,
+                            "svr_id": svr_id,
+                            "message": "当前聊天可视区未定位到红包/转账卡片（可能已被新消息滚出屏幕），请在手机微信处理",
+                            "image_png_b64": base64.b64encode(pre_screen).decode("ascii"),
+                        }
+
+                try:
+                    if bubble_node is not None:
+                        clicked = await self._click_node_or_coords(bubble_node)
+                        if not clicked and bubble_coords is not None:
+                            await self._x11.click(bubble_coords[0], bubble_coords[1])
+                    elif bubble_coords is not None:
+                        await self._x11.click(bubble_coords[0], bubble_coords[1])
+
+                    await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+                    modal_root = self._atspi.get_wechat_root()
+                    modal_info = inspect_payment_modal(modal_root, kind=norm_kind)
+                    m_state = modal_info["state"]
+
+                    if m_state in {"unsupported_on_desktop", "already_processed"}:
+                        modal_png = await self._x11.capture_screen_png()
+                        return {
+                            "ok": True,
+                            "status": m_state,
+                            "confirmed": False,
+                            "svr_id": svr_id,
+                            "message": modal_info["message"],
+                            "image_png_b64": base64.b64encode(modal_png).decode("ascii"),
+                        }
+
+                    action_btn: AtspiNode | None = modal_info.get("button")
+                    action_coords: tuple[int, int] | None = None
+                    modal_png_before_click: bytes | None = None
+                    if action_btn is None:
+                        modal_png_before_click = await self._x11.capture_screen_png()
+                        action_coords = find_payment_modal_button_pillow(modal_png_before_click, kind=norm_kind)
+
+                    if action_btn is None and action_coords is None:
+                        snap = modal_png_before_click or await self._x11.capture_screen_png()
+                        return {
+                            "ok": True,
+                            "status": "manual_check_required",
+                            "confirmed": False,
+                            "svr_id": svr_id,
+                            "message": "弹窗未暴露可点击的收款/拆红包按钮（可能受 Linux 客户端支付限制），请查看现场截图或在手机端领取",
+                            "image_png_b64": base64.b64encode(snap).decode("ascii"),
+                        }
+
+                    if action_btn is not None:
+                        await self._click_node_or_coords(action_btn)
+                    elif action_coords is not None:
+                        await self._x11.click(action_coords[0], action_coords[1])
+
+                    await self._settle(self._switch_settle_sec)
+
+                    wait_claim_fn = getattr(self._watcher, "wait_for_payment_claim", None)
+                    confirmed_hit: dict[str, Any] | None = None
+                    if callable(wait_claim_fn):
+                        confirmed_hit = await wait_claim_fn(
+                            clean_tid,
+                            before_local_id,
+                            kind=norm_kind,
+                            timeout=min(self._db_confirm_timeout, 4.0),
+                        )
+
+                    if confirmed_hit and confirmed_hit.get("confirmed"):
+                        return {
+                            "ok": True,
+                            "status": "claimed",
+                            "confirmed": True,
+                            "local_id": int(confirmed_hit.get("local_id", 0)),
+                            "svr_id": str(confirmed_hit.get("svr_id") or svr_id),
+                            "summary": str(confirmed_hit.get("summary") or "已成功领取"),
+                            "message": str(confirmed_hit.get("summary") or "已成功领取"),
+                            "image_png_b64": "",
+                        }
+
+                    post_png = await self._x11.capture_screen_png()
+                    return {
+                        "ok": True,
+                        "status": "clicked_pending_verify",
+                        "confirmed": False,
+                        "svr_id": svr_id,
+                        "message": "已点击领取按钮，暂未检测到本地入账记录，请查看弹窗截图确认",
+                        "image_png_b64": base64.b64encode(post_png).decode("ascii"),
+                    }
+                finally:
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
         finally:
             self._queued_count -= 1
