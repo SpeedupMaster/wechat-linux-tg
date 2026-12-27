@@ -1,0 +1,343 @@
+"""X11 XTEST input, root-window PNG capture, and multi-target clipboard helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import io
+import logging
+import os
+import random
+import shutil
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+from urllib.parse import quote
+
+from PIL import Image
+
+logger = logging.getLogger(__name__)
+
+_KEY_ALIASES: dict[str, str] = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "shift": "shift",
+    "super": "super",
+    "meta": "super",
+    "return": "Return",
+    "enter": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "space",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+}
+
+
+@dataclass(frozen=True)
+class JitterConfig:
+    """Human-like micro-jitter delay parameters in milliseconds."""
+
+    min_ms: float = 35.0
+    max_ms: float = 110.0
+    enabled: bool = True
+
+
+async def micro_jitter(
+    min_ms: float = 35.0,
+    max_ms: float = 110.0,
+    *,
+    enabled: bool = True,
+) -> float:
+    """Sleep for a small randomized duration to mimic natural user input cadence."""
+    if not enabled or max_ms <= 0:
+        return 0.0
+    low = max(0.0, min(min_ms, max_ms))
+    high = max(low, max_ms)
+    delay_sec = random.uniform(low, high) / 1000.0
+    if delay_sec > 0:
+        await asyncio.sleep(delay_sec)
+    return delay_sec
+
+
+def normalize_key_name(key: str) -> str:
+    clean = key.strip()
+    return _KEY_ALIASES.get(clean.lower(), clean)
+
+
+def path_to_file_uri(path: Path | str) -> str:
+    """Convert a local filesystem path into a standards-compliant file:// URI."""
+    raw = str(path)
+    if raw.startswith("file://"):
+        return raw
+    p = Path(raw).resolve()
+    posix = p.as_posix()
+    if not posix.startswith("/"):
+        posix = "/" + posix
+    return "file://" + quote(posix, safe="/:@")
+
+
+def format_uri_list(paths: Sequence[Path | str]) -> bytes:
+    """Format RFC 2483 text/uri-list clipboard payload."""
+    uris = [path_to_file_uri(p) for p in paths]
+    return ("\r\n".join(uris) + "\r\n").encode("utf-8")
+
+
+def format_gnome_copied_files(paths: Sequence[Path | str]) -> bytes:
+    """Format x-special/gnome-copied-files clipboard payload ('copy\\nfile:///...')."""
+    uris = [path_to_file_uri(p) for p in paths]
+    return ("copy\n" + "\n".join(uris)).encode("utf-8")
+
+
+def build_file_clipboard_payloads(paths: Sequence[Path | str]) -> dict[str, bytes]:
+    """Build both text/uri-list and x-special/gnome-copied-files targets for Qt/WeChat 4.x."""
+    if not paths:
+        raise ValueError("paths must contain at least one file")
+    return {
+        "text/uri-list": format_uri_list(paths),
+        "x-special/gnome-copied-files": format_gnome_copied_files(paths),
+    }
+
+
+@runtime_checkable
+class X11Backend(Protocol):
+    """Injectable X11 input, clipboard, and screen-capture interface."""
+
+    async def set_clipboard_text(self, text: str) -> None: ...
+
+    async def set_clipboard_png(self, png_bytes: bytes) -> None: ...
+
+    async def set_clipboard_files(self, paths: Sequence[Path | str]) -> None: ...
+
+    async def hotkey(self, *keys: str) -> None: ...
+
+    async def key_press(self, key: str) -> None: ...
+
+    async def type_text(self, text: str) -> None: ...
+
+    async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None: ...
+
+    async def capture_screen_png(self) -> bytes: ...
+
+
+def _capture_x11_root_png_ctypes(display: str) -> bytes:
+    """Capture the X11 root window directly via libX11 + Pillow (no ImageMagick/xwd needed)."""
+    libx11 = ctypes.CDLL("libX11.so.6")
+
+    class XWindowAttributes(ctypes.Structure):
+        _fields_ = [
+            ("x", ctypes.c_int),
+            ("y", ctypes.c_int),
+            ("width", ctypes.c_int),
+            ("height", ctypes.c_int),
+            ("border_width", ctypes.c_int),
+            ("depth", ctypes.c_int),
+            ("visual", ctypes.c_void_p),
+            ("root", ctypes.c_ulong),
+            ("c_class", ctypes.c_int),
+            ("bit_gravity", ctypes.c_int),
+            ("win_gravity", ctypes.c_int),
+            ("backing_store", ctypes.c_int),
+            ("backing_planes", ctypes.c_ulong),
+            ("backing_pixel", ctypes.c_ulong),
+            ("save_under", ctypes.c_int),
+            ("colormap", ctypes.c_ulong),
+            ("map_installed", ctypes.c_int),
+            ("map_state", ctypes.c_int),
+            ("all_event_masks", ctypes.c_long),
+            ("your_event_mask", ctypes.c_long),
+            ("do_not_propagate_mask", ctypes.c_long),
+            ("override_redirect", ctypes.c_int),
+            ("screen", ctypes.c_void_p),
+        ]
+
+    class XImage(ctypes.Structure):
+        _fields_ = [
+            ("width", ctypes.c_int),
+            ("height", ctypes.c_int),
+            ("xoffset", ctypes.c_int),
+            ("format", ctypes.c_int),
+            ("data", ctypes.c_char_p),
+            ("byte_order", ctypes.c_int),
+            ("bitmap_unit", ctypes.c_int),
+            ("bitmap_bit_order", ctypes.c_int),
+            ("bitmap_pad", ctypes.c_int),
+            ("depth", ctypes.c_int),
+            ("bytes_per_line", ctypes.c_int),
+            ("bits_per_pixel", ctypes.c_int),
+            ("red_mask", ctypes.c_ulong),
+            ("green_mask", ctypes.c_ulong),
+            ("blue_mask", ctypes.c_ulong),
+            ("obdata", ctypes.c_void_p),
+        ]
+
+    libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    libx11.XOpenDisplay.restype = ctypes.c_void_p
+    libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    libx11.XDefaultRootWindow.restype = ctypes.c_ulong
+    libx11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
+    libx11.XGetWindowAttributes.restype = ctypes.c_int
+    libx11.XGetImage.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_ulong,
+        ctypes.c_int,
+    ]
+    libx11.XGetImage.restype = ctypes.POINTER(XImage)
+    libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    libx11.XCloseDisplay.restype = ctypes.c_int
+    libx11.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
+    libx11.XDestroyImage.restype = ctypes.c_int
+
+    dpy = libx11.XOpenDisplay(display.encode("utf-8"))
+    if not dpy:
+        raise RuntimeError(f"Failed to open X11 display {display!r}")
+    ximg_ptr = None
+    try:
+        root = libx11.XDefaultRootWindow(dpy)
+        attrs = XWindowAttributes()
+        if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(attrs)):
+            raise RuntimeError(f"XGetWindowAttributes failed on display {display!r}")
+        width, height = attrs.width, attrs.height
+        all_planes = 0xFFFFFFFF
+        z_pixmap = 2
+        ximg_ptr = libx11.XGetImage(dpy, root, 0, 0, width, height, all_planes, z_pixmap)
+        if not ximg_ptr:
+            raise RuntimeError(f"XGetImage failed on display {display!r} ({width}x{height})")
+        ximg = ximg_ptr.contents
+        raw_size = ximg.bytes_per_line * height
+        raw_bytes = ctypes.string_at(ximg.data, raw_size)
+        raw_mode = "BGRX" if ximg.bits_per_pixel == 32 else "BGR"
+        image = Image.frombuffer("RGB", (width, height), raw_bytes, "raw", raw_mode, ximg.bytes_per_line, 1)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
+    finally:
+        if ximg_ptr:
+            libx11.XDestroyImage(ximg_ptr)
+        libx11.XCloseDisplay(dpy)
+
+
+class LinuxX11Backend:
+    """Linux X11 backend using xdotool, xclip, and libX11/Pillow screenshot capture."""
+
+    def __init__(
+        self,
+        *,
+        display: str = ":1",
+        jitter: JitterConfig | None = None,
+        type_delay_ms: int = 18,
+    ) -> None:
+        self.display = display
+        self.jitter = jitter or JitterConfig()
+        self.type_delay_ms = type_delay_ms
+
+    def _env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        return env
+
+    async def _run_cmd(self, cmd: list[str], *, input_bytes: bytes | None = None) -> bytes:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=self._env(),
+            stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate(input=input_bytes)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Command {' '.join(cmd)} failed (rc={proc.returncode}): {stderr.decode(errors='replace').strip()}"
+            )
+        return stdout
+
+    async def _set_xclip(self, target: str, payload: bytes, *, selection: str = "clipboard") -> None:
+        # Redirect stdout/stderr to DEVNULL because xclip forks a background selection owner
+        # that inherits open pipes and would otherwise block communicate().
+        proc = await asyncio.create_subprocess_exec(
+            "xclip",
+            "-selection",
+            selection,
+            "-target",
+            target,
+            "-in",
+            env=self._env(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(payload)
+        await proc.stdin.drain()
+        proc.stdin.close()
+        rc = await proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"xclip -target {target} failed with rc={rc}")
+
+    async def set_clipboard_text(self, text: str) -> None:
+        await self._set_xclip("UTF8_STRING", text.encode("utf-8"))
+
+    async def set_clipboard_png(self, png_bytes: bytes) -> None:
+        await self._set_xclip("image/png", png_bytes)
+
+    async def set_clipboard_files(self, paths: Sequence[Path | str]) -> None:
+        payloads = build_file_clipboard_payloads(paths)
+        # Qt6 / WeChat 4.x resolves pasted file lists from text/uri-list (and x-special/gnome-copied-files).
+        # Populate primary with gnome-copied-files and clipboard with text/uri-list, or gnome-copied-files
+        # when specifically needed; both formats are standard across Qt/GTK file paste handlers.
+        await self._set_xclip("x-special/gnome-copied-files", payloads["x-special/gnome-copied-files"], selection="primary")
+        await self._set_xclip("text/uri-list", payloads["text/uri-list"], selection="clipboard")
+
+    async def hotkey(self, *keys: str) -> None:
+        combo = "+".join(normalize_key_name(k) for k in keys if k.strip())
+        if not combo:
+            return
+        await self._run_cmd(["xdotool", "key", "--clearmodifiers", combo])
+        await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
+
+    async def key_press(self, key: str) -> None:
+        mapped = normalize_key_name(key)
+        await self._run_cmd(["xdotool", "key", "--clearmodifiers", mapped])
+        await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
+
+    async def type_text(self, text: str) -> None:
+        if not text:
+            return
+        await self._run_cmd(
+            ["xdotool", "type", "--clearmodifiers", "--delay", str(self.type_delay_ms), "--", text]
+        )
+        await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
+
+    async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+        await self._run_cmd(
+            [
+                "xdotool",
+                "mousemove",
+                "--sync",
+                str(int(x)),
+                str(int(y)),
+                "click",
+                "--repeat",
+                str(max(1, int(clicks))),
+                str(int(button)),
+            ]
+        )
+        await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
+
+    async def capture_screen_png(self) -> bytes:
+        if shutil.which("import"):
+            return await self._run_cmd(["import", "-window", "root", "png:-"])
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _capture_x11_root_png_ctypes, self.display)

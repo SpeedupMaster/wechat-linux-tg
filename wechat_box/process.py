@@ -1,0 +1,634 @@
+"""Zero-injection WeChat 4.x process supervisor and optional NIC-level tun2socks manager.
+
+Anti-goal invariants strictly enforced:
+- NEVER inject LD_PRELOAD, LD_AUDIT, proxychains4, Frida, or GDB into WeChat.
+- Optional WECHAT_PROXY (socks5://...) is handled strictly at the container NIC/routing
+  layer via hev-socks5-tunnel (tun2socks), leaving WeChat's ELF/process space 100% pure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import logging
+import os
+import shutil
+import socket
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+logger = logging.getLogger(__name__)
+
+# Environment variables that MUST NEVER leak into the WeChat process.
+FORBIDDEN_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_DEBUG_OUTPUT",
+        "LD_PROFILE",
+        "LD_ORIGIN_PATH",
+        "LD_SHOW_AUXV",
+        "LD_DYNAMIC_WEAK",
+        "LD_BIND_NOW",
+        "WECHAT_PROXY",
+    }
+)
+
+FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = (
+    "PROXYCHAINS",
+    "TSOCKS",
+    "TORSOCKS",
+)
+
+FORBIDDEN_ENV_SUFFIXES: tuple[str, ...] = ("_PROXY",)
+
+DEFAULT_BYPASS_CIDRS: tuple[str, ...] = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+)
+
+
+def _is_forbidden_wechat_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in FORBIDDEN_ENV_EXACT:
+        return True
+    if any(upper.startswith(prefix) for prefix in FORBIDDEN_ENV_PREFIXES):
+        return True
+    if any(upper.endswith(suffix) for suffix in FORBIDDEN_ENV_SUFFIXES):
+        return True
+    return False
+
+
+def sanitize_wechat_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    display: str = ":1",
+    wechat_home: str | Path = "/var/lib/wechat",
+    dbus_address: str | None = None,
+) -> dict[str, str]:
+    """Return a clean environment dict for spawning unmodified /opt/wechat/wechat.
+
+    Explicitly scrubs LD_PRELOAD, LD_AUDIT, proxychains, and *_proxy variables, and
+    enables Qt/AT-SPI2 accessibility flags natively.
+    """
+    source = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {k: v for k, v in source.items() if not _is_forbidden_wechat_env_key(k)}
+
+    home_str = str(wechat_home)
+    cleaned["HOME"] = home_str
+    cleaned["XDG_CONFIG_HOME"] = f"{home_str.rstrip('/')}/.config"
+    cleaned["XDG_DATA_HOME"] = f"{home_str.rstrip('/')}/.local/share"
+    cleaned["DISPLAY"] = display
+    cleaned["NO_AT_BRIDGE"] = "0"
+    cleaned["GTK_MODULES"] = "gail:atk-bridge"
+    cleaned["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "1"
+    cleaned["QT_ACCESSIBILITY"] = "1"
+    cleaned["ACCESSIBILITY_ENABLED"] = "1"
+
+    if dbus_address:
+        cleaned["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+
+    verify_clean_wechat_env(cleaned)
+    return cleaned
+
+
+def verify_clean_wechat_env(env: Mapping[str, str]) -> None:
+    """Assert that no injection or proxy-hijack variables exist in WeChat's child env."""
+    violations = sorted(k for k in env if _is_forbidden_wechat_env_key(k))
+    if violations:
+        raise RuntimeError(f"Refusing to launch WeChat with forbidden environment variables: {', '.join(violations)}")
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Parsed SOCKS5 proxy configuration for NIC-level tun2socks."""
+
+    scheme: str
+    host: str
+    port: int
+    username: str | None = None
+    password: str | None = None
+
+    @property
+    def redaction_safe_uri(self) -> str:
+        auth = "***@" if self.username else ""
+        return f"{self.scheme}://{auth}{self.host}:{self.port}"
+
+
+def parse_proxy_url(proxy_url: str) -> ProxyConfig:
+    """Parse and validate a SOCKS5 WECHAT_PROXY URL."""
+    raw = proxy_url.strip()
+    if not raw:
+        raise ValueError("Proxy URL must not be empty")
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"socks5", "socks5h"}:
+        raise ValueError(f"Unsupported WECHAT_PROXY scheme {scheme!r}; only socks5:// or socks5h:// is supported")
+    if not parsed.hostname:
+        raise ValueError(f"Missing host in WECHAT_PROXY: {proxy_url!r}")
+    if parsed.port is None or not (1 <= parsed.port <= 65535):
+        raise ValueError(f"Missing or invalid port in WECHAT_PROXY: {proxy_url!r}")
+    username = unquote(parsed.username) if parsed.username is not None else None
+    password = unquote(parsed.password) if parsed.password is not None else None
+    return ProxyConfig(
+        scheme=scheme,
+        host=parsed.hostname,
+        port=parsed.port,
+        username=username,
+        password=password,
+    )
+
+
+def _yaml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("'", "''")
+    return f"'{escaped}'"
+
+
+def generate_tun2socks_config(
+    proxy: ProxyConfig,
+    *,
+    resolved_address: str | None = None,
+    tun_name: str = "tun0",
+    mtu: int = 8500,
+    tun_ipv4: str = "198.18.0.1",
+    udp_mode: str = "udp",
+    log_level: str = "warn",
+) -> str:
+    """Generate hev-socks5-tunnel YAML configuration."""
+    address = resolved_address or proxy.host
+    lines = [
+        "tunnel:",
+        f"  name: {tun_name}",
+        f"  mtu: {mtu}",
+        f"  ipv4: {tun_ipv4}",
+        "socks5:",
+        f"  port: {proxy.port}",
+        f"  address: {_yaml_quote(address)}",
+        f"  udp: {_yaml_quote(udp_mode)}",
+    ]
+    if proxy.username is not None:
+        lines.append(f"  username: {_yaml_quote(proxy.username)}")
+    if proxy.password is not None:
+        lines.append(f"  password: {_yaml_quote(proxy.password)}")
+    lines.extend(
+        [
+            "misc:",
+            "  task-stack-size: 20480",
+            "  connect-timeout: 5000",
+            "  read-write-timeout: 60000",
+            "  log-file: stderr",
+            f"  log-level: {log_level}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def build_tun_route_commands(
+    proxy_ip: str,
+    default_gw: str,
+    default_dev: str,
+    *,
+    tun_name: str = "tun0",
+    tun_ipv4: str = "198.18.0.1",
+    bypass_cidrs: Sequence[str] = DEFAULT_BYPASS_CIDRS,
+) -> list[list[str]]:
+    """Build iproute2 commands to route container egress through tun0 without routing loops."""
+    # Validate IP addresses/CIDRs early so shell/netlink commands cannot be malformed.
+    ipaddress.ip_address(proxy_ip)
+    ipaddress.ip_address(default_gw)
+    ipaddress.ip_address(tun_ipv4)
+
+    commands: list[list[str]] = [
+        ["ip", "tuntap", "add", "mode", "tun", "dev", tun_name],
+        ["ip", "addr", "replace", f"{tun_ipv4}/30", "dev", tun_name],
+        ["ip", "link", "set", "dev", tun_name, "up"],
+        ["ip", "route", "replace", f"{proxy_ip}/32", "via", default_gw, "dev", default_dev],
+    ]
+
+    for cidr in bypass_cidrs:
+        cidr_clean = cidr.strip()
+        if not cidr_clean:
+            continue
+        net = ipaddress.ip_network(cidr_clean, strict=False)
+        if net.is_loopback:
+            continue
+        commands.append(["ip", "route", "replace", str(net), "via", default_gw, "dev", default_dev])
+
+    # Split-default routes override default egress via tun0 while preserving the original default route.
+    commands.append(["ip", "route", "replace", "0.0.0.0/1", "dev", tun_name])
+    commands.append(["ip", "route", "replace", "128.0.0.0/1", "dev", tun_name])
+    return commands
+
+
+def build_tun_teardown_commands(
+    proxy_ip: str,
+    *,
+    tun_name: str = "tun0",
+) -> list[list[str]]:
+    """Build iproute2 cleanup commands when stopping tun2socks."""
+    ipaddress.ip_address(proxy_ip)
+    return [
+        ["ip", "route", "del", "0.0.0.0/1", "dev", tun_name],
+        ["ip", "route", "del", "128.0.0.0/1", "dev", tun_name],
+        ["ip", "route", "del", f"{proxy_ip}/32"],
+        ["ip", "link", "del", "dev", tun_name],
+    ]
+
+
+class Tun2SocksManager:
+    """Manages hev-socks5-tunnel YAML config, Linux routes, and tunnel daemon process."""
+
+    def __init__(
+        self,
+        proxy_url: str,
+        *,
+        config_path: Path = Path("/tmp/hev-socks5-tunnel.yaml"),
+        tun_name: str = "tun0",
+        tun_ipv4: str = "198.18.0.1",
+        bypass_cidrs: Sequence[str] = DEFAULT_BYPASS_CIDRS,
+        binary: str = "hev-socks5-tunnel",
+    ) -> None:
+        self.proxy = parse_proxy_url(proxy_url)
+        self.config_path = Path(config_path)
+        self.tun_name = tun_name
+        self.tun_ipv4 = tun_ipv4
+        self.bypass_cidrs = tuple(bypass_cidrs)
+        self.binary = binary
+        self.resolved_ip: str | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+
+    def resolve_proxy_ip(self) -> str:
+        try:
+            ipaddress.ip_address(self.proxy.host)
+            self.resolved_ip = self.proxy.host
+        except ValueError:
+            infos = socket.getaddrinfo(self.proxy.host, self.proxy.port, socket.AF_INET, socket.SOCK_STREAM)
+            if not infos:
+                raise RuntimeError(f"Failed to resolve proxy host {self.proxy.host!r}") from None
+            self.resolved_ip = str(infos[0][4][0])
+        return self.resolved_ip
+
+    def write_config(self, resolved_ip: str | None = None) -> Path:
+        ip_str = resolved_ip or self.resolved_ip or self.proxy.host
+        yaml_text = generate_tun2socks_config(
+            self.proxy,
+            resolved_address=ip_str,
+            tun_name=self.tun_name,
+            tun_ipv4=self.tun_ipv4,
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(yaml_text, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            os.chmod(self.config_path, 0o600)
+        return self.config_path
+
+    async def _detect_default_route(self) -> tuple[str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "ip",
+            "-4",
+            "route",
+            "show",
+            "default",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to inspect default route: {stderr.decode(errors='replace').strip()}")
+        for line in stdout.decode(errors="replace").splitlines():
+            parts = line.split()
+            if "via" in parts and "dev" in parts:
+                gw = parts[parts.index("via") + 1]
+                dev = parts[parts.index("dev") + 1]
+                return gw, dev
+        raise RuntimeError(f"Could not find IPv4 default gateway in: {stdout.decode(errors='replace')!r}")
+
+    async def start(self) -> None:
+        resolved_ip = self.resolve_proxy_ip()
+        cfg = self.write_config(resolved_ip)
+        gw, dev = await self._detect_default_route()
+        commands = build_tun_route_commands(
+            resolved_ip,
+            gw,
+            dev,
+            tun_name=self.tun_name,
+            tun_ipv4=self.tun_ipv4,
+            bypass_cidrs=self.bypass_cidrs,
+        )
+        for cmd in commands:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                err_txt = stderr.decode(errors="replace").strip()
+                # Ignore "File exists" when tun0 already exists on container restart.
+                if not (cmd[:2] == ["ip", "tuntap"] and "File exists" in err_txt):
+                    raise RuntimeError(f"Route command {' '.join(cmd)} failed: {err_txt}")
+
+        logger.info("Starting %s for %s via %s", self.binary, self.proxy.redaction_safe_uri, self.tun_name)
+        self._proc = await asyncio.create_subprocess_exec(
+            self.binary,
+            str(cfg),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    async def stop(self) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=5.0)
+            except TimeoutError:
+                self._proc.kill()
+                await self._proc.wait()
+        self._proc = None
+
+        if self.resolved_ip:
+            for cmd in build_tun_teardown_commands(self.resolved_ip, tun_name=self.tun_name):
+                with contextlib.suppress(OSError):
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await proc.wait()
+
+
+@dataclass
+class SupervisorConfig:
+    """Configuration for the container desktop & WeChat process supervisor."""
+
+    display: str = ":1"
+    vnc_geometry: str = "1280x800"
+    vnc_depth: int = 24
+    novnc_host: str = "127.0.0.1"
+    novnc_port: int = 6080
+    vnc_port: int = 5901
+    wechat_bin: str = "/opt/wechat/wechat"
+    wechat_home: Path = field(default_factory=lambda: Path("/var/lib/wechat"))
+    wechat_proxy: str = ""
+    bypass_cidrs: tuple[str, ...] = DEFAULT_BYPASS_CIDRS
+    novnc_web_dir: str = "/usr/share/novnc"
+    tun_config_path: Path = field(default_factory=lambda: Path("/tmp/hev-socks5-tunnel.yaml"))
+    restart_backoff_sec: float = 2.0
+
+
+def build_xvnc_cmd(config: SupervisorConfig) -> list[str]:
+    return [
+        "Xtigervnc",
+        config.display,
+        "-geometry",
+        config.vnc_geometry,
+        "-depth",
+        str(config.vnc_depth),
+        "-localhost",
+        "-SecurityTypes",
+        "None",
+        "-AlwaysShared",
+        "-rfbport",
+        str(config.vnc_port),
+    ]
+
+
+def build_websockify_cmd(config: SupervisorConfig) -> list[str]:
+    return [
+        "websockify",
+        f"--web={config.novnc_web_dir}",
+        f"{config.novnc_host}:{config.novnc_port}",
+        f"127.0.0.1:{config.vnc_port}",
+    ]
+
+
+def build_wechat_cmd(config: SupervisorConfig) -> list[str]:
+    return [config.wechat_bin]
+
+
+def _find_atspi_launcher() -> str | None:
+    candidates = [
+        "/usr/libexec/at-spi-bus-launcher",
+        "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+        shutil.which("at-spi-bus-launcher") or "",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+class ProcessSupervisor:
+    """Supervises D-Bus, Xtigervnc, openbox, noVNC, AT-SPI2, optional tun2socks, and WeChat 4.x."""
+
+    def __init__(self, config: SupervisorConfig | None = None) -> None:
+        self.config = config or SupervisorConfig()
+        self._started_at = time.monotonic()
+        self._stopping = False
+        self._dbus_address: str | None = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        self._support_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._wechat_proc: asyncio.subprocess.Process | None = None
+        self._tun_manager: Tun2SocksManager | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+
+    @property
+    def wechat_pid(self) -> int | None:
+        if self._wechat_proc is not None and self._wechat_proc.returncode is None:
+            return self._wechat_proc.pid
+        return None
+
+    @property
+    def is_wechat_running(self) -> bool:
+        return self.wechat_pid is not None
+
+    @property
+    def proxy_mode(self) -> str:
+        return "tun2socks" if self.config.wechat_proxy.strip() else "direct"
+
+    @property
+    def vnc_listen(self) -> str:
+        return f"{self.config.novnc_host}:{self.config.novnc_port}"
+
+    @property
+    def uptime_sec(self) -> float:
+        return round(max(0.0, time.monotonic() - self._started_at), 2)
+
+    @property
+    def dbus_address(self) -> str | None:
+        return self._dbus_address
+
+    def build_wechat_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Build and verify the sanitized environment for /opt/wechat/wechat."""
+        return sanitize_wechat_env(
+            base_env,
+            display=self.config.display,
+            wechat_home=self.config.wechat_home,
+            dbus_address=self._dbus_address,
+        )
+
+    async def _start_dbus_session(self) -> None:
+        if self._dbus_address:
+            return
+        if not shutil.which("dbus-daemon"):
+            logger.warning("dbus-daemon not found; skipping session D-Bus launch")
+            return
+        read_fd, write_fd = os.pipe()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "dbus-daemon",
+                "--session",
+                "--nofork",
+                "--nopidfile",
+                f"--print-address={write_fd}",
+                pass_fds=(write_fd,),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            os.close(write_fd)
+            write_fd = -1
+            loop = asyncio.get_running_loop()
+            addr_bytes = await loop.run_in_executor(None, os.read, read_fd, 4096)
+            addr = addr_bytes.decode("utf-8", errors="replace").strip()
+            if addr:
+                self._dbus_address = addr
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = addr
+                logger.info("Started session D-Bus at %s", addr)
+            self._support_procs["dbus"] = proc
+        finally:
+            if write_fd >= 0:
+                os.close(write_fd)
+            os.close(read_fd)
+
+    async def _spawn_support(self, name: str, cmd: list[str], env: dict[str, str] | None = None) -> None:
+        exe = cmd[0]
+        if not (os.path.isabs(exe) and os.path.exists(exe)) and shutil.which(exe) is None:
+            logger.warning("Skipping support service %s: executable %r not found", name, exe)
+            return
+        logger.info("Starting %s: %s", name, " ".join(cmd))
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=env,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self._support_procs[name] = proc
+
+    async def _spawn_wechat(self) -> int | None:
+        cmd = build_wechat_cmd(self.config)
+        env = self.build_wechat_env()
+        verify_clean_wechat_env(env)
+        if not os.path.exists(cmd[0]) and shutil.which(cmd[0]) is None:
+            logger.warning("WeChat binary %r not found; supervisor running without WeChat process", cmd[0])
+            return None
+        logger.info("Launching unmodified WeChat binary %s on DISPLAY=%s", cmd[0], self.config.display)
+        self._wechat_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=env,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        return self._wechat_proc.pid
+
+    async def _wechat_watchdog(self) -> None:
+        backoff = self.config.restart_backoff_sec
+        while not self._stopping:
+            proc = self._wechat_proc
+            if proc is None:
+                await asyncio.sleep(backoff)
+                continue
+            rc = await proc.wait()
+            if self._stopping:
+                break
+            logger.warning("WeChat process exited with code %s; restarting in %.1fs", rc, backoff)
+            await asyncio.sleep(backoff)
+            if self._stopping:
+                break
+            try:
+                await self._spawn_wechat()
+                backoff = self.config.restart_backoff_sec
+            except Exception:
+                logger.exception("Failed to restart WeChat process")
+                backoff = min(backoff * 2.0, 30.0)
+
+    async def start(self) -> None:
+        """Start desktop stack, optional NIC-level tun2socks, AT-SPI2, and WeChat."""
+        self._stopping = False
+        self._started_at = time.monotonic()
+
+        if self.config.wechat_proxy.strip():
+            self._tun_manager = Tun2SocksManager(
+                self.config.wechat_proxy,
+                config_path=self.config.tun_config_path,
+                bypass_cidrs=self.config.bypass_cidrs,
+            )
+            await self._tun_manager.start()
+
+        await self._start_dbus_session()
+        base_env = self.build_wechat_env()
+
+        await self._spawn_support("xvnc", build_xvnc_cmd(self.config), env=base_env)
+        await asyncio.sleep(0.5)
+        await self._spawn_support("openbox", ["openbox"], env=base_env)
+        await self._spawn_support("websockify", build_websockify_cmd(self.config), env=base_env)
+
+        atspi_launcher = _find_atspi_launcher()
+        if atspi_launcher:
+            await self._spawn_support("atspi", [atspi_launcher, "--launch-immediately"], env=base_env)
+        else:
+            logger.debug("at-spi-bus-launcher not found on host")
+
+        await asyncio.sleep(0.3)
+        await self._spawn_wechat()
+        self._watchdog_task = asyncio.create_task(self._wechat_watchdog(), name="wechat-watchdog")
+
+    async def restart_wechat(self) -> int | None:
+        """Gracefully terminate and relaunch WeChat."""
+        if self._wechat_proc is not None and self._wechat_proc.returncode is None:
+            self._wechat_proc.terminate()
+            try:
+                await asyncio.wait_for(self._wechat_proc.wait(), timeout=5.0)
+            except TimeoutError:
+                self._wechat_proc.kill()
+                await self._wechat_proc.wait()
+        return await self._spawn_wechat()
+
+    async def stop(self) -> None:
+        """Stop WeChat, watchdog, support services, and optional tun2socks cleanly."""
+        self._stopping = True
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watchdog_task
+            self._watchdog_task = None
+
+        procs_to_stop: list[tuple[str, asyncio.subprocess.Process]] = []
+        if self._wechat_proc is not None:
+            procs_to_stop.append(("wechat", self._wechat_proc))
+        for name in reversed(list(self._support_procs.keys())):
+            procs_to_stop.append((name, self._support_procs[name]))
+
+        for name, proc in procs_to_stop:
+            if proc.returncode is None:
+                logger.info("Stopping %s (pid=%s)", name, proc.pid)
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+
+        self._wechat_proc = None
+        self._support_procs.clear()
+
+        if self._tun_manager is not None:
+            await self._tun_manager.stop()
+            self._tun_manager = None

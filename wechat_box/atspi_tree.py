@@ -1,0 +1,829 @@
+"""AT-SPI2 accessibility tree inspection and lightweight Pillow modal template fallback.
+
+PyGObject (gi.repository.Atspi) is lazily imported inside LinuxAtspiBackend so all
+pure tree analysis and tests run cleanly on Windows/macOS CI without GTK/AT-SPI installed.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+from PIL import Image, ImageChops
+
+logger = logging.getLogger(__name__)
+
+# Trailing group member count suffix: "项目群 (28)", "测试群(12)", "项目群（28）"
+_GROUP_COUNT_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
+
+_SECURITY_KEYWORDS: tuple[str, ...] = (
+    "安全验证",
+    "滑块",
+    "拼图",
+    "验证登录",
+    "验证码",
+    "登录环境异常",
+    "security verification",
+    "verify your identity",
+)
+
+_CONFIRM_WAIT_KEYWORDS: tuple[str, ...] = (
+    "请在手机上确认",
+    "手机确认登录",
+    "手机确认",
+    "扫描成功",
+    "已扫码",
+    "正在登录",
+    "登录中",
+    "confirm on phone",
+    "confirm login",
+    "scan successful",
+)
+
+_QR_LOGIN_KEYWORDS: tuple[str, ...] = (
+    "扫码登录",
+    "二维码",
+    "进入微信",
+    "切换账号",
+    "刷新二维码",
+    "微信登录",
+    "重新登录",
+    "log in",
+    "enter wechat",
+    "switch account",
+    "scan qr",
+    "qr code",
+)
+
+_RELOGIN_BUTTON_LABELS: tuple[str, ...] = (
+    "进入微信",
+    "登录",
+    "重新登录",
+    "enter wechat",
+    "log in",
+    "login",
+)
+
+_SWITCH_ACCOUNT_LABELS: tuple[str, ...] = (
+    "切换账号",
+    "switch account",
+)
+
+_HEADER_IGNORE_LABELS: frozenset[str] = frozenset(
+    {
+        "最小化",
+        "最大化",
+        "关闭",
+        "置顶",
+        "取消置顶",
+        "聊天信息",
+        "更多",
+        "...",
+        "···",
+        "语音聊天",
+        "视频聊天",
+        "搜索聊天记录",
+        "minimize",
+        "maximize",
+        "close",
+        "pin",
+        "chat info",
+        "more",
+    }
+)
+
+_SEARCH_SECTION_HEADERS: frozenset[str] = frozenset(
+    {
+        "联系人",
+        "群聊",
+        "聊天记录",
+        "公众号",
+        "功能",
+        "更多",
+        "最近使用",
+        "contacts",
+        "group chats",
+        "chat history",
+        "official accounts",
+        "more",
+    }
+)
+
+_INPUT_ROLES: frozenset[str] = frozenset(
+    {
+        "text",
+        "entry",
+        "document text",
+        "document web",
+        "paragraph",
+        "rich text",
+        "combo box",
+    }
+)
+
+_CLICKABLE_ITEM_ROLES: frozenset[str] = frozenset(
+    {
+        "list item",
+        "menu item",
+        "table cell",
+        "tree item",
+        "push button",
+        "panel",
+        "label",
+    }
+)
+
+
+@dataclass
+class AtspiNode:
+    """Inspectable snapshot of an AT-SPI2 accessible node."""
+
+    role: str
+    name: str = ""
+    text: str = ""
+    states: frozenset[str] = field(default_factory=frozenset)
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    actions: list[str] = field(default_factory=list)
+    children: list[AtspiNode] = field(default_factory=list)
+    _native: Any = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.states, frozenset):
+            self.states = frozenset(str(s).lower() for s in self.states)
+        else:
+            self.states = frozenset(str(s).lower() for s in self.states)
+        self.role = self.role.strip().lower()
+
+    @property
+    def x(self) -> int:
+        return self.bounds[0]
+
+    @property
+    def y(self) -> int:
+        return self.bounds[1]
+
+    @property
+    def width(self) -> int:
+        return self.bounds[2]
+
+    @property
+    def height(self) -> int:
+        return self.bounds[3]
+
+    @property
+    def right(self) -> int:
+        return self.bounds[0] + self.bounds[2]
+
+    @property
+    def bottom(self) -> int:
+        return self.bounds[1] + self.bounds[3]
+
+    @property
+    def area(self) -> int:
+        return max(0, self.width) * max(0, self.height)
+
+    @property
+    def has_bounds(self) -> bool:
+        return self.width > 0 and self.height > 0
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (self.x + self.width // 2, self.y + self.height // 2)
+
+    @property
+    def display_text(self) -> str:
+        return (self.text or self.name).strip()
+
+    @property
+    def is_visible(self) -> bool:
+        if not self.states:
+            return True
+        if "invisible" in self.states or "defunct" in self.states:
+            return False
+        if "showing" in self.states or "visible" in self.states:
+            return True
+        return True
+
+    def iter_descendants(self, *, include_self: bool = True) -> Iterator[AtspiNode]:
+        if include_self:
+            yield self
+        for child in self.children:
+            yield from child.iter_descendants(include_self=True)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "name": self.name,
+            "text": self.text,
+            "states": sorted(self.states),
+            "bounds": list(self.bounds),
+            "actions": list(self.actions),
+            "children": [c.to_dict() for c in self.children],
+        }
+
+
+@runtime_checkable
+class AtspiBackend(Protocol):
+    """Interface for fetching and invoking actions on the WeChat AT-SPI2 tree."""
+
+    def get_wechat_root(self) -> AtspiNode | None:
+        """Return the root AtspiNode for the WeChat application, or None if unavailable."""
+        ...
+
+    def click_node(self, node: AtspiNode) -> bool:
+        """Invoke a native AT-SPI click/press action if available; return True on success."""
+        ...
+
+
+class LinuxAtspiBackend:
+    """Real Linux AT-SPI2 backend backed by PyGObject (gi.repository.Atspi)."""
+
+    def __init__(self, *, max_depth: int = 24, max_nodes: int = 4000) -> None:
+        self._max_depth = max_depth
+        self._max_nodes = max_nodes
+        self._atspi: Any = None
+
+    def _ensure_atspi(self) -> Any:
+        if self._atspi is not None:
+            return self._atspi
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi  # type: ignore[import-not-found]
+
+        self._atspi = Atspi
+        return Atspi
+
+    def get_wechat_root(self) -> AtspiNode | None:
+        try:
+            atspi = self._ensure_atspi()
+        except Exception as exc:
+            logger.debug("AT-SPI2 unavailable: %s", exc)
+            return None
+
+        try:
+            desktop = atspi.get_desktop(0)
+            if desktop is None:
+                return None
+            count = desktop.get_child_count()
+            for idx in range(count):
+                app = desktop.get_child_at_index(idx)
+                if app is None:
+                    continue
+                app_name = (app.get_name() or "").strip().lower()
+                if any(tok in app_name for tok in ("wechat", "weixin", "微信")):
+                    budget = [self._max_nodes]
+                    return self._snapshot(app, atspi, depth=0, budget=budget)
+        except Exception:
+            logger.exception("Failed reading AT-SPI2 desktop tree")
+        return None
+
+    def _snapshot(self, acc: Any, atspi: Any, *, depth: int, budget: list[int]) -> AtspiNode:
+        budget[0] -= 1
+        role = ""
+        name = ""
+        text = ""
+        states: set[str] = set()
+        bounds = (0, 0, 0, 0)
+        actions: list[str] = []
+
+        try:
+            role = (acc.get_role_name() or "").strip().lower()
+        except Exception:
+            role = ""
+        try:
+            name = acc.get_name() or ""
+        except Exception:
+            name = ""
+        try:
+            text_iface = acc.get_text_iface()
+            if text_iface is not None:
+                char_count = text_iface.get_character_count()
+                if char_count > 0:
+                    text = text_iface.get_text(0, min(char_count, 512)) or ""
+        except Exception:
+            text = ""
+        try:
+            state_set = acc.get_state_set()
+            if state_set is not None:
+                for st in state_set.get_states():
+                    st_name = atspi.state_get_name(st)
+                    if st_name:
+                        states.add(st_name.lower())
+        except Exception:
+            pass
+        try:
+            comp = acc.get_component_iface()
+            if comp is not None:
+                ext = comp.get_extents(atspi.CoordType.SCREEN)
+                bounds = (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
+        except Exception:
+            pass
+        try:
+            act = acc.get_action_iface()
+            if act is not None:
+                n_actions = act.get_n_actions()
+                for i in range(n_actions):
+                    aname = act.get_action_name(i)
+                    if aname:
+                        actions.append(aname.lower())
+        except Exception:
+            pass
+
+        children: list[AtspiNode] = []
+        if depth < self._max_depth and budget[0] > 0:
+            try:
+                child_count = acc.get_child_count()
+                for i in range(child_count):
+                    if budget[0] <= 0:
+                        break
+                    child_acc = acc.get_child_at_index(i)
+                    if child_acc is not None:
+                        children.append(self._snapshot(child_acc, atspi, depth=depth + 1, budget=budget))
+            except Exception:
+                pass
+
+        return AtspiNode(
+            role=role,
+            name=name,
+            text=text,
+            states=frozenset(states),
+            bounds=bounds,
+            actions=actions,
+            children=children,
+            _native=acc,
+        )
+
+    def click_node(self, node: AtspiNode) -> bool:
+        native = node._native
+        if native is None:
+            return False
+        try:
+            act = native.get_action_iface()
+            if act is None:
+                return False
+            n_actions = act.get_n_actions()
+            for preferred in ("click", "press", "activate", "select"):
+                for i in range(n_actions):
+                    if (act.get_action_name(i) or "").lower() == preferred:
+                        return bool(act.do_action(i))
+            if n_actions > 0:
+                return bool(act.do_action(0))
+        except Exception:
+            logger.debug("AT-SPI native action failed for node %r", node.display_text, exc_info=True)
+        return False
+
+
+def normalize_chat_title(raw_title: str) -> str:
+    """Strip surrounding whitespace and trailing group member counts like '项目群 (28)'."""
+    cleaned = raw_title.strip()
+    return _GROUP_COUNT_RE.sub("", cleaned).strip()
+
+
+def titles_match(actual_title: str | None, expected_titles: Sequence[str]) -> bool:
+    """Compare the active chat top-bar title against expected contact/group titles.
+
+    Supports both exact matches ('测试群 (12)') and normalized matches ('测试群').
+    """
+    if not actual_title or not actual_title.strip():
+        return False
+    actual_clean = actual_title.strip()
+    actual_norm = normalize_chat_title(actual_clean)
+    for exp in expected_titles:
+        if not exp or not exp.strip():
+            continue
+        exp_clean = exp.strip()
+        exp_norm = normalize_chat_title(exp_clean)
+        if actual_clean == exp_clean:
+            return True
+        if actual_norm and exp_norm and actual_norm == exp_norm:
+            return True
+    return False
+
+
+def _collect_visible_texts(root: AtspiNode) -> list[str]:
+    texts: list[str] = []
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.name.strip():
+            texts.append(node.name.strip())
+        if node.text.strip() and node.text.strip() != node.name.strip():
+            texts.append(node.text.strip())
+    return texts
+
+
+def _contains_any(texts: Iterable[str], keywords: Sequence[str]) -> bool:
+    lowered = [t.lower() for t in texts]
+    for kw in keywords:
+        kw_l = kw.lower()
+        if any(kw_l in t for t in lowered):
+            return True
+    return False
+
+
+def detect_login_state(root: AtspiNode | None, wechat_running: bool) -> str:
+    """Determine WeChat login state from the AT-SPI2 tree.
+
+    Returns one of: 'online', 'qr_ready', 'confirm_wait', 'security_verify', 'offline'.
+    """
+    if not wechat_running or root is None:
+        return "offline"
+
+    texts = _collect_visible_texts(root)
+    if _contains_any(texts, _SECURITY_KEYWORDS):
+        return "security_verify"
+    if _contains_any(texts, _CONFIRM_WAIT_KEYWORDS):
+        return "confirm_wait"
+
+    # Check for main logged-in workspace indicators first (search box, chat input, nav tabs).
+    has_search = find_search_input(root) is not None
+    has_chat_input = find_chat_input_box(root) is not None
+    has_send_btn = find_send_button(root) is not None
+    nav_markers = ("聊天", "通讯录", "chats", "contacts")
+    nav_hits = sum(1 for kw in nav_markers if _contains_any(texts, (kw,)))
+    if has_chat_input or has_send_btn or (has_search and nav_hits >= 1) or nav_hits >= 2:
+        return "online"
+
+    if _contains_any(texts, _QR_LOGIN_KEYWORDS):
+        return "qr_ready"
+
+    # Also treat a standalone button named "登录" as qr_ready.
+    for node in root.iter_descendants():
+        if node.role == "push button" and node.display_text.lower() in _RELOGIN_BUTTON_LABELS:
+            return "qr_ready"
+
+    return "offline"
+
+
+def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
+    """Locate '进入微信'/'登录'/'切换账号' button coordinates or QR code region bounds."""
+    relogin_btn: AtspiNode | None = None
+    switch_btn: AtspiNode | None = None
+    qr_node: AtspiNode | None = None
+
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        label_l = node.display_text.lower()
+        if node.role in {"push button", "button", "link"}:
+            if any(lbl == label_l or lbl in label_l for lbl in _SWITCH_ACCOUNT_LABELS):
+                if switch_btn is None:
+                    switch_btn = node
+            elif any(lbl == label_l or lbl in label_l for lbl in _RELOGIN_BUTTON_LABELS):
+                if relogin_btn is None:
+                    relogin_btn = node
+        if qr_node is None and node.has_bounds:
+            is_qr_named = any(k in label_l for k in ("二维码", "qr", "qrcode"))
+            is_qr_shape = (
+                node.role in {"image", "icon", "canvas", "graphic"}
+                and 100 <= node.width <= 420
+                and 100 <= node.height <= 420
+                and 0.8 <= (node.width / max(1, node.height)) <= 1.25
+            )
+            if is_qr_named or is_qr_shape:
+                qr_node = node
+
+    switch_center = switch_btn.center if (switch_btn and switch_btn.has_bounds) else None
+
+    if relogin_btn is not None:
+        return {
+            "kind": "relogin_button",
+            "label": relogin_btn.display_text,
+            "bounds": relogin_btn.bounds if relogin_btn.has_bounds else None,
+            "center": relogin_btn.center if relogin_btn.has_bounds else None,
+            "node": relogin_btn,
+            "switch_account_center": switch_center,
+        }
+
+    if qr_node is not None:
+        return {
+            "kind": "qr_region",
+            "label": qr_node.display_text or "qr",
+            "bounds": qr_node.bounds,
+            "center": qr_node.center,
+            "node": qr_node,
+            "switch_account_center": switch_center,
+        }
+
+    return {
+        "kind": "none",
+        "label": "",
+        "bounds": None,
+        "center": None,
+        "node": None,
+        "switch_account_center": switch_center,
+    }
+
+
+def find_search_input(root: AtspiNode) -> AtspiNode | None:
+    """Locate the left/top search input box in WeChat's main window."""
+    fallback: AtspiNode | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in _INPUT_ROLES and "editable" not in node.states:
+            continue
+        label_l = f"{node.name} {node.text}".lower()
+        if "搜索" in label_l or "search" in label_l:
+            return node
+        if fallback is None and node.has_bounds and node.x < 420 and node.y < 140:
+            fallback = node
+    return fallback
+
+
+def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
+    """Return selectable contact/group candidate rows from the active search dropdown."""
+    search_box = find_search_input(root)
+    candidates: list[AtspiNode] = []
+    seen_ids: set[int] = set()
+
+    def _add_if_candidate(node: AtspiNode) -> None:
+        if id(node) in seen_ids or not node.is_visible:
+            return
+        label = node.display_text
+        if not label:
+            return
+        if label.lower() in _SEARCH_SECTION_HEADERS:
+            return
+        seen_ids.add(id(node))
+        candidates.append(node)
+
+    # Pass 1: explicit search result containers (list/menu/popup named search/results).
+    for container in root.iter_descendants():
+        if not container.is_visible:
+            continue
+        cname = container.name.lower()
+        if container.role in {"list", "menu", "popup menu", "table", "tree", "panel"} and any(
+            k in cname for k in ("search", "搜索", "result", "结果", "candidate", "候选")
+        ):
+            for child in container.iter_descendants(include_self=False):
+                if child.role in _CLICKABLE_ITEM_ROLES:
+                    _add_if_candidate(child)
+
+    if candidates:
+        return candidates
+
+    # Pass 2: geometric fallback directly under the search input box.
+    if search_box is not None and search_box.has_bounds:
+        min_y = search_box.bottom - 4
+        max_x = max(search_box.right + 160, 420)
+        for node in root.iter_descendants():
+            if node is search_box or not node.is_visible or not node.has_bounds:
+                continue
+            if node.role not in {"list item", "menu item", "table cell", "tree item"}:
+                continue
+            if node.y >= min_y and node.x <= max_x:
+                _add_if_candidate(node)
+
+    return candidates
+
+
+def read_active_chat_title(root: AtspiNode) -> str | None:
+    """Read the right-hand main chat pane top-bar header title (raw, preserving group count)."""
+    # Pass 1: explicitly named chat title / header nodes.
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        name_l = node.name.lower()
+        if any(k in name_l for k in ("chat_title", "chat-title", "chat title", "聊天标题", "会话标题")):
+            title = (node.text or node.name).strip()
+            if title and title.lower() not in {"chat_title", "chat-title", "chat title", "聊天标题", "会话标题"}:
+                return title
+            # If the container itself is named chat_title/chat_header, inspect its child label.
+            for child in node.iter_descendants(include_self=False):
+                ctitle = child.display_text
+                if ctitle and ctitle.lower() not in _HEADER_IGNORE_LABELS:
+                    return ctitle
+        if node.role in {"heading", "title bar"} and node.display_text:
+            if not node.has_bounds or node.x >= 300:
+                if node.display_text.lower() not in _HEADER_IGNORE_LABELS:
+                    return node.display_text
+
+    # Pass 2: geometric detection in the right-hand main chat pane top bar.
+    root_x = root.x if root.has_bounds else 0
+    root_y = root.y if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    min_right_x = root_x + max(300, int(root_w * 0.25))
+    max_header_y = root_y + 115
+
+    scored: list[tuple[int, int, str]] = []
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if node.role not in {"label", "heading", "static", "text", "push button"}:
+            continue
+        if "editable" in node.states:
+            continue
+        txt = node.display_text
+        if not txt or txt.lower() in _HEADER_IGNORE_LABELS:
+            continue
+        if node.x >= min_right_x and node.y <= max_header_y:
+            # Prefer leftmost, higher-priority role (heading/label before push button).
+            role_rank = 0 if node.role in {"heading", "label", "static"} else 1
+            scored.append((role_rank, node.x, txt))
+
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return scored[0][2]
+
+    return None
+
+
+def find_mention_popup_candidates(root: AtspiNode, display_name: str) -> AtspiNode | None:
+    """Locate matching member item in the group '@' mention selection popup."""
+    target = display_name.strip()
+    if not target:
+        return None
+    target_l = target.lower()
+
+    popup_items: list[AtspiNode] = []
+    fallback_items: list[AtspiNode] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        name_l = node.name.lower()
+        is_mention_popup = (
+            node.role in {"popup menu", "menu", "window"}
+            or (
+                node.role in {"list", "panel", "table"}
+                and any(k in name_l for k in ("@", "mention", "提醒", "at_popup", "at-popup", "选择"))
+            )
+        )
+        if is_mention_popup:
+            for child in node.iter_descendants(include_self=False):
+                if child.is_visible and child.role in _CLICKABLE_ITEM_ROLES and child.display_text:
+                    popup_items.append(child)
+        elif node.role in {"menu item", "list item", "table cell"} and child_in_chat_pane(node):
+            if node.display_text:
+                fallback_items.append(node)
+
+    for pool in (popup_items, fallback_items):
+        # 1. Exact match
+        for item in pool:
+            if item.display_text == target:
+                return item
+        # 2. Case-insensitive exact match
+        for item in pool:
+            if item.display_text.lower() == target_l:
+                return item
+        # 3. Substring match
+        for item in pool:
+            if target_l in item.display_text.lower():
+                return item
+
+    return None
+
+
+def child_in_chat_pane(node: AtspiNode) -> bool:
+    if not node.has_bounds:
+        return True
+    return node.x >= 300 and node.y >= 100
+
+
+def find_chat_input_box(root: AtspiNode) -> AtspiNode | None:
+    """Locate the main chat message composer input box in the right-hand pane."""
+    search_box = find_search_input(root)
+    candidates: list[tuple[int, AtspiNode]] = []
+
+    for node in root.iter_descendants():
+        if node is search_box or not node.is_visible:
+            continue
+        is_editable = node.role in _INPUT_ROLES or "editable" in node.states
+        if not is_editable:
+            continue
+        label_l = f"{node.name} {node.text}".lower()
+        if "搜索" in label_l or "search" in label_l:
+            continue
+        # Score candidates: prefer explicitly named input / right-bottom placement.
+        score = 0
+        if any(k in label_l for k in ("输入", "input", "message", "消息", "发送")):
+            score += 100
+        if node.has_bounds:
+            if node.x >= 300:
+                score += 50
+            if node.y >= 300:
+                score += 50
+        candidates.append((score, node))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def find_send_button(root: AtspiNode) -> AtspiNode | None:
+    """Locate the '发送' / 'Send' push button in the right chat pane."""
+    send_labels = {"发送", "发送(s)", "send", "send(s)"}
+    best: AtspiNode | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in {"push button", "button"}:
+            continue
+        if node.display_text.lower() in send_labels:
+            if best is None or (node.has_bounds and node.y > best.y):
+                best = node
+    return best
+
+
+def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:
+    tw, th = template_gray.size
+    crop = screen_gray.crop((x, y, x + tw, y + th))
+    diff = ImageChops.difference(crop, template_gray)
+    hist = diff.histogram()
+    total_pixels = tw * th
+    if total_pixels <= 0:
+        return 0.0
+    weighted_sum = sum(val * count for val, count in enumerate(hist))
+    return 1.0 - (weighted_sum / (255.0 * total_pixels))
+
+
+def match_template_pillow(
+    screen_png: bytes,
+    template_png: bytes,
+    threshold: float = 0.92,
+) -> tuple[int, int] | None:
+    """Lightweight pure-Pillow pixel template matcher (< 15 MiB, zero OpenCV/YOLO/OCR).
+
+    Returns (center_x, center_y) of the best match with similarity >= threshold, or None.
+    """
+    screen_img = Image.open(io.BytesIO(screen_png)).convert("L")
+    tmpl_img = Image.open(io.BytesIO(template_png)).convert("L")
+    sw, sh = screen_img.size
+    tw, th = tmpl_img.size
+
+    if tw <= 0 or th <= 0 or tw > sw or th > sh:
+        return None
+
+    screen_buf = screen_img.tobytes()
+    tmpl_buf = tmpl_img.tobytes()
+
+    # Select up to 9 evenly distributed probe coordinates inside the template for fast coarse screening.
+    xs = sorted({0, tw // 4, tw // 2, (3 * tw) // 4, tw - 1})
+    ys = sorted({0, th // 4, th // 2, (3 * th) // 4, th - 1})
+    probes: list[tuple[int, int, int]] = []
+    for py in ys:
+        for px in xs:
+            probes.append((px, py, tmpl_buf[py * tw + px]))
+            if len(probes) >= 9:
+                break
+        if len(probes) >= 9:
+            break
+
+    max_allowed_mean_diff = (1.0 - threshold) * 255.0
+    # Generous coarse cutoff so real matches with slight noise never get pruned prematurely.
+    coarse_cutoff = len(probes) * max_allowed_mean_diff * 2.5 + len(probes) * 6.0
+
+    stride = 2 if (sw * sh) > 100_000 else 1
+    max_x = sw - tw
+    max_y = sh - th
+
+    coarse_hits: list[tuple[float, int, int]] = []
+    for y in range(0, max_y + 1, stride):
+        row_base = y * sw
+        for x in range(0, max_x + 1, stride):
+            err = 0
+            for px, py, tv in probes:
+                sv = screen_buf[row_base + py * sw + (x + px)]
+                err += sv - tv if sv >= tv else tv - sv
+                if err > coarse_cutoff:
+                    break
+            else:
+                coarse_hits.append((float(err), x, y))
+
+    if not coarse_hits:
+        return None
+
+    # Sort best coarse candidates first and evaluate exact similarity on top candidates (+ neighborhood if strided).
+    coarse_hits.sort(key=lambda item: item[0])
+    evaluated: set[tuple[int, int]] = set()
+    best_score = -1.0
+    best_pos: tuple[int, int] | None = None
+
+    for _, cx, cy in coarse_hits[:64]:
+        offsets = range(-stride, stride + 1) if stride > 1 else (0,)
+        for dy in offsets:
+            ny = cy + dy
+            if ny < 0 or ny > max_y:
+                continue
+            for dx in offsets:
+                nx = cx + dx
+                if nx < 0 or nx > max_x or (nx, ny) in evaluated:
+                    continue
+                evaluated.add((nx, ny))
+                score = _exact_similarity(screen_img, tmpl_img, nx, ny)
+                if score > best_score:
+                    best_score = score
+                    best_pos = (nx, ny)
+                if best_score >= 0.9999:
+                    return (nx + tw // 2, ny + th // 2)
+
+    if best_pos is not None and best_score >= threshold:
+        return (best_pos[0] + tw // 2, best_pos[1] + th // 2)
+    return None

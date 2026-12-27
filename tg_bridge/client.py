@@ -1,0 +1,401 @@
+"""Async HTTP + SSE client for `wechatd` over Unix Domain Socket or TCP."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+_SAFE_FILENAME_RE = re.compile(r"[^\w\u4e00-\u9fff._ -]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+class WeChatdError(RuntimeError):
+    """Base error returned by `wechatd`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "wechatd_error",
+        status_code: int = 500,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.details = details or {}
+
+
+class TargetMismatchError(WeChatdError):
+    """Raised when `wechatd` refuses to send because the active chat header did not match."""
+
+
+class AuthRequiredError(WeChatdError):
+    """Raised on 401/403 token errors or when WeChat is offline."""
+
+
+class NotFoundError(WeChatdError):
+    """Raised on 404 responses."""
+
+
+def _sanitize_filename(name: str, fallback: str = "file.bin") -> str:
+    raw_base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    no_ctrl = _CONTROL_CHARS_RE.sub("", raw_base)
+    cleaned = _SAFE_FILENAME_RE.sub("_", no_ctrl).strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:180]
+
+
+def _read_token_file(token_file: Path | str | None) -> str:
+    if not token_file:
+        return ""
+    p = Path(token_file)
+    if not p.is_file():
+        return ""
+    return p.read_text(encoding="utf-8").strip()
+
+
+class WeChatdClient:
+    """Async client talking to `wechatd` over UDS (`/run/wxbridge/wechatd.sock`) or TCP URL."""
+
+    def __init__(
+        self,
+        *,
+        uds_path: str | Path | None = None,
+        base_url: str | None = None,
+        token: str = "",
+        token_file: str | Path | None = None,
+        staging_dir: str | Path | None = None,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.uds_path = str(uds_path) if uds_path else ""
+        self.base_url = (base_url or "http://wechatd").rstrip("/")
+        self._explicit_token = token.strip()
+        self.token_file = Path(token_file) if token_file else None
+        self.staging_dir = Path(staging_dir) if staging_dir else None
+        self.timeout = float(timeout)
+
+        if transport is None and self.uds_path and not base_url:
+            transport = httpx.AsyncHTTPTransport(uds=self.uds_path)
+
+        self._client = httpx.AsyncClient(
+            transport=transport,
+            base_url=self.base_url,
+            timeout=httpx.Timeout(self.timeout, connect=10.0),
+        )
+
+    @property
+    def token(self) -> str:
+        if self._explicit_token:
+            return self._explicit_token
+        return _read_token_file(self.token_file)
+
+    def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        tok = self.token
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        if extra:
+            headers.update(extra)
+        return headers
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def __aenter__(self) -> WeChatdClient:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    @staticmethod
+    def _raise_for_payload(resp: httpx.Response, payload: dict[str, Any] | None = None) -> None:
+        status = resp.status_code
+        data = payload
+        if data is None:
+            try:
+                parsed = resp.json()
+                data = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                data = {}
+        ok = data.get("ok", status < 400)
+        if status < 400 and ok is not False:
+            return
+
+        code = str(data.get("error") or data.get("code") or f"http_{status}")
+        msg = str(data.get("message") or data.get("detail") or resp.text or f"HTTP {status}")
+        lower_code = code.lower()
+
+        if lower_code == "target_mismatch":
+            raise TargetMismatchError(msg, code=code, status_code=status, details=data)
+        if status in (401, 403) or lower_code in ("unauthorized", "forbidden", "not_logged_in", "offline"):
+            raise AuthRequiredError(msg, code=code, status_code=status, details=data)
+        if status == 404 or lower_code == "not_found":
+            raise NotFoundError(msg, code=code, status_code=status, details=data)
+        raise WeChatdError(msg, code=code, status_code=status, details=data)
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        files: Any = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        resp = await self._client.request(
+            method,
+            path,
+            params=params,
+            json=json_body,
+            data=data,
+            files=files,
+            headers=self._auth_headers(),
+            timeout=timeout or self.timeout,
+        )
+        try:
+            parsed = resp.json()
+            payload = parsed if isinstance(parsed, dict) else {"ok": resp.status_code < 400, "data": parsed}
+        except Exception:
+            payload = {}
+        self._raise_for_payload(resp, payload)
+        return payload
+
+    # --- status & auth ----------------------------------------------------
+    async def status(self) -> dict[str, Any]:
+        return await self._request_json("GET", "/v1/status")
+
+    async def auth_login(self) -> dict[str, Any]:
+        return await self._request_json("POST", "/v1/auth/login", timeout=60.0)
+
+    async def auth_screen(self) -> bytes:
+        resp = await self._client.get("/v1/auth/screen", headers=self._auth_headers())
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        return resp.content
+
+    # --- SSE event stream -------------------------------------------------
+    async def iter_events(self, after: int = 0) -> AsyncIterator[dict[str, Any]]:
+        """Stream SSE events from `GET /v1/events?after=<after>`."""
+        headers = self._auth_headers({"Accept": "text/event-stream"})
+        sse_timeout = httpx.Timeout(None, connect=15.0)
+        async with self._client.stream(
+            "GET",
+            "/v1/events",
+            params={"after": int(after)},
+            headers=headers,
+            timeout=sse_timeout,
+        ) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                self._raise_for_payload(resp)
+
+            ev_id: int | None = None
+            ev_type: str = ""
+            data_lines: list[str] = []
+
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.rstrip("\r")
+                if line == "":
+                    if data_lines:
+                        raw_data = "\n".join(data_lines)
+                        data_lines.clear()
+                        try:
+                            parsed = json.loads(raw_data)
+                        except ValueError:
+                            parsed = {"data": raw_data}
+                        if isinstance(parsed, dict):
+                            if ev_id is not None and "id" not in parsed:
+                                parsed["id"] = ev_id
+                            if ev_type and "type" not in parsed:
+                                parsed["type"] = ev_type
+                            yield parsed
+                    ev_id = None
+                    ev_type = ""
+                    continue
+
+                if line.startswith(":"):
+                    continue
+                if line.startswith("id:"):
+                    raw_id = line[3:].strip()
+                    try:
+                        ev_id = int(raw_id)
+                    except ValueError:
+                        ev_id = None
+                elif line.startswith("event:"):
+                    ev_type = line[6:].strip()
+                elif line.startswith("data:"):
+                    val = line[5:]
+                    if val.startswith(" "):
+                        val = val[1:]
+                    data_lines.append(val)
+
+            # Flush trailing event if stream ended without final blank line
+            if data_lines:
+                raw_data = "\n".join(data_lines)
+                try:
+                    parsed = json.loads(raw_data)
+                except ValueError:
+                    parsed = {"data": raw_data}
+                if isinstance(parsed, dict):
+                    if ev_id is not None and "id" not in parsed:
+                        parsed["id"] = ev_id
+                    if ev_type and "type" not in parsed:
+                        parsed["type"] = ev_type
+                    yield parsed
+
+    # --- contacts & avatars -----------------------------------------------
+    async def contacts(self) -> list[dict[str, Any]]:
+        res = await self._request_json("GET", "/v1/contacts")
+        items = res.get("contacts")
+        return list(items) if isinstance(items, list) else []
+
+    async def group_members(self, room_id: str) -> dict[str, Any]:
+        encoded = quote(room_id, safe="")
+        return await self._request_json("GET", f"/v1/groups/{encoded}/members")
+
+    async def avatar(self, wx_id: str) -> bytes | None:
+        encoded = quote(wx_id, safe="")
+        resp = await self._client.get(f"/v1/avatars/{encoded}", headers=self._auth_headers())
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        return resp.content
+
+    # --- media download ---------------------------------------------------
+    async def download_media(
+        self,
+        msg_uid: str,
+        *,
+        tier: str = "full",
+        byte_range: tuple[int, int] | None = None,
+    ) -> tuple[bytes, str]:
+        encoded = quote(msg_uid, safe="")
+        extra: dict[str, str] = {}
+        if byte_range is not None:
+            start, end = int(byte_range[0]), int(byte_range[1])
+            extra["Range"] = f"bytes={start}-{end}"
+        resp = await self._client.get(
+            f"/v1/media/{encoded}",
+            params={"tier": tier},
+            headers=self._auth_headers(extra),
+            timeout=120.0,
+        )
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        content_type = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
+        return resp.content, content_type
+
+    async def iter_media(
+        self,
+        msg_uid: str,
+        *,
+        tier: str = "full",
+        chunk_size: int = 65536,
+    ) -> AsyncIterator[bytes]:
+        encoded = quote(msg_uid, safe="")
+        async with self._client.stream(
+            "GET",
+            f"/v1/media/{encoded}",
+            params={"tier": tier},
+            headers=self._auth_headers(),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                self._raise_for_payload(resp)
+            async for chunk in resp.aiter_bytes(chunk_size=chunk_size):
+                if chunk:
+                    yield chunk
+
+    # --- sending ----------------------------------------------------------
+    async def send_text(
+        self,
+        thread_id: str,
+        text: str,
+        *,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "text": text,
+            "quote_prefix": quote_prefix,
+            "mentions": mentions or [],
+        }
+        return await self._request_json("POST", "/v1/send/text", json_body=body, timeout=60.0)
+
+    def _can_use_staging(self) -> bool:
+        if self.staging_dir is None:
+            return False
+        try:
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            return self.staging_dir.is_dir() and os.access(self.staging_dir, os.W_OK)
+        except OSError:
+            return False
+
+    async def send_media(
+        self,
+        thread_id: str,
+        kind: str,
+        data: bytes | Path,
+        *,
+        filename: str = "",
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Send media via shared staging_dir JSON or fallback multipart/form-data."""
+        if isinstance(data, Path):
+            inferred_name = filename or data.name
+        else:
+            inferred_name = filename or f"{kind}.bin"
+        safe_name = _sanitize_filename(inferred_name, fallback=f"{kind}.bin")
+
+        if self._can_use_staging():
+            assert self.staging_dir is not None
+            stage_subdir = self.staging_dir / secrets.token_hex(8)
+            stage_subdir.mkdir(parents=True, exist_ok=True)
+            staged_path = stage_subdir / safe_name
+            try:
+                if isinstance(data, Path):
+                    shutil.copyfile(data, staged_path)
+                else:
+                    staged_path.write_bytes(data)
+                body = {
+                    "thread_id": thread_id,
+                    "kind": kind,
+                    "file_path": str(staged_path),
+                    "filename": safe_name,
+                    "caption": caption,
+                }
+                return await self._request_json("POST", "/v1/send/media", json_body=body, timeout=120.0)
+            finally:
+                shutil.rmtree(stage_subdir, ignore_errors=True)
+
+        # Fallback: multipart/form-data when staging_dir is unavailable
+        raw = data.read_bytes() if isinstance(data, Path) else data
+        return await self._request_json(
+            "POST",
+            "/v1/send/media",
+            data={
+                "thread_id": thread_id,
+                "kind": kind,
+                "filename": inferred_name,
+                "caption": caption,
+            },
+            files={"file": (safe_name, raw, "application/octet-stream")},
+            timeout=120.0,
+        )

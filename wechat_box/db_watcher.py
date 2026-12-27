@@ -1,0 +1,1111 @@
+"""WAL/inotify DBWatcher, first-login flood guard, media landing backoff, and event ring buffer.
+
+Responsibilities:
+- Watch WeChat 4.x WCDB `.db-wal` / directory changes via Linux `inotify` (`ctypes` `libc`)
+  with automatic cross-platform mtime/poll fallback on Windows/macOS.
+- First-login flood guard (Settled Decision #4): initialize unseen `Msg_<md5>` tables to
+  `MAX(local_id)` by default so historical sync never floods Telegram.
+- Media landing short backoff (Settled Decision #2): non-blocking async retries waiting for
+  newly arrived media files to land on disk before emitting `message.created`.
+- Durable SQLite ring buffer (default 20,000 events) in `event_db_path`.
+- Contact target disambiguation, group member lookup, avatar fetch, media resolution, and
+  outbound `is_sender=1` confirmation for `ui_queue.py` and `server.py`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import hashlib
+import json
+import logging
+import mimetypes
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime
+from wechat_box.parser import extract_protobuf_strings, parse_wcdb_message
+from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
+
+logger = logging.getLogger(__name__)
+
+_IN_NONBLOCK = 0x800
+_IN_CLOEXEC = 0x80000
+_IN_MODIFY = 0x00000002
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_WATCH_MASK = _IN_MODIFY | _IN_CLOSE_WRITE | _IN_MOVED_TO | _IN_CREATE
+
+_MEDIA_MSG_TYPES = frozenset({"image", "voice", "video", "file", "sticker"})
+
+
+class _LinuxInotifyWatcher:
+    """Thin ctypes wrapper around Linux `inotify_init1`/`inotify_add_watch`."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, on_change: Callable[[], None]) -> None:
+        self._loop = loop
+        self._on_change = on_change
+        self._libc: ctypes.CDLL | None = None
+        self._fd: int = -1
+        self._watched_dirs: set[Path] = set()
+
+    def start(self, root_dir: Path) -> bool:
+        if sys.platform != "linux":
+            return False
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            fd = int(libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC))
+            if fd < 0:
+                return False
+            self._libc = libc
+            self._fd = fd
+            self.add_directory_tree(root_dir)
+            self._loop.add_reader(self._fd, self._handle_readable)
+            return True
+        except Exception as exc:
+            logger.debug("Linux inotify unavailable (%s); falling back to polling", exc)
+            self.close()
+            return False
+
+    def add_directory_tree(self, root_dir: Path) -> None:
+        if self._fd < 0 or self._libc is None or not root_dir.exists():
+            return
+        candidates = [root_dir]
+        for child in root_dir.rglob("*"):
+            if child.is_dir():
+                candidates.append(child)
+        for directory in candidates:
+            if directory in self._watched_dirs:
+                continue
+            wd = int(self._libc.inotify_add_watch(self._fd, os.fsencode(directory), _IN_WATCH_MASK))
+            if wd >= 0:
+                self._watched_dirs.add(directory)
+
+    def _handle_readable(self) -> None:
+        if self._fd < 0:
+            return
+        changed = False
+        while True:
+            try:
+                data = os.read(self._fd, 4096)
+                if not data:
+                    break
+                changed = True
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+        if changed:
+            self._on_change()
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            try:
+                self._loop.remove_reader(self._fd)
+            except Exception:
+                pass
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+        self._watched_dirs.clear()
+
+
+class DBWatcher:
+    """Watches WeChat 4.x WCDB databases, emits durable events, and serves read queries."""
+
+    def __init__(
+        self,
+        pool: SQLCipherPool,
+        event_db_path: Path,
+        *,
+        media_root: Path | None = None,
+        poll_interval: float = 0.25,
+        media_wait_timeout: float = 3.0,
+        max_events: int = 20000,
+        bootstrap_from_zero: bool = False,
+        dat_xor_key: int | None = None,
+        dat_aes_key: bytes | None = None,
+        self_wxid: str = "",
+        self_nickname: str = "",
+    ) -> None:
+        self.pool = pool
+        self.event_db_path = Path(event_db_path)
+        self.media_root = Path(media_root) if media_root is not None else pool.db_storage_dir.parent
+        self.poll_interval = max(0.05, float(poll_interval))
+        self.media_wait_timeout = max(0.0, float(media_wait_timeout))
+        self.max_events = max(100, int(max_events))
+        self.bootstrap_from_zero = bool(bootstrap_from_zero)
+        self.dat_xor_key = dat_xor_key
+        self.dat_aes_key = dat_aes_key
+
+        self.is_ready: bool = False
+        self.self_wxid: str = self_wxid
+        self.self_nickname: str = self_nickname
+
+        self._db_lock = threading.RLock()
+        self._event_conn = self._init_event_db(self.event_db_path)
+
+        self._contacts_cache: dict[str, dict[str, Any]] = {}
+        self._contacts_loaded_at: float = 0.0
+        self._name2id_cache: dict[str, dict[str, str]] = {}
+
+        self._running = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._watch_task: asyncio.Task[None] | None = None
+        self._pending_media_tasks: set[asyncio.Task[None]] = set()
+        self._event_waiters: list[asyncio.Event] = []
+        self._wal_waiters: list[asyncio.Event] = []
+        self._inotify: _LinuxInotifyWatcher | None = None
+        self._last_fs_sig: dict[str, tuple[int, int]] = {}
+
+    @staticmethod
+    def _init_event_db(path: Path) -> sqlite3.Connection:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                data_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS table_cursors (
+                db_rel TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                last_local_id INTEGER NOT NULL,
+                PRIMARY KEY (db_rel, table_name)
+            );
+            CREATE TABLE IF NOT EXISTS media_index (
+                msg_uid TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                local_id INTEGER NOT NULL,
+                msg_type TEXT NOT NULL,
+                full_path TEXT,
+                thumb_path TEXT,
+                filename TEXT,
+                mime TEXT,
+                is_dat INTEGER NOT NULL DEFAULT 0,
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            );
+            """
+        )
+        conn.commit()
+        return conn
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Start background WAL watcher loop (Linux inotify + polling fallback)."""
+        if self._running:
+            return
+        self._running = True
+        self._loop = asyncio.get_running_loop()
+
+        self._inotify = _LinuxInotifyWatcher(self._loop, self._notify_wal_change)
+        if not self._inotify.start(self.pool.db_storage_dir):
+            self._inotify = None
+
+        await self.poll_once()
+        self._watch_task = asyncio.create_task(self._watch_loop(), name="db-watcher-loop")
+
+    async def stop(self) -> None:
+        """Stop watcher loop, wait/cancel pending media tasks, and close event DB."""
+        self._running = False
+        if self._inotify is not None:
+            self._inotify.close()
+            self._inotify = None
+        if self._watch_task is not None:
+            self._watch_task.cancel()
+            try:
+                await self._watch_task
+            except asyncio.CancelledError:
+                pass
+            self._watch_task = None
+
+        for task in list(self._pending_media_tasks):
+            task.cancel()
+        if self._pending_media_tasks:
+            await asyncio.gather(*self._pending_media_tasks, return_exceptions=True)
+            self._pending_media_tasks.clear()
+
+        self._notify_event_waiters()
+        self._notify_wal_change()
+
+        with self._db_lock:
+            try:
+                self._event_conn.close()
+            except Exception:
+                pass
+
+    def _notify_event_waiters(self) -> None:
+        for waiter in list(self._event_waiters):
+            waiter.set()
+
+    def _notify_wal_change(self) -> None:
+        for waiter in list(self._wal_waiters):
+            waiter.set()
+
+    async def _watch_loop(self) -> None:
+        while self._running:
+            waiter = asyncio.Event()
+            self._wal_waiters.append(waiter)
+            try:
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=self.poll_interval)
+                except TimeoutError:
+                    pass
+                if not self._running:
+                    break
+                if self._inotify is not None:
+                    self._inotify.add_directory_tree(self.pool.db_storage_dir)
+                if self._detect_fs_changes() or not self.is_ready:
+                    self._notify_wal_change()
+                    await self.poll_once()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Error inside DBWatcher loop")
+            finally:
+                try:
+                    self._wal_waiters.remove(waiter)
+                except ValueError:
+                    pass
+
+    def _detect_fs_changes(self) -> bool:
+        sig: dict[str, tuple[int, int]] = {}
+        root = self.pool.db_storage_dir
+        if root.exists():
+            for path in root.rglob("*.db*"):
+                if path.is_file():
+                    try:
+                        st = path.stat()
+                        sig[path.relative_to(root).as_posix()] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        continue
+        if sig != self._last_fs_sig:
+            self._last_fs_sig = sig
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Ring-buffer event store
+    # ------------------------------------------------------------------
+
+    def emit_event(self, event_type: str, data: dict[str, Any]) -> int:
+        """Persist an event into the SQLite ring buffer and wake SSE waiters."""
+        ts = int(time.time())
+        payload_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        with self._db_lock:
+            cur = self._event_conn.execute(
+                "INSERT INTO events(type, timestamp, data_json) VALUES (?, ?, ?)",
+                (event_type, ts, payload_json),
+            )
+            event_id = int(cur.lastrowid or 0)
+            # Prune ring buffer if above max_events
+            count = int(self._event_conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            if count > self.max_events:
+                excess = count - self.max_events
+                self._event_conn.execute(
+                    "DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id ASC LIMIT ?)",
+                    (excess,),
+                )
+            self._event_conn.commit()
+
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is self._loop:
+                self._notify_event_waiters()
+            else:
+                self._loop.call_soon_threadsafe(self._notify_event_waiters)
+        else:
+            self._notify_event_waiters()
+
+        return event_id
+
+    def get_events_after(self, after_id: int, limit: int = 200) -> list[dict[str, Any]]:
+        """Read persisted events with `id > after_id` ordered ascending."""
+        with self._db_lock:
+            rows = self._event_conn.execute(
+                "SELECT id, type, timestamp, data_json FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (int(after_id), max(1, int(limit))),
+            ).fetchall()
+        events: list[dict[str, Any]] = []
+        for row_id, ev_type, ts, data_json in rows:
+            events.append(
+                {
+                    "id": int(row_id),
+                    "type": str(ev_type),
+                    "timestamp": int(ts),
+                    "data": json.loads(data_json),
+                }
+            )
+        return events
+
+    async def wait_for_events(self, after_id: int, timeout: float = 15.0) -> list[dict[str, Any]]:
+        """Return events after `after_id` immediately if present, else wait up to `timeout`s."""
+        immediate = self.get_events_after(after_id)
+        if immediate:
+            return immediate
+
+        self._loop = asyncio.get_running_loop()
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            waiter = asyncio.Event()
+            self._event_waiters.append(waiter)
+            try:
+                # Re-check after registering waiter to avoid race
+                batch = self.get_events_after(after_id)
+                if batch:
+                    return batch
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return []
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=remaining)
+                except TimeoutError:
+                    return self.get_events_after(after_id)
+            finally:
+                try:
+                    self._event_waiters.remove(waiter)
+                except ValueError:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Message polling, flood guard & media backoff
+    # ------------------------------------------------------------------
+
+    def _get_cursor(self, db_rel: str, table_name: str) -> int | None:
+        with self._db_lock:
+            row = self._event_conn.execute(
+                "SELECT last_local_id FROM table_cursors WHERE db_rel = ? AND table_name = ?",
+                (db_rel, table_name),
+            ).fetchone()
+            return int(row[0]) if row is not None else None
+
+    def _set_cursor(self, db_rel: str, table_name: str, last_local_id: int) -> None:
+        with self._db_lock:
+            self._event_conn.execute(
+                """
+                INSERT INTO table_cursors(db_rel, table_name, last_local_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(db_rel, table_name) DO UPDATE SET last_local_id = excluded.last_local_id
+                """,
+                (db_rel, table_name, int(last_local_id)),
+            )
+            self._event_conn.commit()
+
+    def _list_message_dbs(self) -> list[str]:
+        dbs = self.pool.list_databases()
+        msg_dbs = [
+            db for db in dbs
+            if "message" in db.lower() and not db.lower().endswith("fts.db") and "resource" not in db.lower()
+        ]
+        return msg_dbs
+
+    def _find_contact_db(self) -> str | None:
+        for db in self.pool.list_databases():
+            name = Path(db).name.lower()
+            if name == "contact.db" or "contact" in name:
+                return db
+        return None
+
+    def _find_head_image_db(self) -> str | None:
+        for db in self.pool.list_databases():
+            name = Path(db).name.lower()
+            if "head_image" in name or "avatar" in name:
+                return db
+        return None
+
+    def _load_name2id_map(self, db_rel: str) -> dict[str, str]:
+        """Map `Msg_<md5(user_name)>` (lowercase) -> `user_name` for a message DB."""
+        md5_to_user: dict[str, str] = {}
+        try:
+            tables = {
+                r["name"]
+                for r in self.pool.query(
+                    db_rel, "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "Name2Id" in tables:
+                rows = self.pool.query(db_rel, "SELECT rowid, user_name FROM Name2Id")
+                for row in rows:
+                    uname = str(row.get("user_name") or "").strip()
+                    if uname:
+                        digest = hashlib.md5(uname.encode("utf-8")).hexdigest().lower()
+                        md5_to_user[f"msg_{digest}"] = uname
+                        if row.get("rowid") is not None:
+                            md5_to_user[f"id:{row['rowid']}"] = uname
+        except Exception as exc:
+            logger.debug("Name2Id lookup skipped on %s: %s", db_rel, exc)
+
+        # Supplement from contacts cache so even DBs without Name2Id resolve thread_id
+        for wxid in self._contacts_cache:
+            digest = hashlib.md5(wxid.encode("utf-8")).hexdigest().lower()
+            md5_to_user.setdefault(f"msg_{digest}", wxid)
+
+        self._name2id_cache[db_rel] = md5_to_user
+        return md5_to_user
+
+    def _table_columns(self, db_rel: str, table_name: str) -> set[str]:
+        rows = self.pool.query(db_rel, f'PRAGMA table_info("{table_name}")')
+        return {str(r["name"]) for r in rows}
+
+    def _resolve_sender_name(self, wxid: str) -> str:
+        if not wxid:
+            return ""
+        if wxid == self.self_wxid and self.self_nickname:
+            return self.self_nickname
+        contact = self._contacts_cache.get(wxid)
+        if contact:
+            return contact.get("remark") or contact.get("nickname") or wxid
+        return wxid
+
+    async def poll_once(self) -> int:
+        """Scan message DBs once, applying first-login flood guard and emitting new events."""
+        self._refresh_contacts_if_needed(force=False)
+        self._infer_self_identity()
+        msg_dbs = self._list_message_dbs()
+        emitted = 0
+        any_db_readable = False
+
+        for db_rel in msg_dbs:
+            try:
+                table_rows = self.pool.query(
+                    db_rel,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
+                )
+                any_db_readable = True
+            except Exception as exc:
+                logger.debug("Skipping unreadable message DB %s: %s", db_rel, exc)
+                continue
+
+            name_map = self._load_name2id_map(db_rel)
+            for t_row in table_rows:
+                table_name = str(t_row["name"])
+                cursor = self._get_cursor(db_rel, table_name)
+
+                if cursor is None:
+                    if not self.bootstrap_from_zero:
+                        # Settled Decision #4: First-Login Flood Guard -> start at MAX(local_id)
+                        max_rows = self.pool.query(
+                            db_rel,
+                            f'SELECT COALESCE(MAX(local_id), 0) AS max_id FROM "{table_name}"',
+                        )
+                        max_id = int(max_rows[0]["max_id"]) if max_rows else 0
+                        self._set_cursor(db_rel, table_name, max_id)
+                        continue
+                    cursor = 0
+                    self._set_cursor(db_rel, table_name, 0)
+
+                new_rows = self.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                    (cursor,),
+                )
+                if not new_rows:
+                    continue
+
+                thread_id = name_map.get(table_name.lower(), "")
+                max_seen = cursor
+                for raw_row in new_rows:
+                    row_local_id = int(raw_row.get("local_id", 0))
+                    if row_local_id > max_seen:
+                        max_seen = row_local_id
+
+                    effective_thread = (
+                        str(raw_row.get("thread_id") or "")
+                        or thread_id
+                        or table_name
+                    )
+                    # Resolve real_sender_id via Name2Id if present
+                    enriched_row = dict(raw_row)
+                    if not enriched_row.get("sender_id") and enriched_row.get("real_sender_id") is not None:
+                        rsid = enriched_row["real_sender_id"]
+                        mapped_sender = name_map.get(f"id:{rsid}", "")
+                        if mapped_sender:
+                            enriched_row["sender_id"] = mapped_sender
+
+                    parsed = parse_wcdb_message(
+                        enriched_row,
+                        effective_thread,
+                        self_wxid=self.self_wxid,
+                        sender_name_resolver=self._resolve_sender_name,
+                    )
+                    event_type = parsed["event_type"]
+                    data = parsed["data"]
+                    media_hints = parsed["media_hints"]
+
+                    if event_type == "message.created" and data.get("msg_type") in _MEDIA_MSG_TYPES:
+                        dispatched_now = self._handle_media_message(data, media_hints)
+                        if dispatched_now:
+                            emitted += 1
+                    else:
+                        self.emit_event(event_type, data)
+                        emitted += 1
+
+                self._set_cursor(db_rel, table_name, max_seen)
+
+        if any_db_readable or self._contacts_cache:
+            self.is_ready = True
+
+        return emitted
+
+    def _locate_media_files(
+        self,
+        data: dict[str, Any],
+        media_hints: dict[str, Any],
+    ) -> tuple[Path | None, Path | None]:
+        """Locate full and thumbnail local media files under `media_root`."""
+        full_path: Path | None = None
+        thumb_path: Path | None = None
+
+        def _is_nonempty(p: Path) -> bool:
+            try:
+                return p.is_file() and p.stat().st_size > 0
+            except OSError:
+                return False
+
+        # 1. Explicit path hints from packed_info / BytesExtra
+        for raw_hint in media_hints.get("paths", ()):
+            p = Path(raw_hint)
+            candidates = [p] if p.is_absolute() else [self.media_root / p, self.pool.db_storage_dir.parent / p]
+            for cand in candidates:
+                if _is_nonempty(cand):
+                    name_low = cand.name.lower()
+                    if "_t." in name_low or "thumb" in name_low:
+                        thumb_path = thumb_path or cand
+                    else:
+                        full_path = full_path or cand
+
+        # 2. Search by MD5 / filename / svr_id under media_root
+        media_meta = data.get("media") or {}
+        md5 = str(media_meta.get("md5") or media_hints.get("md5") or "").strip().lower()
+        filename = str(media_meta.get("filename") or media_hints.get("filename") or "").strip()
+        svr_id = str(data.get("svr_id") or "").strip()
+
+        if self.media_root.exists() and (full_path is None or thumb_path is None):
+            search_tokens = [tok for tok in (md5, filename, svr_id) if tok]
+            if search_tokens:
+                for cand in self.media_root.rglob("*"):
+                    if not _is_nonempty(cand):
+                        continue
+                    if cand.suffix.lower() in (".db", ".db-wal", ".db-shm", ".sqlite", ".json"):
+                        continue
+                    cname = cand.name.lower()
+                    if not any(tok.lower() in cname for tok in search_tokens):
+                        continue
+                    if "_t." in cname or "thumb" in cname:
+                        thumb_path = thumb_path or cand
+                    else:
+                        full_path = full_path or cand
+                    if full_path is not None and thumb_path is not None:
+                        break
+
+        return full_path, thumb_path
+
+    def _is_dat_file(self, path: Path) -> bool:
+        if path.suffix.lower() == ".dat":
+            return True
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(16)
+            return head[:6] in (V4_MAGIC_V1, V4_MAGIC_V2)
+        except OSError:
+            return False
+
+    def _record_media_index(
+        self,
+        data: dict[str, Any],
+        full_path: Path | None,
+        thumb_path: Path | None,
+    ) -> None:
+        media = data.get("media") or {}
+        target = full_path or thumb_path
+        is_dat = 1 if (target is not None and self._is_dat_file(target)) else 0
+        with self._db_lock:
+            self._event_conn.execute(
+                """
+                INSERT INTO media_index(
+                    msg_uid, thread_id, local_id, msg_type,
+                    full_path, thumb_path, filename, mime, is_dat, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(msg_uid) DO UPDATE SET
+                    full_path = excluded.full_path,
+                    thumb_path = excluded.thumb_path,
+                    filename = excluded.filename,
+                    mime = excluded.mime,
+                    is_dat = excluded.is_dat,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    data["msg_uid"],
+                    data["thread_id"],
+                    int(data["local_id"]),
+                    str(data["msg_type"]),
+                    str(full_path) if full_path is not None else None,
+                    str(thumb_path) if thumb_path is not None else None,
+                    str(media.get("filename") or ""),
+                    str(media.get("mime") or "application/octet-stream"),
+                    is_dat,
+                    json.dumps(media, ensure_ascii=False),
+                ),
+            )
+            self._event_conn.commit()
+
+    def _finalize_media_event(
+        self,
+        data: dict[str, Any],
+        full_path: Path | None,
+        thumb_path: Path | None,
+    ) -> None:
+        media = dict(data.get("media") or {})
+        media["available"] = full_path is not None
+        media["has_thumb"] = thumb_path is not None
+        if full_path is not None:
+            try:
+                media["size"] = full_path.stat().st_size
+            except OSError:
+                pass
+        data["media"] = media
+        self._record_media_index(data, full_path, thumb_path)
+        self.emit_event("message.created", data)
+
+    def _handle_media_message(
+        self,
+        data: dict[str, Any],
+        media_hints: dict[str, Any],
+    ) -> bool:
+        full_path, thumb_path = self._locate_media_files(data, media_hints)
+        if full_path is not None or self.media_wait_timeout <= 0:
+            self._finalize_media_event(data, full_path, thumb_path)
+            return True
+
+        # Settled Decision #2: Non-blocking short backoff while waiting for file to land
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._finalize_media_event(data, full_path, thumb_path)
+            return True
+
+        task = loop.create_task(
+            self._wait_for_media_and_emit(data, media_hints),
+            name=f"media-wait-{data['msg_uid']}",
+        )
+        self._pending_media_tasks.add(task)
+        task.add_done_callback(self._pending_media_tasks.discard)
+        return False
+
+    async def _wait_for_media_and_emit(
+        self,
+        data: dict[str, Any],
+        media_hints: dict[str, Any],
+    ) -> None:
+        deadline = time.monotonic() + self.media_wait_timeout
+        delay = 0.05
+        full_path: Path | None = None
+        thumb_path: Path | None = None
+
+        while True:
+            full_path, thumb_path = self._locate_media_files(data, media_hints)
+            if full_path is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 1.6, 0.4)
+
+        self._finalize_media_event(data, full_path, thumb_path)
+
+    # ------------------------------------------------------------------
+    # Contacts, group members, avatars, media & outbound confirmation
+    # ------------------------------------------------------------------
+
+    def _refresh_contacts_if_needed(self, *, force: bool = False) -> None:
+        if not force and self._contacts_cache and (time.monotonic() - self._contacts_loaded_at) < 5.0:
+            return
+        contact_db = self._find_contact_db()
+        if not contact_db:
+            return
+        try:
+            rows = self.pool.query(contact_db, "SELECT * FROM contact")
+        except Exception as exc:
+            logger.debug("Contact query failed on %s: %s", contact_db, exc)
+            return
+
+        contacts: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            wxid = str(row.get("username") or row.get("wxid") or "").strip()
+            if not wxid:
+                continue
+            alias = str(row.get("alias") or "").strip()
+            nickname = str(row.get("nick_name") or row.get("nickname") or "").strip()
+            remark = str(row.get("remark") or "").strip()
+            avatar_url = str(row.get("big_head_url") or row.get("small_head_url") or row.get("avatar_url") or "").strip()
+            contacts[wxid] = {
+                "wxid": wxid,
+                "alias": alias,
+                "nickname": nickname,
+                "remark": remark,
+                "is_group": wxid.endswith("@chatroom"),
+                "is_official_account": wxid.startswith("gh_"),
+                "avatar_url": avatar_url,
+            }
+
+        self._contacts_cache = contacts
+        self._contacts_loaded_at = time.monotonic()
+        if contacts:
+            self.is_ready = True
+        self._infer_self_identity()
+
+    def _infer_self_identity(self) -> None:
+        """Auto-discover `self_wxid` and `self_nickname` from account directory & contacts."""
+        if not self.self_wxid:
+            parent_name = self.pool.db_storage_dir.parent.name.strip()
+            if parent_name:
+                if parent_name in self._contacts_cache:
+                    self.self_wxid = parent_name
+                else:
+                    # Match `<wxid>_<suffix>` against known contacts (prefer longest match)
+                    prefix_matches = [
+                        wxid
+                        for wxid in self._contacts_cache
+                        if not wxid.endswith("@chatroom")
+                        and not wxid.startswith("gh_")
+                        and parent_name.startswith(f"{wxid}_")
+                    ]
+                    if prefix_matches:
+                        self.self_wxid = max(prefix_matches, key=len)
+                    elif parent_name.startswith("wxid_"):
+                        m = re.match(r"^(wxid_[^_]+)_[0-9a-fA-F]{4}$", parent_name)
+                        self.self_wxid = m.group(1) if m else parent_name
+
+        if self.self_wxid and not self.self_nickname:
+            self_contact = self._contacts_cache.get(self.self_wxid)
+            if self_contact and self_contact.get("nickname"):
+                self.self_nickname = str(self_contact["nickname"])
+
+    def get_contacts(self) -> list[dict[str, Any]]:
+        """Return all known contacts from `contact.db`."""
+        self._refresh_contacts_if_needed(force=True)
+        return sorted(self._contacts_cache.values(), key=lambda c: c["wxid"])
+
+    def resolve_contact_target(self, thread_id: str) -> dict[str, Any] | None:
+        """Resolve disambiguated `search_term` and valid `expected_titles` for UI sending."""
+        self._refresh_contacts_if_needed(force=False)
+        contact = self._contacts_cache.get(thread_id)
+        if contact is None:
+            self._refresh_contacts_if_needed(force=True)
+            contact = self._contacts_cache.get(thread_id)
+        if contact is None:
+            return None
+
+        all_contacts = list(self._contacts_cache.values())
+        alias = contact["alias"]
+        remark = contact["remark"]
+        nickname = contact["nickname"]
+        is_group = bool(contact["is_group"])
+
+        alias_counts: dict[str, int] = {}
+        remark_counts: dict[str, int] = {}
+        nick_counts: dict[str, int] = {}
+        for c in all_contacts:
+            if c["alias"]:
+                alias_counts[c["alias"]] = alias_counts.get(c["alias"], 0) + 1
+            if c["remark"]:
+                remark_counts[c["remark"]] = remark_counts.get(c["remark"], 0) + 1
+            if c["nickname"]:
+                nick_counts[c["nickname"]] = nick_counts.get(c["nickname"], 0) + 1
+
+        if is_group:
+            search_term = remark or nickname or thread_id
+        else:
+            if alias and alias_counts.get(alias, 0) == 1:
+                search_term = alias
+            elif remark and remark_counts.get(remark, 0) == 1:
+                search_term = remark
+            elif nickname and nick_counts.get(nickname, 0) == 1:
+                search_term = nickname
+            else:
+                search_term = thread_id
+
+        expected_titles: list[str] = []
+        for title in (remark, nickname, alias):
+            if title and title not in expected_titles:
+                expected_titles.append(title)
+        if not expected_titles:
+            expected_titles.append(thread_id)
+
+        return {
+            "thread_id": thread_id,
+            "search_term": search_term,
+            "expected_titles": expected_titles,
+            "is_group": is_group,
+        }
+
+    def get_group_members(self, room_id: str) -> dict[str, Any] | None:
+        """Return group title and member list for `room_id` (`*@chatroom`)."""
+        self._refresh_contacts_if_needed(force=False)
+        contact_db = self._find_contact_db()
+        group_contact = self._contacts_cache.get(room_id)
+        title = ""
+        if group_contact:
+            title = group_contact["remark"] or group_contact["nickname"] or room_id
+
+        members: list[dict[str, Any]] = []
+        if contact_db is not None:
+            try:
+                tables = {
+                    r["name"]
+                    for r in self.pool.query(
+                        contact_db, "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if "chatroom_member" in tables:
+                    rows = self.pool.query(
+                        contact_db,
+                        "SELECT * FROM chatroom_member WHERE room_id = ?",
+                        (room_id,),
+                    )
+                    for row in rows:
+                        wxid = str(row.get("wxid") or row.get("username") or "").strip()
+                        if not wxid:
+                            continue
+                        c = self._contacts_cache.get(wxid, {})
+                        nick = str(row.get("nickname") or c.get("nickname") or wxid)
+                        disp = str(row.get("display_name") or c.get("remark") or nick)
+                        members.append(
+                            {
+                                "wxid": wxid,
+                                "nickname": nick,
+                                "display_name": disp,
+                                "avatar_url": str(row.get("avatar_url") or c.get("avatar_url") or ""),
+                            }
+                        )
+                elif "chat_room" in tables:
+                    rows = self.pool.query(
+                        contact_db,
+                        "SELECT * FROM chat_room WHERE username = ?",
+                        (room_id,),
+                    )
+                    if rows:
+                        r = rows[0]
+                        raw_list = r.get("member_list") or r.get("members") or ""
+                        disp_list = str(r.get("display_name_list") or "")
+                        wxids: list[str] = []
+                        disp_names: list[str] = []
+                        if isinstance(raw_list, str) and raw_list:
+                            wxids = [x.strip() for x in raw_list.split(";") if x.strip()]
+                            disp_names = disp_list.split(";") if disp_list else []
+                        elif r.get("ext_buffer"):
+                            ext_raw = decompress_wcdb_field(r["ext_buffer"])
+                            if isinstance(ext_raw, bytes):
+                                strs = extract_protobuf_strings(ext_raw)
+                                wxids = [s for s in strs if s.startswith("wxid_") or "@" not in s and len(s) >= 4]
+                        for idx, wxid in enumerate(wxids):
+                            c = self._contacts_cache.get(wxid, {})
+                            nick = str(c.get("nickname") or wxid)
+                            disp = (
+                                disp_names[idx].strip()
+                                if idx < len(disp_names) and disp_names[idx].strip()
+                                else str(c.get("remark") or nick)
+                            )
+                            members.append(
+                                {
+                                    "wxid": wxid,
+                                    "nickname": nick,
+                                    "display_name": disp,
+                                    "avatar_url": str(c.get("avatar_url") or ""),
+                                }
+                            )
+            except Exception as exc:
+                logger.debug("Group member query failed for %s: %s", room_id, exc)
+
+        if group_contact is None and not members:
+            return None
+
+        return {
+            "room_id": room_id,
+            "title": title or room_id,
+            "members": members,
+        }
+
+    def get_avatar(self, wx_id: str) -> tuple[bytes, str] | None:
+        """Fetch raw avatar image bytes and MIME type for `wx_id` from `head_image.db`."""
+        head_db = self._find_head_image_db()
+        if head_db is not None:
+            try:
+                rows = self.pool.query(
+                    head_db,
+                    "SELECT image_buffer FROM head_image WHERE username = ? LIMIT 1",
+                    (wx_id,),
+                )
+                if rows and rows[0].get("image_buffer"):
+                    raw = bytes(rows[0]["image_buffer"])
+                    mime = detect_media_mime(raw)
+                    if mime == "application/octet-stream":
+                        mime = "image/jpeg"
+                    return raw, mime
+            except Exception as exc:
+                logger.debug("Avatar query failed for %s: %s", wx_id, exc)
+        return None
+
+    def resolve_media(self, msg_uid: str, tier: str = "full") -> dict[str, Any] | None:
+        """Resolve local file metadata for `GET /v1/media/{msg_uid}?tier=thumb|full`."""
+        with self._db_lock:
+            row = self._event_conn.execute(
+                """
+                SELECT thread_id, local_id, msg_type, full_path, thumb_path,
+                       filename, mime, is_dat, meta_json
+                FROM media_index WHERE msg_uid = ?
+                """,
+                (msg_uid,),
+            ).fetchone()
+        if row is None:
+            return None
+
+        thread_id, local_id, msg_type, full_s, thumb_s, filename, mime, is_dat, meta_json = row
+        chosen_s = thumb_s if tier == "thumb" and thumb_s else full_s
+        if tier == "thumb" and not chosen_s:
+            chosen_s = full_s
+        if not chosen_s:
+            return None
+
+        path = Path(chosen_s)
+        if not path.is_file():
+            return None
+
+        actual_is_dat = bool(is_dat) or self._is_dat_file(path)
+        resolved_mime = mime or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return {
+            "msg_uid": msg_uid,
+            "thread_id": thread_id,
+            "local_id": int(local_id),
+            "msg_type": msg_type,
+            "path": path,
+            "filename": filename or path.name,
+            "mime": resolved_mime,
+            "size": path.stat().st_size,
+            "is_dat": actual_is_dat,
+            "xor_key": self.dat_xor_key,
+            "aes_key": self.dat_aes_key,
+            "meta": json.loads(meta_json) if meta_json else {},
+        }
+
+    def _find_thread_table(self, thread_id: str) -> tuple[str, str] | None:
+        expected_table = f"msg_{hashlib.md5(thread_id.encode('utf-8')).hexdigest().lower()}"
+        for db_rel in self._list_message_dbs():
+            try:
+                rows = self.pool.query(
+                    db_rel,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) = ?",
+                    (expected_table,),
+                )
+                if rows:
+                    return db_rel, str(rows[0]["name"])
+            except Exception:
+                continue
+        return None
+
+    def get_max_local_id(self, thread_id: str) -> int:
+        """Return current `MAX(local_id)` for `Msg_<md5(thread_id)>`, or 0 if absent."""
+        found = self._find_thread_table(thread_id)
+        if found is None:
+            return 0
+        db_rel, table_name = found
+        try:
+            rows = self.pool.query(
+                db_rel,
+                f'SELECT COALESCE(MAX(local_id), 0) AS max_id FROM "{table_name}"',
+            )
+            return int(rows[0]["max_id"]) if rows else 0
+        except Exception:
+            return 0
+
+    def _query_outbound_after(self, thread_id: str, after_local_id: int) -> dict[str, Any] | None:
+        found = self._find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        try:
+            cols = self._table_columns(db_rel, table_name)
+            rows = self.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+        except Exception:
+            return None
+
+        name_map = self._load_name2id_map(db_rel)
+        for row in rows:
+            is_outbound = False
+            if "is_sender" in cols and row.get("is_sender") is not None:
+                is_outbound = bool(int(row["is_sender"]))
+            elif "IsSender" in cols and row.get("IsSender") is not None:
+                is_outbound = bool(int(row["IsSender"]))
+            elif self.self_wxid and row.get("real_sender_id") is not None:
+                mapped = name_map.get(f"id:{row['real_sender_id']}", "")
+                is_outbound = mapped == self.self_wxid
+            if not is_outbound:
+                continue
+
+            local_id = int(row["local_id"])
+            svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
+            svr_id = "" if svr_raw is None else str(svr_raw)
+            return {
+                "local_id": local_id,
+                "svr_id": svr_id,
+                "msg_uid": f"{thread_id}:{local_id}",
+            }
+        return None
+
+    async def wait_for_outbound_message(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        timeout: float = 8.0,
+    ) -> dict[str, Any] | None:
+        """Wait for an outbound (`is_sender=1`) row with `local_id > after_local_id`."""
+        hit = self._query_outbound_after(thread_id, after_local_id)
+        if hit is not None:
+            return hit
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            waiter = asyncio.Event()
+            self._wal_waiters.append(waiter)
+            try:
+                hit = self._query_outbound_after(thread_id, after_local_id)
+                if hit is not None:
+                    return hit
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=min(self.poll_interval, remaining))
+                except TimeoutError:
+                    pass
+            finally:
+                try:
+                    self._wal_waiters.remove(waiter)
+                except ValueError:
+                    pass

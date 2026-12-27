@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wechat-linux-tg"
+version = "0.1.0"
+description = "Official Linux WeChat 4.x to Telegram MTProto bidirectional bridge (zero injection, read-only SQLCipher + AT-SPI2/X11 UI)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "aiohttp>=3.10",
+    "httpx[socks]>=0.27",
+    "telethon>=1.40,<2",
+    "cryptg>=0.4; sys_platform == 'linux'",
+    "cryptography>=43.0",
+    "zstandard>=0.23",
+    "Pillow>=11.0",
+    "segno>=1.6",
+    "pilk>=0.2.4; sys_platform == 'linux'",
+]
+
+[project.optional-dependencies]
+audio = [
+    "pilk>=0.2.4",
+]
+fast-crypto = [
+    "cryptg>=0.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["wechat_box", "tg_bridge"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501"]

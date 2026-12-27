@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+# Enforce zero process injection: never allow LD_PRELOAD or LD_AUDIT to leak into WeChat.
+unset LD_PRELOAD
+unset LD_AUDIT
+
+WECHAT_HOME="${WECHAT_HOME:-/var/lib/wechat}"
+mkdir -p "${WECHAT_HOME}/.config/openbox" "${WECHAT_HOME}/.local/share"
+if [ ! -f "${WECHAT_HOME}/.config/openbox/rc.xml" ] && [ -f /etc/xdg/openbox/rc.xml ]; then
+    cp /etc/xdg/openbox/rc.xml "${WECHAT_HOME}/.config/openbox/rc.xml"
+fi
+
+export HOME="${WECHAT_HOME}"
+export XDG_CONFIG_HOME="${WECHAT_HOME}/.config"
+export XDG_DATA_HOME="${WECHAT_HOME}/.local/share"
+export DISPLAY="${DISPLAY:-:1}"
+export NO_AT_BRIDGE=0
+export GTK_MODULES="gail:atk-bridge"
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+export QT_ACCESSIBILITY=1
+export ACCESSIBILITY_ENABLED=1
+
+exec /opt/venv/bin/python -m wechat_box "$@"

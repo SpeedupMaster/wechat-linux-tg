@@ -1,0 +1,977 @@
+"""Infrastructure, anti-goal compliance, Phase 0 diagnostic, and cross-service E2E tests."""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_inspect_atspi():
+    script_path = REPO_ROOT / "scripts" / "inspect_atspi.py"
+    spec = importlib.util.spec_from_file_location("inspect_atspi", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["inspect_atspi"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# ---------------------------------------------------------------------------
+# 1. Repository & Packaging Configuration
+# ---------------------------------------------------------------------------
+
+
+def test_pyproject_metadata_and_tooling() -> None:
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project = data["project"]
+    assert project["requires-python"] == ">=3.12"
+
+    deps_joined = "\n".join(project["dependencies"])
+    for pkg in ("aiohttp", "httpx[socks]", "telethon", "cryptography", "zstandard", "Pillow", "segno"):
+        assert pkg in deps_joined, f"Missing dependency {pkg} in pyproject.toml"
+
+    pytest_cfg = data["tool"]["pytest"]["ini_options"]
+    assert pytest_cfg["asyncio_mode"] == "auto"
+    assert "." in pytest_cfg["pythonpath"]
+
+    ruff_cfg = data["tool"]["ruff"]
+    assert ruff_cfg["target-version"] == "py312"
+    assert ruff_cfg["line-length"] == 120
+
+
+def test_env_and_config_examples() -> None:
+    env_text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    for key in (
+        "TG_API_ID=",
+        "TG_API_HASH=",
+        "TG_BOT_TOKEN=",
+        "BRIDGE_MODE=",
+        "TG_PROXY=",
+        "WECHAT_PROXY=",
+        "WECHATD_SOCK=",
+        "WECHATD_TOKEN_FILE=",
+    ):
+        assert key in env_text, f"Missing {key} in .env.example"
+
+    cfg = tomllib.loads((REPO_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    for section in ("wechat_box", "ui", "watcher", "media", "bridge", "outbox", "transfer", "logging"):
+        assert section in cfg, f"Missing [{section}] in config.example.toml"
+
+    assert cfg["ui"]["strict_title_verify"] is True
+    assert cfg["ui"]["min_jitter_ms"] < cfg["ui"]["max_jitter_ms"]
+    assert cfg["watcher"]["start_from_high_watermark"] is True
+    assert len(cfg["media"]["wait_backoff_s"]) >= 3
+
+
+# ---------------------------------------------------------------------------
+# 2. Docker, Compose & Strict Anti-Goal Verification
+# ---------------------------------------------------------------------------
+
+
+def test_compose_topology_security_and_memory_budget() -> None:
+    compose_text = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+
+    # Required services
+    for svc in ("token-init:", "wechat-box:", "tg-bridge:"):
+        assert svc in compose_text
+
+    # Token & staging directory hardening
+    assert "chmod 600 /run/wxbridge/token" in compose_text
+    assert "chmod 700 /run/wxbridge/staging" in compose_text
+    assert "/run/wxbridge/staging" in compose_text
+
+    # Localhost-only noVNC exposure (never 0.0.0.0 or public 5901)
+    assert '127.0.0.1:${NOVNC_PORT:-6080}:6080' in compose_text
+    assert "0.0.0.0:" not in compose_text
+    assert ":5901" not in compose_text
+
+    # Memory budget strictly <= 950 MiB total (700m + 250m)
+    mem_limits = [int(m) for m in re.findall(r"mem_limit:\s*(\d+)m", compose_text)]
+    assert mem_limits == [700, 250]
+    assert sum(mem_limits) <= 950
+    assert "shm_size: 512m" in compose_text
+
+    # Network isolation & NIC-level tun2socks capability (zero LD_PRELOAD)
+    assert "wx_net" in compose_text
+    assert "NET_ADMIN" in compose_text
+    assert "/dev/net/tun:/dev/net/tun" in compose_text
+    assert "LD_PRELOAD=" not in compose_text
+    assert "proxychains" not in compose_text.lower()
+
+    # Volume mounts & tg-bridge entrypoint
+    assert "wechat_home:/var/lib/wechat" in compose_text
+    assert "bridge_data:/app/data" in compose_text
+    assert "wxbridge_run:/run/wxbridge" in compose_text
+    assert '["python", "-m", "tg_bridge"]' in compose_text
+
+
+def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
+    df_text = (REPO_ROOT / "Dockerfile.wechat").read_text(encoding="utf-8")
+    df_lower = df_text.lower()
+
+    assert "debian:bookworm-slim" in df_lower
+    assert "arg wechat_deb_url" in df_lower
+    assert "arg wechat_deb_sha256" in df_lower
+    assert "sha256sum -c" in df_lower
+
+    required_packages = (
+        "tigervnc-standalone-server",
+        "openbox",
+        "novnc",
+        "websockify",
+        "dbus-x11",
+        "at-spi2-core",
+        "python3-gi",
+        "gir1.2-atspi-2.0",
+        "libgirepository-1.0-1",
+        "libcairo2",
+        "libglib2.0-dev",
+        "PyGObject>=3.42,<3.50",
+        "sqlcipher3-binary",
+        "xclip",
+        "xdotool",
+        "sqlcipher",
+        "libsqlcipher0",
+        "iproute2",
+        "iptables",
+        "hev-socks5-tunnel",
+        "fonts-noto-cjk",
+    )
+    for pkg in required_packages:
+        assert pkg in df_text, f"Missing required component {pkg!r} in Dockerfile.wechat"
+
+    # Strip comment lines before checking anti-goal package names
+    non_comment = "\n".join(line for line in df_lower.splitlines() if not line.lstrip().startswith("#"))
+    forbidden_tokens = (
+        "xfce4",
+        "selkies",
+        "pytorch",
+        "torch",
+        "ultralytics",
+        "yolo",
+        "tesseract",
+        "paddleocr",
+        "easyocr",
+        "frida",
+        "gdb",
+        "proxychains",
+        "ld_preload",
+    )
+    for bad in forbidden_tokens:
+        assert bad not in non_comment, f"Forbidden anti-goal token {bad!r} found in Dockerfile.wechat"
+
+    # Entrypoint actively clears LD_PRELOAD / LD_AUDIT
+    entrypoint = (REPO_ROOT / "docker" / "wechat-entrypoint.sh").read_text(encoding="utf-8")
+    assert "unset LD_PRELOAD" in entrypoint
+    assert "unset LD_AUDIT" in entrypoint
+    assert "python -m wechat_box" in entrypoint
+
+    # Openbox rc.xml is valid XML with deterministic borderless geometry
+    rc_root = ET.fromstring((REPO_ROOT / "docker" / "openbox" / "rc.xml").read_text(encoding="utf-8"))
+    ns = {"ob": "http://openbox.org/3.4/rc"}
+    apps = rc_root.findall(".//ob:application", ns)
+    assert len(apps) >= 1
+    main_app = apps[0]
+    assert main_app.findtext("ob:decor", namespaces=ns) == "no"
+    assert main_app.findtext("ob:size/ob:width", namespaces=ns) == "1280"
+    assert main_app.findtext("ob:size/ob:height", namespaces=ns) == "800"
+
+
+def test_dockerfile_bridge_requirements() -> None:
+    df_text = (REPO_ROOT / "Dockerfile.bridge").read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim" in df_text
+    for token in ("ffmpeg", "gifsicle", "pilk", "telethon", 'CMD ["python", "-m", "tg_bridge"]'):
+        assert token in df_text
+
+
+def test_open_source_license_and_github_ghcr_workflow() -> None:
+    license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "MIT License" in license_text
+
+    compose_text = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+    assert "ghcr.io/speedupmaster/wechat-linux-tg-wechat-box:latest" in compose_text
+    assert "ghcr.io/speedupmaster/wechat-linux-tg-tg-bridge:latest" in compose_text
+
+    build_override = (REPO_ROOT / "compose.build.yaml").read_text(encoding="utf-8")
+    assert "Dockerfile.wechat" in build_override
+    assert "Dockerfile.bridge" in build_override
+
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "image.yml").read_text(encoding="utf-8")
+    for token in (
+        "ghcr.io/${{ github.repository_owner }}/${{ matrix.image_name }}",
+        "wechat-linux-tg-wechat-box",
+        "wechat-linux-tg-tg-bridge",
+        "Dockerfile.wechat",
+        "Dockerfile.bridge",
+        "linux/amd64",
+        "uv run ruff check .",
+        "uv run pytest -v",
+    ):
+        assert token in wf_text, f"Missing {token!r} in .github/workflows/image.yml"
+
+
+def test_setup_script_migration_verifier() -> None:
+    setup_text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+    for token in ("--migrate", "bridge.db", "user.session", "bot.session", "threads", "topics", "msgmap", "sent"):
+        assert token in setup_text
+    assert "/oaforum" in setup_text
+    assert "gh_" in setup_text
+    assert '"wx_thread"' in setup_text
+    assert "SwapTotal" in setup_text
+
+
+# ---------------------------------------------------------------------------
+# 3. Phase 0 Diagnostic Tool (scripts/inspect_atspi.py)
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_atspi_proc_purity_clean() -> None:
+    mod = _load_inspect_atspi()
+    clean_maps = "\n".join(
+        [
+            "55e000000000-55e000100000 r-xp 00000000 08:01 1234 /opt/wechat/wechat",
+            "7f1000000000-7f1000200000 r-xp 00000000 08:01 5678 /usr/lib/x86_64-linux-gnu/libc.so.6",
+            "7f1000300000-7f1000400000 rw-p 00000000 00:00 0 [heap]",
+        ]
+    )
+    clean_env = b"HOME=/var/lib/wechat\x00DISPLAY=:1\x00QT_ACCESSIBILITY=1\x00"
+
+    report = mod.check_proc_purity(clean_maps, clean_env)
+    assert report.is_pure is True
+    assert report.violations == []
+    assert report.loaded_libs_count == 1
+    assert report.env_var_count == 3
+
+
+@pytest.mark.parametrize(
+    ("maps_line", "env_bytes", "expected_substr"),
+    [
+        (
+            "7f1000000000-7f1000200000 r-xp 00000000 08:01 5678 /usr/lib/libc.so.6",
+            b"DISPLAY=:1\x00LD_PRELOAD=/usr/lib/libproxychains4.so\x00",
+            "LD_PRELOAD",
+        ),
+        (
+            "7f1000000000-7f1000200000 r-xp 00000000 08:01 5678 /usr/lib/libc.so.6",
+            b"DISPLAY=:1\x00LD_AUDIT=/tmp/audit.so\x00",
+            "LD_AUDIT",
+        ),
+        (
+            "7f1000000000-7f1000200000 r-xp 00000000 08:01 9999 /usr/lib/x86_64-linux-gnu/libproxychains.so.4",
+            b"DISPLAY=:1\x00",
+            "libproxychains",
+        ),
+        (
+            "7f1000000000-7f1000200000 r-xp 00000000 08:01 9999 /tmp/frida-agent-64.so",
+            b"DISPLAY=:1\x00",
+            "frida-agent",
+        ),
+    ],
+)
+def test_inspect_atspi_proc_purity_rejects_injectors(
+    maps_line: str, env_bytes: bytes, expected_substr: str
+) -> None:
+    mod = _load_inspect_atspi()
+    report = mod.check_proc_purity(maps_line, env_bytes)
+    assert report.is_pure is False
+    assert any(expected_substr in v for v in report.violations)
+
+
+def test_inspect_atspi_cli_and_synthetic_proc(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_inspect_atspi()
+
+    pid_dir = tmp_path / "4242"
+    pid_dir.mkdir()
+    (pid_dir / "comm").write_text("wechat\n", encoding="utf-8")
+    (pid_dir / "maps").write_text(
+        "55e000000000-55e000100000 r-xp 00000000 08:01 1234 /opt/wechat/wechat\n",
+        encoding="utf-8",
+    )
+    (pid_dir / "environ").write_bytes(b"DISPLAY=:1\x00HOME=/var/lib/wechat\x00")
+
+    assert mod.find_wechat_pid(tmp_path) == 4242
+
+    rc = mod.main(["--proc-root", str(tmp_path), "--check-purity"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "status=PURE" in out
+
+    # Now inject LD_PRELOAD and confirm CLI returns exit code 1
+    (pid_dir / "environ").write_bytes(b"DISPLAY=:1\x00LD_PRELOAD=/tmp/evil.so\x00")
+    rc_bad = mod.main(["--pid", "4242", "--proc-root", str(tmp_path), "--check-purity"])
+    assert rc_bad == 1
+
+
+def test_inspect_atspi_tree_formatting_and_depth_truncation() -> None:
+    mod = _load_inspect_atspi()
+    tree: dict[str, Any] = {
+        "role": "application",
+        "name": "wechat",
+        "states": ["active"],
+        "children": [
+            {
+                "role": "frame",
+                "name": "WeChat",
+                "states": ["visible", "showing"],
+                "extents": {"x": 0, "y": 0, "width": 1280, "height": 800},
+                "children": [
+                    {
+                        "role": "label",
+                        "name": "Alice",
+                        "states": ["visible"],
+                        "children": [],
+                    }
+                ],
+            }
+        ],
+    }
+
+    full_text = mod.format_atspi_tree(tree, max_depth=5)
+    assert "[application] 'wechat'" in full_text
+    assert "rect=(0,0,1280x800)" in full_text
+    assert "[label] 'Alice'" in full_text
+
+    truncated = mod.format_atspi_tree(tree, max_depth=1)
+    assert "1 children truncated" in truncated
+    assert "Alice" not in truncated
+
+
+# ---------------------------------------------------------------------------
+# 4. Real Cross-Service E2E Integration Tests
+#    wechat_box (SQLCipherPool + DBWatcher + UIQueue + WeChatdServer)
+#      <--> HTTP/SSE + Bearer Token + Shared Staging Volume <-->
+#    tg_bridge (WeChatdClient + BridgeCore + Store)
+# ---------------------------------------------------------------------------
+
+
+def _e2e_msg_table(thread_id: str) -> str:
+    import hashlib
+
+    return f"Msg_{hashlib.md5(thread_id.encode('utf-8')).hexdigest()}"
+
+
+def _make_e2e_png(width: int = 32, height: int = 32, color: tuple[int, int, int] = (40, 160, 220)) -> bytes:
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", (width, height), color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _build_e2e_atspi_tree(active_title: str, *, search_candidates: list[str] | None = None):
+    from wechat_box.atspi_tree import AtspiNode
+
+    children = [
+        AtspiNode(role="push button", name="聊天", bounds=(10, 80, 40, 40)),
+        AtspiNode(role="push button", name="通讯录", bounds=(10, 140, 40, 40)),
+        AtspiNode(role="entry", name="搜索", bounds=(80, 20, 220, 32), states=frozenset({"visible", "editable"})),
+        AtspiNode(role="label", name=active_title, text=active_title, bounds=(380, 22, 260, 30)),
+        AtspiNode(role="push button", name="最小化", bounds=(1180, 10, 28, 28)),
+        AtspiNode(role="push button", name="关闭", bounds=(1240, 10, 28, 28)),
+        AtspiNode(
+            role="text",
+            name="输入消息",
+            bounds=(380, 620, 820, 110),
+            states=frozenset({"visible", "editable"}),
+        ),
+        AtspiNode(role="push button", name="发送(S)", bounds=(1150, 740, 80, 34)),
+    ]
+    if search_candidates:
+        items = [
+            AtspiNode(
+                role="list item",
+                name=cand,
+                text=cand,
+                bounds=(80, 90 + idx * 44, 220, 40),
+                actions=["click"],
+            )
+            for idx, cand in enumerate(search_candidates)
+        ]
+        children.append(AtspiNode(role="list", name="搜索结果", bounds=(80, 56, 220, 240), children=items))
+    return AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 800), children=children)
+
+
+class _E2EFakeAtspi:
+    def __init__(self, active_title: str, *, switch_to_title: str | None = None) -> None:
+        self.active_title = active_title
+        self.switch_to_title = switch_to_title
+        self.search_candidates: list[str] = [active_title]
+
+    def get_wechat_root(self):
+        return _build_e2e_atspi_tree(self.active_title, search_candidates=self.search_candidates)
+
+    def click_node(self, node) -> bool:
+        if self.switch_to_title is not None and node.role == "list item":
+            self.active_title = self.switch_to_title
+        return True
+
+
+class _E2EFakeX11:
+    def __init__(self, on_return=None) -> None:
+        self.on_return = on_return
+        self.events: list[tuple[str, Any]] = []
+        self.clipboard_texts: list[str] = []
+        self.clipboard_pngs: list[bytes] = []
+        self.clipboard_files: list[list[Path]] = []
+        self.keys_pressed: list[str] = []
+
+    async def click(self, x: int, y: int, button: int = 1) -> None:
+        self.events.append(("click", (x, y, button)))
+
+    async def key_press(self, key: str) -> None:
+        self.keys_pressed.append(key)
+        self.events.append(("key", key))
+        if key == "Return" and self.on_return is not None:
+            self.on_return()
+
+    async def hotkey(self, *keys: str) -> None:
+        self.events.append(("hotkey", keys))
+
+    async def type_text(self, text: str) -> None:
+        self.events.append(("type", text))
+
+    async def set_clipboard_text(self, text: str) -> None:
+        self.clipboard_texts.append(text)
+        self.events.append(("clip_text", text))
+
+    async def set_clipboard_png(self, png_bytes: bytes) -> None:
+        self.clipboard_pngs.append(png_bytes)
+        self.events.append(("clip_png", len(png_bytes)))
+
+    async def set_clipboard_files(self, paths: list[Path]) -> None:
+        self.clipboard_files.append(list(paths))
+        self.events.append(("clip_files", [p.name for p in paths]))
+
+    async def capture_screen_png(self) -> bytes:
+        return _make_e2e_png(128, 80, (12, 34, 56))
+
+
+class _E2EFakeBot:
+    def __init__(self) -> None:
+        self._seq = 1000
+        self.sent_messages: list[dict[str, Any]] = []
+        self.sent_files: list[dict[str, Any]] = []
+
+    async def get_me(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(id=777777, username="e2e_wxbridge_bot")
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any):
+        from types import SimpleNamespace
+
+        self._seq += 1
+        self.sent_messages.append({"id": self._seq, "chat_id": chat_id, "text": text, **kwargs})
+        return SimpleNamespace(id=self._seq)
+
+    async def send_file(self, chat_id: int, file: Any, **kwargs: Any):
+        from types import SimpleNamespace
+
+        self._seq += 1
+        self.sent_files.append({"id": self._seq, "chat_id": chat_id, "file": file, **kwargs})
+        return SimpleNamespace(id=self._seq)
+
+
+def _create_e2e_wcdb(tmp_path: Path) -> tuple[Path, Path, Path]:
+    import sqlite3
+
+    db_storage = tmp_path / "xwechat_files" / "wxid_me" / "db_storage"
+    media_root = tmp_path / "xwechat_files" / "wxid_me" / "msg"
+    (db_storage / "contact").mkdir(parents=True)
+    (db_storage / "message").mkdir(parents=True)
+    (db_storage / "head_image").mkdir(parents=True)
+    (media_root / "attach").mkdir(parents=True)
+
+    c_conn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    c_conn.executescript(
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            remark TEXT,
+            nick_name TEXT,
+            small_head_url TEXT,
+            big_head_url TEXT
+        );
+        CREATE TABLE chatroom_member (
+            room_id TEXT,
+            wxid TEXT,
+            nickname TEXT,
+            display_name TEXT
+        );
+        """
+    )
+    c_conn.execute(
+        "INSERT INTO contact VALUES (?, ?, ?, ?, ?, ?)",
+        ("wxid_alice", "alice_alias", "Alice", "Alice Nick", "", ""),
+    )
+    c_conn.execute(
+        "INSERT INTO contact VALUES (?, ?, ?, ?, ?, ?)",
+        ("wxid_me", "me_alias", "", "我本尊", "", ""),
+    )
+    c_conn.commit()
+    c_conn.close()
+
+    msg_db = db_storage / "message" / "message_0.db"
+    m_conn = sqlite3.connect(msg_db)
+    t_alice = _e2e_msg_table("wxid_alice")
+    m_conn.execute("CREATE TABLE Name2Id (user_name TEXT)")
+    m_conn.execute("INSERT INTO Name2Id VALUES ('wxid_alice')")
+    m_conn.execute(
+        f"""
+        CREATE TABLE "{t_alice}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id TEXT,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content BLOB,
+            packed_info_data BLOB,
+            source TEXT
+        )
+        """
+    )
+    # Seed 1 pre-existing message to also verify high-watermark skips history
+    m_conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (1, "90001", 1, 1735000001, 0, "pre-existing-history", NULL, NULL)'
+    )
+    m_conn.commit()
+    m_conn.close()
+
+    return db_storage, media_root, msg_db
+
+
+async def test_e2e_sse_incoming_message_revoked_and_media_range(tmp_path: Path) -> None:
+    """Real E2E: DBWatcher -> WeChatdServer (SSE + Range media) -> WeChatdClient -> BridgeCore + Store."""
+    import asyncio
+    import sqlite3
+
+    from tg_bridge.client import AuthRequiredError, WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0001"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        media_wait_timeout=0.5,
+        bootstrap_from_zero=False,
+    )
+    atspi = _E2EFakeAtspi("Alice")
+    x11 = _E2EFakeX11()
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        mention_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+        keepalive_interval=0.5,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    store.link("wxid_alice", -1005550001, "Alice")
+    bot = _E2EFakeBot()
+    bad_client = WeChatdClient(base_url=base_url, token="wrong-token")
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        album_window_sec=0.05,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    received_events: list[dict[str, Any]] = []
+    done_event = asyncio.Event()
+
+    async def _consume_sse() -> None:
+        async for ev in client.iter_events(after=0):
+            received_events.append(ev)
+            await core.handle_event(ev)
+            if len(received_events) >= 3:
+                done_event.set()
+                break
+
+    sse_task = asyncio.create_task(_consume_sse())
+
+    try:
+        # 1. Verify Bearer token enforcement & live status
+        with pytest.raises(AuthRequiredError):
+            await bad_client.status()
+
+        st = await client.status()
+        assert st["ok"] is True
+        assert st["db_ready"] is True
+        assert st["login_state"] == "online"
+        # Verify DBWatcher auto-discovered self_wxid & self_nickname when initialized empty
+        assert st["wxid"] == "wxid_me"
+        assert st["nickname"] == "我本尊"
+
+        # 2. Insert incoming text, V3-XOR encrypted .dat image, and revoke into real WCDB
+        raw_png = _make_e2e_png(48, 32, (200, 60, 40))
+        xor_key = 0x5A
+        dat_md5 = "abcdef1234567890abcdef1234567890"
+        dat_path = media_root / "attach" / f"{dat_md5}.dat"
+        dat_path.write_bytes(bytes(b ^ xor_key for b in raw_png))
+
+        t_alice = _e2e_msg_table("wxid_alice")
+        conn = sqlite3.connect(msg_db)
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (2, "90002", 1, 1735000010, 0, "hello via real SSE", NULL, NULL)'
+        )
+        img_xml = f'<msg><img md5="{dat_md5}" length="{len(raw_png)}" /></msg>'
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (3, "90003", 3, 1735000011, 0, ?, NULL, NULL)',
+            (img_xml,),
+        )
+        revoke_xml = (
+            '<sysmsg type="revokemsg"><revokemsg>'
+            '<newmsgid>90002</newmsgid><replacemsg>"Alice"撤回了一条消息</replacemsg>'
+            "</revokemsg></sysmsg>"
+        )
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (4, "90004", 10002, 1735000012, 0, ?, NULL, NULL)',
+            (revoke_xml,),
+        )
+        conn.commit()
+        conn.close()
+
+        await asyncio.wait_for(done_event.wait(), timeout=5.0)
+        await core.flush_album("wxid_alice")
+
+        # 3. Verify SSE event types delivered end-to-end
+        assert [e["type"] for e in received_events[:3]] == [
+            "message.created",
+            "message.created",
+            "message.revoked",
+        ]
+
+        # 4. Verify Telegram received incoming text + revoke notice + decrypted image
+        texts = [m["text"] for m in bot.sent_messages]
+        assert any("hello via real SSE" in t for t in texts)
+        assert any("撤回" in t for t in texts)
+        assert len(bot.sent_files) == 1
+
+        # 5. Verify GET /v1/media/{uid} full & Range 206 byte slicing over live HTTP
+        img_uid = "wxid_alice:3"
+        full_bytes, content_type = await client.download_media(img_uid, tier="full")
+        assert full_bytes == raw_png
+        assert content_type.startswith("image/")
+
+        slice_bytes, _ = await client.download_media(img_uid, tier="full", byte_range=(0, 7))
+        assert slice_bytes == b"\x89PNG\r\n\x1a\n"
+    finally:
+        sse_task.cancel()
+        try:
+            await sse_task
+        except asyncio.CancelledError:
+            pass
+        await bad_client.close()
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+
+
+async def test_e2e_outbound_text_media_db_confirm_and_self_echo_dedup(tmp_path: Path) -> None:
+    """Real E2E: TG -> BridgeCore -> WeChatdClient -> WeChatdServer -> UIQueue -> DB confirm -> sent dedup."""
+    import sqlite3
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0002"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        media_wait_timeout=0.5,
+        bootstrap_from_zero=False,
+    )
+
+    next_outbound = {"local_id": 10, "svr_id": 88010}
+    t_alice = _e2e_msg_table("wxid_alice")
+
+    def _simulate_wechat_db_write() -> None:
+        conn = sqlite3.connect(msg_db)
+        cur_max = conn.execute(f'SELECT COALESCE(MAX(local_id), 0) FROM "{t_alice}"').fetchone()[0]
+        lid = max(next_outbound["local_id"], int(cur_max) + 1)
+        sid = str(next_outbound["svr_id"])
+        next_outbound["local_id"] = lid + 1
+        next_outbound["svr_id"] += 1
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (?, ?, 1, 1735000100, 1, "outbound-confirmed", NULL, NULL)',
+            (lid, sid),
+        )
+        conn.commit()
+        conn.close()
+
+    atspi = _E2EFakeAtspi("Alice")
+    x11 = _E2EFakeX11(on_return=_simulate_wechat_db_write)
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+        mention_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    tg_chat = -1005550002
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    try:
+        # 1. Outbound text via POST /v1/send/text -> DB is_sender=1 confirmation
+        res_text = await core.handle_tg_outgoing(tg_chat=tg_chat, tg_msg_id=501, text="Hello from TG E2E")
+        assert res_text is not None
+        assert res_text["ok"] is True
+        assert res_text["local_id"] == 10
+        assert res_text["svr_id"] == "88010"
+        assert store.is_sent("wxid_alice", "88010") is True
+        assert "Hello from TG E2E" in x11.clipboard_texts
+
+        # 2. Poll watcher for the newly inserted is_sender=1 row and feed to BridgeCore:
+        #    MUST be deduplicated via `sent` table (zero self-echo back to TG!).
+        await watcher.poll_once()
+        events = watcher.get_events_after(0)
+        assert any(e["data"].get("svr_id") == "88010" for e in events)
+        for ev in events:
+            await core.handle_event(ev)
+        assert bot.sent_messages == [], f"Expected zero self-echo, got {bot.sent_messages}"
+
+        # 3. Genuine mobile-sent is_sender=1 row (not in `sent`) MUST still sync to TG
+        conn = sqlite3.connect(msg_db)
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (20, "99020", 1, 1735000120, 1, "sent from phone", NULL, NULL)'
+        )
+        conn.commit()
+        conn.close()
+        last_ev_id = events[-1]["id"]
+        await watcher.poll_once()
+        phone_events = watcher.get_events_after(last_ev_id)
+        assert len(phone_events) == 1
+        await core.handle_event(phone_events[0])
+        assert any("sent from phone" in m["text"] for m in bot.sent_messages)
+
+        # 4. Outbound image via POST /v1/send/media (shared staging_dir JSON) -> image/png clipboard + DB confirm
+        out_png = _make_e2e_png(24, 24, (10, 200, 120))
+        res_media = await core.handle_tg_outgoing(
+            tg_chat=tg_chat,
+            tg_msg_id=502,
+            media_kind="photo",
+            media_bytes=out_png,
+            media_filename="e2e.png",
+        )
+        assert res_media is not None
+        assert res_media["ok"] is True
+        assert res_media["svr_id"] == "88011"
+        assert store.is_sent("wxid_alice", "88011") is True
+        assert len(x11.clipboard_pngs) == 1
+        assert list(staging_dir.iterdir()) == []
+
+        # 5. Outbound Chinese document filename via shared staging_dir preserves exact basename & leaves staging empty
+        res_doc = await core.handle_tg_outgoing(
+            tg_chat=tg_chat,
+            tg_msg_id=503,
+            media_kind="document",
+            media_bytes=b"PK\x03\x04fake-xlsx-content",
+            media_filename="2026财务报表.xlsx",
+        )
+        assert res_doc is not None
+        assert res_doc["ok"] is True
+        assert x11.clipboard_files[-1][0].name == "2026财务报表.xlsx"
+        assert list(staging_dir.iterdir()) == []
+
+        # 6. Outbound Chinese document filename via multipart fallback also preserves exact basename & cleans staging
+        multipart_client = WeChatdClient(base_url=base_url, token=token, staging_dir=None)
+        try:
+            res_mp = await multipart_client.send_media(
+                "wxid_alice",
+                "file",
+                b"PK\x03\x04fake-xlsx-multipart",
+                filename="2026财务报表.xlsx",
+            )
+            assert res_mp["ok"] is True
+            assert x11.clipboard_files[-1][0].name == "2026财务报表.xlsx"
+            assert list(staging_dir.iterdir()) == []
+        finally:
+            await multipart_client.close()
+    finally:
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+
+
+async def test_e2e_target_mismatch_refusal(tmp_path: Path) -> None:
+    """Real E2E: Wrong active chat title aborts with 409 target_mismatch, zero paste/Return, and warns TG."""
+    from tg_bridge.client import TargetMismatchError, WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, _ = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0003"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        bootstrap_from_zero=False,
+    )
+    # Active window stays stuck on "Wrong Boss Group" even after search attempt!
+    atspi = _E2EFakeAtspi("Wrong Boss Group", switch_to_title="Wrong Boss Group")
+    x11 = _E2EFakeX11()
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        mention_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    tg_chat = -1005550003
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    try:
+        # 1. Direct WeChatdClient call raises TargetMismatchError (HTTP 409)
+        with pytest.raises(TargetMismatchError) as exc_info:
+            await client.send_text("wxid_alice", "TOP SECRET DO NOT LEAK")
+        assert exc_info.value.status_code == 409
+        assert "TOP SECRET DO NOT LEAK" not in x11.clipboard_texts
+        assert "Escape" in x11.keys_pressed
+
+        # 2. Via BridgeCore: catches TargetMismatchError, sends safety alert to TG, never records `sent`
+        x11.clipboard_texts.clear()
+        x11.keys_pressed.clear()
+        res = await core.handle_tg_outgoing(tg_chat=tg_chat, tg_msg_id=601, text="ANOTHER SECRET")
+        assert res is None
+        assert "ANOTHER SECRET" not in x11.clipboard_texts
+        assert "Escape" in x11.keys_pressed
+        assert len(bot.sent_messages) == 1
+        assert "防发错群校验未通过" in bot.sent_messages[0]["text"]
+    finally:
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+

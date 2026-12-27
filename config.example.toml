@@ -1,0 +1,78 @@
+# ==============================================================================
+# wechat-linux-tg 运行参数配置模板 (config.example.toml)
+# ==============================================================================
+
+[wechat_box]
+# 虚拟桌面与微信运行路径
+display = ":1"
+geometry = "1280x800"
+wechat_bin = "/opt/wechat/wechat"
+wechat_home = "/var/lib/wechat"
+
+# Unix Socket 内部通信与只读密钥缓存（0600 权限）
+sock_path = "/run/wxbridge/wechatd.sock"
+token_file = "/run/wxbridge/token"
+staging_dir = "/run/wxbridge/staging"
+db_keys_path = "/var/lib/wechat/db_keys.json"
+
+# 启用 WECHAT_PROXY 时绕过 tun2socks 的内网网段
+proxy_bypass_cidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
+
+[ui]
+# 单锁串行 UI 队列微抖动参数（毫秒），模拟自然键鼠节奏避免风控异常
+min_jitter_ms = 60
+max_jitter_ms = 180
+search_wait_ms = 350
+mention_popup_wait_ms = 250
+
+# 防发错群二次核验：切换会话后必须核验右侧聊天顶栏标题，不一致立即中止并返回 target_mismatch
+strict_title_verify = true
+title_verify_retries = 3
+title_verify_interval_ms = 200
+
+# 点击发送后等待 SQLCipher 数据库出现新增 is_sender=1 外发记录的超时（秒）
+db_confirm_timeout_s = 12.0
+send_timeout_s = 30.0
+
+[watcher]
+# SQLite WAL 变更轮询兜底间隔（秒，配合 Linux inotify 亚秒级触发）
+wal_poll_interval_s = 0.5
+# 首次扫码/建库默认从 MAX(local_id) 高水位起步，防止历史消息触发 TG FloodWait
+start_from_high_watermark = true
+# 环形事件表容量（用于 SSE after=<cursor> 断线续传）
+event_ring_capacity = 10000
+
+[media]
+# 收到媒体消息后等待微信自动落盘 .dat/文件的非阻塞退避间隔（秒）
+wait_backoff_s = [0.5, 1.0, 2.0, 4.0, 6.0]
+max_wait_s = 15.0
+# 超过微信自动下载阈值的超大文件回退发送高清缩略图与体积提示
+auto_download_fallback_mb = 50
+# SILK v3 -> Telegram Opus 语音条码率
+silk_opus_bitrate = "32k"
+
+[bridge]
+# 路由模式：groups（独立群）或 topics（单超级群多话题）
+mode = "groups"
+data_dir = "/app/data"
+db_path = "/app/data/bridge.db"
+# 连续图片/视频相册聚合窗口（秒）
+album_debounce_s = 1.2
+# 公众号（gh_*）优先走 /oaforum 聚合话题群，防止新建大量独立群
+oa_forum_enabled = true
+
+[outbox]
+# Telegram 出站持久队列（tg_outbox）重试退避参数
+max_retries = 5
+base_backoff_s = 2.0
+max_backoff_s = 60.0
+poll_interval_s = 1.0
+
+[transfer]
+# Telethon MTProto 多连接并发大文件传输参数（512 KiB × 4~8）
+chunk_size_kb = 512
+parallel_connections = 6
+
+[logging]
+level = "INFO"
+format = "text"

@@ -1,0 +1,1105 @@
+"""Comprehensive unit tests for the wxd-data zero-injection WeChat 4.x data layer."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import sqlite3
+import struct
+from pathlib import Path
+
+import pytest
+import zstandard
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from wechat_box.dat_decrypt import (
+    DEFAULT_V4_V1_AES_KEY,
+    V4_MAGIC_V1,
+    V4_MAGIC_V2,
+    decrypt_dat_bytes,
+    decrypt_dat_file,
+    stream_decrypted_dat,
+)
+from wechat_box.db_watcher import DBWatcher
+from wechat_box.key_extractor import (
+    SQLCIPHER4_PAGE_SIZE,
+    SQLCIPHER4_RESERVE_SIZE,
+    SQLCIPHER4_SALT_SIZE,
+    KeyExtractor,
+    derive_sqlcipher4_hmac_key,
+    derive_sqlcipher4_raw_key,
+    parse_raw_key_literal,
+    verify_sqlcipher4_page1,
+    verify_sqlcipher4_page1_passphrase,
+    xor_with_salt_cycle,
+)
+from wechat_box.parser import (
+    extract_protobuf_strings,
+    parse_protobuf_fields,
+    parse_wcdb_message,
+)
+from wechat_box.sqlcipher_pool import (
+    WAL_MAGIC_LE,
+    SQLCipherDecryptionError,
+    SQLCipherPool,
+    decompress_wcdb_field,
+    decrypt_sqlcipher4_db_bytes,
+    decrypt_sqlcipher4_db_file,
+)
+
+# ---------------------------------------------------------------------------
+# Helpers for building real SQLCipher 4 multi-page DBs & protobuf fixtures
+# ---------------------------------------------------------------------------
+
+
+def _build_sqlite_with_reserve80(tmp_path: Path, name: str, populate_fn) -> bytes:
+    """Create a genuine multi-page SQLite3 DB with `page_size=4096` and `reserved_space=80`."""
+    db_path = tmp_path / name
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA page_size = 4096")
+    conn.execute("CREATE TABLE _init(x)")
+    conn.execute("DROP TABLE _init")
+    conn.execute("VACUUM")
+    conn.close()
+
+    # Patch SQLite header byte 20 (reserved_space=80) & page 1 empty cell area (4016)
+    raw = bytearray(db_path.read_bytes())
+    assert len(raw) == 4096
+    raw[20] = SQLCIPHER4_RESERVE_SIZE
+    raw[105:107] = struct.pack(">H", SQLCIPHER4_PAGE_SIZE - SQLCIPHER4_RESERVE_SIZE)
+    db_path.write_bytes(bytes(raw))
+
+    conn = sqlite3.connect(db_path)
+    populate_fn(conn)
+    conn.commit()
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
+    return db_path.read_bytes()
+
+
+def _encrypt_sqlcipher4_page(
+    plain_page: bytes,
+    pgno: int,
+    raw_key_32b: bytes,
+    salt_16b: bytes,
+    mac_key: bytes,
+    iv: bytes,
+) -> bytes:
+    assert len(plain_page) == SQLCIPHER4_PAGE_SIZE
+    assert len(iv) == 16
+    reserve_offset = SQLCIPHER4_PAGE_SIZE - SQLCIPHER4_RESERVE_SIZE
+    payload_start = SQLCIPHER4_SALT_SIZE if pgno == 1 else 0
+    plaintext = plain_page[payload_start:reserve_offset]
+
+    cipher = Cipher(algorithms.AES(raw_key_32b), modes.CBC(iv))
+    encryptor = cipher.encryptor()
+    ciphertext = encryptor.update(plaintext) + encryptor.finalize()
+
+    mac_input = ciphertext + iv + struct.pack("<I", pgno)
+    mac = hmac.new(mac_key, mac_input, hashlib.sha512).digest()
+
+    prefix = salt_16b if pgno == 1 else b""
+    page = prefix + ciphertext + iv + mac
+    assert len(page) == SQLCIPHER4_PAGE_SIZE
+    return page
+
+
+def _encrypt_sqlcipher4_db(plain_sqlite: bytes, raw_key_32b: bytes, salt_16b: bytes) -> bytes:
+    assert len(plain_sqlite) % SQLCIPHER4_PAGE_SIZE == 0
+    mac_key = derive_sqlcipher4_hmac_key(raw_key_32b, salt_16b)
+    pages: list[bytes] = []
+    num_pages = len(plain_sqlite) // SQLCIPHER4_PAGE_SIZE
+    for idx in range(num_pages):
+        pgno = idx + 1
+        iv = hashlib.sha256(salt_16b + struct.pack("<I", pgno)).digest()[:16]
+        plain_page = plain_sqlite[idx * SQLCIPHER4_PAGE_SIZE : (idx + 1) * SQLCIPHER4_PAGE_SIZE]
+        pages.append(_encrypt_sqlcipher4_page(plain_page, pgno, raw_key_32b, salt_16b, mac_key, iv))
+    return b"".join(pages)
+
+
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        chunk = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(chunk | 0x80)
+        else:
+            out.append(chunk)
+            return bytes(out)
+
+
+def _pb_varint(field_num: int, val: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(val)
+
+
+def _pb_bytes(field_num: int, raw: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(raw)) + raw
+
+
+def _pb_fixed32(field_num: int, val: int) -> bytes:
+    return _encode_varint((field_num << 3) | 5) + struct.pack("<I", val)
+
+
+def _pb_fixed64(field_num: int, val: int) -> bytes:
+    return _encode_varint((field_num << 3) | 1) + struct.pack("<Q", val)
+
+
+def _msg_table_name(thread_id: str) -> str:
+    return f"Msg_{hashlib.md5(thread_id.encode('utf-8')).hexdigest()}"
+
+
+# ---------------------------------------------------------------------------
+# 1. SQLCipher 4 Page 1 Verification, KeyExtractor (/proc/<pid>/mem) & SQLCipherPool
+# ---------------------------------------------------------------------------
+
+
+def test_sqlcipher4_verify_and_decrypt_multipage_and_wal(tmp_path: Path) -> None:
+    zctx = zstandard.ZstdCompressor()
+    compressed_text = zctx.compress("你好，这是 WCDB Zstd 压缩消息！".encode())
+    compressed_pb = zctx.compress(_pb_bytes(1, b"image/2026-12/sample.dat") + b"\x00\x01")
+
+    def _populate(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT, zbody BLOB, zpb BLOB)")
+        for i in range(60):
+            conn.execute(
+                "INSERT INTO items VALUES (?, ?, ?, ?)",
+                (i, f"row-{i}-" + ("x" * 180), compressed_text, compressed_pb),
+            )
+
+    plain_db = _build_sqlite_with_reserve80(tmp_path, "plain_src.db", _populate)
+    assert len(plain_db) >= 3 * SQLCIPHER4_PAGE_SIZE  # genuinely multi-page
+
+    salt = bytes.fromhex("0123456789abcdef1032547698badcfe")
+    raw_key = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00")
+    enc_db = _encrypt_sqlcipher4_db(plain_db, raw_key, salt)
+
+    # Page 1 HMAC positive & negative verification
+    assert verify_sqlcipher4_page1(enc_db[:4096], raw_key) is True
+    wrong_key = bytes([raw_key[0] ^ 0xFF]) + raw_key[1:]
+    assert verify_sqlcipher4_page1(enc_db[:4096], wrong_key) is False
+    assert verify_sqlcipher4_page1(plain_db[:4096], raw_key) is False
+
+    tampered = bytearray(enc_db[:4096])
+    tampered[200] ^= 0x01
+    assert verify_sqlcipher4_page1(bytes(tampered), raw_key) is False
+
+    # Passphrase KDF verification
+    passphrase = b"secret-wechat-pass"
+    pw_key = derive_sqlcipher4_raw_key(passphrase, salt, kdf_iter=256000)
+    pw_enc = _encrypt_sqlcipher4_db(plain_db, pw_key, salt)
+    assert verify_sqlcipher4_page1_passphrase(pw_enc[:4096], passphrase) == pw_key
+    assert verify_sqlcipher4_page1_passphrase(pw_enc[:4096], b"wrong-pass") is None
+
+    # Pure-Python full multi-page decryption
+    decrypted = decrypt_sqlcipher4_db_bytes(enc_db, raw_key)
+    assert decrypted[:16] == b"SQLite format 3\x00"
+    with pytest.raises(SQLCipherDecryptionError):
+        decrypt_sqlcipher4_db_bytes(enc_db, wrong_key)
+
+    # Verify SQLCipherPool queries + Zstd decompression
+    db_storage = tmp_path / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    enc_path = db_storage / "message" / "message_0.db"
+    enc_path.write_bytes(enc_db)
+
+    pool = SQLCipherPool(
+        db_storage,
+        keys={"message/message_0.db": raw_key.hex()},
+        prefer_native=False,
+    )
+    try:
+        assert pool.list_databases() == ["message/message_0.db"]
+        rows = pool.query("message/message_0.db", "SELECT COUNT(*) AS cnt FROM items")
+        assert rows == [{"cnt": 60}]
+
+        sample = pool.query("message/message_0.db", "SELECT body, zbody, zpb FROM items WHERE id = 5")[0]
+        assert sample["body"].startswith("row-5-xxx")
+        assert decompress_wcdb_field(sample["zbody"]) == "你好，这是 WCDB Zstd 压缩消息！"
+        assert isinstance(decompress_wcdb_field(sample["zpb"]), bytes)
+        assert decompress_wcdb_field(b"raw-non-zstd") == b"raw-non-zstd"
+        assert decompress_wcdb_field("plain-str") == "plain-str"
+        assert decompress_wcdb_field(None) is None
+
+        # Test WAL overlay on encrypted SQLCipher 4 DB: add an updated page via synthetic WAL
+        def _populate_updated(conn: sqlite3.Connection) -> None:
+            _populate(conn)
+            conn.execute("INSERT INTO items VALUES (999, 'wal-inserted-row', NULL, NULL)")
+
+        plain_db_v2 = _build_sqlite_with_reserve80(tmp_path, "plain_src_v2.db", _populate_updated)
+        mac_key = derive_sqlcipher4_hmac_key(raw_key, salt)
+        wal_salt1, wal_salt2 = 0x11223344, 0x55667788
+        wal_buf = bytearray(
+            struct.pack(">IIIIIIII", WAL_MAGIC_LE, 3007000, SQLCIPHER4_PAGE_SIZE, 1, wal_salt1, wal_salt2, 0, 0)
+        )
+        total_pages_v2 = len(plain_db_v2) // SQLCIPHER4_PAGE_SIZE
+        for idx in range(total_pages_v2):
+            pgno = idx + 1
+            p_v2 = plain_db_v2[idx * SQLCIPHER4_PAGE_SIZE : (idx + 1) * SQLCIPHER4_PAGE_SIZE]
+            iv = hashlib.sha256(b"wal" + struct.pack("<I", pgno)).digest()[:16]
+            enc_p = _encrypt_sqlcipher4_page(p_v2, pgno, raw_key, salt, mac_key, iv)
+            commit_size = total_pages_v2 if pgno == total_pages_v2 else 0
+            wal_buf.extend(struct.pack(">IIIIII", pgno, commit_size, wal_salt1, wal_salt2, 0, 0))
+            wal_buf.extend(enc_p)
+
+        wal_path = Path(f"{enc_path}-wal")
+        wal_path.write_bytes(bytes(wal_buf))
+        wal_rows = pool.query("message/message_0.db", "SELECT body FROM items WHERE id = 999")
+        assert wal_rows == [{"body": "wal-inserted-row"}]
+
+        # Direct streaming decrypt_sqlcipher4_db_file + WAL (including trailing uncommitted frame ignored)
+        uncommitted_wal = bytearray(wal_buf)
+        bogus_iv = hashlib.sha256(b"uncommitted").digest()[:16]
+        bogus_page = _encrypt_sqlcipher4_page(
+            b"\x00" * SQLCIPHER4_PAGE_SIZE, 2, raw_key, salt, mac_key, bogus_iv
+        )
+        uncommitted_wal.extend(struct.pack(">IIIIII", 2, 0, wal_salt1, wal_salt2, 0, 0))
+        uncommitted_wal.extend(bogus_page)
+        uncommitted_wal_path = tmp_path / "uncommitted.db-wal"
+        uncommitted_wal_path.write_bytes(bytes(uncommitted_wal))
+
+        streamed_out = tmp_path / "streamed_out.sqlite"
+        decrypt_sqlcipher4_db_file(enc_path, streamed_out, raw_key, wal_path=uncommitted_wal_path)
+        s_conn = sqlite3.connect(streamed_out)
+        try:
+            assert s_conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert s_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 61
+            assert s_conn.execute("SELECT body FROM items WHERE id = 999").fetchone()[0] == "wal-inserted-row"
+        finally:
+            s_conn.close()
+
+        # Streaming wrong-key must raise SQLCipherDecryptionError
+        with pytest.raises(SQLCipherDecryptionError):
+            decrypt_sqlcipher4_db_file(enc_path, tmp_path / "bad.sqlite", wrong_key)
+    finally:
+        pool.close()
+
+
+def test_key_extractor_tier1_and_tier2_simulated_proc_mem(tmp_path: Path) -> None:
+    db_storage = tmp_path / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    (db_storage / "contact").mkdir(parents=True)
+    (db_storage / "head_image").mkdir(parents=True)
+
+    plain_template = _build_sqlite_with_reserve80(
+        tmp_path,
+        "tmpl.db",
+        lambda c: c.execute("CREATE TABLE kv(k TEXT, v TEXT)"),
+    )
+
+    # DB 1: Tier 1A (99-byte Salt-XOR obfuscated x'<64hex><32hex>')
+    salt1 = bytes.fromhex("101112131415161718191a1b1c1d1e1f")
+    key1 = bytes.fromhex("00112233445566778899aabbccddeeff0123456789abcdef1032547698badcfe")
+    (db_storage / "message" / "message_0.db").write_bytes(_encrypt_sqlcipher4_db(plain_template, key1, salt1))
+
+    # DB 2: Tier 2A (inline 8-byte aligned CodecContext 32B raw key adjacent to 16B salt)
+    salt2 = bytes.fromhex("202122232425262728292a2b2c2d2e2f")
+    key2 = bytes.fromhex("fedcba9876543210ffeeddccbbaa99887766554433221100a5a55a5ac3c33c3c")
+    (db_storage / "contact" / "contact.db").write_bytes(_encrypt_sqlcipher4_db(plain_template, key2, salt2))
+
+    # DB 3: Tier 2B (CodecContext holding salt + 64-bit heap pointer to 32B raw key in another region)
+    salt3 = bytes.fromhex("303132333435363738393a3b3c3d3e3f")
+    key3 = bytes.fromhex("1234567890abcdef1234567890abcdef5566778899aabbccddeeff0011223344")
+    (db_storage / "head_image" / "head_image.db").write_bytes(_encrypt_sqlcipher4_db(plain_template, key3, salt3))
+
+    # Construct simulated /proc/4242/maps & /proc/4242/mem
+    proc_root = tmp_path / "proc"
+    pid_dir = proc_root / "4242"
+    pid_dir.mkdir(parents=True)
+
+    # Region 1: 0x00010000 - 0x00018000 (32 KiB heap)
+    # Region 2: 0x00020000 - 0x00024000 (16 KiB anon holding pointed-to key3)
+    mem_buf = bytearray(0x00024000)
+
+    # Put Tier 1A Salt-XOR literal at 0x10200
+    lit1 = f"x'{key1.hex()}{salt1.hex()}'".encode("ascii")
+    assert len(lit1) == 99
+    assert parse_raw_key_literal(lit1) == (key1, salt1)
+    obf1 = xor_with_salt_cycle(lit1, salt1, start_phase=0)
+    mem_buf[0x10200 : 0x10200 + 99] = obf1
+
+    # Put Tier 2A inline CodecContext at 0x12000: [key2 (32B)] [padding (16B)] [salt2 (16B)]
+    mem_buf[0x12000 : 0x12020] = key2
+    mem_buf[0x12030 : 0x12040] = salt2
+
+    # Put Tier 2B CodecContext at 0x14000: [salt3 (16B)] [ptr -> 0x20800 (8B)]
+    key3_addr = 0x20800
+    mem_buf[0x14000 : 0x14010] = salt3
+    mem_buf[0x14018 : 0x14020] = struct.pack("<Q", key3_addr)
+    mem_buf[key3_addr : key3_addr + 32] = key3
+
+    (pid_dir / "mem").write_bytes(bytes(mem_buf))
+    (pid_dir / "maps").write_text(
+        "\n".join(
+            [
+                "00010000-00018000 rw-p 00000000 00:00 0 [heap]",
+                "00018000-0001c000 r-xp 00000000 08:01 123 /usr/lib/libc.so.6",
+                "00020000-00024000 rw-p 00000000 00:00 0 ",
+                "7fff0000-7fff1000 r-xp 00000000 00:00 0 [vdso]",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache" / "db_keys.json"
+    extractor = KeyExtractor(db_storage, cache_path, proc_root=proc_root)
+    recovered = extractor.extract_for_pid(4242)
+
+    assert recovered == {
+        "contact/contact.db": key2.hex(),
+        "head_image/head_image.db": key3.hex(),
+        "message/message_0.db": key1.hex(),
+    }
+    assert cache_path.exists()
+    assert extractor.load_cached_keys() == recovered
+
+    # Second call should satisfy everything from cache without even needing /proc/<pid>/mem
+    (pid_dir / "mem").unlink()
+    assert extractor.extract_for_pid(4242) == recovered
+
+
+# ---------------------------------------------------------------------------
+# 2. .dat V3 XOR & V4 AES-128-ECB + XOR + HTTP Byte-Range Streaming
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("plain", "xor_byte", "expected_mime"),
+    [
+        (b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x42" * 64 + b"\xff\xd9", 0x5A, "image/jpeg"),
+        (b"\x89PNG\r\n\x1a\n" + b"\x11" * 64, 0xA3, "image/png"),
+        (b"GIF89a\x01\x00\x01\x00" + b"\x22" * 32 + b"\x00;", 0x37, "image/gif"),
+        (b"RIFF\x24\x00\x00\x00WEBP" + b"VP8 " + b"\x33" * 32, 0xC9, "image/webp"),
+        (b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00" + b"\x44" * 20, 0x1F, "image/bmp"),
+        (b"\x00\x00\x00\x18ftypmp42" + b"\x55" * 32, 0x7E, "video/mp4"),
+    ],
+)
+def test_dat_v3_xor_auto_discovery_and_range_streaming(
+    tmp_path: Path,
+    plain: bytes,
+    xor_byte: int,
+    expected_mime: str,
+) -> None:
+    enc = bytes(b ^ xor_byte for b in plain)
+    out, mime = decrypt_dat_bytes(enc)
+    assert out == plain
+    assert mime == expected_mime
+
+    # Plaintext passthrough
+    plain_out, plain_mime = decrypt_dat_bytes(plain)
+    assert plain_out == plain
+    assert plain_mime == expected_mime
+
+    # File + Range streaming [start..end] inclusive
+    dat_file = tmp_path / "sample_v3.dat"
+    dat_file.write_bytes(enc)
+    chunks, total, s_mime = stream_decrypted_dat(dat_file, start=5, end=24, chunk_size=7)
+    assert total == len(plain)
+    assert s_mime == expected_mime
+    assert b"".join(chunks) == plain[5:25]
+
+
+def test_dat_v4_aes_ecb_plus_xor_and_range_streaming(tmp_path: Path) -> None:
+    # Build synthetic JPEG (> 200 bytes): AES head (64B) + raw middle (80B) + XOR tail (32B)
+    aes_plain = b"\xff\xd8\xff\xe0" + bytes(range(60))
+    middle_plain = b"MIDDLE_RAW_JPEG_DATA" * 4
+    tail_plain = bytes(range(30)) + b"\xff\xd9"
+    full_plain = aes_plain + middle_plain + tail_plain
+
+    # V1 (default key) with exact 16-byte multiple aes_size and auto-inferred tail XOR key
+    xor_byte = 0x6D
+    cipher_v1 = Cipher(algorithms.AES(DEFAULT_V4_V1_AES_KEY), modes.ECB()).encryptor()
+    aes_enc_v1 = cipher_v1.update(aes_plain) + cipher_v1.finalize()
+    tail_enc = bytes(b ^ xor_byte for b in tail_plain)
+    v4_v1_bytes = V4_MAGIC_V1 + struct.pack("<II", len(aes_plain), len(tail_plain)) + b"\x00" + aes_enc_v1 + middle_plain + tail_enc
+
+    dec_v1, mime_v1 = decrypt_dat_bytes(v4_v1_bytes)
+    assert dec_v1 == full_plain
+    assert mime_v1 == "image/jpeg"
+
+    # V2 (custom 16B key) with non-16-aligned aes_size (PKCS7 padded) + explicit xor_key
+    custom_aes_key = b"0123456789abcdef"
+    aes_plain_unaligned = b"\x89PNG\r\n\x1a\n" + b"A" * 29  # 37 bytes -> pad 11 bytes to 48
+    pad_len = 16 - (len(aes_plain_unaligned) % 16)
+    aes_padded = aes_plain_unaligned + bytes([pad_len] * pad_len)
+    cipher_v2 = Cipher(algorithms.AES(custom_aes_key), modes.ECB()).encryptor()
+    aes_enc_v2 = cipher_v2.update(aes_padded) + cipher_v2.finalize()
+    tail_plain_v2 = b"TAIL_PNG_DATA" + b"IEND\xaeB`\x82"
+    tail_enc_v2 = bytes(b ^ 0x4B for b in tail_plain_v2)
+    full_plain_v2 = aes_plain_unaligned + middle_plain + tail_plain_v2
+    v4_v2_bytes = (
+        V4_MAGIC_V2
+        + struct.pack("<II", len(aes_plain_unaligned), len(tail_plain_v2))
+        + b"\x00"
+        + aes_enc_v2
+        + middle_plain
+        + tail_enc_v2
+    )
+
+    dat_v2_file = tmp_path / "sample_v4_v2.dat"
+    dat_v2_file.write_bytes(v4_v2_bytes)
+    dec_v2, mime_v2 = decrypt_dat_file(dat_v2_file, xor_key=0x4B, aes_key=custom_aes_key)
+    assert dec_v2 == full_plain_v2
+    assert mime_v2 == "image/png"
+
+    # Range slice across AES + middle + XOR boundary
+    it, total_v2, s_mime_v2 = stream_decrypted_dat(
+        dat_v2_file, start=10, end=129, xor_key=0x4B, aes_key=custom_aes_key, chunk_size=19
+    )
+    assert total_v2 == len(full_plain_v2)
+    assert s_mime_v2 == "image/png"
+    assert b"".join(it) == full_plain_v2[10:130]
+
+    with pytest.raises(ValueError):
+        stream_decrypted_dat(dat_v2_file, start=500, end=600, xor_key=0x4B, aes_key=custom_aes_key)
+
+
+# ---------------------------------------------------------------------------
+# 3. WeChat 4.x XML + Protobuf Message Parser
+# ---------------------------------------------------------------------------
+
+
+def test_protobuf_wire_reader() -> None:
+    nested = _pb_bytes(1, b"FileStorage/Image/2026-12/abc.dat") + _pb_varint(2, 1024)
+    blob = (
+        _pb_varint(1, 300)
+        + _pb_fixed64(2, 0x0102030405060708)
+        + _pb_bytes(3, nested)
+        + _pb_fixed32(4, 0xDEADBEEF)
+    )
+    fields = parse_protobuf_fields(blob)
+    assert fields[1] == [300]
+    assert fields[2] == [0x0102030405060708]
+    assert fields[3] == [nested]
+    assert fields[4] == [0xDEADBEEF]
+    assert "FileStorage/Image/2026-12/abc.dat" in extract_protobuf_strings(blob)
+
+
+def test_parser_all_wechat4_message_types() -> None:
+    names = {
+        "wxid_alice": "爱丽丝",
+        "wxid_bob": "鲍勃",
+        "wxid_me": "我自己",
+    }
+    resolver = names.get
+
+    # 1. Text in group with sender prefix + Zstd + @ mentions
+    zbody = zstandard.ZstdCompressor().compress(b"wxid_alice:\n@Bob hello group!")
+    res_text = parse_wcdb_message(
+        {
+            "local_id": 10,
+            "server_id": "10010",
+            "local_type": 1,
+            "create_time": 1735000001,
+            "is_sender": 0,
+            "message_content": zbody,
+            "source": "<msgsource><atuserlist>wxid_bob,wxid_me</atuserlist></msgsource>",
+        },
+        "123456@chatroom",
+        self_wxid="wxid_me",
+        sender_name_resolver=resolver,
+    )
+    assert res_text["event_type"] == "message.created"
+    d = res_text["data"]
+    assert d["msg_uid"] == "123456@chatroom:10"
+    assert d["is_group"] is True
+    assert d["sender_id"] == "wxid_alice"
+    assert d["sender_name"] == "爱丽丝"
+    assert d["msg_type"] == "text"
+    assert d["text"] == "@Bob hello group!"
+    assert d["mentions"] == ["wxid_bob", "wxid_me"]
+
+    # 3. Image with protobuf packed_info path hint
+    pb_img = _pb_bytes(1, b"msg/attach/aabbccdd11223344556677889900aabb.dat")
+    res_img = parse_wcdb_message(
+        {
+            "local_id": 11,
+            "server_id": "10011",
+            "local_type": 3,
+            "create_time": 1735000002,
+            "is_sender": 0,
+            "message_content": '<msg><img md5="aabbccdd11223344556677889900aabb" hdlength="45000" cdnthumbwidth="320" cdnthumbheight="240" /></msg>',
+            "packed_info_data": pb_img,
+        },
+        "wxid_alice",
+        sender_name_resolver=resolver,
+    )
+    assert res_img["data"]["msg_type"] == "image"
+    assert res_img["data"]["media"]["md5"] == "aabbccdd11223344556677889900aabb"
+    assert res_img["data"]["media"]["width"] == 320
+    assert "msg/attach/aabbccdd11223344556677889900aabb.dat" in res_img["media_hints"]["paths"]
+
+    # 34. Voice (SILK)
+    res_voice = parse_wcdb_message(
+        {
+            "local_id": 12,
+            "server_id": "10012",
+            "local_type": 34,
+            "create_time": 1735000003,
+            "is_sender": 0,
+            "message_content": '<msg><voicemsg voicelength="4250" length="8192" voiceformat="4" /></msg>',
+        },
+        "wxid_alice",
+    )
+    assert res_voice["data"]["msg_type"] == "voice"
+    assert res_voice["data"]["media"]["mime"] == "audio/silk"
+    assert res_voice["data"]["media"]["duration_sec"] == 4.25
+
+    # 42. Contact Card
+    res_card = parse_wcdb_message(
+        {
+            "local_id": 13,
+            "server_id": "10013",
+            "local_type": 42,
+            "create_time": 1735000004,
+            "is_sender": 0,
+            "message_content": '<msg username="gh_technews" alias="technews" nickname="科技早报" bigheadimgurl="https://img/a.jpg" certflag="24" />',
+        },
+        "wxid_alice",
+    )
+    assert res_card["data"]["msg_type"] == "card"
+    assert res_card["data"]["card"]["wxid"] == "gh_technews"
+    assert res_card["data"]["card"]["is_official"] is True
+
+    # 43. Video
+    res_video = parse_wcdb_message(
+        {
+            "local_id": 14,
+            "server_id": "10014",
+            "local_type": 43,
+            "create_time": 1735000005,
+            "is_sender": 0,
+            "message_content": '<msg><videomsg length="2048000" playlength="15" md5="11223344556677889900aabbccddeeff" cdnthumbwidth="720" cdnthumbheight="1280" /></msg>',
+        },
+        "wxid_alice",
+    )
+    assert res_video["data"]["msg_type"] == "video"
+    assert res_video["data"]["media"]["duration_sec"] == 15.0
+
+    # 47. Animated Sticker
+    res_sticker = parse_wcdb_message(
+        {
+            "local_id": 15,
+            "server_id": "10015",
+            "local_type": 47,
+            "create_time": 1735000006,
+            "is_sender": 0,
+            "message_content": '<msg><emoji md5="deadbeef00112233445566778899aabb" len="65432" width="240" height="240" cdnurl="https://cdn/emoji.gif" /></msg>',
+        },
+        "wxid_alice",
+    )
+    assert res_sticker["data"]["msg_type"] == "sticker"
+    assert res_sticker["data"]["media"]["md5"] == "deadbeef00112233445566778899aabb"
+
+    # 48. Location
+    res_loc = parse_wcdb_message(
+        {
+            "local_id": 16,
+            "server_id": "10016",
+            "local_type": 48,
+            "create_time": 1735000007,
+            "is_sender": 0,
+            "message_content": '<msg><location x="31.2304" y="121.4737" scale="16" label="上海市黄浦区人民大道" poiname="人民广场" /></msg>',
+        },
+        "wxid_alice",
+    )
+    assert res_loc["data"]["msg_type"] == "location"
+    assert res_loc["data"]["location"]["lat"] == pytest.approx(31.2304)
+    assert res_loc["data"]["location"]["poi_name"] == "人民广场"
+
+    # 49/6. File (using WeChat 4.x composite local_type = (6 << 32) | 49)
+    res_file = parse_wcdb_message(
+        {
+            "local_id": 17,
+            "server_id": "10017",
+            "local_type": (6 << 32) | 49,
+            "create_time": 1735000008,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><title>report.pdf</title><type>6</type><appattach><totallen>512000</totallen><fileext>pdf</fileext></appattach></appmsg></msg>",
+        },
+        "wxid_alice",
+    )
+    assert res_file["data"]["msg_type"] == "file"
+    assert res_file["data"]["media"]["filename"] == "report.pdf"
+    assert res_file["data"]["media"]["mime"] == "application/pdf"
+    assert res_file["data"]["media"]["size"] == 512000
+
+    # 49/57. Quote reply
+    res_quote = parse_wcdb_message(
+        {
+            "local_id": 18,
+            "server_id": "10018",
+            "local_type": 49,
+            "create_time": 1735000009,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><title>同意这个方案</title><type>57</type>"
+                "<refermsg><type>1</type><svrid>10010</svrid><displayname>爱丽丝</displayname>"
+                "<content>我们明天开会</content></refermsg></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )
+    assert res_quote["data"]["msg_type"] == "text"
+    assert res_quote["data"]["text"] == "同意这个方案"
+    assert res_quote["data"]["quote"] == {
+        "svr_id": "10010",
+        "sender_name": "爱丽丝",
+        "type": "text",
+        "text": "我们明天开会",
+    }
+
+    # 49/19. Nested Combined Chat History
+    inner_record = (
+        "&lt;recordinfo&gt;&lt;title&gt;群聊的聊天记录&lt;/title&gt;"
+        "&lt;datalist&gt;"
+        "&lt;dataitem datatype=&quot;1&quot;&gt;&lt;sourcename&gt;爱丽丝&lt;/sourcename&gt;"
+        "&lt;sourcetime&gt;10:00&lt;/sourcetime&gt;&lt;datadesc&gt;第一条&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;dataitem datatype=&quot;2&quot;&gt;&lt;sourcename&gt;鲍勃&lt;/sourcename&gt;"
+        "&lt;sourcetime&gt;10:01&lt;/sourcetime&gt;&lt;datatitle&gt;图片&lt;/datatitle&gt;&lt;/dataitem&gt;"
+        "&lt;/datalist&gt;&lt;/recordinfo&gt;"
+    )
+    res_hist = parse_wcdb_message(
+        {
+            "local_id": 19,
+            "server_id": "10019",
+            "local_type": 49,
+            "create_time": 1735000010,
+            "is_sender": 0,
+            "message_content": f"<msg><appmsg><title>群聊的聊天记录</title><des>爱丽丝: 第一条</des><type>19</type><recorditem>{inner_record}</recorditem></appmsg></msg>",
+        },
+        "wxid_alice",
+    )
+    assert res_hist["data"]["msg_type"] == "chat_history"
+    assert len(res_hist["data"]["chat_history"]["items"]) == 2
+    assert res_hist["data"]["chat_history"]["items"][0] == {
+        "sender": "爱丽丝",
+        "time": "10:00",
+        "type": "text",
+        "content": "第一条",
+    }
+    assert res_hist["data"]["chat_history"]["items"][1]["type"] == "image"
+
+    # 49/5. Link Cards: Official Account, Bilibili, Xiaohongshu (including unescaped '&' in URL!)
+    for url, expected_app in (
+        ("https://mp.weixin.qq.com/s?__biz=MzA&mid=123", "微信公众号"),
+        ("https://b23.tv/BV1xx411c7mD?p=1&t=2", "哔哩哔哩"),
+        ("https://xhslink.com/a/abc123", "小红书"),
+    ):
+        res_link = parse_wcdb_message(
+            {
+                "local_id": 20,
+                "server_id": "10020",
+                "local_type": 49,
+                "create_time": 1735000011,
+                "is_sender": 0,
+                "message_content": f"<msg><appmsg><title>精彩内容</title><des>简介</des><type>5</type><url>{url}</url></appmsg></msg>",
+            },
+            "gh_news",
+        )
+        assert res_link["data"]["msg_type"] == "link"
+        assert res_link["data"]["is_official_account"] is True
+        assert res_link["data"]["link"]["app_name"] == expected_app
+        assert res_link["data"]["link"]["url"] == url
+
+    # 49/2000 Transfer & 49/2001 Red Packet
+    res_tr = parse_wcdb_message(
+        {
+            "local_id": 21,
+            "server_id": "10021",
+            "local_type": 49,
+            "create_time": 1735000012,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>2000</type><wcpayinfo><feedesc>￥88.00</feedesc><pay_memo>午饭</pay_memo></wcpayinfo></appmsg></msg>",
+        },
+        "wxid_alice",
+    )
+    assert res_tr["data"]["msg_type"] == "transfer"
+    assert "￥88.00" in res_tr["data"]["text"]
+
+    res_rp = parse_wcdb_message(
+        {
+            "local_id": 22,
+            "server_id": "10022",
+            "local_type": 49,
+            "create_time": 1735000013,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>恭喜发财</sendertitle></wcpayinfo></appmsg></msg>",
+        },
+        "wxid_alice",
+    )
+    assert res_rp["data"]["msg_type"] == "red_packet"
+    assert "恭喜发财" in res_rp["data"]["text"]
+
+    # 10002. Pat
+    res_pat = parse_wcdb_message(
+        {
+            "local_id": 23,
+            "server_id": "10023",
+            "local_type": 10002,
+            "create_time": 1735000014,
+            "is_sender": 0,
+            "message_content": '<sysmsg type="pat"><pat><template>"${wxid_alice}" 拍了拍 "${wxid_bob}" 的肩膀</template></pat></sysmsg>',
+        },
+        "123456@chatroom",
+        sender_name_resolver=resolver,
+    )
+    assert res_pat["data"]["msg_type"] == "pat"
+    assert res_pat["data"]["text"] == '"爱丽丝" 拍了拍 "鲍勃" 的肩膀'
+
+    # 10002. Revoke -> message.revoked
+    res_rev = parse_wcdb_message(
+        {
+            "local_id": 24,
+            "server_id": "10024",
+            "local_type": 10002,
+            "create_time": 1735000015,
+            "is_sender": 0,
+            "message_content": '<sysmsg type="revokemsg"><revokemsg><newmsgid>10010</newmsgid><replacemsg>"爱丽丝"撤回了一条消息</replacemsg></revokemsg></sysmsg>',
+        },
+        "123456@chatroom",
+    )
+    assert res_rev["event_type"] == "message.revoked"
+    assert res_rev["data"] == {
+        "thread_id": "123456@chatroom",
+        "svr_id": "10010",
+        "local_id": 24,
+        "replace_text": '"爱丽丝"撤回了一条消息',
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. DBWatcher: Flood Guard, Media Backoff, Ring Buffer, Contacts & Outbound
+# ---------------------------------------------------------------------------
+
+
+def _setup_fixture_dbs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    db_storage = tmp_path / "xwechat_files" / "wxid_me" / "db_storage"
+    media_root = tmp_path / "xwechat_files" / "wxid_me" / "msg"
+    (db_storage / "message").mkdir(parents=True)
+    (db_storage / "contact").mkdir(parents=True)
+    (db_storage / "head_image").mkdir(parents=True)
+    media_root.mkdir(parents=True)
+
+    # contact.db
+    c_conn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    c_conn.executescript(
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            remark TEXT,
+            nick_name TEXT,
+            small_head_url TEXT,
+            big_head_url TEXT
+        );
+        CREATE TABLE chatroom_member (
+            room_id TEXT,
+            wxid TEXT,
+            nickname TEXT,
+            display_name TEXT
+        );
+        """
+    )
+    c_conn.executemany(
+        "INSERT INTO contact VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("wxid_alice", "alice_id", "小明", "Alice", "", "https://avatar/alice"),
+            ("wxid_dup1", "", "同名备注", "王五", "", ""),
+            ("wxid_dup2", "", "同名备注", "赵六", "", ""),
+            ("wxid_nonunique", "", "", "王五", "", ""),
+            ("999@chatroom", "", "研发大群", "Dev Group", "", ""),
+            ("gh_daily", "", "", "每日精选", "", ""),
+        ],
+    )
+    c_conn.executemany(
+        "INSERT INTO chatroom_member VALUES (?, ?, ?, ?)",
+        [
+            ("999@chatroom", "wxid_alice", "Alice", "群内爱丽丝"),
+            ("999@chatroom", "wxid_dup2", "赵六", "赵六"),
+        ],
+    )
+    c_conn.commit()
+    c_conn.close()
+
+    # head_image.db
+    h_conn = sqlite3.connect(db_storage / "head_image" / "head_image.db")
+    h_conn.execute("CREATE TABLE head_image (username TEXT PRIMARY KEY, image_buffer BLOB)")
+    h_conn.execute("INSERT INTO head_image VALUES (?, ?)", ("wxid_alice", b"\xff\xd8\xff\xe0AVATAR_JPG\xff\xd9"))
+    h_conn.commit()
+    h_conn.close()
+
+    # message_0.db with pre-existing historical rows
+    msg_db = db_storage / "message" / "message_0.db"
+    m_conn = sqlite3.connect(msg_db)
+    t_alice = _msg_table_name("wxid_alice")
+    m_conn.execute("CREATE TABLE Name2Id (user_name TEXT)")
+    m_conn.execute("INSERT INTO Name2Id VALUES ('wxid_alice')")
+    m_conn.execute("INSERT INTO Name2Id VALUES ('999@chatroom')")
+    m_conn.execute(
+        f"""
+        CREATE TABLE "{t_alice}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id TEXT,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content BLOB,
+            packed_info_data BLOB,
+            source TEXT
+        )
+        """
+    )
+    # Pre-existing history (local_id 1..3)
+    for lid in (1, 2, 3):
+        m_conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (?, ?, 1, ?, 0, ?, NULL, NULL)',
+            (lid, str(5000 + lid), 1735000000 + lid, f"old-history-{lid}"),
+        )
+    m_conn.commit()
+    m_conn.close()
+
+    return db_storage, media_root, msg_db
+
+
+async def test_db_watcher_flood_guard_media_backoff_and_outbound(tmp_path: Path) -> None:
+    db_storage, media_root, msg_db = _setup_fixture_dbs(tmp_path)
+    event_db = tmp_path / "events.db"
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        event_db,
+        media_root=media_root,
+        poll_interval=0.05,
+        media_wait_timeout=0.6,
+        max_events=100,
+        bootstrap_from_zero=False,
+        self_wxid="wxid_me",
+        self_nickname="我自己",
+    )
+
+    try:
+        # 1. First-login flood guard: historical rows 1..3 MUST be skipped!
+        emitted = await watcher.poll_once()
+        assert emitted == 0
+        assert watcher.is_ready is True
+        assert watcher.get_events_after(0) == []
+        assert watcher.get_max_local_id("wxid_alice") == 3
+
+        # 2. Contact resolution & disambiguation + group members + avatar
+        contacts = watcher.get_contacts()
+        assert len(contacts) == 6
+
+        # Unique alias wins
+        t_alice_target = watcher.resolve_contact_target("wxid_alice")
+        assert t_alice_target is not None
+        assert t_alice_target["search_term"] == "alice_id"
+        assert "小明" in t_alice_target["expected_titles"]
+        assert "Alice" in t_alice_target["expected_titles"]
+
+        # Duplicate remark ("同名备注") & duplicate nickname ("王五") falls back to wxid!
+        t_dup1 = watcher.resolve_contact_target("wxid_dup1")
+        assert t_dup1 is not None
+        assert t_dup1["search_term"] == "wxid_dup1"
+
+        # Duplicate remark ("同名备注") but unique nickname ("赵六") picks unique nickname!
+        t_dup2 = watcher.resolve_contact_target("wxid_dup2")
+        assert t_dup2 is not None
+        assert t_dup2["search_term"] == "赵六"
+
+        # Group uses remark ("研发大群") and lists both remark & nickname in expected_titles
+        t_group = watcher.resolve_contact_target("999@chatroom")
+        assert t_group is not None
+        assert t_group["is_group"] is True
+        assert t_group["search_term"] == "研发大群"
+        assert t_group["expected_titles"] == ["研发大群", "Dev Group"]
+
+        members_info = watcher.get_group_members("999@chatroom")
+        assert members_info is not None
+        assert members_info["title"] == "研发大群"
+        assert len(members_info["members"]) == 2
+        assert members_info["members"][0]["display_name"] == "群内爱丽丝"
+
+        avatar = watcher.get_avatar("wxid_alice")
+        assert avatar is not None
+        assert avatar[1] == "image/jpeg"
+        assert avatar[0].startswith(b"\xff\xd8\xff")
+
+        # 3. New text row + delayed media row (non-blocking media landing backoff!)
+        t_alice = _msg_table_name("wxid_alice")
+        md5_ok = "11112222333344445555666677778888"
+        md5_missing = "99998888777766665555444433332222"
+
+        # Create a thumb for the missing-full image so has_thumb=True on timeout
+        (media_root / f"{md5_missing}_t.jpg").write_bytes(b"\xff\xd8\xff\xe0THUMB\xff\xd9")
+
+        m_conn = sqlite3.connect(msg_db)
+        m_conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (4, "5004", 3, 1735000010, 0, ?, NULL, NULL)',
+            (f'<msg><img md5="{md5_ok}" length="1234" /></msg>',),
+        )
+        m_conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (5, "5005", 1, 1735000011, 0, "instant-text", NULL, NULL)'
+        )
+        m_conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (6, "5006", 3, 1735000012, 0, ?, NULL, NULL)',
+            (f'<msg><img md5="{md5_missing}" length="99999" /></msg>',),
+        )
+        m_conn.commit()
+        m_conn.close()
+
+        # poll_once emits text immediately without waiting for delayed media!
+        emitted_now = await watcher.poll_once()
+        assert emitted_now == 1
+        immediate_events = watcher.get_events_after(0)
+        assert len(immediate_events) == 1
+        assert immediate_events[0]["data"]["text"] == "instant-text"
+
+        # Land the encrypted .dat file 120ms later; watcher backoff must detect & emit available=True
+        await asyncio.sleep(0.12)
+        jpg_plain = b"\xff\xd8\xff\xe0REAL_IMG_DATA\xff\xd9"
+        dat_path = media_root / f"{md5_ok}.dat"
+        dat_path.write_bytes(bytes(b ^ 0x55 for b in jpg_plain))
+
+        # Wait for the landed image event via wait_for_events
+        landed_batch = await watcher.wait_for_events(immediate_events[-1]["id"], timeout=2.0)
+        assert any(e["data"]["local_id"] == 4 and e["data"]["media"]["available"] is True for e in landed_batch)
+
+        media_info = watcher.resolve_media("wxid_alice:4", tier="full")
+        assert media_info is not None
+        assert media_info["is_dat"] is True
+        assert media_info["path"] == dat_path
+
+        # Wait for the missing-full image (local_id=6) to finish backoff timeout with has_thumb=True
+        deadline_events = []
+        last_id = landed_batch[-1]["id"]
+        for _ in range(10):
+            more = await watcher.wait_for_events(last_id, timeout=1.0)
+            if more:
+                deadline_events.extend(more)
+                last_id = more[-1]["id"]
+            if any(e["data"]["local_id"] == 6 for e in deadline_events):
+                break
+        missing_ev = next(e for e in deadline_events if e["data"]["local_id"] == 6)
+        assert missing_ev["data"]["media"]["available"] is False
+        assert missing_ev["data"]["media"]["has_thumb"] is True
+        thumb_info = watcher.resolve_media("wxid_alice:6", tier="thumb")
+        assert thumb_info is not None
+        assert thumb_info["path"].name == f"{md5_missing}_t.jpg"
+
+        # 4. Outbound confirmation: wait_for_outbound_message ignores is_sender=0 and catches is_sender=1
+        cur_max = watcher.get_max_local_id("wxid_alice")
+        assert cur_max == 6
+
+        async def _delayed_outbound_write() -> None:
+            await asyncio.sleep(0.1)
+            c = sqlite3.connect(msg_db)
+            # First an incoming row (must be ignored)
+            c.execute(f'INSERT INTO "{t_alice}" VALUES (7, "5007", 1, 1735000020, 0, "inbound-noise", NULL, NULL)')
+            # Then the real outbound row (is_sender=1)
+            c.execute(f'INSERT INTO "{t_alice}" VALUES (8, "5008", 1, 1735000021, 1, "sent-from-ui", NULL, NULL)')
+            c.commit()
+            c.close()
+
+        writer_task = asyncio.create_task(_delayed_outbound_write())
+        confirmed = await watcher.wait_for_outbound_message("wxid_alice", after_local_id=cur_max, timeout=2.0)
+        await writer_task
+        assert confirmed == {
+            "local_id": 8,
+            "svr_id": "5008",
+            "msg_uid": "wxid_alice:8",
+        }
+
+        # 5. Ring buffer pruning & cursor replay
+        for i in range(130):
+            watcher.emit_event("auth.changed", {"login_state": "online", "seq": i})
+        all_remaining = watcher.get_events_after(0, limit=500)
+        assert len(all_remaining) == 100  # capped at max_events=100
+        assert all_remaining[-1]["data"]["seq"] == 129
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+async def test_db_watcher_bootstrap_from_zero(tmp_path: Path) -> None:
+    db_storage, media_root, _msg_db = _setup_fixture_dbs(tmp_path)
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events_zero.db",
+        media_root=media_root,
+        bootstrap_from_zero=True,
+    )
+    try:
+        emitted = await watcher.poll_once()
+        assert emitted == 3
+        events = watcher.get_events_after(0)
+        assert [e["data"]["text"] for e in events] == [
+            "old-history-1",
+            "old-history-2",
+            "old-history-3",
+        ]
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+async def test_db_watcher_auto_discovers_self_wxid_and_nickname(tmp_path: Path) -> None:
+    # Case 1: Suffixed WeChat 4.x directory `<wxid>_<4hex>` matching contact.db entry
+    db_storage1 = tmp_path / "xwechat_files" / "wxid_abc123_4f9a" / "db_storage"
+    (db_storage1 / "contact").mkdir(parents=True)
+    c1 = sqlite3.connect(db_storage1 / "contact" / "contact.db")
+    c1.execute("CREATE TABLE contact (username TEXT PRIMARY KEY, alias TEXT, remark TEXT, nick_name TEXT)")
+    c1.execute("INSERT INTO contact VALUES ('wxid_abc123', 'my_alias', '', '阿明')")
+    c1.commit()
+    c1.close()
+
+    pool1 = SQLCipherPool(db_storage1)
+    watcher1 = DBWatcher(pool1, tmp_path / "ev1.db")
+    try:
+        await watcher1.poll_once()
+        assert watcher1.self_wxid == "wxid_abc123"
+        assert watcher1.self_nickname == "阿明"
+    finally:
+        await watcher1.stop()
+        pool1.close()
+
+    # Case 2: Exact directory match `wxid_exact` in contact.db
+    db_storage2 = tmp_path / "xwechat_files" / "wxid_exact" / "db_storage"
+    (db_storage2 / "contact").mkdir(parents=True)
+    c2 = sqlite3.connect(db_storage2 / "contact" / "contact.db")
+    c2.execute("CREATE TABLE contact (username TEXT PRIMARY KEY, alias TEXT, remark TEXT, nick_name TEXT)")
+    c2.execute("INSERT INTO contact VALUES ('wxid_exact', '', '', '测试本人')")
+    c2.commit()
+    c2.close()
+
+    pool2 = SQLCipherPool(db_storage2)
+    watcher2 = DBWatcher(pool2, tmp_path / "ev2.db")
+    try:
+        await watcher2.poll_once()
+        assert watcher2.self_wxid == "wxid_exact"
+        assert watcher2.self_nickname == "测试本人"
+    finally:
+        await watcher2.stop()
+        pool2.close()
+
+    # Case 3: Suffixed directory `wxid_lonely99_a1b2` when self is NOT in contact.db
+    db_storage3 = tmp_path / "xwechat_files" / "wxid_lonely99_a1b2" / "db_storage"
+    (db_storage3 / "contact").mkdir(parents=True)
+    c3 = sqlite3.connect(db_storage3 / "contact" / "contact.db")
+    c3.execute("CREATE TABLE contact (username TEXT PRIMARY KEY, alias TEXT, remark TEXT, nick_name TEXT)")
+    c3.execute("INSERT INTO contact VALUES ('wxid_other', '', '', '其他人')")
+    c3.commit()
+    c3.close()
+
+    pool3 = SQLCipherPool(db_storage3)
+    watcher3 = DBWatcher(pool3, tmp_path / "ev3.db")
+    try:
+        await watcher3.poll_once()
+        assert watcher3.self_wxid == "wxid_lonely99"
+        assert watcher3.self_nickname == ""
+    finally:
+        await watcher3.stop()
+        pool3.close()

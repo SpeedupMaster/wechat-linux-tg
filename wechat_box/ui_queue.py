@@ -1,0 +1,521 @@
+"""Single-lock serial UI send queue with anti-wrong-chat verification closed loop.
+
+Invariants strictly enforced:
+- Single asyncio.Lock serializes ALL UI interactions (send_text, send_media, login clicks,
+  screenshots) so zero concurrent X11 focus contention can occur.
+- Mandatory anti-wrong-chat double-check reads the right-hand main chat pane top-bar title
+  AFTER switching chats and compares against expected_titles; on mismatch it sends Escape,
+  NEVER pastes clipboard content, NEVER presses Return, and raises UIQueueError('target_mismatch').
+- Every outbound send is verified against DBWatcher.wait_for_outbound_message() (is_sender=1).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, UnidentifiedImageError
+
+from wechat_box.atspi_tree import (
+    AtspiBackend,
+    AtspiNode,
+    detect_login_state,
+    find_chat_input_box,
+    find_mention_popup_candidates,
+    find_relogin_or_qr_target,
+    find_search_candidates,
+    find_search_input,
+    find_send_button,
+    match_template_pillow,
+    read_active_chat_title,
+    titles_match,
+)
+from wechat_box.x11_input import JitterConfig, X11Backend, micro_jitter
+
+logger = logging.getLogger(__name__)
+
+ERROR_STATUS_MAP: dict[str, int] = {
+    "bad_request": 400,
+    "unauthorized": 401,
+    "not_found": 404,
+    "target_not_found": 404,
+    "media_not_found": 404,
+    "target_mismatch": 409,
+    "wechat_offline": 503,
+    "db_not_ready": 503,
+    "ui_timeout": 504,
+    "db_confirm_timeout": 504,
+    "internal_error": 500,
+}
+
+
+class UIQueueError(RuntimeError):
+    """Typed error raised by UIQueue and mapped directly to wechatd HTTP status codes."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code if status_code is not None else ERROR_STATUS_MAP.get(code, 500)
+        self.details = details or {}
+
+
+def _is_static_image_to_png(file_path: Path) -> bytes | None:
+    """If file_path is a static image readable by Pillow, return PNG bytes; else None."""
+    try:
+        with Image.open(file_path) as img:
+            is_animated = bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1)) > 1
+            if is_animated:
+                return None
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            return out.getvalue()
+    except (UnidentifiedImageError, OSError):
+        return None
+
+
+def _crop_png_region(png_bytes: bytes, bounds: tuple[int, int, int, int], *, padding: int = 40) -> bytes:
+    """Crop a PNG around bounds with generous padding if valid; otherwise return original PNG."""
+    x, y, w, h = bounds
+    if w <= 0 or h <= 0:
+        return png_bytes
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            iw, ih = img.size
+            left = max(0, x - padding)
+            top = max(0, y - padding)
+            right = min(iw, x + w + padding)
+            bottom = min(ih, y + h + padding)
+            if right - left < 64 or bottom - top < 64:
+                return png_bytes
+            cropped = img.crop((left, top, right, bottom))
+            out = io.BytesIO()
+            cropped.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:
+        return png_bytes
+
+
+class UIQueue:
+    """Global single-lock serial UI controller for WeChat 4.x."""
+
+    def __init__(
+        self,
+        atspi: AtspiBackend,
+        x11: X11Backend,
+        watcher: Any,
+        *,
+        jitter: JitterConfig | None = None,
+        db_confirm_timeout: float = 8.0,
+        switch_settle_sec: float = 0.25,
+        mention_settle_sec: float = 0.20,
+        wechat_running_fn: Callable[[], bool] | None = None,
+    ) -> None:
+        self._atspi = atspi
+        self._x11 = x11
+        self._watcher = watcher
+        self._jitter = jitter or JitterConfig()
+        self._db_confirm_timeout = db_confirm_timeout
+        self._switch_settle_sec = switch_settle_sec
+        self._mention_settle_sec = mention_settle_sec
+        self._wechat_running_fn = wechat_running_fn or (lambda: True)
+
+        self._lock = asyncio.Lock()
+        self._queued_count = 0
+
+    @property
+    def queue_depth(self) -> int:
+        return self._queued_count
+
+    async def _jitter_sleep(self) -> None:
+        await micro_jitter(self._jitter.min_ms, self._jitter.max_ms, enabled=self._jitter.enabled)
+
+    async def _settle(self, seconds: float) -> None:
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+        await self._jitter_sleep()
+
+    def _require_root(self) -> AtspiNode:
+        if not self._wechat_running_fn():
+            raise UIQueueError("wechat_offline", "WeChat process is not running")
+        root = self._atspi.get_wechat_root()
+        if root is None:
+            raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
+        return root
+
+    async def _click_node_or_coords(self, node: AtspiNode) -> bool:
+        if self._atspi.click_node(node):
+            await self._jitter_sleep()
+            return True
+        if node.has_bounds:
+            cx, cy = node.center
+            await self._x11.click(cx, cy)
+            await self._jitter_sleep()
+            return True
+        return False
+
+    def _pick_search_candidate(
+        self,
+        candidates: list[AtspiNode],
+        expected_titles: list[str],
+        search_term: str,
+    ) -> AtspiNode | None:
+        if not candidates:
+            return None
+        # 1. Exact/normalized match against expected titles
+        for cand in candidates:
+            if titles_match(cand.display_text, expected_titles):
+                return cand
+        # 2. Substring match against search term or expected titles
+        term_l = search_term.strip().lower()
+        for cand in candidates:
+            txt_l = cand.display_text.lower()
+            if term_l and term_l in txt_l:
+                return cand
+            if any(exp.strip().lower() in txt_l for exp in expected_titles if exp.strip()):
+                return cand
+        return None
+
+    async def _ensure_active_chat(self, target: dict[str, Any]) -> AtspiNode:
+        """Switch to the target chat if needed and enforce mandatory top-bar verification."""
+        expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
+        search_term = str(target.get("search_term") or "").strip()
+        if not expected_titles and search_term:
+            expected_titles = [search_term]
+        if not search_term and expected_titles:
+            search_term = expected_titles[0]
+
+        root = self._require_root()
+        current_title = read_active_chat_title(root)
+
+        if not titles_match(current_title, expected_titles):
+            await self._x11.hotkey("ctrl", "f")
+            await self._jitter_sleep()
+
+            root = self._require_root()
+            search_box = find_search_input(root)
+            if search_box is not None and search_box.has_bounds:
+                await self._x11.click(*search_box.center)
+                await self._jitter_sleep()
+
+            # Clear any existing search text and paste the disambiguated search term.
+            await self._x11.set_clipboard_text(search_term)
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "a")
+            await self._x11.hotkey("ctrl", "v")
+            await self._settle(self._switch_settle_sec)
+
+            root = self._require_root()
+            candidates = find_search_candidates(root)
+            chosen = self._pick_search_candidate(candidates, expected_titles, search_term)
+            if chosen is not None:
+                clicked = await self._click_node_or_coords(chosen)
+                if not clicked:
+                    await self._x11.key_press("Return")
+            else:
+                await self._x11.key_press("Return")
+
+            await self._settle(self._switch_settle_sec)
+
+        # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK:
+        # Always re-read the right-hand main chat pane top-bar header before pasting anything.
+        root = self._require_root()
+        actual_title = read_active_chat_title(root)
+        if not titles_match(actual_title, expected_titles):
+            await self._x11.key_press("Escape")
+            raise UIQueueError(
+                "target_mismatch",
+                f"Active chat title {actual_title!r} does not match expected {expected_titles!r}",
+                details={"actual_title": actual_title, "expected_titles": expected_titles},
+            )
+        return root
+
+    async def _focus_chat_input(self, root: AtspiNode) -> None:
+        input_box = find_chat_input_box(root)
+        if input_box is not None and input_box.has_bounds:
+            await self._x11.click(*input_box.center)
+            await self._jitter_sleep()
+
+    async def _trigger_send_key(self, root: AtspiNode) -> None:
+        _ = find_send_button(root)
+        await self._x11.key_press("Return")
+        await self._jitter_sleep()
+
+    async def capture_screen(self) -> bytes:
+        """Capture the current :1 X11 root window PNG under the global UI lock."""
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                return await self._x11.capture_screen_png()
+        finally:
+            self._queued_count -= 1
+
+    async def trigger_login_action(self, *, template_png: bytes | None = None) -> dict[str, Any]:
+        """Trigger one-click relogin if available or capture the latest QR login image."""
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                running = self._wechat_running_fn()
+                root = self._atspi.get_wechat_root() if running else None
+                state = detect_login_state(root, running)
+
+                if state == "offline":
+                    return {
+                        "ok": True,
+                        "action": "offline",
+                        "login_state": "offline",
+                        "image_png_b64": "",
+                        "message": "WeChat is currently offline or starting up.",
+                    }
+
+                if state == "online":
+                    screen = await self._x11.capture_screen_png()
+                    return {
+                        "ok": True,
+                        "action": "already_online",
+                        "login_state": "online",
+                        "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                        "message": "WeChat is already logged in.",
+                    }
+
+                if state == "qr_ready" and root is not None:
+                    target = find_relogin_or_qr_target(root)
+                    if target["kind"] == "relogin_button":
+                        node = target.get("node")
+                        if isinstance(node, AtspiNode):
+                            await self._click_node_or_coords(node)
+                        elif target["center"] is not None:
+                            cx, cy = target["center"]
+                            await self._x11.click(cx, cy)
+                        await self._settle(self._switch_settle_sec)
+                        new_root = self._atspi.get_wechat_root()
+                        new_state = detect_login_state(new_root, self._wechat_running_fn())
+                        screen = await self._x11.capture_screen_png()
+                        return {
+                            "ok": True,
+                            "action": "clicked_relogin",
+                            "login_state": new_state,
+                            "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                            "message": f"Clicked {target['label']!r}; current state is {new_state}.",
+                        }
+
+                    screen = await self._x11.capture_screen_png()
+                    if template_png is not None:
+                        match_pt = match_template_pillow(screen, template_png)
+                        if match_pt is not None:
+                            await self._x11.click(match_pt[0], match_pt[1])
+                            await self._settle(self._switch_settle_sec)
+                            new_root = self._atspi.get_wechat_root()
+                            new_state = detect_login_state(new_root, self._wechat_running_fn())
+                            screen = await self._x11.capture_screen_png()
+                            return {
+                                "ok": True,
+                                "action": "clicked_template_fallback",
+                                "login_state": new_state,
+                                "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                                "message": f"Clicked modal button via Pillow fallback; state is {new_state}.",
+                            }
+
+                    img_bytes = screen
+                    if target["kind"] == "qr_region" and target["bounds"] is not None:
+                        img_bytes = _crop_png_region(screen, target["bounds"])
+                    return {
+                        "ok": True,
+                        "action": "qr_captured",
+                        "login_state": "qr_ready",
+                        "image_png_b64": base64.b64encode(img_bytes).decode("ascii"),
+                        "message": "Scan the QR code with WeChat on your phone to log in.",
+                    }
+
+                # confirm_wait or security_verify
+                screen = await self._x11.capture_screen_png()
+                return {
+                    "ok": True,
+                    "action": state,
+                    "login_state": state,
+                    "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                    "message": (
+                        "Please confirm login on your phone."
+                        if state == "confirm_wait"
+                        else "Security verification required; inspect via /screen or /vnc."
+                    ),
+                }
+        finally:
+            self._queued_count -= 1
+
+    async def send_text(
+        self,
+        thread_id: str,
+        text: str,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Serialize and send a text message (with optional quote prefix & real group @ mentions)."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not text and not quote_prefix and not mentions:
+            raise UIQueueError("bad_request", "text or mentions is required")
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(thread_id)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+                before_local_id = int(self._watcher.get_max_local_id(thread_id))
+                root = await self._ensure_active_chat(target)
+                await self._focus_chat_input(root)
+
+                is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
+                if is_group and mentions:
+                    for mention in mentions:
+                        display_name = str(mention.get("display_name") or "").strip()
+                        if not display_name:
+                            continue
+                        await self._x11.type_text(f"@{display_name}")
+                        await self._settle(self._mention_settle_sec)
+                        popup_root = self._atspi.get_wechat_root()
+                        candidate = (
+                            find_mention_popup_candidates(popup_root, display_name) if popup_root is not None else None
+                        )
+                        if candidate is not None:
+                            clicked = await self._click_node_or_coords(candidate)
+                            if not clicked:
+                                await self._x11.key_press("Return")
+                                await self._jitter_sleep()
+                        else:
+                            await self._x11.type_text(" ")
+                            await self._jitter_sleep()
+
+                body = text
+                if quote_prefix:
+                    if quote_prefix.endswith("\n") or not body:
+                        body = f"{quote_prefix}{body}"
+                    else:
+                        body = f"{quote_prefix}\n{body}"
+
+                if body:
+                    await self._x11.set_clipboard_text(body)
+                    await self._jitter_sleep()
+                    await self._x11.hotkey("ctrl", "v")
+                    await self._jitter_sleep()
+
+                await self._trigger_send_key(root)
+
+                confirmed = await self._watcher.wait_for_outbound_message(
+                    thread_id,
+                    before_local_id,
+                    timeout=self._db_confirm_timeout,
+                )
+                if confirmed is None:
+                    raise UIQueueError(
+                        "db_confirm_timeout",
+                        f"Timed out waiting for outbound DB confirmation on {thread_id} after local_id={before_local_id}",
+                    )
+
+                local_id = int(confirmed["local_id"])
+                svr_id = str(confirmed["svr_id"])
+                msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
+                return {
+                    "ok": True,
+                    "thread_id": thread_id,
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": msg_uid,
+                }
+        finally:
+            self._queued_count -= 1
+
+    async def send_media(
+        self,
+        thread_id: str,
+        kind: str,
+        file_path: Path | str,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Serialize and send an image, sticker, video, or arbitrary file (+ optional caption)."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+
+        path = Path(file_path)
+        if not path.is_file():
+            raise UIQueueError("media_not_found", f"Media file does not exist: {path}")
+
+        norm_kind = (kind or "file").strip().lower()
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(thread_id)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+                before_local_id = int(self._watcher.get_max_local_id(thread_id))
+                root = await self._ensure_active_chat(target)
+                await self._focus_chat_input(root)
+
+                png_bytes: bytes | None = None
+                if norm_kind in {"image", "sticker"}:
+                    png_bytes = _is_static_image_to_png(path)
+
+                if png_bytes is not None:
+                    await self._x11.set_clipboard_png(png_bytes)
+                else:
+                    await self._x11.set_clipboard_files([path.resolve()])
+
+                await self._jitter_sleep()
+                await self._x11.hotkey("ctrl", "v")
+                await self._jitter_sleep()
+                await self._trigger_send_key(root)
+
+                confirmed = await self._watcher.wait_for_outbound_message(
+                    thread_id,
+                    before_local_id,
+                    timeout=self._db_confirm_timeout,
+                )
+                if confirmed is None:
+                    raise UIQueueError(
+                        "db_confirm_timeout",
+                        f"Timed out waiting for outbound media DB confirmation on {thread_id}",
+                    )
+
+                local_id = int(confirmed["local_id"])
+                svr_id = str(confirmed["svr_id"])
+                msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
+
+                caption_clean = caption.strip()
+                if caption_clean:
+                    after_media_local_id = max(before_local_id, local_id)
+                    await self._x11.set_clipboard_text(caption_clean)
+                    await self._jitter_sleep()
+                    await self._x11.hotkey("ctrl", "v")
+                    await self._jitter_sleep()
+                    await self._trigger_send_key(root)
+                    await self._watcher.wait_for_outbound_message(
+                        thread_id,
+                        after_media_local_id,
+                        timeout=self._db_confirm_timeout,
+                    )
+
+                return {
+                    "ok": True,
+                    "thread_id": thread_id,
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": msg_uid,
+                }
+        finally:
+            self._queued_count -= 1

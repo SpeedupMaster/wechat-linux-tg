@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Runtime secrets, configs, sessions, databases
+.env
+config.toml
+*.session
+*.session-journal
+bridge.db
+bridge.db-wal
+bridge.db-shm
+db_keys.json
+wechat_home/
+bridge_data/
+wxbridge_run/
+data/
+logs/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

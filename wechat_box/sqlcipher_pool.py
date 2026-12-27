@@ -1,0 +1,508 @@
+"""Read-only SQLCipher 4 connection pool and WCDB Zstd decompression.
+
+Supports:
+- Pure-Python SQLCipher v4 (`page_size=4096`, `AES-256-CBC`, `HMAC-SHA512`, `reserve=80`)
+  page-by-page decryption with `.db-wal` frame overlay so encrypted databases can be queried
+  identically on Windows and Linux without native extensions.
+- Optional native `sqlcipher3` module when installed in a Linux container.
+- Plain unencrypted SQLite files (header `"SQLite format 3\\x00"`) for tests and unencrypted DBs.
+- WCDB Zstd field decompression (`0xFD2FB528` magic).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import sqlite3
+import struct
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import zstandard
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from wechat_box.key_extractor import (
+    SQLCIPHER4_HMAC_SIZE,
+    SQLCIPHER4_PAGE_SIZE,
+    SQLCIPHER4_RESERVE_SIZE,
+    SQLCIPHER4_SALT_SIZE,
+    SQLITE_HEADER_MAGIC,
+    derive_sqlcipher4_hmac_key,
+)
+
+logger = logging.getLogger(__name__)
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"  # little-endian 0xFD2FB528
+WAL_MAGIC_LE = 0x377F0682
+WAL_MAGIC_BE = 0x377F0683
+WAL_HEADER_SIZE = 32
+WAL_FRAME_HEADER_SIZE = 24
+
+_ZSTD_DECOMPRESSOR = zstandard.ZstdDecompressor()
+
+try:
+    import sqlcipher3  # type: ignore[import-not-found]
+except ImportError:
+    sqlcipher3 = None  # type: ignore[assignment]
+
+
+class SQLCipherDecryptionError(ValueError):
+    """Raised when SQLCipher 4 HMAC verification or AES decryption fails."""
+
+
+def decompress_wcdb_field(blob: bytes | bytearray | memoryview | str | None) -> bytes | str | None:
+    """Decompress a WCDB column value if it begins with Zstd magic `0xFD2FB528`.
+
+    Returns UTF-8 `str` when the decompressed payload is valid text (no NUL bytes),
+    otherwise returns raw `bytes`. Non-Zstd values are returned untouched.
+    """
+    if blob is None or isinstance(blob, str):
+        return blob
+    raw = bytes(blob)
+    if not raw.startswith(ZSTD_MAGIC):
+        return raw
+
+    try:
+        decompressed = _ZSTD_DECOMPRESSOR.decompress(raw, max_output_size=32 * 1024 * 1024)
+    except zstandard.ZstdError:
+        # Handle frames without content-size header via streaming reader
+        chunks: list[bytes] = []
+        with _ZSTD_DECOMPRESSOR.stream_reader(raw) as reader:
+            while True:
+                part = reader.read(65536)
+                if not part:
+                    break
+                chunks.append(part)
+        decompressed = b"".join(chunks)
+
+    if b"\x00" not in decompressed:
+        try:
+            return decompressed.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    return decompressed
+
+
+def _decrypt_sqlcipher4_page(
+    page: bytes,
+    pgno: int,
+    raw_key_32b: bytes,
+    mac_key: bytes,
+    page_size: int = SQLCIPHER4_PAGE_SIZE,
+) -> bytes:
+    if len(page) != page_size:
+        raise SQLCipherDecryptionError(
+            f"Page {pgno} has length {len(page)}, expected {page_size}"
+        )
+
+    reserve_offset = page_size - SQLCIPHER4_RESERVE_SIZE
+    mac_offset = page_size - SQLCIPHER4_HMAC_SIZE
+    payload_start = SQLCIPHER4_SALT_SIZE if pgno == 1 else 0
+
+    mac_input = page[payload_start:mac_offset] + struct.pack("<I", pgno)
+    expected_mac = hmac.new(mac_key, mac_input, hashlib.sha512).digest()
+    stored_mac = page[mac_offset:page_size]
+    if not hmac.compare_digest(expected_mac, stored_mac):
+        raise SQLCipherDecryptionError(f"HMAC-SHA512 mismatch on page {pgno}")
+
+    iv = page[reserve_offset:mac_offset]
+    ciphertext = page[payload_start:reserve_offset]
+
+    cipher = Cipher(algorithms.AES(raw_key_32b), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    plaintext = decryptor.update(ciphertext) + decryptor.finalize()
+
+    prefix = SQLITE_HEADER_MAGIC if pgno == 1 else b""
+    return prefix + plaintext + (b"\x00" * SQLCIPHER4_RESERVE_SIZE)
+
+
+def _apply_sqlcipher4_wal(
+    pages: list[bytes],
+    wal_bytes: bytes,
+    raw_key_32b: bytes,
+    mac_key: bytes,
+    page_size: int,
+) -> list[bytes]:
+    if len(wal_bytes) < WAL_HEADER_SIZE:
+        return pages
+    magic, _fmt, wal_page_size, _ckpt, wal_salt1, wal_salt2, _csum1, _csum2 = struct.unpack_from(
+        ">IIIIIIII", wal_bytes, 0
+    )
+    if magic not in (WAL_MAGIC_LE, WAL_MAGIC_BE) or wal_page_size != page_size:
+        return pages
+
+    frame_size = WAL_FRAME_HEADER_SIZE + page_size
+    offset = WAL_HEADER_SIZE
+    pending_tx: list[tuple[int, bytes]] = []
+    out_pages = list(pages)
+
+    while offset + frame_size <= len(wal_bytes):
+        pgno, db_size_after_commit, salt1, salt2, _fcsum1, _fcsum2 = struct.unpack_from(
+            ">IIIIII", wal_bytes, offset
+        )
+        if salt1 != wal_salt1 or salt2 != wal_salt2 or pgno == 0:
+            break
+        enc_page = wal_bytes[offset + WAL_FRAME_HEADER_SIZE : offset + frame_size]
+        dec_page = _decrypt_sqlcipher4_page(enc_page, pgno, raw_key_32b, mac_key, page_size)
+        pending_tx.append((pgno, dec_page))
+
+        if db_size_after_commit > 0:
+            while len(out_pages) < db_size_after_commit:
+                out_pages.append(b"\x00" * page_size)
+            for p_num, p_data in pending_tx:
+                if 1 <= p_num <= len(out_pages):
+                    out_pages[p_num - 1] = p_data
+            if len(out_pages) > db_size_after_commit:
+                out_pages = out_pages[:db_size_after_commit]
+            pending_tx.clear()
+
+        offset += frame_size
+
+    return out_pages
+
+
+def decrypt_sqlcipher4_db_bytes(
+    encrypted_db: bytes,
+    raw_key_32b: bytes,
+    page_size: int = SQLCIPHER4_PAGE_SIZE,
+    *,
+    wal_bytes: bytes | None = None,
+) -> bytes:
+    """Decrypt a SQLCipher v4 encrypted database into standard readable SQLite3 bytes.
+
+    Verifies HMAC-SHA512 on every page (`pgno` 1..N) and optionally overlays committed
+    frames from a companion `.db-wal` buffer.
+    """
+    if len(raw_key_32b) != 32:
+        raise ValueError(f"Expected 32-byte raw key, got {len(raw_key_32b)}")
+    if len(encrypted_db) < page_size or len(encrypted_db) % page_size != 0:
+        raise SQLCipherDecryptionError(
+            f"Encrypted DB size {len(encrypted_db)} is not a positive multiple of {page_size}"
+        )
+    if encrypted_db[: len(SQLITE_HEADER_MAGIC)] == SQLITE_HEADER_MAGIC:
+        return encrypted_db
+
+    salt = encrypted_db[:SQLCIPHER4_SALT_SIZE]
+    mac_key = derive_sqlcipher4_hmac_key(raw_key_32b, salt)
+
+    num_pages = len(encrypted_db) // page_size
+    pages: list[bytes] = []
+    for idx in range(num_pages):
+        pgno = idx + 1
+        enc_page = encrypted_db[idx * page_size : (idx + 1) * page_size]
+        pages.append(_decrypt_sqlcipher4_page(enc_page, pgno, raw_key_32b, mac_key, page_size))
+
+    if wal_bytes:
+        pages = _apply_sqlcipher4_wal(pages, wal_bytes, raw_key_32b, mac_key, page_size)
+
+    return b"".join(pages)
+
+
+def _apply_sqlcipher4_wal_stream(
+    out_fh: Any,
+    wal_path: Path,
+    raw_key_32b: bytes,
+    mac_key: bytes,
+    page_size: int,
+) -> None:
+    """Stream committed SQLCipher 4 WAL frames directly onto `out_fh` with O(1) memory."""
+    wal_size = wal_path.stat().st_size
+    if wal_size < WAL_HEADER_SIZE:
+        return
+
+    frame_size = WAL_FRAME_HEADER_SIZE + page_size
+    with wal_path.open("rb") as wal_fh:
+        header = wal_fh.read(WAL_HEADER_SIZE)
+        if len(header) < WAL_HEADER_SIZE:
+            return
+        magic, _fmt, wal_page_size, _ckpt, wal_salt1, wal_salt2, _csum1, _csum2 = struct.unpack_from(
+            ">IIIIIIII", header, 0
+        )
+        if magic not in (WAL_MAGIC_LE, WAL_MAGIC_BE) or wal_page_size != page_size:
+            return
+
+        # Pass 1: header-only scan to find committed frame boundaries (zero page buffers in RAM)
+        commits: dict[int, int] = {}
+        frame_idx = 0
+        offset = WAL_HEADER_SIZE
+        while offset + frame_size <= wal_size:
+            wal_fh.seek(offset)
+            fhdr = wal_fh.read(WAL_FRAME_HEADER_SIZE)
+            if len(fhdr) < WAL_FRAME_HEADER_SIZE:
+                break
+            pgno, db_size_after_commit, salt1, salt2, _fcsum1, _fcsum2 = struct.unpack_from(
+                ">IIIIII", fhdr, 0
+            )
+            if salt1 != wal_salt1 or salt2 != wal_salt2 or pgno == 0:
+                break
+            if db_size_after_commit > 0:
+                commits[frame_idx] = db_size_after_commit
+            frame_idx += 1
+            offset += frame_size
+
+        if not commits:
+            return
+
+        last_commit_idx = max(commits)
+
+        # Pass 2: decrypt one page at a time up to the last committed frame and seek-write
+        wal_fh.seek(WAL_HEADER_SIZE)
+        for idx in range(last_commit_idx + 1):
+            fhdr = wal_fh.read(WAL_FRAME_HEADER_SIZE)
+            enc_page = wal_fh.read(page_size)
+            if len(fhdr) < WAL_FRAME_HEADER_SIZE or len(enc_page) < page_size:
+                break
+            pgno = struct.unpack_from(">I", fhdr, 0)[0]
+            dec_page = _decrypt_sqlcipher4_page(enc_page, pgno, raw_key_32b, mac_key, page_size)
+            out_fh.seek((pgno - 1) * page_size)
+            out_fh.write(dec_page)
+            if idx in commits:
+                out_fh.truncate(commits[idx] * page_size)
+
+
+def decrypt_sqlcipher4_db_file(
+    db_path: Path,
+    out_path: Path,
+    raw_key_32b: bytes,
+    *,
+    page_size: int = SQLCIPHER4_PAGE_SIZE,
+    wal_path: Path | None = None,
+) -> None:
+    """Stream-decrypt a SQLCipher 4 DB file (and optional `.db-wal`) to `out_path` with <2 MiB peak RAM."""
+    if len(raw_key_32b) != 32:
+        raise ValueError(f"Expected 32-byte raw key, got {len(raw_key_32b)}")
+
+    src = Path(db_path)
+    dst = Path(out_path)
+    db_size = src.stat().st_size
+    if db_size < page_size or db_size % page_size != 0:
+        raise SQLCipherDecryptionError(
+            f"Encrypted DB size {db_size} is not a positive multiple of {page_size}"
+        )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with src.open("rb") as in_fh, dst.open("w+b") as out_fh:
+        first_page = in_fh.read(page_size)
+        if first_page[: len(SQLITE_HEADER_MAGIC)] == SQLITE_HEADER_MAGIC:
+            out_fh.write(first_page)
+            while True:
+                chunk = in_fh.read(65536)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+            out_fh.flush()
+            return
+
+        salt = first_page[:SQLCIPHER4_SALT_SIZE]
+        mac_key = derive_sqlcipher4_hmac_key(raw_key_32b, salt)
+
+        out_fh.write(_decrypt_sqlcipher4_page(first_page, 1, raw_key_32b, mac_key, page_size))
+
+        pgno = 2
+        while True:
+            enc_page = in_fh.read(page_size)
+            if not enc_page:
+                break
+            out_fh.write(_decrypt_sqlcipher4_page(enc_page, pgno, raw_key_32b, mac_key, page_size))
+            pgno += 1
+
+        if wal_path is not None and Path(wal_path).exists():
+            _apply_sqlcipher4_wal_stream(out_fh, Path(wal_path), raw_key_32b, mac_key, page_size)
+
+        out_fh.flush()
+
+
+@dataclass
+class _CachedDBHandle:
+    signature: tuple[int, int, int, int, str]
+    conn: Any
+    temp_path: Path | None = None
+    is_native: bool = False
+
+
+class SQLCipherPool:
+    """Read-only SQLCipher 4 / plain SQLite connection pool with stat-based cache invalidation."""
+
+    def __init__(
+        self,
+        db_storage_dir: Path,
+        keys: dict[str, str] | None = None,
+        *,
+        prefer_native: bool = True,
+    ) -> None:
+        self.db_storage_dir = Path(db_storage_dir)
+        self._keys: dict[str, str] = {}
+        self._prefer_native = prefer_native
+        self._lock = threading.RLock()
+        self._cache: dict[str, _CachedDBHandle] = {}
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="wxbox_sqlcipher_"))
+        if keys:
+            self.update_keys(keys)
+
+    def update_keys(self, keys: dict[str, str]) -> None:
+        """Update raw hex keys `{db_rel_path: hex64}` and invalidate affected handles."""
+        with self._lock:
+            for k, v in keys.items():
+                rel = k.replace("\\", "/")
+                norm = v.strip().lower()
+                if self._keys.get(rel) != norm:
+                    self._keys[rel] = norm
+                    self._close_handle(rel)
+
+    def list_databases(self) -> list[str]:
+        """Return sorted POSIX relative paths of all `.db` files under `db_storage_dir`."""
+        if not self.db_storage_dir.exists():
+            return []
+        result: list[str] = []
+        for path in sorted(self.db_storage_dir.rglob("*.db")):
+            if path.is_file():
+                result.append(path.relative_to(self.db_storage_dir).as_posix())
+        return result
+
+    def query(
+        self,
+        db_rel_path: str,
+        sql: str,
+        params: tuple[Any, ...] = (),
+    ) -> list[dict[str, Any]]:
+        """Execute a read-only SQL query and return rows as dictionaries."""
+        rel = db_rel_path.replace("\\", "/")
+        with self._lock:
+            conn = self._get_connection(rel)
+            cur = conn.execute(sql, params)
+            cols = [desc[0] for desc in (cur.description or ())]
+            rows = cur.fetchall()
+            return [dict(zip(cols, row, strict=False)) for row in rows]
+
+    def close(self) -> None:
+        """Close all open SQLite handles and delete temporary decrypted snapshots."""
+        with self._lock:
+            for rel in list(self._cache.keys()):
+                self._close_handle(rel)
+            try:
+                for leftover in self._temp_dir.iterdir():
+                    leftover.unlink(missing_ok=True)
+                self._temp_dir.rmdir()
+            except OSError:
+                pass
+
+    def _close_handle(self, rel: str) -> None:
+        handle = self._cache.pop(rel, None)
+        if handle is None:
+            return
+        try:
+            handle.conn.close()
+        except Exception:
+            pass
+        if handle.temp_path is not None:
+            try:
+                handle.temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _stat_signature(self, db_path: Path, key_hex: str) -> tuple[int, int, int, int, str]:
+        st = db_path.stat()
+        wal_path = Path(f"{db_path}-wal")
+        if wal_path.exists():
+            wst = wal_path.stat()
+            return (st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size, key_hex)
+        return (st.st_mtime_ns, st.st_size, 0, 0, key_hex)
+
+    def _get_connection(self, rel: str) -> Any:
+        db_path = self.db_storage_dir / rel
+        if not db_path.exists():
+            raise FileNotFoundError(f"Database not found: {db_path}")
+
+        with db_path.open("rb") as fh:
+            header = fh.read(len(SQLITE_HEADER_MAGIC))
+
+        is_plain = header == SQLITE_HEADER_MAGIC
+        key_hex = "" if is_plain else self._keys.get(rel, "")
+        sig = self._stat_signature(db_path, key_hex)
+
+        cached = self._cache.get(rel)
+        if cached is not None:
+            # For plain SQLite or native sqlcipher3 live connections, reuse directly when key unchanged
+            if is_plain and cached.signature[4] == key_hex:
+                return cached.conn
+            if cached.is_native and cached.signature[4] == key_hex:
+                return cached.conn
+            if cached.signature == sig:
+                return cached.conn
+            self._close_handle(rel)
+
+        if is_plain:
+            uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            conn.execute("PRAGMA query_only = ON")
+            self._cache[rel] = _CachedDBHandle(signature=sig, conn=conn)
+            return conn
+
+        if not key_hex:
+            raise KeyError(f"No SQLCipher key registered for encrypted database '{rel}'")
+
+        raw_key = bytes.fromhex(key_hex)
+
+        # Prefer native sqlcipher3 if available (Linux container with sqlcipher3 installed)
+        if self._prefer_native and sqlcipher3 is not None:
+            try:
+                conn = self._open_native_sqlcipher(db_path, key_hex)
+                self._cache[rel] = _CachedDBHandle(signature=sig, conn=conn, is_native=True)
+                return conn
+            except Exception as exc:
+                logger.debug("Native sqlcipher3 open failed for %s (%s); falling back to Python", rel, exc)
+
+        # Streaming pure-Python SQLCipher 4 decryption with WAL overlay (<2 MiB peak RAM)
+        wal_path = Path(f"{db_path}-wal")
+        safe_name = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16] + ".sqlite"
+        tmp_path = self._temp_dir / safe_name
+        decrypt_sqlcipher4_db_file(
+            db_path,
+            tmp_path,
+            raw_key,
+            wal_path=wal_path if wal_path.exists() else None,
+        )
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+
+        uri = f"file:{tmp_path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.execute("PRAGMA cache_size = -2048")
+        conn.execute("PRAGMA query_only = ON")
+        self._cache[rel] = _CachedDBHandle(signature=sig, conn=conn, temp_path=tmp_path)
+        return conn
+
+    @staticmethod
+    def _open_native_sqlcipher(db_path: Path, key_hex: str) -> Any:
+        with db_path.open("rb") as fh:
+            salt_hex = fh.read(SQLCIPHER4_SALT_SIZE).hex()
+
+        def _configure(conn: Any) -> Any:
+            conn.execute(f"PRAGMA key = \"x'{key_hex}{salt_hex}'\"")
+            conn.execute("PRAGMA cipher_page_size = 4096")
+            conn.execute("PRAGMA kdf_iter = 256000")
+            conn.execute("PRAGMA cipher_hmac_algorithm = HMAC_SHA512")
+            conn.execute("PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512")
+            conn.execute("PRAGMA cache_size = -2048")
+            conn.execute("PRAGMA busy_timeout = 3000")
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            return conn
+
+        uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+        try:
+            conn = sqlcipher3.connect(uri, uri=True, check_same_thread=False)
+            return _configure(conn)
+        except Exception:
+            # Fallback when WAL DB lacks -shm for mode=ro URI; still enforce query_only=ON
+            conn = sqlcipher3.connect(str(db_path), check_same_thread=False)
+            try:
+                return _configure(conn)
+            except Exception:
+                conn.close()
+                raise

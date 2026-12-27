@@ -1,0 +1,590 @@
+"""aiohttp Unix Socket (and optional TCP) REST + SSE server for wechatd."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import json
+import logging
+import mimetypes
+import os
+import re
+import shutil
+import tempfile
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from aiohttp import web
+
+from wechat_box.atspi_tree import AtspiBackend, detect_login_state
+from wechat_box.ui_queue import UIQueue, UIQueueError
+
+logger = logging.getLogger(__name__)
+
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _error_response(code: str, message: str, status: int) -> web.Response:
+    return web.json_response({"ok": False, "error": code, "message": message}, status=status)
+
+
+def _parse_single_range(range_header: str, total_size: int) -> tuple[int, int] | None:
+    """Parse an HTTP Range header (e.g. 'bytes=10-49', 'bytes=10-', 'bytes=-20').
+
+    Returns inclusive (start, end) or raises ValueError on unsatisfiable/invalid range.
+    """
+    value = range_header.strip()
+    if "," in value:
+        # Take first range spec if multi-range is sent.
+        value = value.split(",", 1)[0].strip()
+    match = _RANGE_RE.match(value)
+    if not match:
+        raise ValueError(f"Malformed Range header: {range_header!r}")
+
+    start_s, end_s = match.group(1), match.group(2)
+    if not start_s and not end_s:
+        raise ValueError("Empty byte range")
+    if total_size <= 0:
+        raise ValueError("Cannot satisfy range on empty resource")
+
+    if not start_s:
+        suffix = int(end_s)
+        if suffix <= 0:
+            raise ValueError("Zero suffix range")
+        start = max(0, total_size - suffix)
+        end = total_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else total_size - 1
+        if start >= total_size or end < start:
+            raise ValueError(f"Range {start}-{end} out of bounds for size {total_size}")
+        end = min(end, total_size - 1)
+
+    return start, end
+
+
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 65536) -> Iterator[bytes]:
+    remaining = end - start + 1
+    with path.open("rb") as fh:
+        fh.seek(start)
+        while remaining > 0:
+            buf = fh.read(min(chunk_size, remaining))
+            if not buf:
+                break
+            remaining -= len(buf)
+            yield buf
+
+
+def _format_sse_event(event: dict[str, Any]) -> bytes:
+    event_id = int(event["id"])
+    event_type = str(event["type"])
+    payload = {
+        "id": event_id,
+        "type": event_type,
+        "timestamp": int(event.get("timestamp", int(time.time()))),
+        "data": event.get("data", {}),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return f"id: {event_id}\nevent: {event_type}\ndata: {encoded}\n\n".encode()
+
+
+def _sanitize_filename(name: str) -> str:
+    raw = unquote(name) if "%" in name else name
+    base = Path(raw).name.strip()
+    if not base or base in {".", ".."}:
+        return "upload.bin"
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff._ -]+", "_", base).strip()
+    return (cleaned or "upload.bin")[:180]
+
+
+class WeChatdServer:
+    """Internal REST + SSE daemon serving tg-bridge over Unix Socket (or TCP in tests)."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        watcher: Any,
+        ui_queue: UIQueue,
+        atspi: AtspiBackend,
+        supervisor: Any | None = None,
+        sock_path: Path | str | None = None,
+        host: str | None = None,
+        port: int | None = None,
+        staging_dir: Path | str = "/run/wxbridge/staging",
+        keepalive_interval: float = 15.0,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
+        if not token:
+            raise ValueError("Bearer token must be non-empty")
+        self._token = token
+        self._watcher = watcher
+        self._ui_queue = ui_queue
+        self._atspi = atspi
+        self._supervisor = supervisor
+        self.sock_path = Path(sock_path) if sock_path is not None else None
+        self.host = host
+        self.port = port
+        self.staging_dir = Path(staging_dir)
+        self._keepalive_interval = keepalive_interval
+        self._status_provider = status_provider
+        self._started_at = time.monotonic()
+        self._shutdown_event = asyncio.Event()
+
+        self.app = self._build_app()
+        self._runner: web.AppRunner | None = None
+        self._site: web.BaseSite | None = None
+        self.bound_port: int | None = None
+
+    def _build_app(self) -> web.Application:
+        app = web.Application(
+            middlewares=[self._auth_and_error_middleware],
+            client_max_size=256 * 1024 * 1024,
+        )
+        app.router.add_get("/v1/status", self._handle_status)
+        app.router.add_post("/v1/auth/login", self._handle_auth_login)
+        app.router.add_get("/v1/auth/screen", self._handle_auth_screen)
+        app.router.add_get("/v1/events", self._handle_events)
+        app.router.add_get("/v1/contacts", self._handle_contacts)
+        app.router.add_get("/v1/groups/{room_id}/members", self._handle_group_members)
+        app.router.add_get("/v1/avatars/{wx_id}", self._handle_avatar)
+        app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
+        app.router.add_post("/v1/send/text", self._handle_send_text)
+        app.router.add_post("/v1/send/media", self._handle_send_media)
+        return app
+
+    @web.middleware
+    async def _auth_and_error_middleware(
+        self,
+        request: web.Request,
+        handler: Callable[[web.Request], Any],
+    ) -> web.StreamResponse:
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return _error_response("unauthorized", "Missing Bearer authorization token", 401)
+        supplied = auth_header[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied, self._token):
+            return _error_response("unauthorized", "Invalid Bearer authorization token", 401)
+
+        try:
+            return await handler(request)
+        except UIQueueError as exc:
+            return _error_response(exc.code, exc.message, exc.status_code)
+        except web.HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Unhandled error on %s %s", request.method, request.path)
+            return _error_response("internal_error", str(exc), 500)
+
+    def _compute_status(self) -> dict[str, Any]:
+        if self._status_provider is not None:
+            return self._status_provider()
+
+        sup = self._supervisor
+        wechat_pid = getattr(sup, "wechat_pid", None) if sup is not None else None
+        wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
+        root = self._atspi.get_wechat_root() if wechat_running else None
+        login_state = detect_login_state(root, wechat_running)
+
+        return {
+            "ok": True,
+            "wechat_pid": wechat_pid,
+            "login_state": login_state,
+            "wxid": str(getattr(self._watcher, "self_wxid", "") or ""),
+            "nickname": str(getattr(self._watcher, "self_nickname", "") or ""),
+            "db_ready": bool(getattr(self._watcher, "is_ready", False)),
+            "ui_queue_depth": self._ui_queue.queue_depth,
+            "vnc_listen": str(getattr(sup, "vnc_listen", "127.0.0.1:6080")) if sup is not None else "127.0.0.1:6080",
+            "proxy_mode": str(getattr(sup, "proxy_mode", "direct")) if sup is not None else "direct",
+            "uptime_sec": (
+                float(getattr(sup, "uptime_sec", 0.0))
+                if sup is not None
+                else round(max(0.0, time.monotonic() - self._started_at), 2)
+            ),
+        }
+
+    async def _handle_status(self, _request: web.Request) -> web.Response:
+        return web.json_response(self._compute_status())
+
+    async def _handle_auth_login(self, _request: web.Request) -> web.Response:
+        result = await self._ui_queue.trigger_login_action()
+        return web.json_response(result)
+
+    async def _handle_auth_screen(self, _request: web.Request) -> web.Response:
+        png_bytes = await self._ui_queue.capture_screen()
+        return web.Response(body=png_bytes, content_type="image/png")
+
+    async def _handle_events(self, request: web.Request) -> web.StreamResponse:
+        raw_after = request.query.get("after")
+        if raw_after is None:
+            raw_after = request.headers.get("Last-Event-ID", "0")
+        try:
+            cursor = int(raw_after)
+            if cursor < 0:
+                raise ValueError("after must be >= 0")
+        except ValueError:
+            return _error_response("bad_request", f"Invalid after cursor: {raw_after!r}", 400)
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+
+        try:
+            # First flush any backlog events > cursor.
+            backlog = self._watcher.get_events_after(cursor, limit=200)
+            for evt in backlog:
+                await resp.write(_format_sse_event(evt))
+                cursor = max(cursor, int(evt["id"]))
+
+            # Then stream live events until client disconnects or server shuts down.
+            while not self._shutdown_event.is_set():
+                wait_task = asyncio.create_task(
+                    self._watcher.wait_for_events(cursor, timeout=self._keepalive_interval)
+                )
+                stop_task = asyncio.create_task(self._shutdown_event.wait())
+                done, pending = await asyncio.wait(
+                    {wait_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+                if stop_task in done and self._shutdown_event.is_set():
+                    break
+
+                events = wait_task.result() if wait_task in done else []
+                if events:
+                    for evt in events:
+                        await resp.write(_format_sse_event(evt))
+                        cursor = max(cursor, int(evt["id"]))
+                else:
+                    await resp.write(b": keepalive\n\n")
+        except (ConnectionResetError, asyncio.CancelledError, BrokenPipeError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                await resp.write_eof()
+
+        return resp
+
+    async def _handle_contacts(self, _request: web.Request) -> web.Response:
+        contacts = self._watcher.get_contacts()
+        return web.json_response({"ok": True, "contacts": contacts})
+
+    async def _handle_group_members(self, request: web.Request) -> web.Response:
+        room_id = request.match_info["room_id"]
+        info = self._watcher.get_group_members(room_id)
+        if info is None:
+            return _error_response("not_found", f"Group {room_id!r} not found", 404)
+        return web.json_response(
+            {
+                "ok": True,
+                "room_id": str(info.get("room_id", room_id)),
+                "title": str(info.get("title", "")),
+                "members": list(info.get("members", [])),
+            }
+        )
+
+    async def _handle_avatar(self, request: web.Request) -> web.Response:
+        wx_id = request.match_info["wx_id"]
+        result = self._watcher.get_avatar(wx_id)
+        if result is None:
+            return _error_response("not_found", f"Avatar for {wx_id!r} not found", 404)
+        raw_bytes, mime = result
+        return web.Response(body=raw_bytes, content_type=mime or "image/jpeg")
+
+    async def _handle_media(self, request: web.Request) -> web.StreamResponse:
+        msg_uid = request.match_info["msg_uid"]
+        tier = request.query.get("tier", "full").strip().lower()
+        if tier not in {"thumb", "full"}:
+            return _error_response("bad_request", f"Invalid tier {tier!r}; expected 'thumb' or 'full'", 400)
+
+        info = self._watcher.resolve_media(msg_uid, tier=tier)
+        if info is None:
+            return _error_response("media_not_found", f"Media not found for {msg_uid!r} (tier={tier})", 404)
+
+        raw_path = info.get("path")
+        if not raw_path:
+            return _error_response("media_not_found", f"No media file path for {msg_uid!r}", 404)
+        file_path = Path(raw_path)
+        if not file_path.is_file():
+            return _error_response("media_not_found", f"Media file missing on disk: {file_path.name}", 404)
+
+        is_dat = bool(info.get("is_dat", False))
+        xor_key = info.get("xor_key")
+        aes_key = info.get("aes_key")
+        range_header = request.headers.get("Range")
+
+        if is_dat:
+            from wechat_box.dat_decrypt import stream_decrypted_dat
+
+            # Determine total decrypted size & MIME first when handling suffix or validating Range.
+            if range_header:
+                try:
+                    probe_iter, total_size, detected_mime = stream_decrypted_dat(
+                        file_path, start=0, end=0, xor_key=xor_key, aes_key=aes_key
+                    )
+                    # Exhaust or discard 1-byte probe cleanly
+                    for _ in probe_iter:
+                        break
+                    start, end = _parse_single_range(range_header, total_size)
+                except ValueError as exc:
+                    if "out of bounds" in str(exc) or "empty resource" in str(exc) or "Zero suffix" in str(exc):
+                        return web.Response(
+                            status=416,
+                            headers={"Content-Range": f"bytes */{locals().get('total_size', 0)}"},
+                        )
+                    return _error_response("bad_request", str(exc), 400)
+
+                chunk_iter, total_size, detected_mime = stream_decrypted_dat(
+                    file_path, start=start, end=end, xor_key=xor_key, aes_key=aes_key
+                )
+                mime = info.get("mime") or detected_mime or "application/octet-stream"
+                return await self._stream_chunks(
+                    request,
+                    chunk_iter,
+                    status=206,
+                    mime=mime,
+                    content_length=end - start + 1,
+                    content_range=f"bytes {start}-{end}/{total_size}",
+                )
+
+            chunk_iter, total_size, detected_mime = stream_decrypted_dat(
+                file_path, start=0, end=None, xor_key=xor_key, aes_key=aes_key
+            )
+            mime = info.get("mime") or detected_mime or "application/octet-stream"
+            return await self._stream_chunks(
+                request,
+                chunk_iter,
+                status=200,
+                mime=mime,
+                content_length=total_size,
+            )
+
+        # Plain unencrypted file on disk
+        total_size = file_path.stat().st_size
+        guessed_mime, _ = mimetypes.guess_type(str(file_path))
+        mime = info.get("mime") or guessed_mime or "application/octet-stream"
+
+        if range_header:
+            try:
+                start, end = _parse_single_range(range_header, total_size)
+            except ValueError as exc:
+                if "out of bounds" in str(exc) or "empty resource" in str(exc) or "Zero suffix" in str(exc):
+                    return web.Response(status=416, headers={"Content-Range": f"bytes */{total_size}"})
+                return _error_response("bad_request", str(exc), 400)
+
+            return await self._stream_chunks(
+                request,
+                _iter_file_range(file_path, start, end),
+                status=206,
+                mime=mime,
+                content_length=end - start + 1,
+                content_range=f"bytes {start}-{end}/{total_size}",
+            )
+
+        return await self._stream_chunks(
+            request,
+            _iter_file_range(file_path, 0, total_size - 1) if total_size > 0 else iter(()),
+            status=200,
+            mime=mime,
+            content_length=total_size,
+        )
+
+    async def _stream_chunks(
+        self,
+        request: web.Request,
+        chunks: Iterator[bytes] | AsyncIterator[bytes],
+        *,
+        status: int,
+        mime: str,
+        content_length: int,
+        content_range: str | None = None,
+    ) -> web.StreamResponse:
+        headers: dict[str, str] = {
+            "Accept-Ranges": "bytes",
+            "Content-Type": mime,
+            "Content-Length": str(content_length),
+        }
+        if content_range is not None:
+            headers["Content-Range"] = content_range
+
+        resp = web.StreamResponse(status=status, headers=headers)
+        await resp.prepare(request)
+        if isinstance(chunks, AsyncIterator):
+            async for chunk in chunks:
+                if chunk:
+                    await resp.write(chunk)
+        else:
+            for chunk in chunks:
+                if chunk:
+                    await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+
+    async def _handle_send_text(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be valid JSON", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        thread_id = str(body.get("thread_id") or "").strip()
+        text = str(body.get("text") or "")
+        quote_prefix = str(body.get("quote_prefix") or "")
+        mentions_raw = body.get("mentions")
+        mentions: list[dict[str, str]] | None = None
+        if mentions_raw is not None:
+            if not isinstance(mentions_raw, list):
+                return _error_response("bad_request", "mentions must be a list", 400)
+            mentions = [m for m in mentions_raw if isinstance(m, dict)]
+
+        result = await self._ui_queue.send_text(
+            thread_id=thread_id,
+            text=text,
+            quote_prefix=quote_prefix,
+            mentions=mentions,
+        )
+        return web.json_response(result)
+
+    async def _handle_send_media(self, request: web.Request) -> web.Response:
+        content_type = (request.content_type or "").lower()
+
+        if content_type.startswith("multipart/"):
+            return await self._handle_send_media_multipart(request)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be JSON or multipart/form-data", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        thread_id = str(body.get("thread_id") or "").strip()
+        kind = str(body.get("kind") or "file").strip()
+        file_path = str(body.get("file_path") or "").strip()
+        caption = str(body.get("caption") or "")
+        if not thread_id or not file_path:
+            return _error_response("bad_request", "thread_id and file_path are required", 400)
+
+        result = await self._ui_queue.send_media(
+            thread_id=thread_id,
+            kind=kind,
+            file_path=Path(file_path),
+            caption=caption,
+        )
+        return web.json_response(result)
+
+    async def _handle_send_media_multipart(self, request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        thread_id = ""
+        kind = "file"
+        caption = ""
+        explicit_filename = ""
+        temp_dir: Path | None = None
+        temp_file: Path | None = None
+
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                field_name = part.name or ""
+                if field_name == "thread_id":
+                    thread_id = (await part.text()).strip()
+                elif field_name == "kind":
+                    kind = (await part.text()).strip() or "file"
+                elif field_name == "caption":
+                    caption = await part.text()
+                elif field_name == "filename":
+                    explicit_filename = (await part.text()).strip()
+                elif field_name == "file":
+                    fname = _sanitize_filename(explicit_filename or part.filename or "upload.bin")
+                    temp_dir = Path(tempfile.mkdtemp(prefix="wxup_", dir=str(self.staging_dir)))
+                    temp_file = temp_dir / fname
+                    with temp_file.open("wb") as out:
+                        while True:
+                            chunk = await part.read_chunk(65536)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+
+            if not thread_id:
+                return _error_response("bad_request", "multipart field 'thread_id' is required", 400)
+            if temp_file is None or not temp_file.is_file():
+                return _error_response("bad_request", "multipart field 'file' is required", 400)
+
+            if explicit_filename and temp_dir is not None:
+                desired_name = _sanitize_filename(explicit_filename)
+                if temp_file.name != desired_name:
+                    renamed = temp_dir / desired_name
+                    temp_file.rename(renamed)
+                    temp_file = renamed
+
+            result = await self._ui_queue.send_media(
+                thread_id=thread_id,
+                kind=kind,
+                file_path=temp_file,
+                caption=caption,
+            )
+            return web.json_response(result)
+        finally:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    async def start(self) -> None:
+        """Bind and start serving on Unix Domain Socket (if configured) or TCP host:port."""
+        self._shutdown_event.clear()
+        self._runner = web.AppRunner(self.app, access_log=None)
+        await self._runner.setup()
+
+        if self.sock_path is not None:
+            self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                if self.sock_path.exists():
+                    self.sock_path.unlink()
+            site = web.UnixSite(self._runner, str(self.sock_path))
+            await site.start()
+            with contextlib.suppress(OSError):
+                os.chmod(self.sock_path, 0o660)
+            self._site = site
+            logger.info("wechatd listening on unix://%s", self.sock_path)
+        else:
+            bind_host = self.host or "127.0.0.1"
+            bind_port = 0 if self.port is None else self.port
+            site = web.TCPSite(self._runner, bind_host, bind_port)
+            await site.start()
+            self._site = site
+            sockets = getattr(site, "_server", None)
+            if sockets is not None and getattr(sockets, "sockets", None):
+                self.bound_port = int(sockets.sockets[0].getsockname()[1])
+            else:
+                self.bound_port = bind_port
+            logger.info("wechatd listening on http://%s:%s", bind_host, self.bound_port)
+
+    async def stop(self) -> None:
+        """Gracefully close active SSE streams, stop HTTP server, and clean up socket."""
+        self._shutdown_event.set()
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+        if self.sock_path is not None:
+            with contextlib.suppress(OSError):
+                self.sock_path.unlink(missing_ok=True)

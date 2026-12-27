@@ -1,0 +1,127 @@
+services:
+  token-init:
+    image: alpine:3.20
+    restart: "no"
+    volumes:
+      - wxbridge_run:/run/wxbridge
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        umask 077
+        mkdir -p /run/wxbridge/staging
+        chmod 700 /run/wxbridge/staging
+        if [ ! -s /run/wxbridge/token ]; then
+          od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /run/wxbridge/token
+        fi
+        chmod 600 /run/wxbridge/token
+        rm -f /run/wxbridge/wechatd.sock
+
+  wechat-box:
+    # Prebuilt by GitHub Actions (.github/workflows/image.yml).
+    # To build locally from source instead, overlay compose.build.yaml:
+    #   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+    image: ${WECHAT_BOX_IMAGE:-ghcr.io/speedupmaster/wechat-linux-tg-wechat-box:latest}
+    platform: linux/amd64
+    restart: unless-stopped
+    depends_on:
+      token-init:
+        condition: service_completed_successfully
+    networks:
+      - wx_net
+    ports:
+      # Localhost-only noVNC binding for emergency GUI inspection via SSH tunnel.
+      # Never bind 0.0.0.0 or expose raw VNC (5901) publicly.
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
+    volumes:
+      - wechat_home:/var/lib/wechat
+      - wxbridge_run:/run/wxbridge
+    mem_limit: 700m
+    shm_size: 512m
+    deploy:
+      resources:
+        limits:
+          memory: 700M
+    # Required only when optional WECHAT_PROXY is enabled for NIC-level tun2socks
+    # (hev-socks5-tunnel). Zero LD_PRELOAD or process injection is ever used.
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      DISPLAY: ":1"
+      VNC_GEOMETRY: ${VNC_GEOMETRY:-1280x800}
+      VNC_DEPTH: "24"
+      NOVNC_PORT: "6080"
+      WECHAT_HOME: /var/lib/wechat
+      WECHATD_SOCK: ${WECHATD_SOCK:-/run/wxbridge/wechatd.sock}
+      WECHATD_TOKEN_FILE: ${WECHATD_TOKEN_FILE:-/run/wxbridge/token}
+      WECHATD_STAGING_DIR: ${WECHATD_STAGING_DIR:-/run/wxbridge/staging}
+      WECHAT_PROXY: ${WECHAT_PROXY:-}
+      WECHAT_PROXY_BYPASS_CIDRS: ${WECHAT_PROXY_BYPASS_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8}
+      NO_AT_BRIDGE: "0"
+      GTK_MODULES: "gail:atk-bridge"
+      QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1"
+      QT_ACCESSIBILITY: "1"
+      ACCESSIBILITY_ENABLED: "1"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: ${TZ:-Asia/Shanghai}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          TOKEN="$$(cat "$${WECHATD_TOKEN_FILE:-/run/wxbridge/token}")"
+          curl -fsS --unix-socket "$${WECHATD_SOCK:-/run/wxbridge/wechatd.sock}" \
+            -H "Authorization: Bearer $$TOKEN" http://localhost/v1/status >/dev/null
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+
+  tg-bridge:
+    image: ${TG_BRIDGE_IMAGE:-ghcr.io/speedupmaster/wechat-linux-tg-tg-bridge:latest}
+    restart: unless-stopped
+    depends_on:
+      token-init:
+        condition: service_completed_successfully
+      wechat-box:
+        condition: service_started
+    networks:
+      - tg_net
+    volumes:
+      - bridge_data:/app/data
+      - wxbridge_run:/run/wxbridge
+    mem_limit: 250m
+    deploy:
+      resources:
+        limits:
+          memory: 250M
+    command: ["python", "-m", "tg_bridge"]
+    environment:
+      TG_API_ID: ${TG_API_ID:?TG_API_ID is required}
+      TG_API_HASH: ${TG_API_HASH:?TG_API_HASH is required}
+      TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
+      BRIDGE_MODE: ${BRIDGE_MODE:-groups}
+      TG_PROXY: ${TG_PROXY:-}
+      WECHATD_SOCK: ${WECHATD_SOCK:-/run/wxbridge/wechatd.sock}
+      WECHATD_TOKEN_FILE: ${WECHATD_TOKEN_FILE:-/run/wxbridge/token}
+      WECHATD_STAGING_DIR: ${WECHATD_STAGING_DIR:-/run/wxbridge/staging}
+      DATA_DIR: /app/data
+      BRIDGE_DATA_DIR: /app/data
+      BRIDGE_DB_PATH: /app/data/bridge.db
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: ${TZ:-Asia/Shanghai}
+
+networks:
+  # Isolated network namespace for wechat-box so optional tun2socks routing
+  # never impacts tg-bridge's direct connection to Telegram.
+  wx_net:
+    driver: bridge
+  tg_net:
+    driver: bridge
+
+volumes:
+  wechat_home:
+  bridge_data:
+  wxbridge_run:

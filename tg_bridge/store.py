@@ -1,0 +1,981 @@
+"""SQLite state store — 100% schema-compatible with legacy wechat-telegram-bridge `bridge.db`.
+
+Preserves all legacy tables (`kv`, `threads`, `topics`, `msgmap`, `sent`, `articles`,
+`article_cache`, `chat_histories`, `red_packets`, `tg_fwd_index`, `moment_notices`,
+`tg_outbox`, `sticker_packs`, `sticker_pack_items`) without dropping any table or column.
+
+Migration safeguard:
+The `wechatd` integer SSE cursor is stored under `kv` key `"wechatd_cursor"`, NEVER under
+legacy `"cursor"`, so migrating an existing `bridge.db` starts cleanly from cursor 0 without
+colliding with an old `agent-wechat` cursor value.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+SENT_MAX_ROWS = 5_000
+MSGMAP_MAX_ROWS = 100_000
+ARTICLES_MAX_ROWS = 20_000
+HISTORIES_MAX_ROWS = 20_000
+RED_PACKETS_MAX_ROWS = 5_000
+MOMENT_NOTICES_MAX_ROWS = 2_000
+PRUNE_EVERY_WRITES = 200
+
+WECHATD_CURSOR_KEY = "wechatd_cursor"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS threads (
+    wx_thread  TEXT PRIMARY KEY,
+    tg_chat    INTEGER NOT NULL UNIQUE,
+    title      TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS topics (
+    wx_thread  TEXT PRIMARY KEY,
+    tg_chat    INTEGER NOT NULL,
+    tg_topic   INTEGER NOT NULL,
+    title      TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE (tg_chat, tg_topic)
+);
+CREATE TABLE IF NOT EXISTS msgmap (
+    tg_chat   INTEGER NOT NULL,
+    side      TEXT NOT NULL,
+    tg_msg    INTEGER NOT NULL,
+    wx_thread TEXT NOT NULL,
+    wx_msg    TEXT,
+    wx_server TEXT,
+    PRIMARY KEY (tg_chat, side, tg_msg)
+);
+CREATE TABLE IF NOT EXISTS sent (
+    wx_thread TEXT NOT NULL,
+    wx_server TEXT NOT NULL,
+    PRIMARY KEY (wx_thread, wx_server)
+);
+CREATE TABLE IF NOT EXISTS articles (
+    id         TEXT PRIMARY KEY,
+    url        TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS article_cache (
+    url         TEXT PRIMARY KEY,
+    final_url   TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    account     TEXT NOT NULL DEFAULT '',
+    author      TEXT NOT NULL DEFAULT '',
+    published   INTEGER NOT NULL DEFAULT 0,
+    cover       TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    content     TEXT NOT NULL DEFAULT '',
+    fetched_at  INTEGER NOT NULL,
+    accessed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS article_cache_accessed ON article_cache (accessed_at);
+CREATE TABLE IF NOT EXISTS chat_histories (
+    id          TEXT PRIMARY KEY,
+    wx_msg      TEXT NOT NULL UNIQUE,
+    wx_thread   TEXT NOT NULL,
+    wx_server   TEXT NOT NULL DEFAULT '',
+    source_json TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_histories_server ON chat_histories (wx_thread, wx_server);
+CREATE TABLE IF NOT EXISTS red_packets (
+    id              TEXT PRIMARY KEY,
+    wx_msg          TEXT NOT NULL UNIQUE,
+    wx_thread       TEXT NOT NULL,
+    wx_server       TEXT NOT NULL DEFAULT '',
+    claimed_cents   INTEGER NOT NULL DEFAULT 0,
+    inline_msg_json TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS red_packets_server ON red_packets (wx_thread, wx_server);
+CREATE INDEX IF NOT EXISTS msgmap_wx_msg ON msgmap (wx_msg);
+CREATE INDEX IF NOT EXISTS msgmap_wx_server ON msgmap (wx_thread, wx_server);
+CREATE INDEX IF NOT EXISTS msgmap_chat_thread ON msgmap (tg_chat, wx_thread, tg_msg);
+CREATE INDEX IF NOT EXISTS msgmap_side_tg_msg ON msgmap (side, tg_msg);
+CREATE TABLE IF NOT EXISTS tg_fwd_index (
+    tg_chat     INTEGER NOT NULL,
+    side        TEXT NOT NULL,
+    tg_msg      INTEGER NOT NULL,
+    tg_date     INTEGER NOT NULL,
+    sender_kind TEXT NOT NULL,
+    media_uid   TEXT NOT NULL DEFAULT '',
+    text_hash   TEXT NOT NULL DEFAULT '',
+    wx_thread   TEXT NOT NULL,
+    wx_msg      TEXT,
+    wx_server   TEXT,
+    PRIMARY KEY (tg_chat, side, tg_msg)
+);
+CREATE INDEX IF NOT EXISTS tg_fwd_index_date ON tg_fwd_index (tg_date, sender_kind);
+CREATE INDEX IF NOT EXISTS tg_fwd_index_media ON tg_fwd_index (media_uid, tg_date);
+CREATE INDEX IF NOT EXISTS tg_fwd_index_server ON tg_fwd_index (wx_thread, wx_server);
+CREATE TABLE IF NOT EXISTS moment_notices (
+    notice_id  TEXT PRIMARY KEY,
+    moment_id  TEXT NOT NULL,
+    comment_id TEXT NOT NULL DEFAULT '',
+    tg_chat    INTEGER NOT NULL,
+    tg_msg     INTEGER NOT NULL,
+    tg_text    TEXT NOT NULL DEFAULT '',
+    removed    INTEGER NOT NULL DEFAULT 0,
+    deleted    INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS moment_notices_comment ON moment_notices (moment_id, comment_id);
+CREATE TABLE IF NOT EXISTS tg_outbox (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key   TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    dedupe_key    TEXT NOT NULL DEFAULT '',
+    payload_json  TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL,
+    last_error    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS tg_outbox_session ON tg_outbox (session_key, id);
+CREATE INDEX IF NOT EXISTS tg_outbox_retry ON tg_outbox (next_retry_at, id);
+CREATE INDEX IF NOT EXISTS tg_outbox_dedupe ON tg_outbox (dedupe_key) WHERE dedupe_key != '';
+CREATE TABLE IF NOT EXISTS sticker_packs (
+    short_name  TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    alias       TEXT NOT NULL,
+    volume      INTEGER NOT NULL DEFAULT 1,
+    title       TEXT NOT NULL,
+    count       INTEGER NOT NULL DEFAULT 0,
+    is_full     INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    UNIQUE (kind, alias, volume)
+);
+CREATE INDEX IF NOT EXISTS sticker_packs_kind_alias ON sticker_packs (kind, alias, volume);
+CREATE TABLE IF NOT EXISTS sticker_pack_items (
+    short_name     TEXT NOT NULL,
+    content_hash   TEXT NOT NULL,
+    file_id        TEXT NOT NULL,
+    file_unique_id TEXT NOT NULL DEFAULT '',
+    tg_doc_id      INTEGER NOT NULL DEFAULT 0,
+    sticker_format TEXT NOT NULL,
+    emoji          TEXT NOT NULL DEFAULT '😊',
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (short_name, content_hash)
+);
+CREATE INDEX IF NOT EXISTS sticker_pack_items_hash ON sticker_pack_items (content_hash);
+CREATE INDEX IF NOT EXISTS sticker_pack_items_uid ON sticker_pack_items (file_unique_id) WHERE file_unique_id != '';
+CREATE INDEX IF NOT EXISTS sticker_pack_items_doc ON sticker_pack_items (tg_doc_id) WHERE tg_doc_id != 0;
+"""
+
+
+class Store:
+    """Lossless SQLite state store compatible with legacy `bridge.db`."""
+
+    _OUTBOX_DROP_STATS_KEY = "tg_outbox_drop_stats"
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        max_sent: int = SENT_MAX_ROWS,
+        max_msgmap: int = MSGMAP_MAX_ROWS,
+        max_articles: int = ARTICLES_MAX_ROWS,
+        max_histories: int = HISTORIES_MAX_ROWS,
+        max_red_packets: int = RED_PACKETS_MAX_ROWS,
+        max_moment_notices: int = MOMENT_NOTICES_MAX_ROWS,
+        prune_interval: int = PRUNE_EVERY_WRITES,
+    ):
+        db_path = Path(path)
+        if str(db_path) != ":memory:":
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = db_path
+        self.db = sqlite3.connect(str(db_path), isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA cache_size=-2048")
+        self.db.execute("PRAGMA journal_size_limit=4194304")
+        self.db.execute("PRAGMA temp_store=FILE")
+        self.db.executescript(SCHEMA)
+
+        # Additive-only migrations for older legacy bridge.db schemas
+        mn_cols = {r[1] for r in self.db.execute("PRAGMA table_info(moment_notices)").fetchall()}
+        if "deleted" not in mn_cols:
+            self.db.execute("ALTER TABLE moment_notices ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        rp_cols = {r[1] for r in self.db.execute("PRAGMA table_info(red_packets)").fetchall()}
+        if "claimed_cents" not in rp_cols:
+            self.db.execute("ALTER TABLE red_packets ADD COLUMN claimed_cents INTEGER NOT NULL DEFAULT 0")
+        if "inline_msg_json" not in rp_cols:
+            self.db.execute("ALTER TABLE red_packets ADD COLUMN inline_msg_json TEXT NOT NULL DEFAULT ''")
+
+        self._cache_seq = 0
+        self._closed = False
+        self._max_sent = max(0, int(max_sent))
+        self._max_msgmap = max(0, int(max_msgmap))
+        self._max_articles = max(0, int(max_articles))
+        self._max_histories = max(0, int(max_histories))
+        self._max_red_packets = max(0, int(max_red_packets))
+        self._max_moment_notices = max(0, int(max_moment_notices))
+        self._prune_interval = max(0, int(prune_interval))
+        self._write_count = 0
+        self._prune_skip: dict[str, tuple[int, int]] = {}
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self.db.close()
+
+    def shrink_memory(self) -> None:
+        if self._closed or self.db.in_transaction:
+            return
+        with contextlib.suppress(Exception):
+            self.db.execute("PRAGMA shrink_memory")
+
+    @contextlib.contextmanager
+    def _tx(self):
+        if self.db.in_transaction:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        else:
+            if self.db.in_transaction:
+                self.db.execute("COMMIT")
+
+    # --- bounded row pruning ----------------------------------------------
+    def _table_may_exceed(self, table: str, keep: int) -> bool:
+        if keep <= 0:
+            return False
+        bounds = self.db.execute(f"SELECT MIN(rowid), MAX(rowid) FROM {table}").fetchone()
+        if not bounds or bounds[0] is None:
+            self._prune_skip.pop(table, None)
+            return False
+        min_id, max_id = int(bounds[0]), int(bounds[1])
+        if max_id - min_id < keep:
+            self._prune_skip.pop(table, None)
+            return False
+        skip = self._prune_skip.get(table)
+        if skip is not None:
+            checked_max_id, checked_count = skip
+            if checked_count + max(0, max_id - checked_max_id) <= keep:
+                return False
+        return True
+
+    def _prune_table(self, table: str, keep: int) -> int:
+        if not self._table_may_exceed(table, keep):
+            return 0
+        row = self.db.execute(
+            f"SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?",
+            (keep - 1,),
+        ).fetchone()
+        if not row:
+            cnt_row = self.db.execute(f"SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM {table}").fetchone()
+            actual_count = int(cnt_row[0]) if cnt_row else 0
+            max_id = int(cnt_row[1]) if cnt_row else 0
+            self._prune_skip[table] = (max_id, actual_count)
+            return 0
+        cur = self.db.execute(f"DELETE FROM {table} WHERE rowid < ?", (row[0],))
+        deleted = max(0, cur.rowcount)
+        max_row = self.db.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {table}").fetchone()
+        max_id = int(max_row[0]) if max_row else 0
+        self._prune_skip[table] = (max_id, keep)
+        return deleted
+
+    def prune(
+        self,
+        *,
+        max_sent: int | None = None,
+        max_msgmap: int | None = None,
+        max_articles: int | None = None,
+        max_histories: int | None = None,
+        max_red_packets: int | None = None,
+        max_moment_notices: int | None = None,
+    ) -> dict[str, int]:
+        limits = (
+            ("sent", self._max_sent if max_sent is None else max(0, int(max_sent))),
+            ("msgmap", self._max_msgmap if max_msgmap is None else max(0, int(max_msgmap))),
+            ("tg_fwd_index", self._max_msgmap if max_msgmap is None else max(0, int(max_msgmap))),
+            ("articles", self._max_articles if max_articles is None else max(0, int(max_articles))),
+            ("chat_histories", self._max_histories if max_histories is None else max(0, int(max_histories))),
+            ("red_packets", self._max_red_packets if max_red_packets is None else max(0, int(max_red_packets))),
+            (
+                "moment_notices",
+                self._max_moment_notices if max_moment_notices is None else max(0, int(max_moment_notices)),
+            ),
+        )
+        candidates = [(t, k) for t, k in limits if self._table_may_exceed(t, k)]
+        removed = {t: 0 for t, _ in limits}
+        if not candidates:
+            return removed
+        with self._tx():
+            for table, keep in candidates:
+                removed[table] = self._prune_table(table, keep)
+        if any(removed.values()):
+            self.shrink_memory()
+        return removed
+
+    def _maybe_prune(self) -> None:
+        self._write_count += 1
+        if self._prune_interval > 0 and self._write_count >= self._prune_interval:
+            self._write_count = 0
+            self.prune()
+
+    # --- kv ---------------------------------------------------------------
+    def get(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set(self, key: str, value: str) -> None:
+        self.db.execute(
+            "INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+
+    def delete(self, key: str) -> None:
+        self.db.execute("DELETE FROM kv WHERE key=?", (key,))
+
+    def get_int(self, key: str) -> int | None:
+        raw = self.get(key)
+        if raw is None or raw == "":
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def set_int(self, key: str, value: int) -> None:
+        self.set(key, str(int(value)))
+
+    # --- well-known kv helpers --------------------------------------------
+    def get_wechatd_cursor(self) -> int:
+        """Return the wechatd integer SSE cursor (distinct from legacy `cursor`!)."""
+        val = self.get_int(WECHATD_CURSOR_KEY)
+        return max(0, val) if val is not None else 0
+
+    def set_wechatd_cursor(self, cursor: int) -> None:
+        self.set_int(WECHATD_CURSOR_KEY, max(0, int(cursor)))
+
+    @property
+    def owner(self) -> int | None:
+        return self.get_int("owner")
+
+    @owner.setter
+    def owner(self, user_id: int) -> None:
+        self.set_int("owner", user_id)
+
+    @property
+    def forum_chat(self) -> int | None:
+        return self.get_int("forum_chat")
+
+    @forum_chat.setter
+    def forum_chat(self, chat_id: int | None) -> None:
+        if chat_id is None:
+            self.delete("forum_chat")
+        else:
+            self.set_int("forum_chat", chat_id)
+
+    @property
+    def oa_forum_chat(self) -> int | None:
+        return self.get_int("oa_forum_chat")
+
+    @oa_forum_chat.setter
+    def oa_forum_chat(self, chat_id: int | None) -> None:
+        if chat_id is None:
+            self.delete("oa_forum_chat")
+        else:
+            self.set_int("oa_forum_chat", chat_id)
+
+    def get_mode(self, default: str = "groups") -> str:
+        val = (self.get("mode") or "").strip().lower()
+        return val if val in ("groups", "topics") else default
+
+    def set_mode(self, mode: str) -> None:
+        mode = mode.strip().lower()
+        if mode not in ("groups", "topics"):
+            raise ValueError(f"Unsupported mode: {mode!r}")
+        self.set("mode", mode)
+
+    # --- threads (groups mode) --------------------------------------------
+    def chat_for_thread(self, wx_thread: str) -> int | None:
+        row = self.db.execute("SELECT tg_chat FROM threads WHERE wx_thread=?", (wx_thread,)).fetchone()
+        return int(row[0]) if row else None
+
+    def thread_for_chat(self, tg_chat: int) -> str | None:
+        row = self.db.execute("SELECT wx_thread FROM threads WHERE tg_chat=?", (int(tg_chat),)).fetchone()
+        return str(row[0]) if row else None
+
+    def link(self, wx_thread: str, tg_chat: int, title: str) -> None:
+        with self._tx():
+            self.db.execute("DELETE FROM threads WHERE wx_thread=? OR tg_chat=?", (wx_thread, int(tg_chat)))
+            self.db.execute(
+                "INSERT INTO threads(wx_thread,tg_chat,title,created_at) VALUES(?,?,?,?)",
+                (wx_thread, int(tg_chat), title, int(time.time())),
+            )
+
+    def unlink(self, wx_thread: str) -> None:
+        self.db.execute("DELETE FROM threads WHERE wx_thread=?", (wx_thread,))
+
+    def migrate_chat(self, old_chat: int, new_chat: int) -> None:
+        with self._tx():
+            self.db.execute("UPDATE threads SET tg_chat=? WHERE tg_chat=?", (int(new_chat), int(old_chat)))
+            self.db.execute("UPDATE topics SET tg_chat=? WHERE tg_chat=?", (int(new_chat), int(old_chat)))
+            self.db.execute("UPDATE msgmap SET tg_chat=? WHERE tg_chat=?", (int(new_chat), int(old_chat)))
+            self.db.execute("UPDATE tg_fwd_index SET tg_chat=? WHERE tg_chat=?", (int(new_chat), int(old_chat)))
+            self.db.execute("UPDATE moment_notices SET tg_chat=? WHERE tg_chat=?", (int(new_chat), int(old_chat)))
+
+    def linked_chats(self) -> set[int]:
+        return {int(r[0]) for r in self.db.execute("SELECT tg_chat FROM threads")}
+
+    def list_threads(self) -> list[tuple[str, int, str, int]]:
+        return [
+            (str(r[0]), int(r[1]), str(r[2]), int(r[3]))
+            for r in self.db.execute(
+                "SELECT wx_thread, tg_chat, COALESCE(title, ''), created_at FROM threads ORDER BY created_at DESC"
+            )
+        ]
+
+    def update_title(self, wx_thread: str, title: str) -> None:
+        self.db.execute("UPDATE threads SET title=? WHERE wx_thread=?", (title, wx_thread))
+
+    def thread_title(self, wx_thread: str) -> str | None:
+        row = self.db.execute(
+            "SELECT COALESCE(title, '') FROM threads WHERE wx_thread=?", (wx_thread,)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    # --- topics (topics mode & oaforum) -----------------------------------
+    def topic_for_thread(self, wx_thread: str) -> tuple[int, int] | None:
+        row = self.db.execute("SELECT tg_chat, tg_topic FROM topics WHERE wx_thread=?", (wx_thread,)).fetchone()
+        return (int(row[0]), int(row[1])) if row else None
+
+    def thread_for_topic(self, tg_chat: int, tg_topic: int) -> str | None:
+        row = self.db.execute(
+            "SELECT wx_thread FROM topics WHERE tg_chat=? AND tg_topic=?",
+            (int(tg_chat), int(tg_topic)),
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def thread_for_topic_group(self, tg_chat: int) -> str | None:
+        return self.thread_for_topic(tg_chat, 0)
+
+    def link_topic(self, wx_thread: str, tg_chat: int, tg_topic: int, title: str) -> None:
+        with self._tx():
+            self.db.execute(
+                "DELETE FROM topics WHERE wx_thread=? OR (tg_chat=? AND tg_topic=?)",
+                (wx_thread, int(tg_chat), int(tg_topic)),
+            )
+            self.db.execute(
+                "INSERT INTO topics(wx_thread,tg_chat,tg_topic,title,created_at) VALUES(?,?,?,?,?)",
+                (wx_thread, int(tg_chat), int(tg_topic), title, int(time.time())),
+            )
+
+    def link_topic_group(self, wx_thread: str, tg_chat: int, title: str) -> None:
+        self.link_topic(wx_thread, tg_chat, 0, title)
+
+    def unlink_topic(self, wx_thread: str) -> None:
+        self.db.execute("DELETE FROM topics WHERE wx_thread=?", (wx_thread,))
+
+    def list_topics(self, tg_chat: int) -> list[tuple[str, int, str, int]]:
+        return [
+            (str(r[0]), int(r[1]), str(r[2]), int(r[3]))
+            for r in self.db.execute(
+                "SELECT wx_thread, tg_topic, COALESCE(title, ''), created_at FROM topics "
+                "WHERE tg_chat=? AND tg_topic > 0 ORDER BY created_at DESC",
+                (int(tg_chat),),
+            )
+        ]
+
+    def list_all_topics(self) -> list[tuple[str, int, int, str, int]]:
+        return [
+            (str(r[0]), int(r[1]), int(r[2]), str(r[3]), int(r[4]))
+            for r in self.db.execute(
+                "SELECT wx_thread, tg_chat, tg_topic, COALESCE(title, ''), created_at FROM topics "
+                "ORDER BY created_at DESC"
+            )
+        ]
+
+    def list_topic_groups(self) -> list[tuple[str, int, str, int]]:
+        return [
+            (str(r[0]), int(r[1]), str(r[2]), int(r[3]))
+            for r in self.db.execute(
+                "SELECT wx_thread, tg_chat, COALESCE(title, ''), created_at FROM topics "
+                "WHERE tg_topic = 0 ORDER BY created_at DESC"
+            )
+        ]
+
+    def update_topic_title(self, wx_thread: str, title: str) -> None:
+        self.db.execute("UPDATE topics SET title=? WHERE wx_thread=?", (title, wx_thread))
+
+    def topic_title(self, wx_thread: str) -> str | None:
+        row = self.db.execute(
+            "SELECT COALESCE(title, '') FROM topics WHERE wx_thread=?", (wx_thread,)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def link_title(
+        self,
+        wx_thread: str,
+        *,
+        topics: bool,
+        forum_chat: int | None = None,
+        oa_forum_chat: int | None = None,
+        is_official_account: bool = False,
+    ) -> str:
+        active_forums: set[int] = set()
+        if topics and forum_chat:
+            active_forums.add(forum_chat)
+        if oa_forum_chat:
+            active_forums.add(oa_forum_chat)
+        if active_forums or topics:
+            row = self.db.execute(
+                "SELECT tg_chat, tg_topic, COALESCE(title, '') FROM topics WHERE wx_thread=?",
+                (wx_thread,),
+            ).fetchone()
+            if row:
+                tg_chat, tg_topic, title = int(row[0]), int(row[1]), str(row[2])
+                if tg_topic > 0 and tg_chat in active_forums:
+                    return title
+                if topics and tg_topic == 0 and tg_chat not in active_forums:
+                    return title
+        if not topics and not (oa_forum_chat and is_official_account):
+            title = self.thread_title(wx_thread)
+            if title is not None:
+                return title
+        return ""
+
+    # --- msgmap & sent ----------------------------------------------------
+    @staticmethod
+    def _norm_id(value: str | int | None) -> str | None:
+        if value is None:
+            return None
+        s = str(value).strip()
+        return None if s in ("", "0") else s
+
+    def forget_messages(self, tg_chat: int, wx_thread: str) -> None:
+        self.db.execute("DELETE FROM msgmap WHERE tg_chat=? AND wx_thread=?", (int(tg_chat), wx_thread))
+
+    def unmap_messages(self, tg_chat: int, tg_msgs: list[int], side: str | None = None) -> None:
+        if not tg_msgs:
+            return
+        marks = ",".join("?" for _ in tg_msgs)
+        if side is None:
+            self.db.execute(
+                f"DELETE FROM msgmap WHERE tg_chat=? AND tg_msg IN ({marks})",
+                (int(tg_chat), *[int(m) for m in tg_msgs]),
+            )
+        else:
+            self.db.execute(
+                f"DELETE FROM msgmap WHERE tg_chat=? AND side=? AND tg_msg IN ({marks})",
+                (int(tg_chat), side, *[int(m) for m in tg_msgs]),
+            )
+
+    def map_message(
+        self,
+        tg_chat: int,
+        side: str,
+        tg_msg: int,
+        wx_thread: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+    ) -> None:
+        norm_msg = self._norm_id(wx_msg)
+        norm_srv = self._norm_id(wx_server)
+        self.db.execute(
+            "INSERT INTO msgmap(tg_chat,side,tg_msg,wx_thread,wx_msg,wx_server) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(tg_chat,side,tg_msg) DO UPDATE SET "
+            "wx_msg=COALESCE(excluded.wx_msg,wx_msg), "
+            "wx_server=COALESCE(excluded.wx_server,wx_server)",
+            (int(tg_chat), side, int(tg_msg), wx_thread, norm_msg, norm_srv),
+        )
+        self._maybe_prune()
+
+    def wx_entry_for_tg(
+        self, tg_chat: int, tg_msg: int, side: str = "user"
+    ) -> tuple[str, str | None, str | None] | None:
+        sides = ("user", "bot") if side == "user" and int(tg_chat) < -1000000000000 else (side,)
+        for s in sides:
+            row = self.db.execute(
+                "SELECT wx_thread, wx_msg, wx_server FROM msgmap WHERE tg_chat=? AND side=? AND tg_msg=?",
+                (int(tg_chat), s, int(tg_msg)),
+            ).fetchone()
+            if row:
+                return str(row[0]), row[1], row[2]
+        return None
+
+    def wx_for_tg(self, tg_chat: int, tg_msg: int, side: str = "user") -> tuple[str | None, str | None] | None:
+        entry = self.wx_entry_for_tg(tg_chat, tg_msg, side)
+        return (entry[1], entry[2]) if entry else None
+
+    def tg_msgs_for_wx(
+        self,
+        wx_thread: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+        side: str = "bot",
+        tg_chat: int | None = None,
+    ) -> tuple[int, list[int]] | None:
+        in_chat, chat_args = ("", ()) if tg_chat is None else (" AND tg_chat=?", (int(tg_chat),))
+        for col, val in (("wx_msg", self._norm_id(wx_msg)), ("wx_server", self._norm_id(wx_server))):
+            if not val:
+                continue
+            rows = self.db.execute(
+                f"SELECT tg_chat, tg_msg FROM msgmap WHERE wx_thread=? AND {col}=? AND side=?{in_chat} "
+                "ORDER BY tg_msg",
+                (wx_thread, val, side, *chat_args),
+            ).fetchall()
+            if rows:
+                target_chat = int(rows[0][0])
+                return target_chat, [int(r[1]) for r in rows if int(r[0]) == target_chat]
+            if side == "bot":
+                rows = self.db.execute(
+                    f"SELECT tg_chat, tg_msg FROM msgmap WHERE wx_thread=? AND {col}=? AND side='user' "
+                    f"AND tg_chat < -1000000000000{in_chat} ORDER BY tg_msg",
+                    (wx_thread, val, *chat_args),
+                ).fetchall()
+                if rows:
+                    target_chat = int(rows[0][0])
+                    return target_chat, [int(r[1]) for r in rows if int(r[0]) == target_chat]
+        return None
+
+    def tg_for_wx(
+        self,
+        wx_thread: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+        side: str = "bot",
+        tg_chat: int | None = None,
+    ) -> tuple[int, int] | None:
+        hit = self.tg_msgs_for_wx(wx_thread, wx_msg, wx_server, side=side, tg_chat=tg_chat)
+        return (hit[0], hit[1][0]) if hit else None
+
+    def seen_wx_msg(self, wx_msg: str) -> bool:
+        norm = self._norm_id(wx_msg)
+        if not norm:
+            return False
+        return self.db.execute("SELECT 1 FROM msgmap WHERE wx_msg=? LIMIT 1", (norm,)).fetchone() is not None
+
+    def add_sent(self, wx_thread: str, wx_server: str | int | None) -> None:
+        norm = self._norm_id(wx_server)
+        if not norm:
+            return
+        self.db.execute("INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)", (wx_thread, norm))
+        self._maybe_prune()
+
+    def is_sent(self, wx_thread: str, wx_server: str | int | None) -> bool:
+        norm = self._norm_id(wx_server)
+        if not norm:
+            return False
+        return (
+            self.db.execute("SELECT 1 FROM sent WHERE wx_thread=? AND wx_server=?", (wx_thread, norm)).fetchone()
+            is not None
+        )
+
+    def claim_echo(self, wx_thread: str, wx_server: str | int | None, wx_msg: str | None = None) -> bool:
+        """Return True if this outgoing WeChat message originated from Telegram."""
+        norm_srv = self._norm_id(wx_server)
+        if not norm_srv:
+            return False
+        if not self.is_sent(wx_thread, norm_srv):
+            return False
+        norm_msg = self._norm_id(wx_msg)
+        if norm_msg:
+            with self._tx():
+                self.db.execute(
+                    "UPDATE msgmap SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
+                    (norm_msg, wx_thread, norm_srv),
+                )
+                self.db.execute(
+                    "UPDATE tg_fwd_index SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
+                    (norm_msg, wx_thread, norm_srv),
+                )
+        return True
+
+    # --- article_cache & articles -----------------------------------------
+    def article_id(self, url: str) -> str:
+        row = self.db.execute("SELECT id FROM articles WHERE url=?", (url,)).fetchone()
+        if row:
+            return str(row[0])
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        while True:
+            aid = "".join(secrets.choice(alphabet) for _ in range(16))
+            try:
+                self.db.execute("INSERT INTO articles(id,url,created_at) VALUES(?,?,?)", (aid, url, int(time.time())))
+                self._maybe_prune()
+                return aid
+            except sqlite3.IntegrityError:
+                row = self.db.execute("SELECT id FROM articles WHERE url=?", (url,)).fetchone()
+                if row:
+                    return str(row[0])
+
+    def _next_cache_ts(self) -> int:
+        self._cache_seq = max(self._cache_seq + 1, int(time.time() * 1_000_000))
+        return self._cache_seq
+
+    def get_cached_article(self, url: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT final_url, title, account, author, published, cover, description, content "
+            "FROM article_cache WHERE url=?",
+            (url,),
+        ).fetchone()
+        if not row:
+            return None
+        self.db.execute("UPDATE article_cache SET accessed_at=? WHERE url=?", (self._next_cache_ts(), url))
+        return {
+            "url": row[0],
+            "title": row[1],
+            "account": row[2],
+            "author": row[3],
+            "published": row[4],
+            "cover": row[5],
+            "description": row[6],
+            "content": row[7],
+        }
+
+    def save_cached_article(self, url: str, data: dict[str, Any], *, max_entries: int = 500) -> None:
+        now_s = int(time.time())
+        now_seq = self._next_cache_ts()
+        with self._tx():
+            self.db.execute(
+                "INSERT INTO article_cache(url, final_url, title, account, author, published, cover, description, "
+                "content, fetched_at, accessed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET final_url=excluded.final_url, title=excluded.title, "
+                "account=excluded.account, author=excluded.author, published=excluded.published, "
+                "cover=excluded.cover, description=excluded.description, content=excluded.content, "
+                "fetched_at=excluded.fetched_at, accessed_at=excluded.accessed_at",
+                (
+                    url,
+                    data.get("url") or url,
+                    data.get("title") or "",
+                    data.get("account") or "",
+                    data.get("author") or "",
+                    int(data.get("published") or 0),
+                    data.get("cover") or "",
+                    data.get("description") or "",
+                    data.get("content") or "",
+                    now_s,
+                    now_seq,
+                ),
+            )
+            if max_entries > 0:
+                self.db.execute(
+                    "DELETE FROM article_cache WHERE url IN ("
+                    "SELECT url FROM article_cache ORDER BY accessed_at DESC LIMIT -1 OFFSET ?)",
+                    (max_entries,),
+                )
+
+    # --- chat_histories ---------------------------------------------------
+    def history_id(self, wx_msg: str, wx_thread: str, wx_server: str | int | None = None) -> str:
+        norm_srv = self._norm_id(wx_server) or ""
+        row = self.db.execute("SELECT id, wx_server FROM chat_histories WHERE wx_msg=?", (wx_msg,)).fetchone()
+        if row:
+            if norm_srv and not row[1]:
+                self.db.execute("UPDATE chat_histories SET wx_server=? WHERE id=?", (norm_srv, row[0]))
+            return str(row[0])
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        while True:
+            hid = "".join(secrets.choice(alphabet) for _ in range(16))
+            try:
+                self.db.execute(
+                    "INSERT INTO chat_histories(id, wx_msg, wx_thread, wx_server, source_json, created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (hid, wx_msg, wx_thread, norm_srv, "", int(time.time())),
+                )
+                self._maybe_prune()
+                return hid
+            except sqlite3.IntegrityError:
+                row = self.db.execute("SELECT id FROM chat_histories WHERE wx_msg=?", (wx_msg,)).fetchone()
+                if row:
+                    return str(row[0])
+
+    # --- tg_outbox (durable retry queue) ----------------------------------
+    @staticmethod
+    def _outbox_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
+        if not row:
+            return None
+        try:
+            payload = json.loads(row[4])
+        except (TypeError, ValueError):
+            payload = {}
+        return {
+            "id": int(row[0]),
+            "session_key": str(row[1]),
+            "kind": str(row[2]),
+            "dedupe_key": str(row[3] or ""),
+            "payload": payload if isinstance(payload, dict) else {},
+            "created_at": float(row[5]),
+            "attempts": int(row[6]),
+            "next_retry_at": float(row[7]),
+            "last_error": str(row[8] or ""),
+        }
+
+    def _add_outbox_drop_stats(self, *, expired: int = 0, overflow: int = 0, now: float | None = None) -> None:
+        exp = max(0, int(expired))
+        ovf = max(0, int(overflow))
+        if exp <= 0 and ovf <= 0:
+            return
+        cur = self.get_outbox_drop_stats() or {
+            "expired": 0,
+            "overflow": 0,
+            "since": float(time.time() if now is None else now),
+        }
+        cur["expired"] = int(cur.get("expired", 0)) + exp
+        cur["overflow"] = int(cur.get("overflow", 0)) + ovf
+        self.set(self._OUTBOX_DROP_STATS_KEY, json.dumps(cur, separators=(",", ":")))
+
+    def get_outbox_drop_stats(self) -> dict[str, Any] | None:
+        raw = self.get(self._OUTBOX_DROP_STATS_KEY)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        exp = max(0, int(data.get("expired") or 0))
+        ovf = max(0, int(data.get("overflow") or 0))
+        if exp <= 0 and ovf <= 0:
+            return None
+        return {"expired": exp, "overflow": ovf, "since": float(data.get("since") or 0.0)}
+
+    def enqueue_outbox(
+        self,
+        session_key: str,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        dedupe_key: str = "",
+        created_at: float | None = None,
+        next_retry_at: float | None = None,
+        last_error: str = "",
+        max_items: int = 2000,
+    ) -> tuple[int, int]:
+        now = float(time.time()) if created_at is None else float(created_at)
+        retry_at = now if next_retry_at is None else float(next_retry_at)
+        skey = str(session_key or kind or "default")
+        dk = str(dedupe_key or "").strip()
+        pjson = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        err_s = str(last_error or "")[:500]
+        limit = max(0, int(max_items))
+        with self._tx():
+            if dk:
+                existing = self.db.execute(
+                    "SELECT id FROM tg_outbox WHERE dedupe_key=? ORDER BY id ASC LIMIT 1",
+                    (dk,),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing[0]), 0
+            cur = self.db.execute(
+                "INSERT INTO tg_outbox(session_key, kind, dedupe_key, payload_json, created_at, attempts, "
+                "next_retry_at, last_error) VALUES(?, ?, ?, ?, ?, 0, ?, ?)",
+                (skey, str(kind), dk, pjson, now, retry_at, err_s),
+            )
+            row_id = int(cur.lastrowid or 0)
+            overflow_dropped = 0
+            if limit > 0:
+                cnt_row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
+                total = int(cnt_row[0]) if cnt_row else 0
+                excess = total - limit
+                if excess > 0:
+                    del_cur = self.db.execute(
+                        "DELETE FROM tg_outbox WHERE id IN (SELECT id FROM tg_outbox ORDER BY id ASC LIMIT ?)",
+                        (excess,),
+                    )
+                    overflow_dropped = max(0, del_cur.rowcount)
+                    if overflow_dropped > 0:
+                        self._add_outbox_drop_stats(overflow=overflow_dropped, now=now)
+            return row_id, overflow_dropped
+
+    def outbox_count(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
+        return int(row[0]) if row else 0
+
+    def outbox_has_session(self, session_key: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM tg_outbox WHERE session_key=? LIMIT 1",
+            (str(session_key),),
+        ).fetchone()
+        return row is not None
+
+    def outbox_get(self, row_id: int) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT id, session_key, kind, dedupe_key, payload_json, created_at, attempts, next_retry_at, last_error "
+            "FROM tg_outbox WHERE id=?",
+            (int(row_id),),
+        ).fetchone()
+        return self._outbox_row(row)
+
+    def outbox_due_heads(self, now: float | None = None, limit: int = 32) -> list[dict[str, Any]]:
+        ts = float(time.time()) if now is None else float(now)
+        rows = self.db.execute(
+            "SELECT o.id, o.session_key, o.kind, o.dedupe_key, o.payload_json, "
+            "       o.created_at, o.attempts, o.next_retry_at, o.last_error "
+            "FROM tg_outbox o "
+            "JOIN (SELECT session_key, MIN(id) AS min_id FROM tg_outbox GROUP BY session_key) h "
+            "  ON o.id = h.min_id "
+            "WHERE o.next_retry_at <= ? "
+            "ORDER BY o.id ASC "
+            "LIMIT ?",
+            (ts, max(1, int(limit))),
+        ).fetchall()
+        return [rec for r in rows if (rec := self._outbox_row(r)) is not None]
+
+    def outbox_next_retry_at(self) -> float | None:
+        row = self.db.execute(
+            "SELECT MIN(o.next_retry_at) "
+            "FROM tg_outbox o "
+            "JOIN (SELECT session_key, MIN(id) AS min_id FROM tg_outbox GROUP BY session_key) h "
+            "  ON o.id = h.min_id",
+        ).fetchone()
+        if not row or row[0] is None:
+            return None
+        return float(row[0])
+
+    def outbox_complete(self, row_id: int) -> None:
+        self.db.execute("DELETE FROM tg_outbox WHERE id=?", (int(row_id),))
+
+    def outbox_reschedule(self, row_id: int, *, next_retry_at: float, last_error: str = "") -> None:
+        self.db.execute(
+            "UPDATE tg_outbox SET attempts = attempts + 1, next_retry_at = ?, last_error = ? WHERE id = ?",
+            (float(next_retry_at), str(last_error or "")[:500], int(row_id)),
+        )
+
+    def prune_outbox(
+        self,
+        now: float | None = None,
+        *,
+        max_age_seconds: float = 24 * 3600,
+        max_items: int = 2000,
+    ) -> tuple[int, int]:
+        ts = float(time.time()) if now is None else float(now)
+        cutoff = ts - max(0.0, float(max_age_seconds))
+        limit = max(0, int(max_items))
+        with self._tx():
+            exp_cur = self.db.execute("DELETE FROM tg_outbox WHERE created_at < ?", (cutoff,))
+            expired = max(0, exp_cur.rowcount)
+            overflow = 0
+            if limit > 0:
+                cnt_row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
+                total = int(cnt_row[0]) if cnt_row else 0
+                excess = total - limit
+                if excess > 0:
+                    ovf_cur = self.db.execute(
+                        "DELETE FROM tg_outbox WHERE id IN (SELECT id FROM tg_outbox ORDER BY id ASC LIMIT ?)",
+                        (excess,),
+                    )
+                    overflow = max(0, ovf_cur.rowcount)
+            if expired > 0 or overflow > 0:
+                self._add_outbox_drop_stats(expired=expired, overflow=overflow, now=ts)
+        return expired, overflow
