@@ -54,6 +54,40 @@ DEFAULT_BYPASS_CIDRS: tuple[str, ...] = (
     "127.0.0.0/8",
 )
 
+DEFAULT_PULSE_SINK = "wx_spk"
+DEFAULT_PULSE_SOURCE = "wx_mic"
+
+
+def build_pulseaudio_setup_commands(
+    *,
+    sink_name: str = DEFAULT_PULSE_SINK,
+    source_name: str = DEFAULT_PULSE_SOURCE,
+) -> list[list[str]]:
+    """Build user-space pactl commands to provision a virtual mic backed by a null-sink.
+
+    Wraps `<sink_name>.monitor` with `module-remap-source` so Qt/WeChat 4.1.13+ sees a real
+    non-monitor microphone source (`device.class != monitor`) without requiring `snd-aloop`.
+    """
+    return [
+        [
+            "pactl",
+            "load-module",
+            "module-null-sink",
+            f"sink_name={sink_name}",
+            "sink_properties=device.description=WeChatVirtualSpeaker",
+        ],
+        [
+            "pactl",
+            "load-module",
+            "module-remap-source",
+            f"master={sink_name}.monitor",
+            f"source_name={source_name}",
+            "source_properties=device.description=WeChatVirtualMic",
+        ],
+        ["pactl", "set-default-sink", sink_name],
+        ["pactl", "set-default-source", source_name],
+    ]
+
 
 def _is_forbidden_wechat_env_key(key: str) -> bool:
     upper = key.upper()
@@ -72,6 +106,7 @@ def sanitize_wechat_env(
     display: str = ":1",
     wechat_home: str | Path = "/var/lib/wechat",
     dbus_address: str | None = None,
+    pulse_source: str | None = None,
 ) -> dict[str, str]:
     """Return a clean environment dict for spawning unmodified /opt/wechat/wechat.
 
@@ -94,6 +129,8 @@ def sanitize_wechat_env(
 
     if dbus_address:
         cleaned["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+    if pulse_source:
+        cleaned["PULSE_SOURCE"] = pulse_source
 
     verify_clean_wechat_env(cleaned)
     return cleaned
@@ -381,6 +418,9 @@ class SupervisorConfig:
     novnc_web_dir: str = "/usr/share/novnc"
     tun_config_path: Path = field(default_factory=lambda: Path("/tmp/hev-socks5-tunnel.yaml"))
     restart_backoff_sec: float = 2.0
+    enable_virtual_mic: bool = True
+    pulse_sink_name: str = DEFAULT_PULSE_SINK
+    pulse_source_name: str = DEFAULT_PULSE_SOURCE
 
 
 def build_xvnc_cmd(config: SupervisorConfig) -> list[str]:
@@ -437,6 +477,11 @@ class ProcessSupervisor:
         self._wechat_proc: asyncio.subprocess.Process | None = None
         self._tun_manager: Tun2SocksManager | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._virtual_mic_ready = False
+
+    @property
+    def virtual_mic_ready(self) -> bool:
+        return self._virtual_mic_ready
 
     @property
     def wechat_pid(self) -> int | None:
@@ -471,6 +516,71 @@ class ProcessSupervisor:
             display=self.config.display,
             wechat_home=self.config.wechat_home,
             dbus_address=self._dbus_address,
+            pulse_source=self.config.pulse_source_name if self._virtual_mic_ready else None,
+        )
+
+    async def _start_pulseaudio_virtual_mic(self, env: dict[str, str]) -> None:
+        if not self.config.enable_virtual_mic:
+            return
+        if shutil.which("pulseaudio") is None or shutil.which("pactl") is None:
+            logger.debug("pulseaudio/pactl not installed; skipping virtual microphone setup")
+            return
+
+        await self._spawn_support(
+            "pulseaudio",
+            [
+                "pulseaudio",
+                "--daemonize=no",
+                "--exit-idle-time=-1",
+                "--disallow-exit",
+                "--no-cpu-limit",
+            ],
+            env=env,
+        )
+
+        ready = False
+        for _ in range(15):
+            proc = await asyncio.create_subprocess_exec(
+                "pactl",
+                "info",
+                env=env,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            if await proc.wait() == 0:
+                ready = True
+                break
+            await asyncio.sleep(0.1)
+
+        if not ready:
+            logger.warning("PulseAudio server did not become ready; native voice bar sending unavailable")
+            return
+
+        for cmd in build_pulseaudio_setup_commands(
+            sink_name=self.config.pulse_sink_name,
+            source_name=self.config.pulse_source_name,
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=env,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                logger.warning(
+                    "pactl command %r returned %s: %s",
+                    " ".join(cmd),
+                    proc.returncode,
+                    stderr.decode(errors="replace").strip(),
+                )
+                return
+
+        self._virtual_mic_ready = True
+        logger.info(
+            "PulseAudio virtual mic ready (sink=%s -> source=%s)",
+            self.config.pulse_sink_name,
+            self.config.pulse_source_name,
         )
 
     async def _start_dbus_session(self) -> None:
@@ -583,6 +693,8 @@ class ProcessSupervisor:
             await self._spawn_support("atspi", [atspi_launcher, "--launch-immediately"], env=base_env)
         else:
             logger.debug("at-spi-bus-launcher not found on host")
+
+        await self._start_pulseaudio_virtual_mic(base_env)
 
         await asyncio.sleep(0.3)
         await self._spawn_wechat()

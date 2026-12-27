@@ -1349,3 +1349,160 @@ def test_load_config_from_config_example_toml(tmp_path: Path) -> None:
     assert cfg.outbox_max_backoff_sec == pytest.approx(60.0)
     assert cfg.outbox_poll_interval_sec == pytest.approx(1.0)
     assert cfg.log_level == "INFO"
+
+
+def _make_pcm_wav_bytes(duration_sec: float, sample_rate: int = 16000) -> bytes:
+    import wave
+
+    buf = io.BytesIO()
+    n_frames = int(round(duration_sec * sample_rate))
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x20\x00" * n_frames)
+    return buf.getvalue()
+
+
+def test_pad_and_slice_wav_bytes_short_padding_and_60s_splitting() -> None:
+    import wave
+
+    from tg_bridge.media import pad_and_slice_wav_bytes
+
+    # 1. Very short voice (< 1.1s, e.g. 0.4s) -> padded with trailing silence to 1.2s
+    short_segs = pad_and_slice_wav_bytes(_make_pcm_wav_bytes(0.4, 16000))
+    assert len(short_segs) == 1
+    seg_wav, seg_dur = short_segs[0]
+    assert seg_dur == pytest.approx(1.2, abs=0.01)
+    with wave.open(io.BytesIO(seg_wav), "rb") as wf:
+        assert wf.getnframes() == 19200
+        raw_pcm = wf.readframes(19200)
+        assert raw_pcm[: 6400 * 2] == b"\x20\x00" * 6400
+        assert raw_pcm[6400 * 2 :] == b"\x00\x00" * (19200 - 6400)
+
+    # 2. Long voice (95.0s) -> split into [58.0s, 37.0s]
+    long_segs = pad_and_slice_wav_bytes(_make_pcm_wav_bytes(95.0, 16000))
+    assert len(long_segs) == 2
+    assert long_segs[0][1] == pytest.approx(58.0, abs=0.01)
+    assert long_segs[1][1] == pytest.approx(37.0, abs=0.01)
+
+    # 3. Boundary tail (< 1.1s tail, e.g. 58.3s) -> [58.0s, 1.2s (padded tail)]
+    tail_segs = pad_and_slice_wav_bytes(_make_pcm_wav_bytes(58.3, 16000))
+    assert len(tail_segs) == 2
+    assert tail_segs[0][1] == pytest.approx(58.0, abs=0.01)
+    assert tail_segs[1][1] == pytest.approx(1.2, abs=0.01)
+
+
+async def test_core_native_voice_multisegment_dedup_overlong_and_501_m4a_fallback(tmp_path: Path) -> None:
+    voice_calls: list[dict[str, Any]] = []
+    media_calls: list[dict[str, Any]] = []
+    mode_501 = {"enabled": False}
+    seq = {"n": 700}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/send/voice":
+            if mode_501["enabled"]:
+                return httpx.Response(501, json={"ok": False, "error": "voice_unavailable", "message": "no mic btn"})
+            body = json.loads(req.content.decode("utf-8"))
+            voice_calls.append(body)
+            seq["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "thread_id": body["thread_id"],
+                    "local_id": seq["n"],
+                    "svr_id": f"vsrv_{seq['n']}",
+                    "msg_uid": f"{body['thread_id']}:{seq['n']}",
+                },
+            )
+        if req.url.path == "/v1/send/media":
+            body = json.loads(req.content.decode("utf-8"))
+            media_calls.append(body)
+            seq["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "thread_id": body["thread_id"],
+                    "local_id": seq["n"],
+                    "svr_id": f"msrv_{seq['n']}",
+                    "msg_uid": f"{body['thread_id']}:{seq['n']}",
+                },
+            )
+        return httpx.Response(404)
+
+    staging_dir = tmp_path / "staging"
+    store = Store(tmp_path / "voice_bridge.db")
+    store.link("wxid_alice", -100777, "Alice")
+    bot = FakeBot()
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        staging_dir=staging_dir,
+        transport=httpx.MockTransport(handler),
+    )
+    cfg = _make_config(tmp_path)
+    cfg.native_voice_out = True
+    cfg.native_voice_max_sec = 120.0
+    core = BridgeCore(cfg, store, wechat, bot)
+
+    wav_70s = _make_pcm_wav_bytes(70.0, 16000)
+
+    async def fake_m4a(ogg: bytes, fmt: str = "m4a", **_kw: Any) -> tuple[bytes, str]:
+        return b"ftypM4A_fallback", f"voice.{fmt}"
+
+    try:
+        # 1. 70s voice (<= 120s) -> splits into 2 WAV segments via /v1/send/voice & records BOTH svr_ids in `sent`!
+        with patch("tg_bridge.media._run_subprocess", new=AsyncMock(return_value=wav_70s)):
+            res = await core.handle_tg_outgoing(
+                tg_chat=-100777,
+                tg_msg_id=901,
+                media_kind="voice",
+                media_bytes=b"OggS_70s",
+                voice_duration=70.0,
+            )
+        assert res is not None
+        assert len(voice_calls) == 2
+        assert len(media_calls) == 0
+        assert store.is_sent("wxid_alice", "vsrv_701") is True
+        assert store.is_sent("wxid_alice", "vsrv_702") is True
+        assert list(staging_dir.iterdir()) == []
+
+        # 2. Overlong 180s voice (> 120s cap) -> automatically falls back to .m4a file send!
+        voice_calls.clear()
+        with patch("tg_bridge.core.tg_voice_to_audio_file", side_effect=fake_m4a):
+            res_long = await core.handle_tg_outgoing(
+                tg_chat=-100777,
+                tg_msg_id=902,
+                media_kind="voice",
+                media_bytes=b"OggS_180s",
+                voice_duration=180.0,
+            )
+        assert res_long is not None
+        assert len(voice_calls) == 0
+        assert len(media_calls) == 1
+        assert media_calls[0]["filename"] == "voice.m4a"
+        assert store.is_sent("wxid_alice", "msrv_703") is True
+
+        # 3. 501 voice_unavailable from wechatd -> gracefully falls back to .m4a file send!
+        media_calls.clear()
+        mode_501["enabled"] = True
+        wav_3s = _make_pcm_wav_bytes(3.0, 16000)
+        with (
+            patch("tg_bridge.media._run_subprocess", new=AsyncMock(return_value=wav_3s)),
+            patch("tg_bridge.core.tg_voice_to_audio_file", side_effect=fake_m4a),
+        ):
+            res_fb = await core.handle_tg_outgoing(
+                tg_chat=-100777,
+                tg_msg_id=903,
+                media_kind="voice",
+                media_bytes=b"OggS_3s",
+                voice_duration=3.0,
+            )
+        assert res_fb is not None
+        assert len(media_calls) == 1
+        assert store.is_sent("wxid_alice", "msrv_704") is True
+    finally:
+        await wechat.close()
+        store.close()

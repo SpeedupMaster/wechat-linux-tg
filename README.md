@@ -19,6 +19,7 @@
 - **防发错群双重核验与外发闭环**：
   - 所有 UI 发送经单一异步锁串行执行，严禁并发争抢 X11 焦点。
   - 切换会话后强制通过 AT-SPI2 核验右侧聊天顶栏标题，不一致立即中止并返回 `target_mismatch`。
+  - 支持文本、引用回复、群聊真 `@`、图片/贴纸、视频/文件，以及基于用户态 PulseAudio 虚拟麦克风的 **Telegram → 微信原生「按住说话」语音条**（`<1.1s` 自动补静音、`>60s` 自动按 `58s` 切片，超长录音或环境不支持时无缝降级为 `.m4a` 文件）。
   - 发送完成后回查 SQLCipher 对应 `Msg_<md5>` 表新增 `is_sender=1` 记录，写入 `sent` / `msgmap` 表避免自发回推重复。
 - **原生无损兼容旧版 `wechat-telegram-bridge`**：
   - 完整兼容 `bridge.db` 核心表（`kv`、`threads`、`topics`、`msgmap`、`sent`、`article_cache`、`tg_outbox`）及 Telethon `user.session` / `bot.session`，支持 `groups` / `topics` 双模式与 `/oaforum` 公众号聚合话题路由。

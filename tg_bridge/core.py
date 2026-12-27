@@ -19,7 +19,7 @@ from telethon import Button
 from telethon.errors import FloodWaitError
 from telethon.tl import functions, types
 
-from .client import TargetMismatchError, WeChatdClient, WeChatdError
+from .client import TargetMismatchError, VoiceUnavailableError, WeChatdClient, WeChatdError
 from .commands import CommandRouter
 from .formatting import (
     build_wechat_quote_prefix,
@@ -50,6 +50,7 @@ from .media import (
     silk_to_opus,
     tg_sticker_to_png_or_gif,
     tg_voice_to_audio_file,
+    tg_voice_to_wav_segments,
 )
 from .store import Store
 from .tgtransfer import download_file_fast, upload_file_fast
@@ -139,6 +140,8 @@ class BridgeConfig:
     outbox_poll_interval_sec: float = 5.0
     enrich_links: bool = False
     voice_out_format: str = "m4a"
+    native_voice_out: bool = True
+    native_voice_max_sec: float = 120.0
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -181,6 +184,7 @@ def load_config(
     br_sec = toml_data.get("bridge", {}) if isinstance(toml_data.get("bridge"), dict) else {}
     wx_sec = toml_data.get("wechatd", {}) if isinstance(toml_data.get("wechatd"), dict) else {}
     wxb_sec = toml_data.get("wechat_box", {}) if isinstance(toml_data.get("wechat_box"), dict) else {}
+    media_sec = toml_data.get("media", {}) if isinstance(toml_data.get("media"), dict) else {}
     ob_sec = toml_data.get("outbox", {}) if isinstance(toml_data.get("outbox"), dict) else {}
     log_sec = toml_data.get("logging", {}) if isinstance(toml_data.get("logging"), dict) else {}
 
@@ -247,6 +251,19 @@ def load_config(
         outbox_poll_interval_sec=float(_get("OUTBOX_POLL_INTERVAL_SEC", ob_sec.get("poll_interval_s"), "5.0")),
         enrich_links=_get("ENRICH_LINKS", br_sec.get("enrich_links"), "0").lower() in ("1", "true", "yes"),
         voice_out_format=_get("VOICE_OUT_FORMAT", br_sec.get("voice_out_format"), "m4a").lower(),
+        native_voice_out=_get(
+            "NATIVE_VOICE_OUT",
+            _first_val(media_sec.get("native_voice_out"), br_sec.get("native_voice_out")),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        native_voice_max_sec=float(
+            _get(
+                "NATIVE_VOICE_MAX_SEC",
+                _first_val(media_sec.get("native_voice_max_s"), br_sec.get("native_voice_max_sec")),
+                "120.0",
+            )
+        ),
     )
 
 
@@ -1350,15 +1367,12 @@ class BridgeCore:
                 loc_text = f"📍 {label}\n({lat}, {lng})" if label else f"📍 位置 ({lat}, {lng})"
                 res = await self.wechat.send_text(thread_id, loc_text)
             elif media_kind == "voice" and media_bytes is not None:
-                if self.voice_send_hook is not None:
-                    res = await self.voice_send_hook.send_voice(thread_id, media_bytes, voice_duration)
-                if res is None:
-                    audio_bytes, audio_name = await tg_voice_to_audio_file(
-                        media_bytes, fmt=self.config.voice_out_format, ffmpeg_bin=self.ffmpeg_bin,
-                    )
-                    res = await self.wechat.send_media(
-                        thread_id, "file", audio_bytes, filename=audio_name, caption=text,
-                    )
+                res = await self._send_outgoing_voice(
+                    thread_id,
+                    media_bytes,
+                    voice_duration=voice_duration,
+                    caption=text,
+                )
             elif media_kind == "sticker" and media_bytes is not None:
                 conv_bytes, conv_name, wx_kind = await tg_sticker_to_png_or_gif(
                     media_bytes, media_mime, ffmpeg_bin=self.ffmpeg_bin,
@@ -1417,6 +1431,75 @@ class BridgeCore:
             return None
         finally:
             self._end_inflight_send(thread_id, inflight_ev)
+
+    async def _send_outgoing_voice(
+        self,
+        thread_id: str,
+        media_bytes: bytes,
+        *,
+        voice_duration: float = 0.0,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Send an outgoing TG voice note as native WeChat voice bar(s), falling back to `.m4a`/`.mp3`."""
+        if self.voice_send_hook is not None:
+            hook_res = await self.voice_send_hook.send_voice(thread_id, media_bytes, voice_duration)
+            if hook_res is not None:
+                return hook_res
+
+        max_native_sec = float(self.config.native_voice_max_sec)
+        within_duration_cap = max_native_sec <= 0 or voice_duration <= max_native_sec
+
+        if self.config.native_voice_out and within_duration_cap:
+            sent_any_segment = False
+            try:
+                segments = await tg_voice_to_wav_segments(media_bytes, ffmpeg_bin=self.ffmpeg_bin)
+                total_seg_dur = sum(dur for _, dur in segments)
+                if max_native_sec <= 0 or total_seg_dur <= max_native_sec + 2.0:
+                    last_res: dict[str, Any] | None = None
+                    for idx, (seg_wav, _seg_dur) in enumerate(segments):
+                        seg_res = await self.wechat.send_voice(
+                            thread_id,
+                            seg_wav,
+                            filename=f"voice_{idx + 1}.wav",
+                        )
+                        sent_any_segment = True
+                        seg_svr = str(seg_res.get("svr_id") or "")
+                        if seg_svr:
+                            self.store.add_sent(thread_id, seg_svr)
+                        last_res = seg_res
+
+                    if caption.strip():
+                        cap_res = await self.wechat.send_text(
+                            thread_id,
+                            convert_unicode_to_wechat_emojis(caption.strip()),
+                        )
+                        cap_svr = str(cap_res.get("svr_id") or "")
+                        if cap_svr:
+                            self.store.add_sent(thread_id, cap_svr)
+
+                    if last_res is not None:
+                        return last_res
+            except (VoiceUnavailableError, MediaConversionError) as exc:
+                if sent_any_segment:
+                    raise
+                log.warning(
+                    "Native WeChat voice bar unavailable (%s); falling back to .%s file attachment",
+                    exc,
+                    self.config.voice_out_format,
+                )
+
+        audio_bytes, audio_name = await tg_voice_to_audio_file(
+            media_bytes,
+            fmt=self.config.voice_out_format,
+            ffmpeg_bin=self.ffmpeg_bin,
+        )
+        return await self.wechat.send_media(
+            thread_id,
+            "file",
+            audio_bytes,
+            filename=audio_name,
+            caption=caption,
+        )
 
     @staticmethod
     def _sender_display_name(sender: Any) -> str:

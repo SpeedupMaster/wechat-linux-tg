@@ -141,6 +141,10 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "xdotool",
         "sqlcipher",
         "libsqlcipher0",
+        "pulseaudio",
+        "pulseaudio-utils",
+        "libasound2-plugins",
+        "ffmpeg",
         "iproute2",
         "iptables",
         "hev-socks5-tunnel",
@@ -453,6 +457,18 @@ class _E2EFakeX11:
     async def set_clipboard_files(self, paths: list[Path]) -> None:
         self.clipboard_files.append(list(paths))
         self.events.append(("clip_files", [p.name for p in paths]))
+
+    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+        self.events.append(("mouse_down", (x, y, button)))
+
+    async def mouse_up(self, *, button: int = 1) -> None:
+        self.events.append(("mouse_up", button))
+
+    async def key_down(self, key: str) -> None:
+        self.events.append(("key_down", key))
+
+    async def key_up(self, key: str) -> None:
+        self.events.append(("key_up", key))
 
     async def capture_screen_png(self) -> bytes:
         return _make_e2e_png(128, 80, (12, 34, 56))
@@ -969,6 +985,151 @@ async def test_e2e_target_mismatch_refusal(tmp_path: Path) -> None:
         assert "Escape" in x11.keys_pressed
         assert len(bot.sent_messages) == 1
         assert "防发错群校验未通过" in bot.sent_messages[0]["text"]
+    finally:
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+
+
+async def test_e2e_outbound_native_voice_bar_and_echo_dedup(tmp_path: Path) -> None:
+    """Real E2E: TG short OGG voice -> padded 1.2s WAV -> /v1/send/voice -> hold-to-talk -> WCDB type=34 confirm -> zero echo."""
+    import io
+    import sqlite3
+    import wave
+    from unittest.mock import AsyncMock, patch
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-voice"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        media_wait_timeout=0.2,
+        bootstrap_from_zero=False,
+    )
+
+    t_alice = _e2e_msg_table("wxid_alice")
+    played_durations: list[float] = []
+
+    class _E2EVoiceAtspi(_E2EFakeAtspi):
+        def get_wechat_root(self):
+            root = super().get_wechat_root()
+            root.children.append(AtspiNode(role="push button", name="按住说话", bounds=(1090, 740, 48, 34)))
+            return root
+
+    atspi = _E2EVoiceAtspi("Alice")
+    x11 = _E2EFakeX11()
+
+    class _E2EAudioPlayer:
+        async def play_wav(self, wav_path: Path) -> None:
+            with wave.open(str(wav_path), "rb") as wf:
+                dur = wf.getnframes() / float(wf.getframerate())
+            played_durations.append(dur)
+            x11.events.append(("play_wav", round(dur, 2)))
+
+            # When mouse_up fires next, WeChat writes outbound type=34 SILK voice row into WCDB!
+            conn = sqlite3.connect(msg_db)
+            voice_xml = '<msg><voicemsg voicelength="1200" length="3200" /></msg>'
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (15, "98015", 34, 1735000200, 1, ?, NULL, NULL)',
+                (voice_xml,),
+            )
+            conn.commit()
+            conn.close()
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        audio_player=_E2EAudioPlayer(),
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+        voice_pre_roll_sec=0.0,
+        voice_post_roll_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    tg_chat = -1005550009
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        native_voice_out=True,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    # Build a 0.5s raw WAV (simulating ffmpeg decode of a very short 0.5s OGG voice note)
+    short_wav_buf = io.BytesIO()
+    with wave.open(short_wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x15\x00" * 8000)
+
+    try:
+        with patch("tg_bridge.media._run_subprocess", new=AsyncMock(return_value=short_wav_buf.getvalue())):
+            res = await core.handle_tg_outgoing(
+                tg_chat=tg_chat,
+                tg_msg_id=801,
+                media_kind="voice",
+                media_bytes=b"OggS_short_05s",
+                voice_duration=0.5,
+            )
+
+        assert res is not None and res["ok"] is True
+        assert res["svr_id"] == "98015"
+        assert store.is_sent("wxid_alice", "98015") is True
+        # Short 0.5s voice was padded to 1.2s before recording!
+        assert len(played_durations) == 1 and played_durations[0] == pytest.approx(1.2, abs=0.02)
+        # Strict hold-to-talk sequence: mouse_down -> play_wav -> mouse_up
+        ops = [op for op, _ in x11.events]
+        assert ops.index("mouse_down") < ops.index("play_wav") < ops.index("mouse_up")
+        assert list(staging_dir.iterdir()) == []
+
+        # Poll watcher for the outbound type=34 row -> must be deduplicated via `sent` (zero self-echo!)
+        await watcher.poll_once()
+        for ev in watcher.get_events_after(0):
+            await core.handle_event(ev)
+        assert bot.sent_messages == []
+        assert bot.sent_files == []
     finally:
         await client.close()
         store.close()

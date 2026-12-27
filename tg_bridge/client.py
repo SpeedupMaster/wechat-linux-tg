@@ -47,6 +47,10 @@ class NotFoundError(WeChatdError):
     """Raised on 404 responses."""
 
 
+class VoiceUnavailableError(WeChatdError):
+    """Raised when `wechatd` cannot send a native hold-to-talk voice bar (501)."""
+
+
 def _sanitize_filename(name: str, fallback: str = "file.bin") -> str:
     raw_base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
     no_ctrl = _CONTROL_CHARS_RE.sub("", raw_base)
@@ -139,6 +143,8 @@ class WeChatdClient:
 
         if lower_code == "target_mismatch":
             raise TargetMismatchError(msg, code=code, status_code=status, details=data)
+        if status == 501 or lower_code == "voice_unavailable":
+            raise VoiceUnavailableError(msg, code=code, status_code=status, details=data)
         if status in (401, 403) or lower_code in ("unauthorized", "forbidden", "not_logged_in", "offline"):
             raise AuthRequiredError(msg, code=code, status_code=status, details=data)
         if status == 404 or lower_code == "not_found":
@@ -397,5 +403,49 @@ class WeChatdClient:
                 "caption": caption,
             },
             files={"file": (safe_name, raw, "application/octet-stream")},
+            timeout=120.0,
+        )
+
+    async def send_voice(
+        self,
+        thread_id: str,
+        data: bytes | Path,
+        *,
+        filename: str = "voice.wav",
+        hold_mode: str = "",
+    ) -> dict[str, Any]:
+        """Send a PCM WAV segment as a native WeChat hold-to-talk voice bar via `POST /v1/send/voice`."""
+        inferred_name = filename or (data.name if isinstance(data, Path) else "voice.wav")
+        safe_name = _sanitize_filename(inferred_name, fallback="voice.wav")
+
+        if self._can_use_staging():
+            assert self.staging_dir is not None
+            stage_subdir = self.staging_dir / secrets.token_hex(8)
+            stage_subdir.mkdir(parents=True, exist_ok=True)
+            staged_path = stage_subdir / safe_name
+            try:
+                if isinstance(data, Path):
+                    shutil.copyfile(data, staged_path)
+                else:
+                    staged_path.write_bytes(data)
+                body: dict[str, Any] = {
+                    "thread_id": thread_id,
+                    "file_path": str(staged_path),
+                }
+                if hold_mode:
+                    body["hold_mode"] = hold_mode
+                return await self._request_json("POST", "/v1/send/voice", json_body=body, timeout=120.0)
+            finally:
+                shutil.rmtree(stage_subdir, ignore_errors=True)
+
+        raw = data.read_bytes() if isinstance(data, Path) else data
+        form_data: dict[str, Any] = {"thread_id": thread_id}
+        if hold_mode:
+            form_data["hold_mode"] = hold_mode
+        return await self._request_json(
+            "POST",
+            "/v1/send/voice",
+            data=form_data,
+            files={"file": (safe_name, raw, "audio/wav")},
             timeout=120.0,
         )

@@ -41,6 +41,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libatomic1 \
     libnss3 \
     libasound2 \
+    libasound2-plugins \
+    pulseaudio \
+    pulseaudio-utils \
+    ffmpeg \
     libxkbcommon-x11-0 \
     libxcb-icccm4 \
     libxcb-image0 \

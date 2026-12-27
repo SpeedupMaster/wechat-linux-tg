@@ -205,6 +205,18 @@ class FakeX11Backend:
     async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
         await self._record("click", (x, y, button, clicks))
 
+    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+        await self._record("mouse_down", (x, y, button))
+
+    async def mouse_up(self, *, button: int = 1) -> None:
+        await self._record("mouse_up", button)
+
+    async def key_down(self, key: str) -> None:
+        await self._record("key_down", key)
+
+    async def key_up(self, key: str) -> None:
+        await self._record("key_up", key)
+
     async def capture_screen_png(self) -> bytes:
         await self._record("capture_screen", None)
         return self.screen_png
@@ -817,6 +829,7 @@ async def wechatd_env(tmp_path: Path):
             "headers": {"Authorization": f"Bearer {token}"},
             "atspi": atspi,
             "x11": x11,
+            "ui_queue": queue,
             "watcher": watcher,
             "staging_dir": staging_dir,
             "plain_payload": plain_payload,
@@ -1123,4 +1136,210 @@ def test_daemon_wires_real_sqlcipher_pool_and_db_watcher(tmp_path: Path) -> None
     finally:
         daemon._watcher._event_conn.close()
         daemon._pool.close()
+
+
+# ============================================================================
+# 5. Native Voice Message Recording (PulseAudio virtual mic + UIQueue.send_voice)
+# ============================================================================
+
+
+def _make_test_wav(path: Path, duration_sec: float = 1.5, sample_rate: int = 16000) -> Path:
+    import wave
+
+    n_frames = int(round(duration_sec * sample_rate))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x10\x00" * n_frames)
+    return path
+
+
+def test_pulseaudio_virtual_mic_commands_and_env() -> None:
+    from wechat_box.process import build_pulseaudio_setup_commands
+
+    cmds = build_pulseaudio_setup_commands(sink_name="wx_spk", source_name="wx_mic")
+    assert any("module-null-sink" in c and "sink_name=wx_spk" in c for c in cmds)
+    assert any(
+        "module-remap-source" in c and "master=wx_spk.monitor" in c and "source_name=wx_mic" in c
+        for c in cmds
+    )
+    assert ["pactl", "set-default-source", "wx_mic"] in cmds
+
+    clean = sanitize_wechat_env(
+        {"PATH": "/usr/bin", "LD_PRELOAD": "/tmp/evil.so"},
+        display=":1",
+        wechat_home="/var/lib/wechat",
+        pulse_source="wx_mic",
+    )
+    assert clean["PULSE_SOURCE"] == "wx_mic"
+    assert "LD_PRELOAD" not in clean
+
+
+def test_atspi_find_voice_button_excludes_voip_call_and_dictation() -> None:
+    from wechat_box.atspi_tree import find_voice_button
+
+    # Tree containing top-bar VoIP "语音聊天" + dictation "语音输入" -> MUST NOT match either!
+    no_ptt_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="push button", name="语音聊天", bounds=(1120, 22, 32, 32)),
+            AtspiNode(role="push button", name="视频聊天", bounds=(1160, 22, 32, 32)),
+            AtspiNode(role="push button", name="语音输入", bounds=(460, 590, 28, 28)),
+        ],
+    )
+    assert find_voice_button(no_ptt_tree) is None
+
+    # Tree with WeChat 4.1.13+ "按住说话" / "发送语音" button in composer pane -> matches!
+    ptt_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="push button", name="语音聊天", bounds=(1120, 22, 32, 32)),
+            AtspiNode(role="push button", name="语音输入", bounds=(460, 590, 28, 28)),
+            AtspiNode(role="push button", name="发送语音", bounds=(1090, 740, 48, 34)),
+        ],
+    )
+    btn = find_voice_button(ptt_tree)
+    assert btn is not None
+    assert btn.center == (1114, 757)
+
+
+async def test_ui_queue_send_voice_hold_play_release_and_exception_cleanup(tmp_path: Path) -> None:
+    wav_path = _make_test_wav(tmp_path / "voice.wav", duration_sec=1.5)
+
+    def _make_voice_tree(title: str) -> AtspiNode:
+        tree = _make_main_chat_tree(title)
+        tree.children.append(AtspiNode(role="push button", name="按住说话", bounds=(1090, 740, 48, 34)))
+        return tree
+
+    atspi = FakeAtspiBackend(_make_voice_tree("项目群 (28)"))
+    x11 = FakeX11Backend()
+
+    # Add mouse_down / mouse_up recording onto FakeX11Backend instance if not already defined
+    async def _mouse_down(x: int, y: int, *, button: int = 1) -> None:
+        await x11._record("mouse_down", (x, y, button))
+
+    async def _mouse_up(*, button: int = 1) -> None:
+        await x11._record("mouse_up", button)
+
+    x11.mouse_down = _mouse_down  # type: ignore[attr-defined]
+    x11.mouse_up = _mouse_up  # type: ignore[attr-defined]
+
+    watcher = FakeDBWatcher()
+    watcher.targets["room1@chatroom"] = {
+        "thread_id": "room1@chatroom",
+        "search_term": "项目群",
+        "expected_titles": ["项目群"],
+        "is_group": True,
+    }
+
+    class FakeAudioPlayer:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def play_wav(self, path: Path) -> None:
+            await x11._record("play_wav", path.name)
+            if self.fail:
+                raise RuntimeError("paplay device error")
+
+    player = FakeAudioPlayer()
+    queue = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        audio_player=player,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        voice_pre_roll_sec=0.0,
+        voice_post_roll_sec=0.0,
+    )
+
+    # 1. Happy path: strict ordering mouse_down -> play_wav -> mouse_up -> DB confirm
+    res = await queue.send_voice("room1@chatroom", wav_path)
+    assert res["ok"] is True
+    assert res["local_id"] == 1
+    ops = [op for op, _ in x11.events]
+    assert ops.index("mouse_down") < ops.index("play_wav") < ops.index("mouse_up")
+
+    # 2. Exception safety: if play_wav raises, mouse_up MUST still run in finally!
+    x11.events.clear()
+    player.fail = True
+    with pytest.raises(RuntimeError, match="paplay device error"):
+        await queue.send_voice("room1@chatroom", wav_path)
+    assert [op for op, _ in x11.events] == ["mouse_down", "play_wav", "mouse_up"]
+
+    # 3. Anti-wrong-chat: mismatched title aborts with 409, zero mouse_down and zero play_wav!
+    x11.events.clear()
+    player.fail = False
+    atspi.root = _make_voice_tree("错误群聊")
+    with pytest.raises(UIQueueError) as exc_info:
+        await queue.send_voice("room1@chatroom", wav_path)
+    assert exc_info.value.code == "target_mismatch"
+    assert exc_info.value.status_code == 409
+    assert ("key_press", "Escape") in x11.events
+    assert not any(op in {"mouse_down", "play_wav"} for op, _ in x11.events)
+
+
+async def test_server_send_voice_json_multipart_and_unavailable_501(wechatd_env: dict[str, Any]) -> None:
+    base = wechatd_env["base_url"]
+    headers = wechatd_env["headers"]
+    tmp_path: Path = wechatd_env["tmp_path"]
+    staging_dir: Path = wechatd_env["staging_dir"]
+    atspi: FakeAtspiBackend = wechatd_env["atspi"]
+    x11: FakeX11Backend = wechatd_env["x11"]
+    ui_queue: UIQueue = wechatd_env["ui_queue"]
+
+    played: list[str] = []
+
+    class _Player:
+        async def play_wav(self, path: Path) -> None:
+            played.append(path.name)
+
+    ui_queue._audio_player = _Player()  # type: ignore[attr-defined]
+    ui_queue._voice_pre_roll_sec = 0.0  # type: ignore[attr-defined]
+    ui_queue._voice_post_roll_sec = 0.0  # type: ignore[attr-defined]
+
+    wav_file = _make_test_wav(tmp_path / "clip.wav", duration_sec=1.3)
+
+    async with aiohttp.ClientSession() as session:
+        # 1. Without voice button in AT-SPI2 tree -> 501 voice_unavailable
+        async with session.post(
+            f"{base}/v1/send/voice",
+            headers=headers,
+            json={"thread_id": "room1@chatroom", "file_path": str(wav_file)},
+        ) as r:
+            assert r.status == 501
+            err = await r.json()
+            assert err["error"] == "voice_unavailable"
+
+        # 2. Add WeChat 4.1.13+ voice button -> JSON & multipart both succeed (200)
+        assert atspi.root is not None
+        atspi.root.children.append(AtspiNode(role="push button", name="发送语音", bounds=(1090, 740, 48, 34)))
+
+        async with session.post(
+            f"{base}/v1/send/voice",
+            headers=headers,
+            json={"thread_id": "room1@chatroom", "file_path": str(wav_file)},
+        ) as r:
+            assert r.status == 200
+            body = await r.json()
+            assert body["ok"] is True
+            assert played == ["clip.wav"]
+            assert any(op == "mouse_down" for op, _ in x11.events)
+            assert any(op == "mouse_up" for op, _ in x11.events)
+
+        form = aiohttp.FormData()
+        form.add_field("thread_id", "room1@chatroom")
+        form.add_field("file", wav_file.read_bytes(), filename="seg1.wav", content_type="audio/wav")
+        async with session.post(f"{base}/v1/send/voice", headers=headers, data=form) as r:
+            assert r.status == 200
+            body = await r.json()
+            assert body["ok"] is True
+            assert played[-1] == "seg1.wav"
+        assert list(staging_dir.iterdir()) == []
+
 

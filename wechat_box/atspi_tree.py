@@ -732,6 +732,56 @@ def find_send_button(root: AtspiNode) -> AtspiNode | None:
     return best
 
 
+_VOICE_SEND_KEYWORDS: tuple[str, ...] = (
+    "按住说话",
+    "发送语音",
+    "语音消息",
+    "发语音",
+    "hold to talk",
+    "send voice",
+    "voice message",
+)
+
+_VOICE_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    "语音聊天",
+    "视频聊天",
+    "语音通话",
+    "视频通话",
+    "语音输入",
+    "语音转文字",
+    "voice call",
+    "video call",
+    "voice input",
+    "speech to text",
+    "dictation",
+)
+
+
+def find_voice_button(root: AtspiNode) -> AtspiNode | None:
+    """Locate WeChat 4.1.13+ hold-to-talk voice message button in the composer pane.
+
+    Explicitly excludes top-bar VoIP call buttons ('语音聊天') and voice-to-text dictation
+    buttons ('语音输入').
+    """
+    best: AtspiNode | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in {"push button", "button", "toggle button", "icon", "label"}:
+            continue
+        if node.has_bounds and (node.x < 300 or node.y < 450):
+            continue
+        combined = f"{node.name} {node.text}".strip().lower()
+        if not combined:
+            continue
+        if any(excl in combined for excl in _VOICE_EXCLUDE_KEYWORDS):
+            continue
+        if any(kw in combined for kw in _VOICE_SEND_KEYWORDS):
+            if best is None or (node.has_bounds and node.y >= best.y):
+                best = node
+    return best
+
+
 def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:
     tw, th = template_gray.size
     crop = screen_gray.crop((x, y, x + tw, y + th))

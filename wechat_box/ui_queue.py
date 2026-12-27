@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import logging
+import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -31,11 +33,12 @@ from wechat_box.atspi_tree import (
     find_search_candidates,
     find_search_input,
     find_send_button,
+    find_voice_button,
     match_template_pillow,
     read_active_chat_title,
     titles_match,
 )
-from wechat_box.x11_input import JitterConfig, X11Backend, micro_jitter
+from wechat_box.x11_input import AudioPlayerBackend, JitterConfig, X11Backend, micro_jitter
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,7 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "target_not_found": 404,
     "media_not_found": 404,
     "target_mismatch": 409,
+    "voice_unavailable": 501,
     "wechat_offline": 503,
     "db_not_ready": 503,
     "ui_timeout": 504,
@@ -117,19 +121,27 @@ class UIQueue:
         x11: X11Backend,
         watcher: Any,
         *,
+        audio_player: AudioPlayerBackend | None = None,
         jitter: JitterConfig | None = None,
         db_confirm_timeout: float = 8.0,
         switch_settle_sec: float = 0.25,
         mention_settle_sec: float = 0.20,
+        voice_pre_roll_sec: float = 0.15,
+        voice_post_roll_sec: float = 0.15,
+        voice_hold_mode: str = "button",
         wechat_running_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._atspi = atspi
         self._x11 = x11
         self._watcher = watcher
+        self._audio_player = audio_player
         self._jitter = jitter or JitterConfig()
         self._db_confirm_timeout = db_confirm_timeout
         self._switch_settle_sec = switch_settle_sec
         self._mention_settle_sec = mention_settle_sec
+        self._voice_pre_roll_sec = max(0.0, float(voice_pre_roll_sec))
+        self._voice_post_roll_sec = max(0.0, float(voice_post_roll_sec))
+        self._voice_hold_mode = voice_hold_mode
         self._wechat_running_fn = wechat_running_fn or (lambda: True)
 
         self._lock = asyncio.Lock()
@@ -510,6 +522,130 @@ class UIQueue:
                         timeout=self._db_confirm_timeout,
                     )
 
+                return {
+                    "ok": True,
+                    "thread_id": thread_id,
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": msg_uid,
+                }
+        finally:
+            self._queued_count -= 1
+
+    async def send_voice(
+        self,
+        thread_id: str,
+        wav_path: Path | str,
+        *,
+        hold_mode: str | None = None,
+        template_png: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Record and send a native WeChat 4.1.13+ voice message bar via virtual microphone."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+
+        path = Path(wav_path)
+        if not path.is_file():
+            raise UIQueueError("media_not_found", f"Voice WAV file does not exist: {path}")
+
+        try:
+            with wave.open(str(path), "rb") as wf:
+                rate = wf.getframerate()
+                frames = wf.getnframes()
+                if rate <= 0 or frames <= 0:
+                    raise UIQueueError("bad_request", "Voice WAV file has zero frames")
+                wav_duration = frames / float(rate)
+        except UIQueueError:
+            raise
+        except (wave.Error, EOFError, OSError) as exc:
+            raise UIQueueError("bad_request", f"Invalid PCM WAV file: {exc}") from exc
+
+        if wav_duration > 60.5:
+            raise UIQueueError(
+                "bad_request",
+                f"Single voice segment ({wav_duration:.1f}s) exceeds WeChat 60s limit; slice first",
+            )
+
+        mode = (hold_mode or self._voice_hold_mode or "button").strip().lower()
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(thread_id)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+                before_local_id = int(self._watcher.get_max_local_id(thread_id))
+                root = await self._ensure_active_chat(target)
+
+                if self._audio_player is None:
+                    raise UIQueueError(
+                        "voice_unavailable",
+                        "PulseAudio virtual microphone player is not configured in wechatd",
+                    )
+                avail_fn = getattr(self._audio_player, "is_available", None)
+                if callable(avail_fn) and not avail_fn():
+                    raise UIQueueError(
+                        "voice_unavailable",
+                        "paplay / PulseAudio virtual microphone is not available in container",
+                    )
+
+                use_alt_key = mode == "alt_key"
+                btn_coords: tuple[int, int] | None = None
+                if not use_alt_key:
+                    voice_btn = find_voice_button(root)
+                    if voice_btn is not None and voice_btn.has_bounds:
+                        btn_coords = voice_btn.center
+                    elif template_png is not None:
+                        screen = await self._x11.capture_screen_png()
+                        btn_coords = match_template_pillow(screen, template_png)
+
+                    if btn_coords is None:
+                        raise UIQueueError(
+                            "voice_unavailable",
+                            "Hold-to-talk voice button not found in WeChat UI (requires WeChat >= 4.1.13)",
+                        )
+
+                pressed = False
+                try:
+                    if use_alt_key:
+                        await self._focus_chat_input(root)
+                        await self._x11.key_down("alt")
+                    else:
+                        assert btn_coords is not None
+                        await self._x11.mouse_down(btn_coords[0], btn_coords[1], button=1)
+                    pressed = True
+
+                    if self._voice_pre_roll_sec > 0:
+                        await asyncio.sleep(self._voice_pre_roll_sec)
+
+                    await self._audio_player.play_wav(path)
+
+                    if self._voice_post_roll_sec > 0:
+                        await asyncio.sleep(self._voice_post_roll_sec)
+                finally:
+                    if pressed:
+                        with contextlib.suppress(Exception):
+                            if use_alt_key:
+                                await self._x11.key_up("alt")
+                            else:
+                                await self._x11.mouse_up(button=1)
+
+                confirm_wait = max(self._db_confirm_timeout, 5.0)
+                confirmed = await self._watcher.wait_for_outbound_message(
+                    thread_id,
+                    before_local_id,
+                    timeout=confirm_wait,
+                )
+                if confirmed is None:
+                    raise UIQueueError(
+                        "db_confirm_timeout",
+                        f"Timed out waiting for outbound voice DB confirmation on {thread_id}",
+                    )
+
+                local_id = int(confirmed["local_id"])
+                svr_id = str(confirmed["svr_id"])
+                msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
                 return {
                     "ok": True,
                     "thread_id": thread_id,

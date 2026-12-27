@@ -5,6 +5,7 @@ import asyncio
 import io
 import shutil
 import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -14,6 +15,10 @@ SILK_MAGIC = b"#!SILK_V3"
 WECHAT_SILK_PREFIX = b"\x02#!SILK_V3"
 SILK_SAMPLE_RATE = 24000
 WEBM_MAX_BYTES = 256 * 1024
+WECHAT_VOICE_PCM_RATE = 16000
+MIN_WECHAT_VOICE_SEC = 1.1
+PAD_TARGET_VOICE_SEC = 1.2
+MAX_WECHAT_VOICE_SEGMENT_SEC = 58.0
 
 
 class MediaConversionError(RuntimeError):
@@ -224,6 +229,106 @@ async def animated_to_webm_sticker(
                     return webm, "video/webm"
 
     return data, "image/gif"
+
+
+def pad_and_slice_wav_bytes(
+    wav_bytes: bytes,
+    *,
+    min_duration_sec: float = MIN_WECHAT_VOICE_SEC,
+    pad_target_sec: float = PAD_TARGET_VOICE_SEC,
+    segment_sec: float = MAX_WECHAT_VOICE_SEGMENT_SEC,
+) -> list[tuple[bytes, float]]:
+    """Normalize PCM WAV duration for WeChat native hold-to-talk recording.
+
+    - Pads clips shorter than `min_duration_sec` (`1.1s`) with trailing silence up to `pad_target_sec`
+      (`1.2s`) so WeChat never discards them with '说话时间太短'.
+    - Slices clips longer than `segment_sec` (`58.0s`) into multiple frame-accurate WAV segments
+      under WeChat's 60-second hard ceiling (padding any short final tail segment as well).
+    """
+    if not wav_bytes:
+        raise MediaConversionError("Empty WAV payload")
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            if nchannels <= 0 or sampwidth <= 0 or framerate <= 0 or nframes <= 0:
+                raise MediaConversionError("WAV header has zero audio frames or invalid sample rate")
+            raw_pcm = wf.readframes(nframes)
+    except MediaConversionError:
+        raise
+    except (wave.Error, EOFError) as exc:
+        raise MediaConversionError(f"Invalid PCM WAV data: {exc}") from exc
+
+    frame_width = nchannels * sampwidth
+    total_frames = len(raw_pcm) // frame_width
+    if total_frames <= 0:
+        raise MediaConversionError("Decoded WAV contains zero complete PCM frames")
+
+    max_seg_frames = max(1, int(round(segment_sec * framerate)))
+    min_frames = max(1, int(round(min_duration_sec * framerate)))
+    pad_frames = max(min_frames, int(round(pad_target_sec * framerate)))
+
+    segments: list[tuple[bytes, float]] = []
+    for start_frame in range(0, total_frames, max_seg_frames):
+        end_frame = min(total_frames, start_frame + max_seg_frames)
+        chunk = raw_pcm[start_frame * frame_width : end_frame * frame_width]
+        chunk_frames = end_frame - start_frame
+        if chunk_frames < min_frames:
+            deficit = pad_frames - chunk_frames
+            chunk = chunk + (b"\x00" * (deficit * frame_width))
+            chunk_frames = pad_frames
+
+        out = io.BytesIO()
+        with wave.open(out, "wb") as out_wf:
+            out_wf.setnchannels(nchannels)
+            out_wf.setsampwidth(sampwidth)
+            out_wf.setframerate(framerate)
+            out_wf.writeframes(chunk)
+        segments.append((out.getvalue(), round(chunk_frames / float(framerate), 3)))
+
+    return segments
+
+
+async def tg_voice_to_wav_segments(
+    ogg_bytes: bytes,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    sample_rate: int = WECHAT_VOICE_PCM_RATE,
+    min_duration_sec: float = MIN_WECHAT_VOICE_SEC,
+    pad_target_sec: float = PAD_TARGET_VOICE_SEC,
+    segment_sec: float = MAX_WECHAT_VOICE_SEGMENT_SEC,
+) -> list[tuple[bytes, float]]:
+    """Decode an outgoing Telegram OGG/Opus voice note into 16kHz mono WAV segment(s)."""
+    if not ogg_bytes:
+        raise MediaConversionError("Empty OGG voice bytes")
+
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        "pipe:1",
+    ]
+    wav_bytes = await _run_subprocess(cmd, stdin_bytes=ogg_bytes, timeout=30.0)
+    return pad_and_slice_wav_bytes(
+        wav_bytes,
+        min_duration_sec=min_duration_sec,
+        pad_target_sec=pad_target_sec,
+        segment_sec=segment_sec,
+    )
 
 
 async def tg_voice_to_audio_file(

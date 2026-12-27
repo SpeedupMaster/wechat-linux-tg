@@ -16,7 +16,7 @@ from wechat_box.atspi_tree import LinuxAtspiBackend, detect_login_state
 from wechat_box.process import DEFAULT_BYPASS_CIDRS, ProcessSupervisor, SupervisorConfig
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
-from wechat_box.x11_input import JitterConfig, LinuxX11Backend
+from wechat_box.x11_input import JitterConfig, LinuxX11Backend, PulseAudioPlayer
 
 logger = logging.getLogger("wechat_box")
 
@@ -226,6 +226,7 @@ class WeChatBoxDaemon:
         self.atspi = LinuxAtspiBackend()
         self.jitter = JitterConfig(min_ms=config.jitter_min_ms, max_ms=config.jitter_max_ms)
         self.x11 = LinuxX11Backend(display=config.display, jitter=self.jitter)
+        self.audio_player = PulseAudioPlayer(sink_name=self.supervisor.config.pulse_sink_name)
 
         self._pool: Any = None
         self._watcher: Any = None
@@ -239,6 +240,7 @@ class WeChatBoxDaemon:
             atspi=self.atspi,
             x11=self.x11,
             watcher=self._watcher,
+            audio_player=self.audio_player,
             jitter=self.jitter,
             db_confirm_timeout=config.db_confirm_timeout,
             switch_settle_sec=config.switch_settle_sec,

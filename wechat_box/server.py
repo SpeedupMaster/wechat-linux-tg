@@ -155,6 +155,7 @@ class WeChatdServer:
         app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
         app.router.add_post("/v1/send/text", self._handle_send_text)
         app.router.add_post("/v1/send/media", self._handle_send_media)
+        app.router.add_post("/v1/send/voice", self._handle_send_voice)
         return app
 
     @web.middleware
@@ -198,6 +199,7 @@ class WeChatdServer:
             "nickname": str(getattr(self._watcher, "self_nickname", "") or ""),
             "db_ready": bool(getattr(self._watcher, "is_ready", False)),
             "ui_queue_depth": self._ui_queue.queue_depth,
+            "virtual_mic_ready": bool(getattr(sup, "virtual_mic_ready", False)) if sup is not None else False,
             "vnc_listen": str(getattr(sup, "vnc_listen", "127.0.0.1:6080")) if sup is not None else "127.0.0.1:6080",
             "proxy_mode": str(getattr(sup, "proxy_mode", "direct")) if sup is not None else "direct",
             "uptime_sec": (
@@ -542,6 +544,75 @@ class WeChatdServer:
                 kind=kind,
                 file_path=temp_file,
                 caption=caption,
+            )
+            return web.json_response(result)
+        finally:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    async def _handle_send_voice(self, request: web.Request) -> web.Response:
+        content_type = (request.content_type or "").lower()
+        if content_type.startswith("multipart/"):
+            return await self._handle_send_voice_multipart(request)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be JSON or multipart/form-data", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        thread_id = str(body.get("thread_id") or "").strip()
+        file_path = str(body.get("file_path") or "").strip()
+        hold_mode = str(body.get("hold_mode") or "").strip() or None
+        if not thread_id or not file_path:
+            return _error_response("bad_request", "thread_id and file_path are required", 400)
+
+        result = await self._ui_queue.send_voice(
+            thread_id=thread_id,
+            wav_path=Path(file_path),
+            hold_mode=hold_mode,
+        )
+        return web.json_response(result)
+
+    async def _handle_send_voice_multipart(self, request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        thread_id = ""
+        hold_mode: str | None = None
+        temp_dir: Path | None = None
+        temp_file: Path | None = None
+
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                field_name = part.name or ""
+                if field_name == "thread_id":
+                    thread_id = (await part.text()).strip()
+                elif field_name == "hold_mode":
+                    hold_mode = (await part.text()).strip() or None
+                elif field_name == "file":
+                    fname = _sanitize_filename(part.filename or "voice.wav")
+                    temp_dir = Path(tempfile.mkdtemp(prefix="wxvoice_", dir=str(self.staging_dir)))
+                    temp_file = temp_dir / fname
+                    with temp_file.open("wb") as out:
+                        while True:
+                            chunk = await part.read_chunk(65536)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+
+            if not thread_id:
+                return _error_response("bad_request", "multipart field 'thread_id' is required", 400)
+            if temp_file is None or not temp_file.is_file():
+                return _error_response("bad_request", "multipart field 'file' is required", 400)
+
+            result = await self._ui_queue.send_voice(
+                thread_id=thread_id,
+                wav_path=temp_file,
+                hold_mode=hold_mode,
             )
             return web.json_response(result)
         finally:

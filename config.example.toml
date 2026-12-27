@@ -50,6 +50,10 @@ max_wait_s = 15.0
 auto_download_fallback_mb = 50
 # SILK v3 -> Telegram Opus 语音条码率
 silk_opus_bitrate = "32k"
+# Telegram -> 微信原生「按住说话」语音条（通过容器内用户态 PulseAudio 虚拟麦克风，需微信 >= 4.1.13）
+native_voice_out = true
+# 原生语音条最大总时长（秒）：<= 120s 自动按 58s 切片发原生语音条；超长录音或旧版微信自动回退为 .m4a 音频文件秒发
+native_voice_max_s = 120.0
 
 [bridge]
 # 路由模式：groups（独立群）或 topics（单超级群多话题）

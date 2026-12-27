@@ -124,7 +124,22 @@ class X11Backend(Protocol):
 
     async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None: ...
 
+    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None: ...
+
+    async def mouse_up(self, *, button: int = 1) -> None: ...
+
+    async def key_down(self, key: str) -> None: ...
+
+    async def key_up(self, key: str) -> None: ...
+
     async def capture_screen_png(self) -> bytes: ...
+
+
+@runtime_checkable
+class AudioPlayerBackend(Protocol):
+    """Injectable real-time WAV playback interface feeding the PulseAudio virtual mic."""
+
+    async def play_wav(self, wav_path: Path) -> None: ...
 
 
 def _capture_x11_root_png_ctypes(display: str) -> bytes:
@@ -336,8 +351,61 @@ class LinuxX11Backend:
         )
         await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
 
+    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+        await self._run_cmd(
+            [
+                "xdotool",
+                "mousemove",
+                "--sync",
+                str(int(x)),
+                str(int(y)),
+                "mousedown",
+                str(int(button)),
+            ]
+        )
+
+    async def mouse_up(self, *, button: int = 1) -> None:
+        await self._run_cmd(["xdotool", "mouseup", str(int(button))])
+
+    async def key_down(self, key: str) -> None:
+        mapped = normalize_key_name(key)
+        await self._run_cmd(["xdotool", "keydown", mapped])
+
+    async def key_up(self, key: str) -> None:
+        mapped = normalize_key_name(key)
+        await self._run_cmd(["xdotool", "keyup", mapped])
+
     async def capture_screen_png(self) -> bytes:
         if shutil.which("import"):
             return await self._run_cmd(["import", "-window", "root", "png:-"])
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _capture_x11_root_png_ctypes, self.display)
+
+
+class PulseAudioPlayer:
+    """Streams a 16kHz PCM WAV file into the PulseAudio virtual null-sink at 1:1 cadence."""
+
+    def __init__(self, *, sink_name: str = "wx_spk", paplay_bin: str = "paplay") -> None:
+        self.sink_name = sink_name
+        self.paplay_bin = paplay_bin
+
+    def is_available(self) -> bool:
+        return shutil.which(self.paplay_bin) is not None
+
+    async def play_wav(self, wav_path: Path) -> None:
+        exe = shutil.which(self.paplay_bin)
+        if exe is None:
+            raise RuntimeError(f"PulseAudio player binary {self.paplay_bin!r} is not installed")
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            f"--device={self.sink_name}",
+            str(wav_path),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"paplay failed (rc={proc.returncode}): {stderr.decode(errors='replace').strip()}"
+            )
