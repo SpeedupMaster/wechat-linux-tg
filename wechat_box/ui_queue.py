@@ -28,8 +28,11 @@ from wechat_box.atspi_tree import (
     AtspiNode,
     detect_login_state,
     find_chat_input_box,
+    find_context_menu_revoke_item,
     find_mention_popup_candidates,
     find_orange_payment_bubble_pillow,
+    find_outgoing_bubble_pillow,
+    find_outgoing_message_bubble,
     find_payment_bubble,
     find_payment_modal_button_pillow,
     find_relogin_or_qr_target,
@@ -49,11 +52,14 @@ logger = logging.getLogger(__name__)
 ERROR_STATUS_MAP: dict[str, int] = {
     "bad_request": 400,
     "group_payment_unsupported": 400,
+    "recall_window_expired": 400,
+    "not_eligible": 400,
     "unauthorized": 401,
     "not_found": 404,
     "target_not_found": 404,
     "media_not_found": 404,
     "target_mismatch": 409,
+    "revoke_ui_failed": 422,
     "voice_unavailable": 501,
     "wechat_offline": 503,
     "db_not_ready": 503,
@@ -798,5 +804,116 @@ class UIQueue:
                 finally:
                     with contextlib.suppress(Exception):
                         await self._x11.key_press("Escape")
+        finally:
+            self._queued_count -= 1
+
+    async def revoke_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Revoke a self-sent WeChat message via right-click context menu ('撤回') + WCDB confirmation."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not clean_uid and not clean_svr:
+            raise UIQueueError("bad_request", "msg_uid or svr_id is required")
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(clean_tid)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
+
+                inspect_fn = getattr(self._watcher, "inspect_revocable_message", None)
+                meta: dict[str, Any] | None = None
+                if callable(inspect_fn):
+                    meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+                    if meta is None:
+                        raise UIQueueError("not_found", f"Message not found in WCDB: {clean_uid or clean_svr}")
+                    if not meta.get("eligible"):
+                        reason = str(meta.get("reason") or "")
+                        if reason == "expired":
+                            raise UIQueueError("recall_window_expired", "Message has exceeded WeChat recall time limit")
+                        raise UIQueueError("not_eligible", f"Message is not eligible for WeChat recall ({reason})")
+
+                target_local_id = int(meta["local_id"]) if meta and meta.get("local_id") else 0
+                resolved_svr = str((meta or {}).get("svr_id") or clean_svr)
+                hint_text = str((meta or {}).get("text") or "")
+                outbound_offset = int((meta or {}).get("outbound_offset") or 0)
+                if outbound_offset > 15:
+                    raise UIQueueError(
+                        "revoke_ui_failed",
+                        "目标消息已被过多新消息滚出当前可视区，请在手机微信撤回",
+                    )
+
+                before_local_id = int(self._watcher.get_max_local_id(clean_tid))
+                root = await self._ensure_active_chat(target)
+
+                bubble_node = find_outgoing_message_bubble(
+                    root,
+                    hint_text=hint_text,
+                    outbound_offset=outbound_offset,
+                )
+                coords: tuple[int, int] | None = (
+                    bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
+                )
+                if coords is None:
+                    screen = await self._x11.capture_screen_png()
+                    coords = find_outgoing_bubble_pillow(screen, outbound_offset=outbound_offset)
+                if coords is None:
+                    raise UIQueueError(
+                        "revoke_ui_failed",
+                        "未能在当前聊天可视区定位到目标自发消息气泡，请在手机微信撤回",
+                    )
+
+                await self._x11.click(coords[0], coords[1], button=3)
+                await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+                menu_root = self._atspi.get_wechat_root()
+                revoke_item = find_context_menu_revoke_item(menu_root)
+                if revoke_item is None:
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError(
+                        "recall_window_expired",
+                        "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
+                    )
+
+                clicked = await self._click_node_or_coords(revoke_item)
+                if not clicked:
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
+
+                await self._settle(self._switch_settle_sec)
+
+                wait_fn = getattr(self._watcher, "wait_for_revoke_confirm", None)
+                if callable(wait_fn):
+                    confirmed = await wait_fn(
+                        clean_tid,
+                        target_local_id,
+                        before_local_id,
+                        svr_id=resolved_svr,
+                        timeout=min(self._db_confirm_timeout, 5.0),
+                    )
+                    if confirmed is None:
+                        raise UIQueueError(
+                            "db_confirm_timeout",
+                            f"Timed out waiting for WCDB recall confirmation on {clean_tid}",
+                        )
+
+                return {
+                    "ok": True,
+                    "revoked": True,
+                    "thread_id": clean_tid,
+                    "local_id": target_local_id,
+                    "svr_id": resolved_svr,
+                }
         finally:
             self._queued_count -= 1

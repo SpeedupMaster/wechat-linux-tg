@@ -480,6 +480,7 @@ class _E2EFakeBot:
         self.sent_messages: list[dict[str, Any]] = []
         self.sent_files: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
+        self.deleted_messages: list[tuple[int, list[int]]] = []
 
     async def get_me(self):
         from types import SimpleNamespace
@@ -505,6 +506,9 @@ class _E2EFakeBot:
 
         self.edited_messages.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kwargs})
         return SimpleNamespace(id=msg_id)
+
+    async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> None:
+        self.deleted_messages.append((int(chat_id), [int(m) for m in msg_ids]))
 
 
 def _create_e2e_wcdb(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -1297,6 +1301,161 @@ async def test_e2e_manual_1v1_transfer_claim_closed_loop(tmp_path: Path) -> None
         assert bot.edited_messages[0].get("buttons") is None
         assert "Escape" in x11.keys_pressed
     finally:
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+
+
+async def test_e2e_mobile_self_sent_and_tg_delete_remote_revoke_closed_loop(tmp_path: Path) -> None:
+    """Real E2E: Mobile-WeChat-sent message -> synced to TG -> deleted in TG -> right-clicks bubble & revokes in WCDB."""
+    import asyncio
+    import sqlite3
+    import time
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0006"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        bootstrap_from_zero=False,
+    )
+    await watcher.poll_once()
+
+    class _RevokeAtspi(_E2EFakeAtspi):
+        def __init__(self) -> None:
+            super().__init__("Alice")
+            self.menu_open = False
+
+        def get_wechat_root(self):
+            root = super().get_wechat_root()
+            root.children.append(AtspiNode(role="panel", name="手机端误发消息", bounds=(920, 440, 210, 44)))
+            if self.menu_open:
+                root.children.append(
+                    AtspiNode(
+                        role="popup menu",
+                        name="",
+                        children=[
+                            AtspiNode(role="menu item", name="复制", bounds=(960, 430, 90, 28)),
+                            AtspiNode(role="menu item", name="撤回", bounds=(960, 460, 90, 28)),
+                        ],
+                    )
+                )
+            return root
+
+        def click_node(self, node) -> bool:
+            return False
+
+    atspi = _RevokeAtspi()
+    x11 = _E2EFakeX11()
+    t_alice = _e2e_msg_table("wxid_alice")
+
+    orig_click = x11.click
+
+    async def _revoke_click(x: int, y: int, button: int = 1, clicks: int = 1) -> None:
+        await orig_click(x, y, button)
+        # Step 1: right-clicking self-sent bubble at (1025, 462) opens WeChat context menu
+        if button == 3 and (x, y) == (1025, 462):
+            atspi.menu_open = True
+        # Step 2: left-clicking "撤回" at (1005, 474) mutates row 40 in WCDB to 10000 "你撤回了一条消息"
+        elif button == 1 and (x, y) == (1005, 474):
+            atspi.menu_open = False
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'UPDATE "{t_alice}" SET local_type = 10000, message_content = "你撤回了一条消息" WHERE local_id = 40'
+            )
+            conn.commit()
+            conn.close()
+
+    x11.click = _revoke_click  # type: ignore[method-assign]
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 42
+    tg_chat = -1005550099999
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        recall_notice_ttl_sec=0.01,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    try:
+        # 1. User sends a message on mobile WeChat -> WCDB row (is_sender=1) -> forwarded to Telegram
+        now_ts = int(time.time())
+        conn = sqlite3.connect(msg_db)
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (40, "99040", 1, ?, 1, "手机端误发消息", NULL, NULL)',
+            (now_ts,),
+        )
+        conn.commit()
+        conn.close()
+
+        await watcher.poll_once()
+        for ev in watcher.get_events_after(0):
+            await core.handle_event(ev)
+
+        assert len(bot.sent_messages) == 1
+        bridged_tg_msg = bot.sent_messages[0]
+        assert "手机端误发消息" in bridged_tg_msg["text"]
+
+        # 2. User deletes that bridged message in Telegram -> triggers auto-revoke on WeChat!
+        await core.handle_tg_delete([bridged_tg_msg["id"]], chat_id=tg_chat)
+        assert ("click", (1025, 462, 3)) in x11.events
+        assert ("click", (1005, 474, 1)) in x11.events
+        assert "↩️ 已从微信撤回" in bot.sent_messages[-1]["text"]
+        notice_id = bot.sent_messages[-1]["id"]
+        await asyncio.sleep(0.05)
+        flat_deleted = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert notice_id in flat_deleted
+    finally:
+        await core.stop()
         await client.close()
         store.close()
         await server.stop()

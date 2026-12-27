@@ -1197,3 +1197,257 @@ class DBWatcher:
                     self._wal_waiters.remove(waiter)
                 except ValueError:
                     pass
+
+    def _is_row_outbound(
+        self,
+        row: dict[str, Any],
+        cols: set[str],
+        name_map: dict[str, str],
+    ) -> bool:
+        if "is_sender" in cols and row.get("is_sender") is not None:
+            return bool(int(row["is_sender"]))
+        if "IsSender" in cols and row.get("IsSender") is not None:
+            return bool(int(row["IsSender"]))
+        if self.self_wxid and row.get("real_sender_id") is not None:
+            return name_map.get(f"id:{row['real_sender_id']}", "") == self.self_wxid
+        return False
+
+    def inspect_revocable_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        now_ts: float | int | None = None,
+    ) -> dict[str, Any] | None:
+        """Inspect a message row in `Msg_<md5(thread_id)>` for remote recall eligibility and viewport offset."""
+        found = self._find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+
+        target_local_id = 0
+        clean_uid = (msg_uid or "").strip()
+        if clean_uid:
+            tail = clean_uid.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                target_local_id = int(tail)
+        clean_svr = (svr_id or "").strip()
+
+        try:
+            cols = self._table_columns(db_rel, table_name)
+            target_row: dict[str, Any] | None = None
+            if target_local_id > 0:
+                rows = self.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                    (target_local_id,),
+                )
+                if rows:
+                    target_row = dict(rows[0])
+            if target_row is None and clean_svr:
+                svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
+                if svr_col is not None:
+                    rows = self.pool.query(
+                        db_rel,
+                        f'SELECT * FROM "{table_name}" WHERE CAST("{svr_col}" AS TEXT) = ? ORDER BY local_id DESC LIMIT 1',
+                        (clean_svr,),
+                    )
+                    if rows:
+                        target_row = dict(rows[0])
+        except Exception:
+            return None
+
+        if target_row is None:
+            return None
+
+        name_map = self._load_name2id_map(db_rel)
+        parsed = parse_wcdb_message(
+            dict(target_row),
+            thread_id,
+            self_wxid=self.self_wxid,
+            sender_name_resolver=self._resolve_sender_name,
+        )
+        event_type = str(parsed.get("event_type") or "")
+        data = parsed.get("data") or {}
+        local_id = int(target_row["local_id"])
+        resolved_svr = str(data.get("svr_id") or clean_svr or "")
+        msg_type = str(data.get("msg_type") or "unknown")
+        is_outbound = self._is_row_outbound(target_row, cols, name_map) or bool(data.get("is_sender"))
+
+        if not is_outbound:
+            return {
+                "eligible": False,
+                "reason": "not_sender",
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        if event_type == "message.revoked" or msg_type in {"transfer", "red_packet", "system", "pat"}:
+            return {
+                "eligible": False,
+                "reason": "unsupported_type",
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        create_time = int(
+            data.get("create_time")
+            or target_row.get("create_time")
+            or target_row.get("CreateTime")
+            or 0
+        )
+        now_sec = float(time.time() if now_ts is None else now_ts)
+        # Official WeChat recall limits: 2 minutes (120s) for standard messages, 3 hours (10800s) for files.
+        window_sec = 10800.0 if msg_type == "file" else 120.0
+        if create_time > 0 and (now_sec - create_time) > window_sec:
+            return {
+                "eligible": False,
+                "reason": "expired",
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        outbound_offset = 0
+        total_offset = 0
+        try:
+            later_rows = self.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (local_id,),
+            )
+            type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+            for lrow in later_rows:
+                raw_t = int(lrow.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
+                if raw_t in (10000, 10002):
+                    continue
+                total_offset += 1
+                if self._is_row_outbound(lrow, cols, name_map):
+                    outbound_offset += 1
+        except Exception:
+            pass
+
+        return {
+            "eligible": True,
+            "reason": "",
+            "local_id": local_id,
+            "svr_id": resolved_svr,
+            "msg_type": msg_type,
+            "text": str(data.get("text") or ""),
+            "outbound_offset": outbound_offset,
+            "total_offset": total_offset,
+        }
+
+    def _query_revoke_confirm(
+        self,
+        thread_id: str,
+        target_local_id: int,
+        after_local_id: int,
+        *,
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        found = self._find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        clean_svr = (svr_id or "").strip()
+
+        try:
+            # 1. Check if WeChat mutated or deleted the target row in-place (`local_type` -> 10000/10002)
+            if target_local_id > 0:
+                t_rows = self.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                    (int(target_local_id),),
+                )
+                if not t_rows:
+                    return {"confirmed": True, "local_id": target_local_id, "svr_id": clean_svr}
+                t_row = dict(t_rows[0])
+                raw_type = int(t_row.get("local_type", t_row.get("type", t_row.get("Type", 0))) or 0) & 0xFFFFFFFF
+                parsed_t = parse_wcdb_message(
+                    t_row,
+                    thread_id,
+                    self_wxid=self.self_wxid,
+                    sender_name_resolver=self._resolve_sender_name,
+                )
+                ev_t = str(parsed_t.get("event_type") or "")
+                dt_t = parsed_t.get("data") or {}
+                txt_t = str(dt_t.get("text") or dt_t.get("replace_text") or "").lower()
+                if ev_t == "message.revoked" or (
+                    raw_type in (10000, 10002) and any(k in txt_t for k in ("撤回", "recalled", "revoked"))
+                ):
+                    return {"confirmed": True, "local_id": target_local_id, "svr_id": clean_svr}
+
+            # 2. Check if WeChat appended a new 10000/10002 revoke row after `after_local_id`
+            new_rows = self.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+            for nrow in new_rows:
+                parsed_n = parse_wcdb_message(
+                    dict(nrow),
+                    thread_id,
+                    self_wxid=self.self_wxid,
+                    sender_name_resolver=self._resolve_sender_name,
+                )
+                ev_n = str(parsed_n.get("event_type") or "")
+                dt_n = parsed_n.get("data") or {}
+                if ev_n == "message.revoked":
+                    rev_svr = str(dt_n.get("svr_id") or "")
+                    if not clean_svr or not rev_svr or rev_svr == clean_svr:
+                        return {
+                            "confirmed": True,
+                            "local_id": int(nrow["local_id"]),
+                            "svr_id": rev_svr or clean_svr,
+                        }
+                elif str(dt_n.get("msg_type") or "") == "system":
+                    txt_n = str(dt_n.get("text") or "").lower()
+                    if any(k in txt_n for k in ("你撤回了一条消息", "撤回了一条消息", "recalled a message")):
+                        return {
+                            "confirmed": True,
+                            "local_id": int(nrow["local_id"]),
+                            "svr_id": clean_svr,
+                        }
+        except Exception:
+            return None
+
+        return None
+
+    async def wait_for_revoke_confirm(
+        self,
+        thread_id: str,
+        target_local_id: int,
+        after_local_id: int,
+        *,
+        svr_id: str = "",
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Wait for WCDB confirmation that `target_local_id` / `svr_id` was recalled."""
+        hit = self._query_revoke_confirm(thread_id, target_local_id, after_local_id, svr_id=svr_id)
+        if hit is not None:
+            return hit
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            waiter = asyncio.Event()
+            self._wal_waiters.append(waiter)
+            try:
+                hit = self._query_revoke_confirm(thread_id, target_local_id, after_local_id, svr_id=svr_id)
+                if hit is not None:
+                    return hit
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=min(self.poll_interval, remaining))
+                except TimeoutError:
+                    pass
+            finally:
+                try:
+                    self._wal_waiters.remove(waiter)
+                except ValueError:
+                    pass

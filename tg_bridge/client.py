@@ -466,3 +466,18 @@ class WeChatdClient:
             "hint_texts": hint_texts or [],
         }
         return await self._request_json("POST", "/v1/pay/claim", json_body=body, timeout=45.0)
+
+    async def revoke_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Revoke a self-sent WeChat message via `POST /v1/revoke`."""
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "msg_uid": msg_uid,
+            "svr_id": svr_id,
+        }
+        return await self._request_json("POST", "/v1/revoke", json_body=body, timeout=45.0)

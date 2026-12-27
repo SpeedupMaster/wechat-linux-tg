@@ -1503,4 +1503,194 @@ async def test_ui_queue_and_server_claim_payment_flows(wechatd_env: dict[str, An
             assert "image_png_b64" not in res
 
 
+async def test_atspi_pillow_outgoing_bubble_and_server_revoke_flows(wechatd_env: dict[str, Any]) -> None:
+    from wechat_box.atspi_tree import (
+        find_context_menu_revoke_item,
+        find_outgoing_bubble_pillow,
+        find_outgoing_message_bubble,
+    )
+
+    # 1. AT-SPI2 & Pillow outgoing right-side bubble detection + context menu item safety
+    tree = _make_main_chat_tree("老张")
+    tree.children.extend(
+        [
+            AtspiNode(role="panel", name="对方左气泡", bounds=(390, 250, 180, 44)),
+            AtspiNode(role="panel", name="第一条自发", bounds=(920, 340, 210, 44)),
+            AtspiNode(role="panel", name="第二条自发", bounds=(920, 430, 210, 44)),
+        ]
+    )
+    b_latest = find_outgoing_message_bubble(tree, hint_text="第二条自发", outbound_offset=0)
+    assert b_latest is not None and b_latest.center == (1025, 452)
+    b_prev = find_outgoing_message_bubble(tree, hint_text="", outbound_offset=1)
+    assert b_prev is not None and b_prev.center == (1025, 362)
+
+    # Pure-Pillow #95EC69 green right-side bubbles (with left white incoming bubble ignored)
+    canvas = Image.new("RGB", (1280, 800), (237, 237, 237))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((400, 220, 580, 268), fill=(255, 255, 255))  # incoming left white bubble
+    draw.rectangle((910, 320, 1120, 368), fill=(149, 236, 105))  # older outgoing green (#95EC69)
+    draw.rectangle((910, 440, 1120, 488), fill=(149, 236, 105))  # latest outgoing green (#95EC69)
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    png_raw = buf.getvalue()
+    pt0 = find_outgoing_bubble_pillow(png_raw, outbound_offset=0)
+    pt1 = find_outgoing_bubble_pillow(png_raw, outbound_offset=1)
+    assert pt0 is not None and 940 <= pt0[0] <= 1100 and 445 <= pt0[1] <= 485
+    assert pt1 is not None and 940 <= pt1[0] <= 1100 and 325 <= pt1[1] <= 365
+
+    # Menu item finder MUST NOT match "删除" when "撤回" is missing
+    menu_no_revoke = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="popup menu",
+                name="",
+                children=[
+                    AtspiNode(role="menu item", name="复制", bounds=(950, 450, 90, 28)),
+                    AtspiNode(role="menu item", name="删除", bounds=(950, 480, 90, 28)),
+                ],
+            )
+        ],
+    )
+    assert find_context_menu_revoke_item(menu_no_revoke) is None
+
+    # 2. HTTP POST /v1/revoke end-to-end with prechecks, right-click (button=3), menu click, and safe abort
+    base = wechatd_env["base_url"]
+    headers = wechatd_env["headers"]
+    atspi: FakeAtspiBackend = wechatd_env["atspi"]
+    x11: FakeX11Backend = wechatd_env["x11"]
+    watcher: FakeDBWatcher = wechatd_env["watcher"]
+
+    watcher.targets["wxid_zs"] = {
+        "thread_id": "wxid_zs",
+        "search_term": "老张",
+        "expected_titles": ["老张"],
+        "is_group": False,
+    }
+
+    inspect_map: dict[str, dict[str, Any]] = {
+        "expired_svr": {"eligible": False, "reason": "expired", "local_id": 10, "svr_id": "expired_svr"},
+        "other_svr": {"eligible": False, "reason": "not_sender", "local_id": 11, "svr_id": "other_svr"},
+        "ok_svr": {
+            "eligible": True,
+            "local_id": 12,
+            "svr_id": "ok_svr",
+            "msg_type": "text",
+            "text": "撤回这条",
+            "outbound_offset": 0,
+            "total_offset": 0,
+        },
+        "menu_exp_svr": {
+            "eligible": True,
+            "local_id": 13,
+            "svr_id": "menu_exp_svr",
+            "msg_type": "text",
+            "text": "菜单已无撤回",
+            "outbound_offset": 0,
+            "total_offset": 0,
+        },
+    }
+    watcher.inspect_revocable_message = lambda tid, *, msg_uid="", svr_id="", now_ts=None: inspect_map.get(svr_id)  # type: ignore[attr-defined]
+
+    async def _fake_wait_revoke(
+        tid: str,
+        target_local_id: int,
+        after_local_id: int,
+        *,
+        svr_id: str = "",
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        return {"confirmed": True, "local_id": target_local_id, "svr_id": svr_id}
+
+    watcher.wait_for_revoke_confirm = _fake_wait_revoke  # type: ignore[attr-defined]
+
+    async with aiohttp.ClientSession() as session:
+        # Expired -> 400 recall_window_expired with zero UI clicks
+        x11.events.clear()
+        async with session.post(
+            f"{base}/v1/revoke",
+            headers=headers,
+            json={"thread_id": "wxid_zs", "svr_id": "expired_svr"},
+        ) as r:
+            assert r.status == 400
+            err = await r.json()
+            assert err["error"] == "recall_window_expired"
+            assert not any(ev[0] == "click" for ev in x11.events)
+
+        # Not sender -> 400 not_eligible
+        async with session.post(
+            f"{base}/v1/revoke",
+            headers=headers,
+            json={"thread_id": "wxid_zs", "svr_id": "other_svr"},
+        ) as r:
+            assert r.status == 400
+            err = await r.json()
+            assert err["error"] == "not_eligible"
+
+        # Valid -> right-clicks (button=3) bubble -> opens popup menu -> clicks "撤回" -> 200 revoked!
+        chat_tree = _make_main_chat_tree("老张")
+        chat_tree.children.append(AtspiNode(role="panel", name="撤回这条", bounds=(920, 430, 210, 44)))
+        atspi.root = chat_tree
+        atspi.allow_native_click = False
+
+        def _on_right_click_ok(op: str, payload: Any) -> None:
+            if op == "click" and payload == (1025, 452, 3, 1):
+                m_tree = _make_main_chat_tree("老张")
+                m_tree.children.append(
+                    AtspiNode(
+                        role="popup menu",
+                        name="",
+                        children=[
+                            AtspiNode(role="menu item", name="复制", bounds=(960, 440, 90, 28)),
+                            AtspiNode(role="menu item", name="撤回", bounds=(960, 470, 90, 28)),
+                            AtspiNode(role="menu item", name="删除", bounds=(960, 500, 90, 28)),
+                        ],
+                    )
+                )
+                atspi.root = m_tree
+
+        x11.on_event = _on_right_click_ok
+        async with session.post(
+            f"{base}/v1/revoke",
+            headers=headers,
+            json={"thread_id": "wxid_zs", "msg_uid": "wxid_zs:12", "svr_id": "ok_svr"},
+        ) as r:
+            assert r.status == 200
+            body = await r.json()
+            assert body["ok"] is True and body["revoked"] is True
+            assert ("click", (1025, 452, 3, 1)) in x11.events
+            assert ("click", (1005, 484, 1, 1)) in x11.events
+
+        # Menu missing "撤回" (only "删除") -> presses Escape, NEVER clicks "删除", returns 400 recall_window_expired
+        chat_tree2 = _make_main_chat_tree("老张")
+        chat_tree2.children.append(AtspiNode(role="panel", name="菜单已无撤回", bounds=(920, 430, 210, 44)))
+        atspi.root = chat_tree2
+        x11.events.clear()
+
+        def _on_right_click_no_revoke(op: str, payload: Any) -> None:
+            if op == "click" and payload == (1025, 452, 3, 1):
+                m_tree = _make_main_chat_tree("老张")
+                m_tree.children.append(
+                    AtspiNode(
+                        role="popup menu",
+                        name="",
+                        children=[AtspiNode(role="menu item", name="删除", bounds=(960, 500, 90, 28))],
+                    )
+                )
+                atspi.root = m_tree
+
+        x11.on_event = _on_right_click_no_revoke
+        async with session.post(
+            f"{base}/v1/revoke",
+            headers=headers,
+            json={"thread_id": "wxid_zs", "svr_id": "menu_exp_svr"},
+        ) as r:
+            assert r.status == 400
+            err = await r.json()
+            assert err["error"] == "recall_window_expired"
+            assert ("click", (1005, 514, 1, 1)) not in x11.events
+            assert ("key_press", "Escape") in x11.events
+
+
 

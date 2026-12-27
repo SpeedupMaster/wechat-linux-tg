@@ -1220,3 +1220,108 @@ async def test_parser_payment_claimable_metadata_and_watcher_claim_confirm(tmp_p
     finally:
         await watcher.stop()
         pool.close()
+
+
+async def test_db_watcher_inspect_revocable_message_and_wait_confirm(tmp_path: Path) -> None:
+    import hashlib
+
+    now_ts = 1735010000
+    db_storage = tmp_path / "xwechat_files" / "wxid_me" / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    msg_db = db_storage / "message" / "message_0.db"
+    t_alice = f"Msg_{hashlib.md5(b'wxid_alice').hexdigest()}"
+
+    conn = sqlite3.connect(msg_db)
+    conn.execute("CREATE TABLE Name2Id (user_name TEXT)")
+    conn.execute("INSERT INTO Name2Id VALUES ('wxid_alice')")
+    conn.execute(
+        f'CREATE TABLE "{t_alice}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, '
+        "create_time INTEGER, is_sender INTEGER, message_content BLOB)"
+    )
+    # 1. Incoming message from Alice (is_sender=0) -> not_sender
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (1, "80001", 1, ?, 0, "hello from alice")',
+        (now_ts - 10,),
+    )
+    # 2. Self-sent transfer (49/2000, is_sender=1) -> unsupported_type
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (2, "80002", 49, ?, 1, ?)',
+        (
+            now_ts - 15,
+            "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>1</paysubtype><feedesc>￥10.00</feedesc></wcpayinfo></appmsg></msg>",
+        ),
+    )
+    # 3. Self-sent normal text message 130s old (> 120s) -> expired
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (3, "80003", 1, ?, 1, "too old text")',
+        (now_ts - 130,),
+    )
+    # 4. Self-sent file attachment 3600s old (<= 10800s / 3h window) -> eligible!
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (4, "80004", ?, ?, 1, ?)',
+        (
+            (6 << 32) | 49,
+            now_ts - 3600,
+            "<msg><appmsg><title>spec.pdf</title><type>6</type><appattach><totallen>1024</totallen><fileext>pdf</fileext></appattach></appmsg></msg>",
+        ),
+    )
+    # 5. Self-sent text 30s old, followed by 2 incoming replies (is_sender=0) and 1 newer self-sent message (is_sender=1)
+    conn.execute(
+        f'INSERT INTO "{t_alice}" VALUES (5, "80005", 1, ?, 1, "发错了撤回我")',
+        (now_ts - 30,),
+    )
+    conn.execute(f'INSERT INTO "{t_alice}" VALUES (6, "80006", 1, ?, 0, "bob reply 1")', (now_ts - 20,))
+    conn.execute(f'INSERT INTO "{t_alice}" VALUES (7, "80007", 1, ?, 0, "bob reply 2")', (now_ts - 10,))
+    conn.execute(f'INSERT INTO "{t_alice}" VALUES (8, "80008", 1, ?, 1, "更晚的一条自发消息")', (now_ts - 5,))
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, tmp_path / "rev_ev.db", poll_interval=0.05)
+    try:
+        r_in = watcher.inspect_revocable_message("wxid_alice", svr_id="80001", now_ts=now_ts)
+        assert r_in is not None and r_in["eligible"] is False and r_in["reason"] == "not_sender"
+
+        r_pay = watcher.inspect_revocable_message("wxid_alice", msg_uid="wxid_alice:2", now_ts=now_ts)
+        assert r_pay is not None and r_pay["eligible"] is False and r_pay["reason"] == "unsupported_type"
+
+        r_exp = watcher.inspect_revocable_message("wxid_alice", svr_id="80003", now_ts=now_ts)
+        assert r_exp is not None and r_exp["eligible"] is False and r_exp["reason"] == "expired"
+
+        r_file = watcher.inspect_revocable_message("wxid_alice", svr_id="80004", now_ts=now_ts)
+        assert r_file is not None and r_file["eligible"] is True and r_file["msg_type"] == "file"
+
+        r_ok = watcher.inspect_revocable_message("wxid_alice", msg_uid="wxid_alice:5", svr_id="80005", now_ts=now_ts)
+        assert r_ok is not None and r_ok["eligible"] is True
+        assert r_ok["local_id"] == 5
+        assert r_ok["svr_id"] == "80005"
+        assert r_ok["text"] == "发错了撤回我"
+        assert r_ok["outbound_offset"] == 1
+        assert r_ok["total_offset"] == 3
+
+        # Confirm A: in-place mutation of row local_id=5 to local_type=10000 ("你撤回了一条消息")
+        c2 = sqlite3.connect(msg_db)
+        c2.execute(
+            f'UPDATE "{t_alice}" SET local_type = 10000, message_content = "你撤回了一条消息" WHERE local_id = 5'
+        )
+        c2.commit()
+        c2.close()
+        hit_inplace = await watcher.wait_for_revoke_confirm("wxid_alice", 5, 8, svr_id="80005", timeout=0.5)
+        assert hit_inplace is not None and hit_inplace["confirmed"] is True
+
+        # Confirm B: new 10002 <revokemsg> row inserted after local_id=8 for row 8
+        c3 = sqlite3.connect(msg_db)
+        c3.execute(
+            f'INSERT INTO "{t_alice}" VALUES (9, "80009", 10002, ?, 1, ?)',
+            (
+                now_ts,
+                '<sysmsg type="revokemsg"><revokemsg><newmsgid>80008</newmsgid><replacemsg>你撤回了一条消息</replacemsg></revokemsg></sysmsg>',
+            ),
+        )
+        c3.commit()
+        c3.close()
+        hit_new = await watcher.wait_for_revoke_confirm("wxid_alice", 8, 8, svr_id="80008", timeout=0.5)
+        assert hit_new is not None and hit_new["confirmed"] is True
+    finally:
+        await watcher.stop()
+        pool.close()

@@ -157,6 +157,7 @@ class WeChatdServer:
         app.router.add_post("/v1/send/media", self._handle_send_media)
         app.router.add_post("/v1/send/voice", self._handle_send_voice)
         app.router.add_post("/v1/pay/claim", self._handle_pay_claim)
+        app.router.add_post("/v1/revoke", self._handle_revoke)
         return app
 
     @web.middleware
@@ -641,6 +642,24 @@ class WeChatdServer:
             kind=kind,
             svr_id=svr_id,
             hint_texts=hints,
+        )
+        return web.json_response(result)
+
+    async def _handle_revoke(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be valid JSON", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        thread_id = str(body.get("thread_id") or "").strip()
+        msg_uid = str(body.get("msg_uid") or "").strip()
+        svr_id = str(body.get("svr_id") or "").strip()
+        result = await self._ui_queue.revoke_message(
+            thread_id=thread_id,
+            msg_uid=msg_uid,
+            svr_id=svr_id,
         )
         return web.json_response(result)
 

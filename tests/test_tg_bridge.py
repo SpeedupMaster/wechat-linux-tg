@@ -82,6 +82,7 @@ class FakeBot:
         self.sent_messages: list[dict[str, Any]] = []
         self.sent_files: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
+        self.deleted_messages: list[tuple[int, list[int]]] = []
         self.created_topics: list[dict[str, Any]] = []
         self.edited_titles: list[tuple[int, int, str]] = []
         self.updated_photos: list[tuple[int, bytes]] = []
@@ -121,6 +122,9 @@ class FakeBot:
     async def edit_message(self, chat_id: int, msg_id: int, text: str, **kwargs: Any) -> Any:
         self.edited_messages.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kwargs})
         return SimpleNamespace(id=msg_id)
+
+    async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> None:
+        self.deleted_messages.append((int(chat_id), [int(m) for m in msg_ids]))
 
     async def create_forum_topic(self, forum_chat: int, *, title: str, icon_color: int) -> int:
         self._topic_seq += 1
@@ -1668,5 +1672,131 @@ async def test_manual_payment_claim_buttons_group_suppression_and_mobile_prompt_
         assert "请在手机上查看" in bot.edited_messages[-1]["text"]
         assert bot.edited_messages[-1].get("buttons") is None
     finally:
+        await wechat.close()
+        store.close()
+
+
+async def test_recall_command_and_tg_delete_auto_revoke_parity(tmp_path: Path) -> None:
+    revoke_calls: list[dict[str, Any]] = []
+    next_revoke_status = 200
+    next_revoke_body: dict[str, Any] = {"ok": True, "revoked": True, "local_id": 20, "svr_id": "60020"}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/revoke":
+            body = json.loads(req.content.decode("utf-8"))
+            revoke_calls.append(body)
+            return httpx.Response(next_revoke_status, json=next_revoke_body)
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "recall_bridge.db")
+    store.owner = 42
+    tg_chat = -1007000000001
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = FakeBot()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    cfg = _make_config(tmp_path)
+    cfg.recall_notice_ttl_sec = 0.01
+    core = BridgeCore(cfg, store, wechat, bot)
+    assert cfg.auto_revoke_on_delete is True
+
+    try:
+        # 1. /recall without replying -> prompts user to reply to target message
+        await core.handle_recall_command(tg_chat=tg_chat, cmd_msg_id=901, reply_to_msg_id=None)
+        assert "请回复你要撤回的那条消息" in bot.sent_messages[-1]["text"]
+        assert len(revoke_calls) == 0
+
+        # 2. /recall replying to an unmapped message -> reports missing mapping
+        await core.handle_recall_command(tg_chat=tg_chat, cmd_msg_id=902, reply_to_msg_id=888)
+        assert "找不到这条消息对应的微信记录" in bot.sent_messages[-1]["text"]
+
+        # 3. Incoming message from Alice (is_sender=False) -> deleting in TG MUST NOT recall on WeChat!
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:19",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "60019",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "text",
+                    "text": "Alice incoming message",
+                },
+            }
+        )
+        alice_tg_id = bot.sent_messages[-1]["id"]
+        await core.handle_tg_delete([alice_tg_id], chat_id=tg_chat)
+        assert len(revoke_calls) == 0
+
+        # 4. Mobile-WeChat-sent self message (is_sender=True) synced to TG -> /recall recalls it on WeChat,
+        #    deletes recalled TG msg + /recall cmd msg, posts auto-expiring "↩️ 已从微信撤回", AND suppresses SSE echo!
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:20",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "60020",
+                    "is_sender": True,
+                    "sender_name": "我",
+                    "msg_type": "text",
+                    "text": "手机端微信发错的消息",
+                },
+            }
+        )
+        self_mobile_tg_id = bot.sent_messages[-1]["id"]
+
+        await core.handle_recall_command(tg_chat=tg_chat, cmd_msg_id=903, reply_to_msg_id=self_mobile_tg_id)
+        assert len(revoke_calls) == 1
+        assert revoke_calls[0]["thread_id"] == "wxid_alice"
+        assert revoke_calls[0]["svr_id"] == "60020"
+
+        notice_msg = bot.sent_messages[-1]
+        assert "↩️ 已从微信撤回" in notice_msg["text"]
+        await asyncio.sleep(0.05)  # allow auto-delete notice TTL (0.01s) to fire
+        flat_deleted = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert self_mobile_tg_id in flat_deleted
+        assert 903 in flat_deleted
+        assert notice_msg["id"] in flat_deleted
+
+        # SSE echo of `message.revoked` for 60020 must be suppressed (no second "已在微信中撤回" message)
+        sent_before_echo = len(bot.sent_messages)
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.revoked",
+                "data": {"thread_id": "wxid_alice", "svr_id": "60020", "replace_text": "你撤回了一条消息"},
+            }
+        )
+        assert len(bot.sent_messages) == sent_before_echo
+
+        # 5. Bulk delete in Telegram (Clear History / multi-select >= 2 IDs) -> NEVER recalls on WeChat!
+        store.add_sent("wxid_alice", "60021")
+        store.map_message(tg_chat, "user", 910, "wxid_alice", "wxid_alice:21", "60021")
+        store.add_sent("wxid_alice", "60022")
+        store.map_message(tg_chat, "user", 911, "wxid_alice", "wxid_alice:22", "60022")
+        await core.handle_tg_delete([910, 911], chat_id=tg_chat)
+        assert len(revoke_calls) == 1
+
+        # 6. Deleting a single self-sent message in Telegram -> auto-recalls on WeChat!
+        next_revoke_body = {"ok": True, "revoked": True, "local_id": 21, "svr_id": "60021"}
+        await core.handle_tg_delete([910], chat_id=tg_chat)
+        assert len(revoke_calls) == 2
+        assert revoke_calls[-1]["svr_id"] == "60021"
+        assert "↩️ 已从微信撤回" in bot.sent_messages[-1]["text"]
+        await asyncio.sleep(0.05)
+
+        # 7. Deleting an expired self-sent message in Telegram -> warns "(仅从 Telegram 删除)"
+        next_revoke_status = 400
+        next_revoke_body = {"ok": False, "error": "recall_window_expired", "message": "expired"}
+        await core.handle_tg_delete([911], chat_id=tg_chat)
+        assert len(revoke_calls) == 3
+        assert "仅从 Telegram 删除" in bot.sent_messages[-1]["text"]
+    finally:
+        await core.stop()
         await wechat.close()
         store.close()

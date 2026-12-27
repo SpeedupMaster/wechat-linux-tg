@@ -6,6 +6,7 @@ import contextlib
 import logging
 import signal
 import sys
+from typing import Any
 
 from telethon import TelegramClient, events
 
@@ -92,6 +93,26 @@ async def run_bridge(config: BridgeConfig) -> None:
         with contextlib.suppress(Exception):
             await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
 
+    def _extract_topic_and_reply(message: Any) -> tuple[int, int | None]:
+        reply_hdr = getattr(message, "reply_to", None)
+        topic_id = 0
+        reply_msg_id: int | None = None
+        if reply_hdr is not None:
+            if getattr(reply_hdr, "forum_topic", False):
+                topic_id = int(
+                    getattr(reply_hdr, "reply_to_top_id", None)
+                    or getattr(reply_hdr, "reply_to_msg_id", 0)
+                    or 0
+                )
+                raw_reply = getattr(reply_hdr, "reply_to_msg_id", None)
+                if raw_reply and int(raw_reply) != topic_id:
+                    reply_msg_id = int(raw_reply)
+            else:
+                raw_reply = getattr(reply_hdr, "reply_to_msg_id", None)
+                if raw_reply:
+                    reply_msg_id = int(raw_reply)
+        return topic_id, reply_msg_id
+
     @bot.on(events.NewMessage())
     async def _on_bot_message(event: events.NewMessage.Event) -> None:
         raw_text = (event.raw_text or "").strip()
@@ -107,14 +128,20 @@ async def run_bridge(config: BridgeConfig) -> None:
             return
 
         if raw_text.startswith("/"):
-            reply_hdr = getattr(event.message, "reply_to", None)
-            topic_id = 0
-            if reply_hdr is not None and getattr(reply_hdr, "forum_topic", False):
-                topic_id = int(
-                    getattr(reply_hdr, "reply_to_top_id", None)
-                    or getattr(reply_hdr, "reply_to_msg_id", 0)
-                    or 0
-                )
+            topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+            cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            if not event.is_private and cmd_token in ("/recall", "/revoke"):
+                owner = core.store.owner
+                if owner is not None and event.sender_id is not None and int(event.sender_id) == int(owner):
+                    await core.handle_recall_command(
+                        tg_chat=int(event.chat_id),
+                        cmd_msg_id=int(event.message.id),
+                        tg_topic=topic_id,
+                        reply_to_msg_id=reply_msg_id,
+                        side="bot" if not core.user_ready else "user",
+                    )
+                return
+
             chat = await event.get_chat()
             await core.commands.handle_command(
                 text=raw_text,
@@ -133,7 +160,36 @@ async def run_bridge(config: BridgeConfig) -> None:
     async def _on_user_outgoing(event: events.NewMessage.Event) -> None:
         if event.is_private:
             return
+        raw_text = (event.raw_text or "").strip()
+        if raw_text.startswith("/"):
+            cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            if cmd_token in ("/recall", "/revoke"):
+                topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+                await core.handle_recall_command(
+                    tg_chat=int(event.chat_id),
+                    cmd_msg_id=int(event.message.id),
+                    tg_topic=topic_id,
+                    reply_to_msg_id=reply_msg_id,
+                    side="user",
+                )
+            return
         await core.handle_telethon_outgoing_event(event)
+
+    @user.on(events.MessageDeleted())
+    async def _on_user_deleted(event: events.MessageDeleted.Event) -> None:
+        await core.handle_tg_delete(
+            getattr(event, "deleted_ids", None) or [],
+            chat_id=getattr(event, "chat_id", None),
+            side="user",
+        )
+
+    @bot.on(events.MessageDeleted())
+    async def _on_bot_deleted(event: events.MessageDeleted.Event) -> None:
+        await core.handle_tg_delete(
+            getattr(event, "deleted_ids", None) or [],
+            chat_id=getattr(event, "chat_id", None),
+            side="bot" if not core.user_ready else "user",
+        )
 
     stop_ev = asyncio.Event()
 

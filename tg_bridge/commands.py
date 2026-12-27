@@ -24,6 +24,7 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • /oaforum [off] — 在超级群中执行，将公众号 (<code>gh_*</code>) 聚合至该话题群（即使在 groups 模式）
 • /link &lt;wxid&gt; — 将当前群组或话题绑定到指定微信会话
 • /unlink — 解除当前群组或话题的微信绑定
+• /recall — 回复自己发出的消息撤回微信端消息（直接删除单条 TG 消息也会自动联动撤回）
 • /sync — 同步所有已绑定会话的最新微信备注/群名与头像
 • /help — 显示此帮助"""
 
@@ -77,6 +78,8 @@ class CommandRouter:
             "/oaforum": self._cmd_oaforum,
             "/link": self._cmd_link,
             "/unlink": self._cmd_unlink,
+            "/recall": self._cmd_recall_private_hint,
+            "/revoke": self._cmd_recall_private_hint,
             "/sync": self._cmd_sync,
         }
         handler = handlers.get(cmd_token)
@@ -115,6 +118,13 @@ class CommandRouter:
 
     async def _cmd_help(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         return await self._reply(chat_id, HELP_TEXT, topic_id=topic_id)
+
+    async def _cmd_recall_private_hint(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        return await self._reply(
+            chat_id,
+            "请在已绑定微信会话的群组或话题中，回复要撤回的消息发送 <code>/recall</code>（也可以直接删除该条消息自动联动撤回）。",
+            topic_id=topic_id,
+        )
 
     async def _cmd_login(self, *, arg: str, chat_id: int, sender_id: int, **_kw: Any) -> str:
         if arg.lower() in ("tg", "telegram", "user"):

@@ -12,6 +12,7 @@ import secrets
 import time
 import tomllib
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -145,6 +146,8 @@ class BridgeConfig:
     voice_out_format: str = "m4a"
     native_voice_out: bool = True
     native_voice_max_sec: float = 120.0
+    auto_revoke_on_delete: bool = True
+    recall_notice_ttl_sec: float = 5.0
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -267,6 +270,19 @@ def load_config(
                 "120.0",
             )
         ),
+        auto_revoke_on_delete=_get(
+            "AUTO_REVOKE_ON_DELETE",
+            br_sec.get("auto_revoke_on_delete"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        recall_notice_ttl_sec=float(
+            _get(
+                "RECALL_NOTICE_TTL_SEC",
+                _first_val(br_sec.get("recall_notice_ttl_s"), br_sec.get("recall_notice_ttl_sec")),
+                "5.0",
+            )
+        ),
     )
 
 
@@ -335,6 +351,13 @@ class BridgeCore:
 
         # In-flight manual payment/red-packet callback tokens preventing double-tap races
         self._pay_inflight: set[str] = set()
+
+        # Remote recall state (matching wechat-telegram-bridge UX)
+        self._tg_recalls: set[tuple[str, str]] = set()
+        self._recent_tg_recall_threads: dict[str, float] = {}
+        self._handled_tg_deletes: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._handled_recall_cmds: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._notice_tasks: set[asyncio.Task[Any]] = set()
 
         self._stop_event = asyncio.Event()
 
@@ -738,6 +761,13 @@ class BridgeCore:
         if msg_uid and self.store.seen_wx_msg(msg_uid):
             return
 
+        # Suppress duplicate plain-text local 10000 recall notice right after a TG-initiated recall
+        if msg_type == "system" and self._recent_tg_recall_threads.get(thread_id, 0.0) > time.monotonic():
+            sys_txt = str(data.get("text") or "").lower()
+            if any(k in sys_txt for k in ("你撤回了一条消息", "you recalled a message")):
+                self._recent_tg_recall_threads.pop(thread_id, None)
+                return
+
         # Preserve strict per-thread FIFO if this thread already has pending outbox rows
         if not from_outbox and self.store.outbox_has_session(thread_id):
             dedupe = f"message.created:{thread_id}:{msg_uid or svr_id}" if (msg_uid or svr_id) else ""
@@ -791,6 +821,10 @@ class BridgeCore:
             reply_to=reply_to,
             quote_mapped=quote_mapped,
         )
+        # Mark mobile/WeChat-originated self-sent messages in `sent` after delivery so `/recall`
+        # and Telegram single-message delete auto-revoke work on phone-sent messages too!
+        if is_sender and svr_id:
+            self.store.add_sent(thread_id, svr_id)
 
     def _record_tg_msg(
         self,
@@ -808,6 +842,8 @@ class BridgeCore:
             return
         mid = int(tg_msg_id)
         self.store.map_message(tg_chat, "bot", mid, thread_id, msg_uid, svr_id)
+        if int(tg_chat) < -1000000000000:
+            self.store.map_message(tg_chat, "user", mid, thread_id, msg_uid, svr_id)
         if snippet_text or sender_name:
             self._msg_snippets[(tg_chat, mid)] = (sender_name, snippet_text)
             if len(self._msg_snippets) > 5000:
@@ -1291,15 +1327,18 @@ class BridgeCore:
 
         sent_msgs = sent_list if isinstance(sent_list, list) else [sent_list]
         for msg_obj, item in zip(sent_msgs, valid_items, strict=False):
+            item_svr = str(item.get("svr_id") or "")
             self._record_tg_msg(
                 msg_obj,
                 tg_chat=buf.tg_chat,
                 thread_id=thread_id,
                 msg_uid=str(item.get("msg_uid") or ""),
-                svr_id=str(item.get("svr_id") or ""),
+                svr_id=item_svr,
                 sender_name=str(item.get("sender_name") or ""),
                 snippet_text="[媒体]",
             )
+            if bool(item.get("is_sender")) and item_svr:
+                self.store.add_sent(thread_id, item_svr)
 
     # --- message.revoked --------------------------------------------------
     async def _handle_message_revoked(self, data: dict[str, Any]) -> None:
@@ -1307,6 +1346,9 @@ class BridgeCore:
         svr_id = str(data.get("svr_id") or "").strip()
         replace_text = str(data.get("replace_text") or "")
         if not thread_id:
+            return
+        if svr_id and (thread_id, svr_id) in self._tg_recalls:
+            self._tg_recalls.discard((thread_id, svr_id))
             return
 
         hit = self.store.tg_for_wx(thread_id, None, svr_id, side="bot") if svr_id else None
@@ -1466,6 +1508,9 @@ class BridgeCore:
                 if svr_id:
                     self.store.add_sent(thread_id, svr_id)
                 self.store.map_message(tg_chat, side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
+                if int(tg_chat) < -1000000000000:
+                    other_side = "bot" if side == "user" else "user"
+                    self.store.map_message(tg_chat, other_side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
                 if text:
                     self._msg_snippets[(tg_chat, tg_msg_id)] = ("我", text)
             return res
@@ -1696,6 +1741,295 @@ class BridgeCore:
         finally:
             self._pay_inflight.discard(tok)
 
+    # --- remote WeChat message recall (/recall + TG MessageDeleted) -------
+    @staticmethod
+    def _recall_expired_msg(key_prefix: str) -> str:
+        if key_prefix == "recall-del":
+            return "已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），微信端未撤回（仅从 Telegram 删除）"
+        return "已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），无法从微信撤回"
+
+    @staticmethod
+    def _recall_not_eligible_msg(key_prefix: str) -> str:
+        if key_prefix == "recall-del":
+            return "该类消息或会话不支持微信撤回，微信端未撤回（仅从 Telegram 删除）"
+        return "该类消息或会话不支持微信撤回"
+
+    def _claim_bounded_pair(
+        self,
+        cache: OrderedDict[tuple[int, int], None],
+        chat_id: int,
+        msg_id: int,
+    ) -> bool:
+        key = (int(chat_id), int(msg_id))
+        if key in cache:
+            return False
+        cache[key] = None
+        if len(cache) > self._handled_tg_msgs_cap:
+            cache.popitem(last=False)
+        return True
+
+    def _topic_for_chat(self, chat_id: int, thread_id: str) -> int | None:
+        top = self.store.topic_for_thread(thread_id)
+        if top is not None and int(top[0]) == int(chat_id) and int(top[1]) > 0:
+            return int(top[1])
+        return None
+
+    async def _recall_tg_msg(
+        self,
+        chat_id: int,
+        tg_msg: int,
+        thread_id: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+        key_prefix: str,
+    ) -> tuple[bool, str]:
+        _ = (chat_id, tg_msg)
+        if not wx_msg and not wx_server:
+            return False, "这条消息还没有可用的微信消息 ID，暂时无法撤回"
+
+        tag = (thread_id, str(wx_server)) if wx_server else None
+        if tag is not None:
+            if len(self._tg_recalls) > 500:
+                self._tg_recalls.clear()
+            self._tg_recalls.add(tag)
+        self._recent_tg_recall_threads[thread_id] = time.monotonic() + 15.0
+
+        try:
+            res = await self.wechat.revoke_message(
+                thread_id,
+                msg_uid=str(wx_msg or ""),
+                svr_id=str(wx_server or ""),
+            )
+        except TargetMismatchError as exc:
+            if tag is not None:
+                self._tg_recalls.discard(tag)
+            self._recent_tg_recall_threads.pop(thread_id, None)
+            return False, f"撤回已中止（防点错会话校验未通过：{exc.message}）"
+        except WeChatdError as exc:
+            if tag is not None:
+                self._tg_recalls.discard(tag)
+            self._recent_tg_recall_threads.pop(thread_id, None)
+            if exc.code == "recall_window_expired":
+                return False, self._recall_expired_msg(key_prefix)
+            if exc.code == "not_eligible":
+                return False, self._recall_not_eligible_msg(key_prefix)
+            if exc.code == "revoke_ui_failed":
+                return False, exc.message
+            return False, f"微信拒绝撤回（{exc.code}）"
+
+        if res.get("revoked") or res.get("ok"):
+            return True, "已从微信撤回"
+        if tag is not None:
+            self._tg_recalls.discard(tag)
+        self._recent_tg_recall_threads.pop(thread_id, None)
+        return False, "撤回状态未确认，请在手机微信确认"
+
+    async def _delete_recalled_tg_msgs(
+        self,
+        chat_id: int,
+        reply_id: int,
+        cmd_msg_id: int | None,
+        thread_id: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+    ) -> tuple[bool, int | None]:
+        """Unmap and remove the recalled Telegram message(s) and triggering `/recall` command."""
+        user_hit = self.store.tg_msgs_for_wx(thread_id, wx_msg, wx_server, side="user", tg_chat=chat_id)
+        bot_hit = self.store.tg_msgs_for_wx(thread_id, wx_msg, wx_server, side="bot", tg_chat=chat_id)
+
+        targets: list[int] = []
+        for mid in (
+            reply_id,
+            *(user_hit[1] if user_hit else ()),
+            *(bot_hit[1] if bot_hit else ()),
+        ):
+            if mid is not None and int(mid) not in targets:
+                targets.append(int(mid))
+
+        # Unmap BEFORE deleting in Telegram so the resulting MessageDeleted event never triggers a second recall!
+        self.store.unmap_messages(chat_id, targets)
+
+        to_delete = list(targets)
+        if cmd_msg_id is not None and int(cmd_msg_id) not in to_delete:
+            to_delete.append(int(cmd_msg_id))
+
+        fallback_reply: int | None = targets[0] if targets else cmd_msg_id
+
+        if self.user_ready and self.user is not None and hasattr(self.user, "delete_messages"):
+            with contextlib.suppress(Exception):
+                await self.user.delete_messages(chat_id, to_delete)
+                return True, None
+
+        if hasattr(self.bot, "delete_messages"):
+            with contextlib.suppress(Exception):
+                await self.bot.delete_messages(chat_id, to_delete)
+                return True, None
+
+        return False, fallback_reply
+
+    def _schedule_delete_notice(self, chat_id: int, msg_id: int, delay: float) -> None:
+        async def _drop() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if hasattr(self.bot, "delete_messages"):
+                    await self.bot.delete_messages(chat_id, [msg_id])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("Could not auto-delete recall notice %s in %s: %s", msg_id, chat_id, exc)
+
+        task = asyncio.create_task(_drop())
+        self._notice_tasks.add(task)
+        task.add_done_callback(self._notice_tasks.discard)
+
+    async def _send_recall_notice(
+        self,
+        chat_id: int,
+        thread_id: str,
+        info: str,
+        *,
+        tg_topic: int = 0,
+        reply_to: int | None = None,
+    ) -> None:
+        topic = tg_topic if tg_topic > 0 else self._topic_for_chat(chat_id, thread_id)
+        target = reply_to if reply_to is not None else topic
+        kw: dict[str, Any] = {"silent": True}
+        if target:
+            kw["reply_to"] = target
+        try:
+            notice = await self.bot.send_message(chat_id, f"↩️ {info}", **kw)
+        except Exception as exc:
+            log.debug("Could not send recall notice in chat %s: %s", chat_id, exc)
+            return
+        notice_id = getattr(notice, "id", None)
+        if notice_id is not None:
+            self._schedule_delete_notice(chat_id, int(notice_id), float(self.config.recall_notice_ttl_sec))
+
+    async def _report_recall_issue(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_to: int | None = None,
+        topic: int | None = None,
+    ) -> None:
+        target = reply_to if reply_to is not None else (topic if (topic and topic > 0) else None)
+        kw: dict[str, Any] = {}
+        if target is not None:
+            kw["reply_to"] = target
+        with contextlib.suppress(Exception):
+            await self.bot.send_message(chat_id, f"⚠️ {text}", **kw)
+
+    async def handle_recall_command(
+        self,
+        *,
+        tg_chat: int,
+        cmd_msg_id: int,
+        tg_topic: int = 0,
+        reply_to_msg_id: int | None = None,
+        side: str = "user",
+    ) -> dict[str, Any]:
+        """Handle `/recall` (and `/revoke` alias) matching `wechat-telegram-bridge` UX."""
+        if not self._claim_bounded_pair(self._handled_recall_cmds, tg_chat, cmd_msg_id):
+            return {"status": "duplicate"}
+
+        thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+        if not thread_id:
+            noun = "话题" if tg_topic > 0 else "群"
+            await self.bot.send_message(
+                tg_chat,
+                f"这个{noun}还没有绑定微信会话，发送 <code>/link</code> 绑定。",
+                reply_to=cmd_msg_id,
+                parse_mode="html",
+            )
+            return {"status": "unlinked"}
+
+        effective_reply = (
+            int(reply_to_msg_id)
+            if (reply_to_msg_id is not None and int(reply_to_msg_id) > 0 and int(reply_to_msg_id) != int(tg_topic))
+            else None
+        )
+        if not effective_reply:
+            await self.bot.send_message(
+                tg_chat,
+                "请回复你要撤回的那条消息再发送 /recall",
+                reply_to=cmd_msg_id,
+            )
+            return {"status": "no_reply"}
+
+        alt_side = "bot" if side == "user" else "user"
+        entry = self.store.wx_entry_for_tg(tg_chat, effective_reply, side=side) or self.store.wx_entry_for_tg(
+            tg_chat, effective_reply, side=alt_side
+        )
+        if not entry:
+            await self._report_recall_issue(
+                tg_chat,
+                "找不到这条消息对应的微信记录",
+                reply_to=cmd_msg_id,
+                topic=tg_topic,
+            )
+            return {"status": "not_mapped"}
+
+        _, wx_msg, wx_server = entry
+        ok, info = await self._recall_tg_msg(tg_chat, effective_reply, thread_id, wx_msg, wx_server, "recall-cmd")
+        if ok:
+            deleted, fallback_reply = await self._delete_recalled_tg_msgs(
+                tg_chat,
+                effective_reply,
+                cmd_msg_id,
+                thread_id,
+                wx_msg,
+                wx_server,
+            )
+            await self._send_recall_notice(
+                tg_chat,
+                thread_id,
+                info,
+                tg_topic=tg_topic,
+                reply_to=None if deleted else fallback_reply,
+            )
+            return {"status": "recalled"}
+
+        await self._report_recall_issue(tg_chat, info, reply_to=cmd_msg_id, topic=tg_topic)
+        return {"status": "failed", "message": info}
+
+    async def handle_tg_delete(
+        self,
+        deleted_ids: Sequence[int],
+        *,
+        chat_id: int | None = None,
+        side: str = "user",
+    ) -> bool:
+        """Auto-recall on single-message Telegram deletion (enabled by default, matching `wechat-telegram-bridge`)."""
+        if not self.config.auto_revoke_on_delete:
+            return False
+        ids = [int(x) for x in deleted_ids if x is not None]
+        # Bulk deletions (including Telegram "Clear History") emit all deleted IDs together;
+        # only recall when the user explicitly deletes a single message.
+        if len(ids) != 1:
+            return False
+
+        tg_msg = ids[0]
+        row = self.store.lookup_tg_delete(chat_id, tg_msg, side=side)
+        if not row:
+            return False
+        resolved_chat, thread_id, wx_msg, wx_server = row
+        if not self._claim_bounded_pair(self._handled_tg_deletes, resolved_chat, tg_msg):
+            return False
+        if not (wx_server and self.store.is_sent(thread_id, wx_server)):
+            return False
+
+        self.store.unmap_messages(resolved_chat, [tg_msg])
+        topic = self._topic_for_chat(resolved_chat, thread_id)
+        ok, info = await self._recall_tg_msg(resolved_chat, tg_msg, thread_id, wx_msg, wx_server, "recall-del")
+        if ok:
+            await self._send_recall_notice(resolved_chat, thread_id, info, tg_topic=topic or 0)
+            return True
+
+        await self._report_recall_issue(resolved_chat, info, topic=topic)
+        return False
+
     @staticmethod
     def _sender_display_name(sender: Any) -> str:
         if sender is None:
@@ -1896,3 +2230,8 @@ class BridgeCore:
         for tid in list(self._album_buffers):
             with contextlib.suppress(Exception):
                 await self.flush_album(tid)
+        for task in list(self._notice_tasks):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._notice_tasks.clear()

@@ -989,6 +989,153 @@ def find_payment_modal_button_pillow(screen_png: bytes, *, kind: str) -> tuple[i
     return (cx, cy)
 
 
+_REVOKE_MENU_LABELS: tuple[str, ...] = ("撤回", "revoke", "recall")
+
+
+def find_outgoing_message_bubble(
+    root: AtspiNode,
+    *,
+    hint_text: str = "",
+    outbound_offset: int = 0,
+) -> AtspiNode | None:
+    """Locate a self-sent (right-aligned) message bubble in the active chat viewport."""
+    clean_hint = (hint_text or "").strip().lower()
+    root_x = root.x if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    right_threshold_center = root_x + int(root_w * 0.56)
+    right_threshold_edge = root_x + int(root_w * 0.66)
+    avatar_col_x = root_x + root_w - 75
+
+    text_matches: list[tuple[int, int, AtspiNode]] = []
+    right_bubbles: list[AtspiNode] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if node.x < root_x + 320 or node.y < 85 or node.bottom > 630:
+            continue
+        if node.width < 20 or node.height < 18:
+            continue
+        # Skip the full-width message list container itself
+        if node.width >= int(root_w * 0.60) and node.height >= 260:
+            continue
+        # Skip small square right-margin avatar icons
+        if node.x >= avatar_col_x and node.width <= 56 and node.height <= 56:
+            continue
+
+        cx, _cy = node.center
+        is_right = cx >= right_threshold_center or node.right >= right_threshold_edge
+        combined = f"{node.name} {node.text}".strip().lower()
+
+        if clean_hint and combined and clean_hint in combined:
+            text_matches.append((1 if is_right else 0, node.y, node))
+        if is_right:
+            right_bubbles.append(node)
+
+    if text_matches:
+        text_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return text_matches[0][2]
+
+    if not right_bubbles:
+        return None
+
+    # Sort top-to-bottom and collapse nested child/parent nodes occupying the same bubble row
+    right_bubbles.sort(key=lambda n: (n.center[1], -(n.width * n.height)))
+    deduped: list[AtspiNode] = []
+    for cand in right_bubbles:
+        if deduped and abs(cand.center[1] - deduped[-1].center[1]) < 18:
+            continue
+        deduped.append(cand)
+
+    idx = len(deduped) - 1 - max(0, int(outbound_offset))
+    if 0 <= idx < len(deduped):
+        return deduped[idx]
+    return None
+
+
+def find_outgoing_bubble_pillow(
+    screen_png: bytes,
+    *,
+    outbound_offset: int = 0,
+) -> tuple[int, int] | None:
+    """Pure-Pillow fallback locating the N-th from bottom WeChat green (#95EC69) self-sent bubble."""
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left = max(0, int(w * 0.48))
+    right = min(w, int(w * 0.92))
+    top = max(0, int(h * 0.11))
+    bottom = min(h, int(h * 0.79))
+    raw = img.tobytes()
+
+    step = 3
+    matching_rows: list[tuple[int, int, int]] = []
+    for y in range(top, bottom, step):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(left, right, step):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            # Official WeChat 4.x outgoing green bubble (#95EC69 / #89D961)
+            if g >= 185 and 80 <= r <= 180 and 65 <= b <= 145 and (g - b) >= 55 and (g - r) >= 40:
+                xs.append(x)
+        if len(xs) >= 8 and (xs[-1] - xs[0]) >= 30:
+            matching_rows.append((y, xs[0], xs[-1]))
+
+    if len(matching_rows) < 6:
+        return None
+
+    clusters: list[list[tuple[int, int, int]]] = []
+    cur: list[tuple[int, int, int]] = [matching_rows[0]]
+    for row_info in matching_rows[1:]:
+        if row_info[0] - cur[-1][0] <= step * 3:
+            cur.append(row_info)
+        else:
+            clusters.append(cur)
+            cur = [row_info]
+    clusters.append(cur)
+
+    valid = [c for c in clusters if (c[-1][0] - c[0][0]) >= 18]
+    if not valid:
+        return None
+
+    idx = len(valid) - 1 - max(0, int(outbound_offset))
+    if not (0 <= idx < len(valid)):
+        return None
+    chosen = valid[idx]
+    mid_y = (chosen[0][0] + chosen[-1][0]) // 2
+    min_x = min(r[1] for r in chosen)
+    max_x = max(r[2] for r in chosen)
+    return ((min_x + max_x) // 2, mid_y)
+
+
+def find_context_menu_revoke_item(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate the '撤回' / 'Revoke' context menu item; strictly ignores '删除' and all other items."""
+    if root is None:
+        return None
+
+    menus = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
+    ]
+    search_roots = menus if menus else [root]
+
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role not in {"menu item", "push button", "button", "label", "list item"}:
+                continue
+            label = node.display_text.strip().lower()
+            if label in _REVOKE_MENU_LABELS:
+                return node
+    return None
+
+
 def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:
     tw, th = template_gray.size
     crop = screen_gray.crop((x, y, x + tw, y + th))

@@ -64,6 +64,10 @@ db_path = "/app/data/bridge.db"
 album_debounce_s = 1.2
 # 公众号（gh_*）优先走 /oaforum 聚合话题群，防止新建大量独立群
 oa_forum_enabled = true
+# 在 Telegram 中删除单条自发消息（含手机微信发出同步到 TG 的消息）时自动联动撤回微信消息（批量清历史不触发）
+auto_revoke_on_delete = true
+# 撤回成功「↩️ 已从微信撤回」静默提示自动清理秒数
+recall_notice_ttl_s = 5.0
 
 [outbox]
 # Telegram 出站持久队列（tg_outbox）重试退避参数

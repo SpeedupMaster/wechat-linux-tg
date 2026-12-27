@@ -618,6 +618,35 @@ class Store:
         entry = self.wx_entry_for_tg(tg_chat, tg_msg, side)
         return (entry[1], entry[2]) if entry else None
 
+    def lookup_tg_delete(
+        self,
+        tg_chat: int | None,
+        tg_msg: int,
+        side: str = "user",
+    ) -> tuple[int, str, str | None, str | None] | None:
+        """Find `(tg_chat, wx_thread, wx_msg, wx_server)` for a deleted Telegram message."""
+        alt_side = "bot" if side == "user" else "user"
+        if tg_chat is not None:
+            for s in (side, alt_side):
+                row = self.db.execute(
+                    "SELECT tg_chat, wx_thread, wx_msg, wx_server FROM msgmap WHERE tg_chat=? AND side=? AND tg_msg=?",
+                    (int(tg_chat), s, int(tg_msg)),
+                ).fetchone()
+                if row:
+                    return int(row[0]), str(row[1]), row[2], row[3]
+            return None
+
+        for s in (side, alt_side):
+            rows = self.db.execute(
+                "SELECT tg_chat, wx_thread, wx_msg, wx_server FROM msgmap "
+                "WHERE side=? AND tg_msg=? AND tg_chat < 0 AND tg_chat > -1000000000000",
+                (s, int(tg_msg)),
+            ).fetchall()
+            if len(rows) == 1:
+                r = rows[0]
+                return int(r[0]), str(r[1]), r[2], r[3]
+        return None
+
     def tg_msgs_for_wx(
         self,
         wx_thread: str,
