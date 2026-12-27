@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import io
 import json
@@ -1658,27 +1657,26 @@ class BridgeCore:
                         )
                 return {"status": "already_processed", "toast": "ℹ️ 该笔款项已被处理"}
 
-            note = escape_html(str(res.get("message") or "请在手机微信查看或领取"))
-            img_b64 = str(res.get("image_png_b64") or "").strip()
-            if img_b64:
-                png_bytes = base64.b64decode(img_b64)
-                buf = io.BytesIO(png_bytes)
-                buf.name = "wechat_pay_modal.png"
-                await self.bot.send_file(
-                    chat_id,
-                    buf,
-                    caption=f"⚠️ <b>微信现场界面反馈</b>：{note}\n请在手机微信端完成操作。",
-                    reply_to=msg_id,
-                    parse_mode="html",
-                )
-            else:
+            edited = False
+            edit_fn = getattr(self.bot, "edit_message", None)
+            if callable(edit_fn):
+                with contextlib.suppress(Exception):
+                    await edit_fn(
+                        chat_id,
+                        msg_id,
+                        f"{base_html}\n📱 <b>请在手机上查看</b>",
+                        buttons=None,
+                        parse_mode="html",
+                    )
+                    edited = True
+            if not edited:
                 await self.bot.send_message(
                     chat_id,
-                    f"⚠️ <b>微信界面反馈</b>：{note}\n请在手机微信端完成操作。",
+                    "📱 请在手机上查看",
                     reply_to=msg_id,
                     parse_mode="html",
                 )
-            return {"status": status, "toast": "⚠️ 需在手机微信查看，已发送现场截图"}
+            return {"status": status, "toast": "📱 请在手机上查看", "alert": True}
         except TargetMismatchError as exc:
             await self.bot.send_message(
                 chat_id,

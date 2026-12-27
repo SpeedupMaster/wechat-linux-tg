@@ -1508,15 +1508,13 @@ async def test_core_native_voice_multisegment_dedup_overlong_and_501_m4a_fallbac
         store.close()
 
 
-async def test_manual_payment_claim_buttons_group_suppression_and_screenshot_fallback(tmp_path: Path) -> None:
-    png_b64 = base64.b64encode(_make_png_bytes()).decode("ascii")
+async def test_manual_payment_claim_buttons_group_suppression_and_mobile_prompt_fallback(tmp_path: Path) -> None:
     claim_calls: list[dict[str, Any]] = []
     next_claim_resp: dict[str, Any] = {
         "ok": True,
         "status": "claimed",
         "confirmed": True,
         "summary": "[转账已收款] ￥88.00",
-        "image_png_b64": "",
     }
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -1630,7 +1628,7 @@ async def test_manual_payment_claim_buttons_group_suppression_and_screenshot_fal
         assert "✅" in bot.edited_messages[-1]["text"]
         assert bot.edited_messages[-1].get("buttons") is None
 
-        # 6. 1v1 red packet where Linux WeChat returns unsupported_on_desktop + screenshot -> sends screenshot PNG!
+        # 6. 1v1 red packet where Linux WeChat returns unsupported_on_desktop -> prompts "请在手机上查看" with ZERO screenshot sent!
         await core.handle_event(
             {
                 "id": 4,
@@ -1655,8 +1653,7 @@ async def test_manual_payment_claim_buttons_group_suppression_and_screenshot_fal
             "ok": True,
             "status": "unsupported_on_desktop",
             "confirmed": False,
-            "message": "当前版本暂不支持，请在手机上查看",
-            "image_png_b64": png_b64,
+            "message": "请在手机上查看",
         }
         fb_res = await core.handle_pay_callback(
             cb_data_rp,
@@ -1665,8 +1662,11 @@ async def test_manual_payment_claim_buttons_group_suppression_and_screenshot_fal
             msg_id=rp_msg["id"],
         )
         assert fb_res["status"] == "unsupported_on_desktop"
-        assert len(bot.sent_files) == 1
-        assert "手机" in (bot.sent_files[-1].get("caption") or "")
+        assert len(bot.sent_files) == 0
+        assert "请在手机上查看" in fb_res["toast"]
+        assert fb_res.get("alert") is True
+        assert "请在手机上查看" in bot.edited_messages[-1]["text"]
+        assert bot.edited_messages[-1].get("buttons") is None
     finally:
         await wechat.close()
         store.close()

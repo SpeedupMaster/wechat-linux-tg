@@ -1472,7 +1472,7 @@ async def test_ui_queue_and_server_claim_payment_flows(wechatd_env: dict[str, An
             assert "88.00" in res["summary"]
             assert ("key_press", "Escape") in x11.events
 
-        # 3. 1v1 red packet where Linux WeChat pops up "请在手机上查看" -> returns unsupported_on_desktop + live PNG!
+        # 3. 1v1 red packet where Linux WeChat pops up "请在手机上查看" -> returns unsupported_on_desktop without screenshot payload!
         rp_tree = _make_main_chat_tree("老张")
         rp_tree.children.append(AtspiNode(role="panel", name="大吉大利 微信红包", bounds=(410, 440, 230, 82)))
         atspi.root = rp_tree
@@ -1499,7 +1499,8 @@ async def test_ui_queue_and_server_claim_payment_flows(wechatd_env: dict[str, An
             res = await r.json()
             assert res["status"] == "unsupported_on_desktop"
             assert res["confirmed"] is False
-            assert base64.b64decode(res["image_png_b64"]).startswith(b"\x89PNG")
+            assert "请在手机上查看" in res["message"]
+            assert "image_png_b64" not in res
 
 
 

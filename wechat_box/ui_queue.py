@@ -669,7 +669,7 @@ class UIQueue:
         svr_id: str = "",
         hint_texts: Sequence[str] = (),
     ) -> dict[str, Any]:
-        """Manually open a 1v1 red packet or confirm a 1v1 transfer, returning screenshot fallback if restricted."""
+        """Manually open a 1v1 red packet or confirm a 1v1 transfer, prompting mobile view if restricted."""
         clean_tid = (thread_id or "").strip()
         if not clean_tid:
             raise UIQueueError("bad_request", "thread_id is required")
@@ -679,7 +679,7 @@ class UIQueue:
         if clean_tid.endswith("@chatroom"):
             raise UIQueueError(
                 "group_payment_unsupported",
-                "官方桌面端微信不支持拆群聊红包，请在手机微信领取",
+                "官方桌面端微信不支持拆群聊红包，请在手机上查看",
             )
 
         self._queued_count += 1
@@ -691,7 +691,7 @@ class UIQueue:
                 if target.get("is_group"):
                     raise UIQueueError(
                         "group_payment_unsupported",
-                        "官方桌面端微信不支持拆群聊红包，请在手机微信领取",
+                        "官方桌面端微信不支持拆群聊红包，请在手机上查看",
                     )
 
                 before_local_id = int(self._watcher.get_max_local_id(clean_tid))
@@ -710,8 +710,7 @@ class UIQueue:
                             "status": "manual_check_required",
                             "confirmed": False,
                             "svr_id": svr_id,
-                            "message": "当前聊天可视区未定位到红包/转账卡片（可能已被新消息滚出屏幕），请在手机微信处理",
-                            "image_png_b64": base64.b64encode(pre_screen).decode("ascii"),
+                            "message": "请在手机上查看",
                         }
 
                 try:
@@ -728,33 +727,37 @@ class UIQueue:
                     modal_info = inspect_payment_modal(modal_root, kind=norm_kind)
                     m_state = modal_info["state"]
 
-                    if m_state in {"unsupported_on_desktop", "already_processed"}:
-                        modal_png = await self._x11.capture_screen_png()
+                    if m_state == "unsupported_on_desktop":
                         return {
                             "ok": True,
-                            "status": m_state,
+                            "status": "unsupported_on_desktop",
+                            "confirmed": False,
+                            "svr_id": svr_id,
+                            "message": "请在手机上查看",
+                        }
+
+                    if m_state == "already_processed":
+                        return {
+                            "ok": True,
+                            "status": "already_processed",
                             "confirmed": False,
                             "svr_id": svr_id,
                             "message": modal_info["message"],
-                            "image_png_b64": base64.b64encode(modal_png).decode("ascii"),
                         }
 
                     action_btn: AtspiNode | None = modal_info.get("button")
                     action_coords: tuple[int, int] | None = None
-                    modal_png_before_click: bytes | None = None
                     if action_btn is None:
                         modal_png_before_click = await self._x11.capture_screen_png()
                         action_coords = find_payment_modal_button_pillow(modal_png_before_click, kind=norm_kind)
 
                     if action_btn is None and action_coords is None:
-                        snap = modal_png_before_click or await self._x11.capture_screen_png()
                         return {
                             "ok": True,
                             "status": "manual_check_required",
                             "confirmed": False,
                             "svr_id": svr_id,
-                            "message": "弹窗未暴露可点击的收款/拆红包按钮（可能受 Linux 客户端支付限制），请查看现场截图或在手机端领取",
-                            "image_png_b64": base64.b64encode(snap).decode("ascii"),
+                            "message": "请在手机上查看",
                         }
 
                     if action_btn is not None:
@@ -783,17 +786,14 @@ class UIQueue:
                             "svr_id": str(confirmed_hit.get("svr_id") or svr_id),
                             "summary": str(confirmed_hit.get("summary") or "已成功领取"),
                             "message": str(confirmed_hit.get("summary") or "已成功领取"),
-                            "image_png_b64": "",
                         }
 
-                    post_png = await self._x11.capture_screen_png()
                     return {
                         "ok": True,
                         "status": "clicked_pending_verify",
                         "confirmed": False,
                         "svr_id": svr_id,
-                        "message": "已点击领取按钮，暂未检测到本地入账记录，请查看弹窗截图确认",
-                        "image_png_b64": base64.b64encode(post_png).decode("ascii"),
+                        "message": "请在手机上查看",
                     }
                 finally:
                     with contextlib.suppress(Exception):

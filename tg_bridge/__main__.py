@@ -90,7 +90,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             msg_id=int(event.message_id),
         )
         with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""))
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
 
     @bot.on(events.NewMessage())
     async def _on_bot_message(event: events.NewMessage.Event) -> None:
