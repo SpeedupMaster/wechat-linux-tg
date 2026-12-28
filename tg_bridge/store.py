@@ -1187,3 +1187,106 @@ class Store:
             for r in rows
         ]
 
+    # --- moment_notices (real-time Moments interaction notifications) -----
+    @staticmethod
+    def _moment_notice_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
+        if not row:
+            return None
+        return {
+            "notice_id": str(row[0]),
+            "moment_id": str(row[1]),
+            "comment_id": str(row[2]),
+            "tg_chat": int(row[3]),
+            "tg_msg": int(row[4]),
+            "tg_text": str(row[5]),
+            "removed": bool(row[6]),
+            "created_at": int(row[7]),
+            "deleted": bool(row[8]),
+        }
+
+    def get_moment_notice(self, notice_id: str) -> dict[str, Any] | None:
+        nid = str(notice_id or "").strip()
+        if not nid:
+            return None
+        row = self.db.execute(
+            "SELECT notice_id, moment_id, comment_id, tg_chat, tg_msg, tg_text, removed, created_at, deleted "
+            "FROM moment_notices WHERE notice_id=?",
+            (nid,),
+        ).fetchone()
+        return self._moment_notice_row(row)
+
+    def find_moment_notice(
+        self,
+        *,
+        notice_id: str = "",
+        moment_id: str = "",
+        comment_id: str = "",
+    ) -> dict[str, Any] | None:
+        if notice_id and (hit := self.get_moment_notice(notice_id)):
+            return hit
+        mid = str(moment_id or "").strip()
+        cid = str(comment_id or "").strip()
+        if mid and cid:
+            row = self.db.execute(
+                "SELECT notice_id, moment_id, comment_id, tg_chat, tg_msg, tg_text, removed, created_at, deleted "
+                "FROM moment_notices WHERE moment_id=? AND comment_id=? ORDER BY rowid DESC LIMIT 1",
+                (mid, cid),
+            ).fetchone()
+            return self._moment_notice_row(row)
+        return None
+
+    def save_moment_notice(
+        self,
+        notice_id: str,
+        moment_id: str,
+        comment_id: str,
+        tg_chat: int,
+        tg_msg: int,
+        tg_text: str,
+    ) -> None:
+        self.db.execute(
+            "INSERT INTO moment_notices("
+            "notice_id, moment_id, comment_id, tg_chat, tg_msg, tg_text, removed, deleted, created_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, 0, 0, ?) "
+            "ON CONFLICT(notice_id) DO UPDATE SET tg_chat=excluded.tg_chat, tg_msg=excluded.tg_msg, "
+            "tg_text=excluded.tg_text, deleted=0",
+            (
+                str(notice_id).strip(),
+                str(moment_id).strip(),
+                str(comment_id or "").strip(),
+                int(tg_chat),
+                int(tg_msg),
+                str(tg_text or ""),
+                int(time.time()),
+            ),
+        )
+        self._maybe_prune()
+
+    def mark_moment_notice_removed(self, notice_id: str, tg_text: str | None = None) -> None:
+        nid = str(notice_id or "").strip()
+        if not nid:
+            return
+        if tg_text is not None:
+            self.db.execute(
+                "UPDATE moment_notices SET removed=1, tg_text=? WHERE notice_id=?",
+                (str(tg_text), nid),
+            )
+        else:
+            self.db.execute("UPDATE moment_notices SET removed=1 WHERE notice_id=?", (nid,))
+
+    def mark_moment_notice_deleted(self, notice_id: str) -> None:
+        nid = str(notice_id or "").strip()
+        if not nid:
+            return
+        self.db.execute("UPDATE moment_notices SET deleted=1 WHERE notice_id=?", (nid,))
+
+    def pending_moment_notices(self, *, max_age_seconds: int = 48 * 3600) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - max(0, int(max_age_seconds))
+        rows = self.db.execute(
+            "SELECT notice_id, moment_id, comment_id, tg_chat, tg_msg, tg_text, removed, created_at, deleted "
+            "FROM moment_notices WHERE deleted=0 AND created_at >= ? ORDER BY created_at ASC",
+            (cutoff,),
+        ).fetchall()
+        return [rec for r in rows if (rec := self._moment_notice_row(r)) is not None]
+
+

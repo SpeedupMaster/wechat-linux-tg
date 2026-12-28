@@ -27,13 +27,13 @@
 - **最小暴露面**：双容器仅通过共享卷上的 Unix Domain Socket（`/run/wxbridge/wechatd.sock`）与一次性生成的 32 字节 Bearer Token（`0600`）通信；应急 `noVNC` 严格仅绑定宿主机 `127.0.0.1:6080`，杜绝公网裸奔。
 
 ### 3. 防发错群双重闭环核验
-- **单锁串行 UI 队列**：所有 X11 / AT-SPI2 交互（切会话、发文本/媒体/原生语音、确认收款、撤回、截图）经单一 `asyncio.Lock` 串行调度并注入拟人微抖动，彻底消除焦点争抢。
+- **单锁串行 UI 队列**：所有 X11 / AT-SPI2 交互（切会话、发文本/媒体/原生语音、确认收款、撤回、发朋友圈、截图）经单一 `asyncio.Lock` 串行调度并注入拟人微抖动，彻底消除焦点争抢。
 - **顶栏标题强校验**：切换目标会话后强制通过 AT-SPI2 读取右侧聊天主面板顶栏标题二次比对；一旦不匹配立即发送 `Escape` 中止，**绝不粘贴剪贴板、绝不敲击回车**，直接向 TG 返回 `target_mismatch`。
-- **出站落库确认**：点击发送后回查 SQLCipher 对应 `Msg_<md5>` 表新增 `is_sender=1` 记录并写入 `sent` / `msgmap` 映射，既确保真实发出又杜绝自发消息重复回推。
+- **出站落库确认**：点击发送后回查 SQLCipher 对应 `Msg_<md5>` / `SnsTimeLine` 表新增记录并写入 `sent` / `msgmap` 映射，既确保真实发出又杜绝自发消息重复回推。
 
 ### 4. Telethon MTProto 双引擎与老数据兼容
 - **User + Bot 协同**：结合 Bot 富交互内联按钮与 Telethon MTProto 用户态会话，突破 Bot API 体积限制，支持 `512 KiB × 多连接` 并发大文件传输、首次登录 `MAX(local_id)` 高水位防刷屏保护与 `tg_outbox` 持久化退避重试队列。
-- **100% 兼容旧版数据库**：原生兼容 `wechat-telegram-bridge` 的 `bridge.db` 表结构与 `user.session` / `bot.session`，支持一键校验无损迁移。
+- **100% 兼容旧版数据库**：原生兼容 `wechat-telegram-bridge` 的 `bridge.db` 表结构（含 `moment_notices`）与 `user.session` / `bot.session`，支持一键校验无损迁移。
 
 ---
 
@@ -53,8 +53,8 @@
 │ • PulseAudio 双隔离虚拟声卡(零回声) │     │ • BridgeCore 路由 / 相册聚合 / 队列 │
 │ • VoipManager 实时音视频捕获与推流  │     │ • Pillow 800px 微信风格高清卡片引擎 │
 │ • KeyExtractor (/proc/<pid>/mem RO) │     │ • SocialLinkFetcher 社交口令/预取   │
-│ • DBWatcher (inotify + SQLCipher 4) │     │ • StickerPackManager 贴纸包自动归集 │
-│ • UIQueue (单锁串行 + 标题强核验)   │     │ • ReaderServer (可选 127.0.0.1:8780)│
+│ • DBWatcher + SnsManager (ISAAC-64) │     │ • StickerPackManager 贴纸包自动归集 │
+│ • UIQueue (单锁串行 + 标题强核验)   │     │ • ReaderServer + 朋友圈 Mini App    │
 │ • noVNC 应急桌面 (仅 127.0.0.1:6080)│     │ • SQLite 状态库 (/app/data/bridge.db)│
 │ • 可选 hev-socks5-tunnel / v4l2 虚拟摄│     │                                     │
 └─────────────────┬───────────────────┘     └─────────────────▲───────────────────┘
@@ -86,6 +86,7 @@
 | **微信转账与红包** | 渲染 800px 亮橙色 `#EB9338` 视觉卡片：**单聊好友转账附 `[💸 确认收款]`、单聊红包附 `[🧧 拆开红包]` 按钮**，点击领取后卡片原地切换为已收款暗橙色 `#AF6E2A`；群红包遵循官方桌面端限制仅提示前往手机查看 |
 | **位置与实时位置** | 静态位置以原生 **Telegram Venue 地点卡片**（含地标名、详细地址与地图坐标）发送；实时位置共享发送状态提醒 |
 | **单聊实时音视频通话** | 基于用户态**收发隔离双虚拟声卡（零回声全双工）+ `x11grab` 实时画面捕获**，收到微信好友单聊语音/视频来电时，通过**辅助 Telegram 小号（Relay）直接触发手机原生 TG 电话全屏响铃**，接起即可双向实时语音及观看对方实时视频（支持动态显示来电好友昵称与一键静音/拒接/挂断；严格仅限单聊，保持 100% 零注入抗风控） |
+| **微信朋友圈（实时通知与 Mini App）** | `sns/sns.db` 实时解析 `<TimelineObject>` / `<LocalExtraInfo>`（文字、九宫格多图、短视频、公众号文章、外部链接、视频号/直播、音乐/听一听、笔记、小程序、定位），内置纯 Python 64 位 `ISAAC-64` 流式解密代理与 `WXGF` 自动转码；**好友点赞/评论/回复/提交通知实时推送至 Bot 私聊**（到期自动清理），内置完整 `moments.html` Mini App 浏览时间线与好友/个人相册 |
 | **视频号、通话与丰富通知** | 完整解析视频号作品与视频号直播卡片、VoIP 音视频通话记录、群接龙、群公告、收藏笔记、群收款、微信支付/服务通知结构化卡片（带详情跳转按钮）、拍一拍及 `<sysmsgtemplate>` 系统模板消息 |
 | **原地行变更与撤回追踪** | 持续追踪数据库尾部窗口原地更新：大文件上传完成（`49/74 → 49/6`）自动触发正式文件投递；对方撤回消息（含原地状态变更）实时推送撤回提示并引用原消息 |
 
@@ -94,6 +95,7 @@
 | Telegram 操作 | 微信端效果与处理机制 |
 | :--- | :--- |
 | **发起单聊实时语音/视频通话** | 在已绑定单聊好友会话发送 `/call`（语音）或 `/vcall`（视频），或在私聊发送 `/call <好友名/拼音>`：辅助 TG 号先回拨你的 Telegram 原生电话，接起后经防发错人标题强核验自动呼叫微信好友（宿主机可选挂载 `v4l2loopback` 开启双向摄像头上行） |
+| **发表朋友圈（`/moments` / `/pyq`）** | 通过 Mini App 发布器或 `/pyq <网页/公众号链接> [配文]` 串行触发桌面微信发表朋友圈：支持**长按相机纯文字**、**`1..9` 图九宫格**、**短视频**、**链接分享草稿**及公开/仅自己可见隐私安全守卫，发表后自动核验 `sns.db` 落库 `tid`（给他人动态点赞/评论遵循零注入边界暂不启用） |
 | **发送文本与 Emoji** | 直发对应微信好友或群聊；可在 `config.toml` 开启 `emoji_to_wechat = true` 将常见 Unicode Emoji 反向转换为微信 `[微笑]` 等原生小黄脸代码 |
 | **`//` 内部备忘消息** | 在已绑定群或话题内发送以 **`//` 开头**的任意文本，仅保留在 Telegram 内作为个人备忘录，**绝不会转发至微信** |
 | **回复消息与群聊真 `@`** | 在 TG 回复某条消息自动转换为微信端引用格式；在群内输入 `@昵称`（可通过 `/members` 点按一键复制）自动唤起微信 `@` 候选列表完成真艾特 |
@@ -210,13 +212,15 @@ ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
 
 Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用域的 `/` 快捷菜单，仅响应已配对主人账号的操作：
 
-#### 📒 导航与会话查询
+#### 📒 导航、朋友圈与会话查询
 | 命令 | 别名 | 说明 |
 | :--- | :--- | :--- |
+| `/moments [好友\|me\|动态ID]` | `/pyq` | 打开微信朋友圈 Mini App 浏览时间线、我的/好友相册并发表动态（在单聊好友会话内执行 `/pyq` 默认直达该好友相册） |
+| `/pyq <链接> [配文]` | — | 抓取网页或公众号文章生成朋友圈分享卡片草稿并发表（在群/话题内也可直接**回复链接消息**发送 `/pyq`） |
 | `/find [关键词]` | `/search` | 搜索微信联系人/群聊（支持中文、备注、微信号及**拼音首字母**），点击按钮一键打开或创建会话 |
 | `/open <关键词\|wxid>` | — | 主动为指定联系人或微信群创建/定位 Telegram 群组或子话题 |
 | `/chats [关键词]` | `/list` | 分页查看当前已绑定的全部微信会话列表与一键跳转链接 |
-| `/wx` | — | 在已绑定群或话题内查看对应的微信备注、昵称、微信号与原始会话 ID |
+| `/wx` | — | 在已绑定群或话题内查看对应的微信备注、昵称、微信号与原始会话 ID（1v1 好友附带 `📸 朋友圈` 快捷入口） |
 | `/members [关键词]` | `/at` | 在微信群会话内列出群成员（支持拼音首字母筛选与分页），点按代码块即可复制 `@昵称` |
 
 #### 📞 单聊实时音视频通话
@@ -268,7 +272,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `TG_BOT_TOKEN` | *必填* | Telegram Bot Token（从 `@BotFather` 获取） |
 | `TG_PROXY` | *空（直连）* | `tg-bridge` 连接 Telegram 的代理，支持 `socks5://user:pass@host:port` 或 `http://host:port` |
 | `WECHAT_PROXY` | *空（直连）* | `wechat-box` 容器网卡层透明 SOCKS5 代理（`socks5://[user:pass@]host:port`），由 `hev-socks5-tunnel` 接管 |
-| `ARTICLE_PROXY` | *空（直连）* | 小红书笔记预取与抖音/B站短链解析专用代理（支持 `http://`、`https://`、`socks5://`） |
+| `ARTICLE_PROXY` | *空（直连）* | 小红书笔记预取、朋友圈分享链接抓取与抖音/B站短链解析专用代理（支持 `http://`、`https://`、`socks5://`） |
 | `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
 | `WECHAT_V4L2_DEVICE` | *空（仅下行看对方）* | 可选宿主机 `v4l2loopback` 虚拟摄像头设备（如 `/dev/video0`），开启后支持把 TG 摄像头画面实时注入微信视频通话上行 |
 | `TZ` | `Asia/Shanghai` | 双容器系统时区 |
@@ -289,26 +293,28 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `media.voip_video_quality` | `"360p"` | 单聊实时视频通话画质档位：`"360p"`（`15fps`）、`"480p"`（`20fps`）或 `"720p"`（`24fps`） |
 | `media.voip_video_auto_orientation` | `true` | 自动跟随微信通话窗口横竖比例切换 `9:16` 竖屏 / `16:9` 横屏，通话中窗口变形实时无缝重配 |
 | `bridge.call_ring_timeout_s` | `55` | 单聊原生音视频电话振铃等待超时秒数（超时未接自动双向挂断） |
+| `bridge.moment_notice_ttl_s` | `3600.0` | 朋友圈实时点赞/评论互动通知推送至 Bot 私聊后的自动销毁秒数（设为 `-1` 则永久保留） |
 | `bridge.auto_revoke_on_delete` | `true` | 在 TG 删除单条自己发出的消息时自动联动撤回对应微信消息 |
 | `bridge.recall_notice_ttl_s` | `5.0` | 撤回成功后「`↩️ 已从微信撤回`」提示在 TG 自动销毁的秒数 |
 | `bridge.emoji_to_wechat` | `false` | 将 TG 发出的常见 Unicode Emoji（如 `🙂`）反向转换为微信小黄脸代码（`[微笑]`） |
 | `bridge.sticker_pack_auto` | `"off"` | 收到微信表情自动归集至 TG 贴纸包策略：`"off"`（仅手动 `/addsticker`）、`"direct"`（仅私聊）、`"all"`（全部） |
 | `bridge.album_debounce_s` | `1.2` | 连续收到多张微信图片/视频合并为单个 TG 相册的聚合等待窗口（秒） |
 | `bridge.skip_threads` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
-| `bridge.web_app_url` | `""` | 内置轻量阅读器公网 HTTPS 根地址（留空则不启动 HTTP 服务，零内存/零端口开销） |
-| `bridge.web_app_name` | `""` | 在 `@BotFather` 创建的 Telegram Mini App 短名（配置后支持 TG 内嵌一键弹窗阅读） |
+| `bridge.web_app_url` | `""` | 内置轻量阅读器与微信朋友圈 Mini App 公网 HTTPS 根地址（留空则不启动 HTTP 服务，零内存/零端口开销） |
+| `bridge.web_app_name` | `""` | 在 `@BotFather` 创建的 Telegram Mini App 短名（配置后支持 TG 内嵌一键弹窗阅读与浏览朋友圈） |
 | `bridge.web_app_listen` | `"127.0.0.1:8780"` | 内置阅读器在 `tg-bridge` 容器内的监听地址（若需映射宿主机端口反代，可在 `compose.override.yaml` 暴露 `127.0.0.1:8780:8780` 并设为 `"0.0.0.0:8780"`） |
 | `wechat_box.geometry` | `"1280x800"` | 容器内 `Xtigervnc` 与 Openbox 固定虚拟桌面分辨率 |
 | `wechat_box.proxy_bypass_cidrs` | 内网网段列表 | 启用 `WECHAT_PROXY` 时直连绕过 `tun2socks` 的 CIDR 列表 |
 | `logging.level` | `"INFO"` | 双容器日志级别（`"DEBUG"` / `"INFO"` / `"WARNING"` / `"ERROR"`） |
 
-### 3. 可选：内置轻量阅读器与 Telegram Mini App
+### 3. 可选：内置轻量阅读器与微信朋友圈 Telegram Mini App
 
-当配置了 `web_app_url`（例如通过 Cloudflare Tunnel 或 Nginx/Caddy 反向代理转发至公网 HTTPS 域名 `https://read.example.com`）时，`tg-bridge` 会启动极简无状态阅读服务：
+当配置了 `web_app_url`（例如通过 Cloudflare Tunnel 或 Nginx/Caddy 反向代理转发至公网 HTTPS 域名 `https://read.example.com`）时，`tg-bridge` 会启动极简无状态阅读与朋友圈服务：
+- **微信朋友圈时间线、相册与在线发表**（`/moments/<eid>`）：基于 Telegram `initData` HMAC-SHA256 与短期签名票据鉴权，仅允许配对主人本人浏览朋友圈时间线、好友/个人相册、互动消息盒并在线发表纯文字 / 九宫格多图 / 短视频 / 网页分享朋友圈（自动通过 `ISAAC-64` 流式解密图片与视频并支持 `Range` 分段播放）。
 - **小红书多图/视频免登录直读**（`/read/<aid>`）：直接展示收到分享当下趁 `xsec_token` 新鲜预取缓存在本地 SQLite 的无水印高清多图画廊、正文与 H.264 视频，彻底告别在 TG 内点开链接跳登录墙或令牌过期。
 - **抖音 / 哔哩哔哩官方无登录内嵌播放**（`/read/<aid>`）：自动展开短链并渲染响应式全屏官方播放器。
 - **`49/19` 合并转发记录在线浏览**（`/history/<hid>`）：还原微信原生排版样式的合并转发网页视图，卡片底部自动附带「`📜 查看聊天记录`」按钮。
-- **Telegram Mini App 内嵌打开**：若同时在 `@BotFather`（`/newapp`）为该 Bot 绑定了同域名的 Mini App 并将短名填入 `web_app_name`，所有阅读与聊天记录按钮将升级为 `https://t.me/<bot>/<short_name>?startapp=...` 链接，在 Telegram 客户端内直接丝滑弹出阅读，无需跳出外部浏览器。
+- **Telegram Mini App 内嵌打开**：若同时在 `@BotFather`（`/newapp`）为该 Bot 绑定了同域名的 Mini App 并将短名填入 `web_app_name`，所有朋友圈、阅读与聊天记录按钮将升级为 `https://t.me/<bot>/<short_name>?startapp=...` 链接，在 Telegram 客户端内直接丝滑弹出，无需跳出外部浏览器。
 
 ### 4. 单聊视频通话画质档位、横竖屏自适应与双向摄像头（`v4l2loopback`）
 

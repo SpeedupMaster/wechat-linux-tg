@@ -538,3 +538,172 @@ class WeChatdClient:
             async with session.ws_connect(ws_url, max_msg_size=4 * 1024 * 1024, heartbeat=15.0) as ws:
                 yield ws
 
+    # --- Moments (朋友圈) -------------------------------------------------
+    async def moments(
+        self,
+        *,
+        author: str | None = None,
+        before: str | None = None,
+        pinned: bool = False,
+        limit: int = 20,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": int(limit)}
+        if author:
+            params["author"] = author
+        if before:
+            params["before"] = before
+        if pinned:
+            params["pinned"] = "1"
+        if refresh:
+            params["refresh"] = "1"
+        return await self._request_json("GET", "/v1/moments", params=params, timeout=45.0)
+
+    async def moment(self, moment_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        encoded = quote(str(moment_id).strip(), safe="")
+        params: dict[str, Any] = {"refresh": "1"} if refresh else {}
+        res = await self._request_json("GET", f"/v1/moments/{encoded}", params=params, timeout=45.0)
+        post = res.get("post")
+        return dict(post) if isinstance(post, dict) else res
+
+    async def moments_status(self) -> dict[str, Any]:
+        return await self._request_json("GET", "/v1/moments/status")
+
+    async def mark_moments_read(self, *, up_to: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"upTo": int(up_to)} if up_to is not None else {}
+        return await self._request_json("POST", "/v1/moments/read", json_body=body)
+
+    async def moment_notices(
+        self,
+        *,
+        unread: bool = False,
+        before: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": int(limit)}
+        if unread:
+            params["unread"] = "1"
+        if before:
+            params["before"] = before
+        return await self._request_json("GET", "/v1/moment-notices", params=params)
+
+    async def mark_moment_notices_read(self, *, up_to: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"upTo": int(up_to)} if up_to is not None else {}
+        return await self._request_json("POST", "/v1/moment-notices/read", json_body=body)
+
+    async def moments_cover(self, *, wxid: str = "") -> tuple[bytes, str, str] | None:
+        params: dict[str, Any] = {"wxid": wxid} if wxid else {}
+        resp = await self._client.get("/v1/moments/cover", params=params, headers=self._auth_headers())
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        mime = resp.headers.get("content-type", "image/jpeg").split(";", 1)[0].strip()
+        rev = (resp.headers.get("x-cover-revision") or "").strip()
+        return resp.content, mime, rev
+
+    async def moment_media(
+        self,
+        moment_id: str,
+        index: int,
+        *,
+        variant: str = "full",
+    ) -> tuple[bytes, str]:
+        encoded = quote(str(moment_id).strip(), safe="")
+        resp = await self._client.get(
+            f"/v1/moments/{encoded}/media/{int(index)}",
+            params={"variant": variant},
+            headers=self._auth_headers(),
+            timeout=90.0,
+        )
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        mime = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
+        return resp.content, mime
+
+    def open_moment_media_stream(
+        self,
+        moment_id: str,
+        index: int,
+        *,
+        variant: str = "full",
+        range_header: str | None = None,
+        if_range: str | None = None,
+        if_none_match: str | None = None,
+        method: str = "GET",
+    ) -> Any:
+        """Open a raw `httpx.Response` stream context manager for HTTP Range/HEAD media proxying."""
+        encoded = quote(str(moment_id).strip(), safe="")
+        extra: dict[str, str] = {}
+        if range_header:
+            extra["Range"] = range_header
+        if if_range:
+            extra["If-Range"] = if_range
+        if if_none_match:
+            extra["If-None-Match"] = if_none_match
+        return self._client.stream(
+            method.upper(),
+            f"/v1/moments/{encoded}/media/{int(index)}",
+            params={"variant": variant},
+            headers=self._auth_headers(extra),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        )
+
+    async def upload_moment_media(
+        self,
+        data: bytes | Path,
+        *,
+        filename: str = "",
+        kind: str = "image",
+        mime: str = "",
+    ) -> dict[str, Any]:
+        inferred = filename or (data.name if isinstance(data, Path) else ("video.mp4" if kind == "video" else "photo.jpg"))
+        safe_name = _sanitize_filename(inferred, fallback="video.mp4" if kind == "video" else "photo.jpg")
+
+        if self._can_use_staging():
+            assert self.staging_dir is not None
+            stage_subdir = self.staging_dir / secrets.token_hex(8)
+            stage_subdir.mkdir(parents=True, exist_ok=True)
+            staged_path = stage_subdir / safe_name
+            try:
+                if isinstance(data, Path):
+                    shutil.copyfile(data, staged_path)
+                else:
+                    staged_path.write_bytes(data)
+                return await self._request_json(
+                    "POST",
+                    "/v1/moments/uploads",
+                    json_body={
+                        "file_path": str(staged_path),
+                        "filename": safe_name,
+                        "kind": kind,
+                        "mime": mime,
+                    },
+                    timeout=90.0,
+                )
+            finally:
+                shutil.rmtree(stage_subdir, ignore_errors=True)
+
+        raw = data.read_bytes() if isinstance(data, Path) else data
+        return await self._request_json(
+            "POST",
+            "/v1/moments/uploads",
+            data={"kind": kind, "filename": safe_name, "mime": mime},
+            files={"file": (safe_name, raw, mime or "application/octet-stream")},
+            timeout=90.0,
+        )
+
+    async def post_moment(
+        self,
+        content: dict[str, Any],
+        *,
+        visibility: dict[str, Any] | None = None,
+        mentions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"content": content}
+        if visibility is not None:
+            body["visibility"] = visibility
+        if mentions:
+            body["mentions"] = mentions
+        return await self._request_json("POST", "/v1/moments", json_body=body, timeout=120.0)
+

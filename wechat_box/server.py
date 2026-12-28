@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import json
 import logging
@@ -21,6 +22,7 @@ from urllib.parse import unquote
 from aiohttp import web
 
 from wechat_box.atspi_tree import AtspiBackend, detect_login_state
+from wechat_box.sns import SnsError, SnsManager
 from wechat_box.ui_queue import UIQueue, UIQueueError
 
 logger = logging.getLogger(__name__)
@@ -171,6 +173,16 @@ class WeChatdServer:
         app.router.add_post("/v1/calls/hangup", self._handle_calls_hangup)
         app.router.add_post("/v1/calls/mute", self._handle_calls_mute)
         app.router.add_get("/v1/calls/{call_id}/media", self._handle_calls_media_ws)
+        app.router.add_get("/v1/moments", self._handle_moments_list)
+        app.router.add_post("/v1/moments", self._handle_moments_publish)
+        app.router.add_get("/v1/moments/status", self._handle_moments_status)
+        app.router.add_post("/v1/moments/read", self._handle_moments_read)
+        app.router.add_get("/v1/moments/cover", self._handle_moments_cover)
+        app.router.add_post("/v1/moments/uploads", self._handle_moments_upload)
+        app.router.add_get("/v1/moments/{moment_id}", self._handle_moment_detail)
+        app.router.add_get("/v1/moments/{moment_id}/media/{index}", self._handle_moment_media)
+        app.router.add_get("/v1/moment-notices", self._handle_moment_notices)
+        app.router.add_post("/v1/moment-notices/read", self._handle_moment_notices_read)
         return app
 
     @web.middleware
@@ -189,6 +201,8 @@ class WeChatdServer:
         try:
             return await handler(request)
         except UIQueueError as exc:
+            return _error_response(exc.code, exc.message, exc.status_code)
+        except SnsError as exc:
             return _error_response(exc.code, exc.message, exc.status_code)
         except web.HTTPException:
             raise
@@ -738,6 +752,302 @@ class WeChatdServer:
     async def _handle_calls_media_ws(self, request: web.Request) -> web.StreamResponse:
         call_id = request.match_info["call_id"].strip()
         return await self._voip.handle_media_ws(request, call_id)
+
+    # ------------------------------------------------------------------
+    # WeChat Moments (`/v1/moments*` & `/v1/moment-notices*`)
+    # ------------------------------------------------------------------
+
+    def _require_sns(self) -> SnsManager:
+        sns = getattr(self._watcher, "sns", None)
+        if not isinstance(sns, SnsManager):
+            raise SnsError("db_not_ready", "Moments database service is not initialized", status_code=503)
+        return sns
+
+    async def _handle_moments_list(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        author = (request.query.get("author") or "").strip() or None
+        before = (request.query.get("before") or "").strip() or None
+        pinned = (request.query.get("pinned") or "").strip().lower() in {"1", "true", "yes"}
+        refresh_q = (request.query.get("refresh") or "").strip().lower()
+        refresh = refresh_q in {"1", "true", "yes"}
+        try:
+            limit = max(1, min(50, int(request.query.get("limit") or 20)))
+        except (TypeError, ValueError):
+            return _error_response("invalid_moments_request", "Invalid limit parameter", 400)
+
+        # Trigger lightweight serialized UI refresh when explicitly requested or when sns.db has not synced yet
+        if refresh or (sns.find_sns_db() is None and refresh_q not in {"0", "false", "no"} and not before):
+            refresh_fn = getattr(self._ui_queue, "refresh_moments", None)
+            if callable(refresh_fn):
+                with contextlib.suppress(Exception):
+                    await refresh_fn(force=refresh)
+
+        page = sns.list_moments(author=author, before=before, pinned=pinned, limit=limit)
+        return web.json_response({"ok": True, **page})
+
+    async def _handle_moment_detail(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        moment_id = (request.match_info.get("moment_id") or "").strip()
+        if not moment_id.isdigit():
+            return _error_response("invalid_moments_request", f"Invalid moment_id: {moment_id!r}", 400)
+        refresh = (request.query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
+        if refresh:
+            refresh_fn = getattr(self._ui_queue, "refresh_moments", None)
+            if callable(refresh_fn):
+                with contextlib.suppress(Exception):
+                    await refresh_fn(force=True)
+        post = sns.get_moment(moment_id)
+        if post is None:
+            return _error_response("moment_not_found", f"Moment {moment_id!r} not found", 404)
+        return web.json_response({"ok": True, "post": post})
+
+    async def _handle_moments_status(self, _request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        return web.json_response(sns.get_status())
+
+    async def _handle_moments_read(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        body: dict[str, Any] = {}
+        if request.can_read_body:
+            with contextlib.suppress(Exception):
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+        raw_up_to = body.get("upTo")
+        up_to: int | None = None
+        if raw_up_to is not None:
+            try:
+                up_to = int(raw_up_to)
+            except (TypeError, ValueError):
+                return _error_response("invalid_moments_request", "Invalid upTo timestamp", 400)
+        res = sns.mark_feed_read(up_to=up_to)
+        emit_fn = getattr(self._watcher, "emit_event", None)
+        if callable(emit_fn):
+            emit_fn("moment_feed.read", {"origin": "local", "upTo": res.get("upTo"), "cleared": True})
+        return web.json_response(res)
+
+    async def _handle_moments_cover(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        wxid = (request.query.get("wxid") or "").strip()
+        got = await sns.fetch_cover(wxid)
+        if got is None:
+            return _error_response("own_cover_not_set", "Moments cover is not set or not cached locally", 404)
+        raw, mime, rev = got
+        return web.Response(
+            body=raw,
+            content_type=mime,
+            headers={"X-Cover-Revision": rev, "Cache-Control": "private, max-age=600"},
+        )
+
+    async def _handle_moment_media(self, request: web.Request) -> web.StreamResponse:
+        sns = self._require_sns()
+        moment_id = (request.match_info.get("moment_id") or "").strip()
+        idx_s = (request.match_info.get("index") or "").strip()
+        if not moment_id.isdigit() or not idx_s.isdigit():
+            return _error_response("invalid_moments_request", "Invalid moment_id or media index", 400)
+        variant = (request.query.get("variant") or "full").strip().lower()
+        if variant not in {"thumb", "full"}:
+            return _error_response("invalid_moments_request", f"Invalid variant {variant!r}", 400)
+
+        file_path, mime = await sns.resolve_moment_media_file(moment_id, int(idx_s), variant=variant)
+        st = file_path.stat()
+        total_size = st.st_size
+        etag = f'"{hashlib.sha256(f"{file_path.name}:{total_size}:{st.st_mtime_ns}".encode()).hexdigest()[:20]}"'
+
+        inm = (request.headers.get("If-None-Match") or "").strip()
+        range_header = (request.headers.get("Range") or "").strip()
+        if inm and not range_header and (inm == etag or inm == "*"):
+            return web.Response(
+                status=304,
+                headers={"ETag": etag, "Accept-Ranges": "bytes", "Cache-Control": "private, max-age=1800"},
+            )
+
+        if request.method == "HEAD":
+            return web.Response(
+                status=200,
+                headers={
+                    "Content-Type": mime,
+                    "Content-Length": str(total_size),
+                    "Accept-Ranges": "bytes",
+                    "ETag": etag,
+                },
+            )
+
+        if range_header:
+            try:
+                start, end = _parse_single_range(range_header, total_size)  # type: ignore[misc]
+            except ValueError as exc:
+                if "out of bounds" in str(exc) or "empty resource" in str(exc) or "Zero suffix" in str(exc):
+                    return web.Response(
+                        status=416,
+                        headers={"Content-Range": f"bytes */{total_size}", "ETag": etag},
+                    )
+                return _error_response("bad_request", str(exc), 400)
+
+            resp = web.StreamResponse(
+                status=206,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Type": mime,
+                    "Content-Length": str(end - start + 1),
+                    "Content-Range": f"bytes {start}-{end}/{total_size}",
+                    "ETag": etag,
+                },
+            )
+            await resp.prepare(request)
+            for chunk in _iter_file_range(file_path, start, end):
+                if chunk:
+                    await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Type": mime,
+                "Content-Length": str(total_size),
+                "ETag": etag,
+            },
+        )
+        await resp.prepare(request)
+        if total_size > 0:
+            for chunk in _iter_file_range(file_path, 0, total_size - 1):
+                if chunk:
+                    await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+
+    async def _handle_moments_upload(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        content_type = (request.content_type or "").lower()
+
+        if content_type.startswith("multipart/"):
+            reader = await request.multipart()
+            kind = "image"
+            explicit_filename = ""
+            mime = ""
+            temp_dir: Path | None = None
+            temp_file: Path | None = None
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                while True:
+                    part = await reader.next()
+                    if part is None:
+                        break
+                    fname_field = part.name or ""
+                    if fname_field == "kind":
+                        kind = (await part.text()).strip().lower() or "image"
+                    elif fname_field == "filename":
+                        explicit_filename = (await part.text()).strip()
+                    elif fname_field == "mime":
+                        mime = (await part.text()).strip()
+                    elif fname_field == "file":
+                        safe_name = _sanitize_filename(explicit_filename or part.filename or "upload.bin")
+                        if not mime:
+                            mime = str(part.headers.get("Content-Type") or "")
+                        temp_dir = Path(tempfile.mkdtemp(prefix="wxpyqup_", dir=str(self.staging_dir)))
+                        temp_file = temp_dir / safe_name
+                        with temp_file.open("wb") as out:
+                            while True:
+                                chunk = await part.read_chunk(65536)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                if temp_file is None or not temp_file.is_file():
+                    return _error_response("bad_request", "multipart field 'file' is required", 400)
+                staged = sns.stage_upload(
+                    temp_file,
+                    filename=explicit_filename or temp_file.name,
+                    kind=kind,
+                    mime=mime,
+                )
+                return web.json_response({"ok": True, **staged})
+            finally:
+                if temp_dir is not None:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be JSON or multipart/form-data", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        file_path_s = str(body.get("file_path") or "").strip()
+        if not file_path_s:
+            return _error_response("bad_request", "file_path is required", 400)
+        src_path = Path(file_path_s)
+        if not src_path.is_file():
+            return _error_response("media_not_found", f"Upload file not found: {src_path.name}", 404)
+        kind = str(body.get("kind") or "image").strip().lower()
+        filename = _sanitize_filename(str(body.get("filename") or src_path.name))
+        mime = str(body.get("mime") or "")
+        staged = sns.stage_upload(src_path, filename=filename, kind=kind, mime=mime)
+        return web.json_response({"ok": True, **staged})
+
+    async def _handle_moments_publish(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be valid JSON", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        content = body.get("content")
+        if not isinstance(content, dict):
+            return _error_response("invalid_moment_post", "content object is required", 400)
+        visibility = body.get("visibility") if isinstance(body.get("visibility"), dict) else None
+        raw_mentions = body.get("mentions")
+        mentions: list[str] | None = None
+        if isinstance(raw_mentions, list):
+            mentions = [str(m).strip() for m in raw_mentions if str(m).strip()]
+
+        result = await self._ui_queue.publish_moment(
+            content,
+            visibility=visibility,
+            mentions=mentions,
+        )
+        return web.json_response(result)
+
+    async def _handle_moment_notices(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        unread = (request.query.get("unread") or "").strip().lower() in {"1", "true", "yes"}
+        before = (request.query.get("before") or "").strip() or None
+        try:
+            limit = max(1, min(100, int(request.query.get("limit") or 20)))
+        except (TypeError, ValueError):
+            return _error_response("invalid_moments_request", "Invalid limit parameter", 400)
+        page = sns.list_notices(unread=unread, before=before, limit=limit)
+        return web.json_response({"ok": True, **page})
+
+    async def _handle_moment_notices_read(self, request: web.Request) -> web.Response:
+        sns = self._require_sns()
+        body: dict[str, Any] = {}
+        if request.can_read_body:
+            with contextlib.suppress(Exception):
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+        raw_up_to = body.get("upTo")
+        up_to: int | None = None
+        if raw_up_to is not None:
+            try:
+                up_to = int(raw_up_to)
+            except (TypeError, ValueError):
+                return _error_response("invalid_moments_request", "Invalid upTo timestamp", 400)
+        res = sns.mark_notices_read(up_to=up_to)
+        emit_fn = getattr(self._watcher, "emit_event", None)
+        if callable(emit_fn):
+            emit_fn(
+                "moment_notice.read",
+                {
+                    "origin": "local",
+                    "upTo": res.get("upTo"),
+                    "updated": res.get("updated", 0),
+                },
+            )
+        return web.json_response(res)
 
     async def start(self) -> None:
         """Bind and start serving on Unix Domain Socket (if configured) or TCP host:port."""

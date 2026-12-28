@@ -12,17 +12,20 @@ Routes:
 """
 from __future__ import annotations
 
+import asyncio
+import gzip
 import html
 import json
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from aiohttp import web
 
 from .emojis import convert_wechat_emojis
 from .formatting import render_chat_history_html
+from .moments import MOMENTS_PREFIX, MomentsWebController
 from .social import (
     SocialLinkFetcher,
     bili_embed_url,
@@ -36,6 +39,9 @@ from .social import (
 )
 from .store import Store
 
+if TYPE_CHECKING:
+    from .core import BridgeCore
+
 log = logging.getLogger(__name__)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9]{8,32}$")
@@ -44,6 +50,45 @@ _COMMON_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
+
+_GZIP_MIN_BYTES = 1024
+_GZIP_OFFLOAD_BYTES = 64 * 1024
+_GZIP_CONTENT_TYPES = frozenset({"text/html", "application/json", "application/javascript", "text/css"})
+
+
+@web.middleware
+async def _gzip_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+    resp = await handler(request)
+    if (
+        not isinstance(resp, web.Response)
+        or resp.prepared
+        or resp.status != 200
+        or request.method == "HEAD"
+        or "Content-Encoding" in resp.headers
+        or "gzip" not in (request.headers.get("Accept-Encoding") or "").lower()
+    ):
+        return resp
+    ctype = (resp.content_type or "").split(";")[0].strip().lower()
+    if ctype not in _GZIP_CONTENT_TYPES:
+        return resp
+    body = resp.body
+    if not isinstance(body, (bytes, bytearray, memoryview)) or len(body) < _GZIP_MIN_BYTES:
+        return resp
+    raw = bytes(body)
+    compressed = (
+        await asyncio.to_thread(gzip.compress, raw, 5)
+        if len(raw) >= _GZIP_OFFLOAD_BYTES
+        else gzip.compress(raw, compresslevel=5)
+    )
+    if len(compressed) >= len(raw):
+        return resp
+    resp.headers.pop("Content-Length", None)
+    resp.body = compressed
+    resp.headers["Content-Encoding"] = "gzip"
+    vary = resp.headers.get("Vary", "")
+    if "accept-encoding" not in vary.lower():
+        resp.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+    return resp
 
 
 def _parse_listen_host_port(listen: str) -> tuple[str, int]:
@@ -188,22 +233,29 @@ def render_redirect_handoff_html(target_url: str) -> str:
 
 
 class ReaderServer:
-    """Optional localhost aiohttp server for `/read/{aid}` and `/history/{hid}`."""
+    """Optional localhost aiohttp server for `/read/{aid}`, `/history/{hid}`, and `/moments/{eid}*`."""
 
     def __init__(
         self,
         store: Store,
         social: SocialLinkFetcher,
         *,
+        core: BridgeCore | None = None,
         listen: str = "127.0.0.1:8780",
         public_url: str = "",
         web_app_name: str = "",
     ) -> None:
         self.store = store
         self.social = social
+        self.core = core
         self.host, self.port = _parse_listen_host_port(listen)
         self.public_url = (public_url or "").strip().rstrip("/")
         self.web_app_name = (web_app_name or "").strip().strip("/")
+        self.moments: MomentsWebController | None = (
+            MomentsWebController(core, public_url=self.public_url, web_app_name=self.web_app_name)
+            if core is not None
+            else None
+        )
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -214,11 +266,13 @@ class ReaderServer:
         return bool(self.public_url)
 
     def _build_app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(middlewares=[_gzip_middleware])
         app.router.add_get("/", self._handle_root_dispatch)
         app.router.add_get("/healthz", self._handle_healthz)
         app.router.add_get("/read/{aid}", self._handle_read)
         app.router.add_get("/history/{hid}", self._handle_history)
+        if self.moments is not None:
+            self.moments.register_routes(app)
         return app
 
     def build_article_url(self, url: str, *, bot_username: str = "") -> str | None:
@@ -240,6 +294,23 @@ class ReaderServer:
             return f"https://t.me/{bot_clean}/{quote(self.web_app_name)}?startapp=h_{hid}"
         return f"{self.public_url}/history/{hid}"
 
+    def build_moments_url(
+        self,
+        *,
+        author: str = "",
+        moment_id: str = "",
+        bot_username: str = "",
+        signed: bool = False,
+    ) -> str | None:
+        if self.moments is None or not self.public_url:
+            return None
+        return self.moments.moments_link(
+            author=author,
+            moment_id=moment_id,
+            bot_username=bot_username,
+            signed=signed,
+        )
+
     async def start(self) -> None:
         if self._runner is not None:
             return
@@ -256,6 +327,8 @@ class ReaderServer:
         log.info("ReaderServer listening on http://%s:%s", self.host, self.bound_port)
 
     async def stop(self) -> None:
+        if self.moments is not None:
+            await self.moments.close()
         if self._runner is not None:
             runner, self._runner = self._runner, None
             self._site = None
@@ -270,10 +343,13 @@ class ReaderServer:
             raise web.HTTPFound(f"/read/{start_param[2:]}")
         if start_param.startswith("h_") and _ID_RE.fullmatch(start_param[2:]):
             raise web.HTTPFound(f"/history/{start_param[2:]}")
+        if start_param.startswith(MOMENTS_PREFIX) and self.moments is not None:
+            return self.moments.render_shell(start_param[len(MOMENTS_PREFIX) :])
         doc = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reader</title><script src="https://telegram.org/js/telegram-web-app.js"></script></head><body><script>
 const sp = (window.Telegram && Telegram.WebApp && Telegram.WebApp.initDataUnsafe && Telegram.WebApp.initDataUnsafe.start_param) || "";
 if (sp.startsWith("r_")) location.replace("/read/" + encodeURIComponent(sp.slice(2)));
 else if (sp.startsWith("h_")) location.replace("/history/" + encodeURIComponent(sp.slice(2)));
+else if (sp.startsWith("m_")) location.replace("/moments/" + encodeURIComponent(sp.slice(2)) + location.hash);
 </script><p style="font-family:sans-serif;text-align:center;color:#888;padding:32px">wechat-linux-tg Reader</p></body></html>"""
         return web.Response(text=doc, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
 

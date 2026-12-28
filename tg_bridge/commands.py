@@ -21,6 +21,7 @@ UI_CALLBACK_PREFIX = "wxui:"
 _TG_PAGE_CHAR_CAP = 3600
 
 PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("moments", "浏览与发表微信朋友圈 Mini App（别名 /pyq）"),
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
     ("chats", "查看已绑定的微信会话列表与跳转链接"),
@@ -42,6 +43,7 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("vcall", "向当前绑定的单聊微信好友发起实时视频通话"),
     ("hangup", "挂断当前正在进行的单聊音视频通话"),
     ("wx", "查看当前群/话题绑定的微信会话详情"),
+    ("pyq", "查看好友朋友圈或回复链接消息转发到朋友圈"),
     ("members", "列出微信群成员（点击即可复制 @昵称）"),
     ("recall", "回复自己发出的消息撤回对应微信消息"),
     ("addsticker", "回复表情/图片收藏到专属 Telegram 贴纸包"),
@@ -56,7 +58,9 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
 
 HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 
-<b>📒 导航与会话</b>
+<b>📒 导航、朋友圈与会话</b>
+• /moments [好友|me|动态ID|help] — 打开微信朋友圈 Mini App 浏览或发动态（别名 /pyq）
+• /pyq https://... [配文] — 分享链接/公众号文章到朋友圈（群/话题内也可直接回复链接发送 <code>/pyq</code>）
 • /find [关键词] — 搜索联系人/群聊（支持拼音首字母如 <code>zs</code>），一键打开会话（别名 /search）
 • /open &lt;关键词|wxid&gt; — 主动为未发来消息的好友/群创建 Telegram 群或话题
 • /chats [关键词] — 查看所有已绑定会话与直达链接（别名 /list）
@@ -170,6 +174,15 @@ class CommandRouter:
 
         if not self._is_owner(sender_id):
             return None
+
+        if cmd_token in ("/moments", "/pyq"):
+            return await self.core.moments.handle_command(
+                arg=arg,
+                chat_id=chat_id,
+                topic_id=topic_id,
+                is_private=is_private,
+                reply_to_msg_id=reply_to_msg_id,
+            )
 
         if cmd_token == "/addsticker":
             res = await self.core.handle_addsticker_command(
@@ -726,7 +739,14 @@ class CommandRouter:
         if alias:
             lines.append(f"• 微信号：<code>{escape_html(alias)}</code>")
         lines.append(f"• TG 绑定：{bind_loc}")
-        return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id)
+
+        buttons = None
+        if not is_group and not is_oa and self.core.reader.enabled:
+            bot_uname = await self.core._get_bot_username()
+            m_url = self.core.reader.build_moments_url(author=thread_id, bot_username=bot_uname)
+            if m_url:
+                buttons = [[Button.url("📸 朋友圈", m_url)]]
+        return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id, buttons=buttons)
 
     async def _cmd_members(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:

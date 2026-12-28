@@ -705,3 +705,78 @@ async def wxgf_to_sticker(
         return webp, "image/webp"
 
 
+def transcode_wxgf_to_png_or_gif(
+    data: bytes,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+) -> tuple[bytes, str] | None:
+    """Decode a WeChat `wxgf` image/animation into browser-compatible `(png_bytes, 'image/png')` or `(gif_bytes, 'image/gif')`."""
+    import subprocess
+
+    try:
+        partitions = extract_wxgf_partitions(data)
+    except MediaConversionError:
+        return None
+
+    if not shutil.which(ffmpeg_bin):
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="wxbridge_wxgf_web_") as tmp:
+        tmp_dir = Path(tmp)
+        part_paths: list[Path] = []
+        for idx, part in enumerate(partitions[:2]):
+            ext = ".mp4" if len(part) >= 8 and part[4:8] == b"ftyp" else ".hevc"
+            p = tmp_dir / f"part_{idx}{ext}"
+            p.write_bytes(part)
+            part_paths.append(p)
+
+        primary = max(part_paths, key=lambda p: p.stat().st_size)
+        f1 = tmp_dir / "frame_1.png"
+        f2 = tmp_dir / "frame_2.png"
+        probe_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(primary),
+            "-frames:v",
+            "2",
+            str(tmp_dir / "frame_%d.png"),
+        ]
+        try:
+            subprocess.run(probe_cmd, check=True, capture_output=True, timeout=15.0)
+        except Exception:
+            return None
+
+        if not f1.is_file() or f1.stat().st_size == 0:
+            return None
+
+        if not f2.is_file():
+            return f1.read_bytes(), "image/png"
+
+        out_gif = tmp_dir / "out.gif"
+        gif_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(primary),
+            "-t",
+            "6.0",
+            "-vf",
+            "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "-loop",
+            "0",
+            str(out_gif),
+        ]
+        try:
+            subprocess.run(gif_cmd, check=True, capture_output=True, timeout=20.0)
+            if out_gif.is_file() and out_gif.stat().st_size > 0:
+                return out_gif.read_bytes(), "image/gif"
+        except Exception:
+            pass
+        return f1.read_bytes(), "image/png"

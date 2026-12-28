@@ -95,9 +95,12 @@ async def run_bridge(config: BridgeConfig) -> None:
     with contextlib.suppress(Exception):
         await core.register_bot_commands()
 
-    # Start optional localhost web reader / video embed player when WEB_APP_URL is configured
+    # Start optional localhost web reader / video embed player / Moments Mini App when WEB_APP_URL is configured
     if core.reader.enabled:
         await core.reader.start()
+
+    # Re-schedule TTL auto-cleanup for any pending Moments notices from before restart
+    core.moments.resume_notice_cleanups()
 
     # Pre-warm contacts cache (best-effort)
     with contextlib.suppress(Exception):
@@ -291,6 +294,17 @@ async def run_bridge(config: BridgeConfig) -> None:
                     tg_topic=topic_id,
                     reply_to_msg_id=reply_msg_id,
                     side="user",
+                )
+            elif cmd_token in ("/moments", "/pyq"):
+                topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+                parts = raw_text.split(maxsplit=1)
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                await core.moments.handle_command(
+                    arg=arg,
+                    chat_id=int(event.chat_id),
+                    topic_id=topic_id,
+                    is_private=False,
+                    reply_to_msg_id=reply_msg_id,
                 )
             return
         await core.handle_telethon_outgoing_event(event)

@@ -32,6 +32,7 @@ from typing import Any
 
 from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime
 from wechat_box.parser import extract_protobuf_strings, parse_wcdb_message
+from wechat_box.sns import SnsManager, tid_to_u64, u64_to_signed64
 from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
 
 logger = logging.getLogger(__name__)
@@ -171,6 +172,12 @@ class DBWatcher:
         self._wal_waiters: list[asyncio.Event] = []
         self._inotify: _LinuxInotifyWatcher | None = None
         self._last_fs_sig: dict[str, tuple[int, int]] = {}
+        self.sns = SnsManager(
+            self.pool,
+            staging_dir=self.event_db_path.parent / "sns",
+            self_wxid_fn=lambda: self.self_wxid,
+            contact_name_fn=self._resolve_sender_name,
+        )
 
     @staticmethod
     def _init_event_db(path: Path) -> sqlite3.Connection:
@@ -249,6 +256,8 @@ class DBWatcher:
 
         self._notify_event_waiters()
         self._notify_wal_change()
+
+        await self.sns.close()
 
         with self._db_lock:
             try:
@@ -826,10 +835,137 @@ class DBWatcher:
 
                 self._set_cursor(db_rel, table_name, max_seen)
 
+        sns_emitted, sns_readable = self._poll_sns_updates()
+        emitted += sns_emitted
+        any_db_readable = any_db_readable or sns_readable
+
         if any_db_readable or self._contacts_cache:
             self.is_ready = True
 
         return emitted
+
+    def _poll_sns_updates(self) -> tuple[int, bool]:
+        """Poll `sns/sns.db` for new Moments interaction notices and timeline posts."""
+        sns_db = self.sns.find_sns_db()
+        if not sns_db:
+            return 0, False
+
+        emitted = 0
+        readable = False
+
+        # 1. Incoming interaction notifications (`SnsMessage_tmp3` / `SnsMessage`)
+        msg_table = self.sns._find_message_table(sns_db)
+        if msg_table:
+            cols = self.sns._table_columns(sns_db, msg_table)
+            id_col = "local_id" if "local_id" in cols else ("id" if "id" in cols else "rowid")
+            cursor = self._get_cursor(sns_db, msg_table)
+            try:
+                if cursor is None:
+                    if not self.bootstrap_from_zero:
+                        max_rows = self.pool.query(
+                            sns_db,
+                            f'SELECT COALESCE(MAX("{id_col}"), 0) AS max_id FROM "{msg_table}"',
+                        )
+                        max_id = int(max_rows[0]["max_id"]) if max_rows else 0
+                        self._set_cursor(sns_db, msg_table, max_id)
+                        readable = True
+                    else:
+                        cursor = 0
+                        self._set_cursor(sns_db, msg_table, 0)
+                if cursor is not None:
+                    new_rows = self.pool.query(
+                        sns_db,
+                        f'SELECT *, {id_col} AS _sort_id FROM "{msg_table}" WHERE "{id_col}" > ? ORDER BY "{id_col}" ASC',
+                        (int(cursor),),
+                    )
+                    readable = True
+                    max_seen = int(cursor)
+                    for raw_row in new_rows:
+                        lid = int(raw_row.get("_sort_id") or raw_row.get(id_col) or 0)
+                        if lid > max_seen:
+                            max_seen = lid
+                        notice = self.sns._row_to_notice(raw_row)
+                        if notice is None:
+                            continue
+                        if self.self_wxid and notice.get("from") == self.self_wxid:
+                            continue
+                        if notice.get("unread") is False:
+                            continue
+                        self.emit_event("moment_notice.committed", notice)
+                        emitted += 1
+                    if max_seen > int(cursor):
+                        self._set_cursor(sns_db, msg_table, max_seen)
+            except Exception as exc:
+                logger.debug("Skipping unreadable sns message table %s.%s: %s", sns_db, msg_table, exc)
+
+        # 2. Timeline posts (`SnsTimeLine` -> `moment.published` / `moment_feed.updated`)
+        tl_table = self.sns._find_timeline_table(sns_db)
+        if tl_table:
+            tl_cursor_key = f"__tid__:{tl_table}"
+            stored_s64 = self._get_cursor(sns_db, tl_cursor_key)
+            try:
+                if stored_s64 is None:
+                    if not self.bootstrap_from_zero:
+                        top_rows = self.pool.query(
+                            sns_db,
+                            f'SELECT tid FROM "{tl_table}" ORDER BY (tid < 0) DESC, tid DESC LIMIT 1',
+                        )
+                        top_u64 = tid_to_u64(top_rows[0]["tid"]) if top_rows else 0
+                        self._set_cursor(sns_db, tl_cursor_key, u64_to_signed64(top_u64))
+                        readable = True
+                    else:
+                        stored_s64 = 0
+                        self._set_cursor(sns_db, tl_cursor_key, 0)
+                if stored_s64 is not None:
+                    last_u64 = tid_to_u64(stored_s64)
+                    recent_rows = self.pool.query(
+                        sns_db,
+                        f'SELECT * FROM "{tl_table}" ORDER BY (tid < 0) DESC, tid DESC LIMIT 32',
+                    )
+                    readable = True
+                    fresh: list[tuple[int, dict[str, Any]]] = []
+                    for r in recent_rows:
+                        r_u64 = tid_to_u64(r.get("tid", 0))
+                        if r_u64 > last_u64:
+                            fresh.append((r_u64, r))
+                    if fresh:
+                        fresh.sort(key=lambda pair: pair[0])
+                        max_u64 = last_u64
+                        for r_u64, r in fresh:
+                            if r_u64 > max_u64:
+                                max_u64 = r_u64
+                            parsed = self.sns._parse_timeline_row(r)
+                            if parsed is None:
+                                continue
+                            author = str(parsed.get("author") or "").strip()
+                            if self.self_wxid and author == self.self_wxid:
+                                self.emit_event(
+                                    "moment.published",
+                                    {
+                                        "momentId": str(parsed["id"]),
+                                        "author": author,
+                                        "authorName": str(parsed.get("authorName") or ""),
+                                        "createdAt": int(parsed.get("createdAt") or 0),
+                                        "origin": "local",
+                                    },
+                                )
+                            else:
+                                self.emit_event(
+                                    "moment_feed.updated",
+                                    {
+                                        "latestMomentId": str(parsed["id"]),
+                                        "author": author,
+                                        "authorName": str(parsed.get("authorName") or ""),
+                                        "createdAt": int(parsed.get("createdAt") or 0),
+                                    },
+                                )
+                            emitted += 1
+                        if max_u64 > last_u64:
+                            self._set_cursor(sns_db, tl_cursor_key, u64_to_signed64(max_u64))
+            except Exception as exc:
+                logger.debug("Skipping unreadable sns timeline table %s.%s: %s", sns_db, tl_table, exc)
+
+        return emitted, readable
 
     def _locate_media_files(
         self,
@@ -1933,3 +2069,36 @@ class DBWatcher:
                     self._wal_waiters.remove(waiter)
                 except ValueError:
                     pass
+
+    async def wait_for_outbound_moment(
+        self,
+        after_tid_u64: int,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any] | None:
+        """Wait for a new self-authored Moment (`tid_u64 > after_tid_u64`) to land in `sns/sns.db`."""
+        hit = self.sns.find_new_self_moment_after(after_tid_u64, self.self_wxid)
+        if hit is not None:
+            return hit
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            waiter = asyncio.Event()
+            self._wal_waiters.append(waiter)
+            try:
+                hit = self.sns.find_new_self_moment_after(after_tid_u64, self.self_wxid)
+                if hit is not None:
+                    return hit
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=min(self.poll_interval, remaining))
+                except TimeoutError:
+                    pass
+            finally:
+                try:
+                    self._wal_waiters.remove(waiter)
+                except ValueError:
+                    pass
+

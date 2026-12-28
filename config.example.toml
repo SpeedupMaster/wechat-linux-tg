@@ -77,7 +77,7 @@ oa_forum_enabled = true
 oa_cover_photo = true
 # 微信风格 Pillow 高清图片卡片（横版分享链接/小程序、49/19 合并转发记录、个人/公众号名片、转账与红包领完原地变暗）
 render_image_cards = true
-# 可选：内置轻量阅读器与视频播放器公网 HTTPS 地址（例如通过 Cloudflare Tunnel 转发本机 127.0.0.1:8780；留空则不启动 HTTP 监听）
+# 可选：内置轻量阅读器、视频播放器与微信朋友圈 Mini App 公网 HTTPS 地址（如通过 Cloudflare Tunnel 转发本机 127.0.0.1:8780；留空则不启动 HTTP 监听）
 web_app_url = ""
 # 可选：在 @BotFather 创建的 Telegram Mini App 短名（配置后优先生成 t.me/<bot>/<short_name>?startapp=... 内嵌打开）
 web_app_name = ""
@@ -96,6 +96,8 @@ auto_revoke_on_delete = true
 recall_notice_ttl_s = 5.0
 # 单聊实时音视频通话：辅助 TG 小号呼叫主人 Telegram 原生电话的响铃等待超时（秒）
 call_ring_timeout_s = 55
+# 朋友圈实时点赞/评论互动通知推送到 Bot 私聊后的自动清理秒数（设为 -1 则永久保留）
+moment_notice_ttl_s = 3600.0
 
 [outbox]
 # Telegram 出站持久队列（tg_outbox）重试退避参数

@@ -85,6 +85,7 @@ from .media import (
     tg_voice_to_wav_segments,
     wxgf_to_sticker,
 )
+from .moments import MomentsService
 from .reader import ReaderServer
 from .social import (
     SocialLinkFetcher,
@@ -205,6 +206,7 @@ class BridgeConfig:
     native_voice_max_sec: float = 120.0
     auto_revoke_on_delete: bool = True
     recall_notice_ttl_sec: float = 5.0
+    moment_notice_ttl_sec: float = 3600.0
     title_direct: str = "{name}"
     title_group: str = "👥 {name}"
     skip_threads: tuple[str, ...] = ("weixin",)
@@ -375,6 +377,17 @@ def load_config(
                 "5.0",
             )
         ),
+        moment_notice_ttl_sec=float(
+            _get(
+                "MOMENT_NOTICE_TTL_SEC",
+                _first_val(
+                    merged_env.get("MOMENT_NOTICE_TTL"),
+                    br_sec.get("moment_notice_ttl_s"),
+                    br_sec.get("moment_notice_ttl_sec"),
+                ),
+                "3600.0",
+            )
+        ),
         title_direct=_get("TITLE_DIRECT", br_sec.get("title_direct"), "{name}") or "{name}",
         title_group=_get("TITLE_GROUP", br_sec.get("title_group"), "👥 {name}") or "👥 {name}",
         skip_threads=skip_threads,
@@ -497,6 +510,7 @@ class BridgeCore:
         )
         self.wx_login = WeChatLoginFlow(wechat, bot, store)
         self.commands = CommandRouter(self)
+        self.moments = MomentsService(self)
         self.sticker_packs = sticker_pack_manager or StickerPackManager(
             store,
             bot_token=config.tg_bot_token,
@@ -511,6 +525,7 @@ class BridgeCore:
         self.reader = ReaderServer(
             store,
             self.social,
+            core=self,
             listen=config.web_app_listen,
             public_url=config.web_app_url,
             web_app_name=config.web_app_name,
@@ -674,6 +689,11 @@ class BridgeCore:
             if wxid:
                 self._contacts[wxid] = c
         return contacts
+
+    async def refresh_contacts_if_empty(self) -> None:
+        if not self._contacts:
+            with contextlib.suppress(Exception):
+                await self.refresh_contacts()
 
     def contact_display_name(self, wx_id: str, fallback: str = "") -> str:
         c = self._contacts.get(wx_id)
@@ -1088,6 +1108,10 @@ class BridgeCore:
                 if wxid:
                     self._contacts[wxid] = data
             elif ev_type == "auth.changed":
+                if data.get("wxid"):
+                    self.moments.self_wxid = str(data["wxid"]).strip()
+                if data.get("nickname"):
+                    self.moments.self_nickname = str(data["nickname"]).strip()
                 await self.wx_login.on_auth_changed(data)
             elif ev_type == "call.offered":
                 ev_ts = int(event.get("timestamp") or 0)
@@ -1096,11 +1120,21 @@ class BridgeCore:
                 await self.calls.on_call_updated(data)
             elif ev_type == "call.ended":
                 await self.calls.on_call_ended(data)
+            elif ev_type == "moment_notice.committed":
+                await self.moments.on_moment_notice_committed(data)
+            elif ev_type == "moment_notice.read":
+                await self.moments.on_moment_notice_read(data)
+            elif ev_type == "moment_feed.updated":
+                await self.moments.on_moment_feed_updated(data)
+            elif ev_type == "moment_feed.read":
+                await self.moments.on_moment_feed_read(data)
+            elif ev_type == "moment.published":
+                await self.moments.on_moment_published(data)
         except _TRANSIENT_ERRORS as exc:
             if from_outbox:
                 raise
-            thread_id = str(data.get("thread_id") or ev_type or "default")
-            msg_uid = str(data.get("msg_uid") or data.get("svr_id") or "")
+            thread_id = str(data.get("thread_id") or data.get("momentId") or ev_type or "default")
+            msg_uid = str(data.get("msg_uid") or data.get("svr_id") or data.get("id") or "")
             dedupe = f"{ev_type}:{thread_id}:{msg_uid}" if msg_uid else ""
             delay = float(getattr(exc, "seconds", 5.0)) if isinstance(exc, FloodWaitError) else 5.0
             self.store.enqueue_outbox(

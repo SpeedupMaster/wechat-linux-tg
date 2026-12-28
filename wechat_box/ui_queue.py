@@ -16,6 +16,9 @@ import base64
 import contextlib
 import io
 import logging
+import shutil
+import tempfile
+import time
 import wave
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -28,8 +31,16 @@ from wechat_box.atspi_tree import (
     AtspiNode,
     detect_login_state,
     find_chat_input_box,
+    find_chats_nav_button,
     find_context_menu_revoke_item,
     find_mention_popup_candidates,
+    find_moments_camera_button,
+    find_moments_clickable_by_labels,
+    find_moments_composer_input,
+    find_moments_nav_button,
+    find_moments_refresh_button,
+    find_moments_submit_button,
+    find_moments_window,
     find_orange_payment_bubble_pillow,
     find_outgoing_bubble_pillow,
     find_outgoing_message_bubble,
@@ -54,6 +65,7 @@ logger = logging.getLogger(__name__)
 
 ERROR_STATUS_MAP: dict[str, int] = {
     "bad_request": 400,
+    "invalid_moment_post": 400,
     "group_payment_unsupported": 400,
     "group_call_unsupported": 400,
     "recall_window_expired": 400,
@@ -63,13 +75,18 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "call_not_found": 404,
     "target_not_found": 404,
     "media_not_found": 404,
+    "moment_not_found": 404,
     "target_mismatch": 409,
     "call_busy": 409,
+    "needs_review": 409,
     "revoke_ui_failed": 422,
     "voip_ui_failed": 422,
+    "moments_privacy_unsupported": 422,
     "voice_unavailable": 501,
+    "moments_unsupported": 501,
     "wechat_offline": 503,
     "db_not_ready": 503,
+    "moments_ui_unavailable": 503,
     "ui_timeout": 504,
     "db_confirm_timeout": 504,
     "internal_error": 500,
@@ -147,6 +164,8 @@ class UIQueue:
         voice_pre_roll_sec: float = 0.15,
         voice_post_roll_sec: float = 0.15,
         voice_hold_mode: str = "button",
+        moments_long_press_sec: float = 0.85,
+        moments_refresh_settle_sec: float = 0.60,
         wechat_running_fn: Callable[[], bool] | None = None,
         voip_active_fn: Callable[[], bool] | None = None,
     ) -> None:
@@ -161,6 +180,9 @@ class UIQueue:
         self._voice_pre_roll_sec = max(0.0, float(voice_pre_roll_sec))
         self._voice_post_roll_sec = max(0.0, float(voice_post_roll_sec))
         self._voice_hold_mode = voice_hold_mode
+        self._moments_long_press_sec = max(0.0, float(moments_long_press_sec))
+        self._moments_refresh_settle_sec = max(0.0, float(moments_refresh_settle_sec))
+        self._last_moments_refresh_at: float = 0.0
         self._wechat_running_fn = wechat_running_fn or (lambda: True)
         self._voip_active_fn = voip_active_fn or (lambda: False)
 
@@ -1032,3 +1054,332 @@ class UIQueue:
         finally:
             self._queued_count -= 1
 
+    # ------------------------------------------------------------------
+    # WeChat Moments (朋友圈) refresh & publishing
+    # ------------------------------------------------------------------
+
+    async def _open_moments_window(self) -> AtspiNode:
+        """Ensure the WeChat Moments ('朋友圈') window is open and return latest AT-SPI root."""
+        root = self._require_root()
+        mwin = find_moments_window(root)
+        if mwin is not None:
+            return root
+
+        nav_btn = find_moments_nav_button(root)
+        if nav_btn is None:
+            raise UIQueueError(
+                "moments_ui_unavailable",
+                "未能在桌面端微信侧边栏定位到「朋友圈」入口（请确认微信已登录）",
+            )
+        clicked = await self._click_node_or_coords(nav_btn)
+        if not clicked:
+            raise UIQueueError("moments_ui_unavailable", "未能点击微信侧边栏「朋友圈」按钮")
+        await self._settle(self._switch_settle_sec)
+        return self._require_root()
+
+    async def _restore_chats_tab(self) -> None:
+        """Best-effort return to main '微信' / '聊天' tab so active chat state remains tidy."""
+        with contextlib.suppress(Exception):
+            root = self._atspi.get_wechat_root()
+            if root is None:
+                return
+            chats_btn = find_chats_nav_button(root)
+            if chats_btn is not None:
+                await self._click_node_or_coords(chats_btn)
+
+    async def refresh_moments(
+        self,
+        *,
+        force: bool = False,
+        min_interval_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        """Open/focus WeChat Moments window and trigger a timeline sync into `sns/sns.db`."""
+        now = time.monotonic()
+        if not force and self._last_moments_refresh_at > 0 and (now - self._last_moments_refresh_at) < min_interval_sec:
+            return {"ok": True, "refreshed": False, "cached": True}
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                now = time.monotonic()
+                if (
+                    not force
+                    and self._last_moments_refresh_at > 0
+                    and (now - self._last_moments_refresh_at) < min_interval_sec
+                ):
+                    return {"ok": True, "refreshed": False, "cached": True}
+
+                if not self._wechat_running_fn():
+                    return {"ok": False, "refreshed": False, "reason": "wechat_offline"}
+                root = self._atspi.get_wechat_root()
+                if root is None or detect_login_state(root, True) != "online":
+                    return {"ok": False, "refreshed": False, "reason": "not_online"}
+
+                try:
+                    root = await self._open_moments_window()
+                except UIQueueError as exc:
+                    return {"ok": False, "refreshed": False, "reason": exc.code}
+
+                ref_btn = find_moments_refresh_button(root)
+                if ref_btn is not None:
+                    await self._click_node_or_coords(ref_btn)
+                else:
+                    mwin = find_moments_window(root)
+                    if mwin is not None and mwin.has_bounds:
+                        await self._x11.click(mwin.center[0], max(mwin.y + 80, mwin.center[1] - 120))
+                    await self._x11.key_press("Home")
+
+                await self._settle(self._moments_refresh_settle_sec)
+                self._last_moments_refresh_at = time.monotonic()
+
+                poll_fn = getattr(self._watcher, "poll_once", None)
+                if callable(poll_fn):
+                    with contextlib.suppress(Exception):
+                        await poll_fn()
+
+                await self._restore_chats_tab()
+                return {"ok": True, "refreshed": True, "cached": False}
+        finally:
+            self._queued_count -= 1
+
+    async def _supply_files_to_dialog(self, files: Sequence[Path]) -> Path | None:
+        """Feed `1..9` local file paths into the active Linux file chooser dialog.
+
+        Returns an ephemeral `batch_dir` (caller removes after submit) when multi-file staging was used.
+        """
+        if len(files) == 1:
+            await self._x11.hotkey("ctrl", "l")
+            await self._jitter_sleep()
+            await self._x11.set_clipboard_text(str(files[0].resolve()))
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "v")
+            await self._jitter_sleep()
+            await self._x11.key_press("Return")
+            return None
+
+        batch_dir = Path(tempfile.mkdtemp(prefix="wx_pyq_batch_", dir=str(files[0].parent.parent)))
+        for idx, src in enumerate(files, start=1):
+            ext = src.suffix or ".jpg"
+            shutil.copyfile(src, batch_dir / f"{idx:02d}_media{ext}")
+
+        # Navigate dialog into `batch_dir`, select all (`Ctrl+A`), and accept (`Return`)
+        await self._x11.hotkey("ctrl", "l")
+        await self._jitter_sleep()
+        await self._x11.set_clipboard_text(str(batch_dir.resolve()))
+        await self._jitter_sleep()
+        await self._x11.hotkey("ctrl", "v")
+        await self._jitter_sleep()
+        await self._x11.key_press("Return")
+        await self._settle(self._switch_settle_sec)
+        await self._x11.hotkey("ctrl", "a")
+        await self._jitter_sleep()
+        await self._x11.key_press("Return")
+        return batch_dir
+
+    async def publish_moment(
+        self,
+        content: dict[str, Any],
+        *,
+        visibility: dict[str, Any] | None = None,
+        mentions: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Publish a WeChat Moment (pure text, 1..9 images, video, or link/article) under the serial UI lock."""
+        if not isinstance(content, dict):
+            raise UIQueueError("invalid_moment_post", "朋友圈动态内容参数无效")
+
+        ckind = str(content.get("kind") or "").strip().lower()
+        raw_text = str(content.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+
+        vis_kind = "everyone"
+        if isinstance(visibility, dict):
+            vis_kind = str(visibility.get("kind") or "everyone").strip().lower()
+        if vis_kind not in ("everyone", "only_me"):
+            raise UIQueueError(
+                "moments_privacy_unsupported",
+                "当前 Linux 桌面零注入模式暂仅支持「公开」或「私密（仅自己可见）」，为保护可见范围已取消发表",
+            )
+        if mentions:
+            raise UIQueueError(
+                "moments_privacy_unsupported",
+                "当前 Linux 桌面零注入模式暂不支持「提醒谁看」，已取消发表",
+            )
+
+        sns = getattr(self._watcher, "sns", None)
+        files: list[Path] = []
+        consumed_upload_ids: list[str] = []
+
+        def _resolve_upload(uid: str) -> Path:
+            if sns is None:
+                raise UIQueueError("invalid_moment_post", "朋友圈上传服务未就绪")
+            rec = sns.get_upload(uid)
+            if rec is None:
+                raise UIQueueError("invalid_moment_post", f"上传的媒体文件已过期或不存在: {uid}")
+            return Path(rec["path"])
+
+        if ckind == "text":
+            body_text = raw_text.strip()
+            if not body_text:
+                raise UIQueueError("invalid_moment_post", "发表文字内容不能为空")
+        elif ckind == "images":
+            srcs = content.get("sources")
+            if not isinstance(srcs, list) or not (1 <= len(srcs) <= 9):
+                raise UIQueueError("invalid_moment_post", "请选择 1 至 9 张图片")
+            for s in srcs:
+                sid = str(s or "").strip()
+                files.append(_resolve_upload(sid))
+                consumed_upload_ids.append(sid)
+            body_text = raw_text.strip()
+        elif ckind == "video":
+            sid = str(content.get("source") or "").strip()
+            if not sid:
+                raise UIQueueError("invalid_moment_post", "缺少上传视频 ID")
+            files.append(_resolve_upload(sid))
+            consumed_upload_ids.append(sid)
+            body_text = raw_text.strip()
+        elif ckind in ("link", "article"):
+            share_url = str(content.get("url") or "").strip()
+            share_title = str(content.get("title") or "").strip()
+            if not share_url.startswith(("http://", "https://")) or not share_title:
+                raise UIQueueError("invalid_moment_post", "分享链接或标题无效")
+            cover = content.get("cover")
+            if isinstance(cover, dict) and cover.get("source"):
+                csid = str(cover["source"]).strip()
+                files.append(_resolve_upload(csid))
+                consumed_upload_ids.append(csid)
+            parts: list[str] = []
+            if raw_text.strip():
+                parts.append(raw_text.strip())
+            if share_title and share_title not in raw_text:
+                parts.append(share_title)
+            if share_url not in raw_text:
+                parts.append(share_url)
+            body_text = "\n".join(parts)
+        else:
+            raise UIQueueError("invalid_moment_post", f"不支持的朋友圈内容类型: {ckind!r}")
+
+        self._queued_count += 1
+        batch_dir: Path | None = None
+        submitted = False
+        try:
+            async with self._lock:
+                before_tid = int(sns.get_max_self_tid()) if sns is not None else 0
+                m_root = await self._open_moments_window()
+                cam_node, cam_coords = find_moments_camera_button(m_root)
+                if cam_coords is None and cam_node is not None and cam_node.has_bounds:
+                    cam_coords = cam_node.center
+
+                if not files:
+                    # Pure-text Moment: long-press Camera button (~0.85s) to open pure-text composer
+                    if cam_coords is None:
+                        raise UIQueueError(
+                            "moments_ui_unavailable",
+                            "未能在朋友圈窗口定位到右上角「发表/相机」按钮坐标，无法长按发表纯文字",
+                        )
+                    await self._x11.mouse_down(cam_coords[0], cam_coords[1], button=1)
+                    try:
+                        if self._moments_long_press_sec > 0:
+                            await asyncio.sleep(self._moments_long_press_sec)
+                    finally:
+                        await self._x11.mouse_up(button=1)
+                    await self._settle(self._switch_settle_sec)
+                else:
+                    # Media Moment: short-click Camera button -> supply staged file(s) via file chooser
+                    clicked = False
+                    if cam_node is not None:
+                        clicked = await self._click_node_or_coords(cam_node)
+                    if not clicked:
+                        if cam_coords is None:
+                            raise UIQueueError(
+                                "moments_ui_unavailable",
+                                "未能在朋友圈窗口定位到「发表/相机」按钮",
+                            )
+                        await self._x11.click(cam_coords[0], cam_coords[1])
+                    await self._settle(self._switch_settle_sec)
+                    batch_dir = await self._supply_files_to_dialog(files)
+                    await self._settle(self._switch_settle_sec)
+
+                comp_root = self._require_root()
+
+                # Enforce `only_me` privacy before typing or clicking submit; NEVER post publicly on failure!
+                if vis_kind == "only_me":
+                    who_row = find_moments_clickable_by_labels(comp_root, ("谁可以看", "公开", "privacy", "who can see"))
+                    if who_row is None or not await self._click_node_or_coords(who_row):
+                        with contextlib.suppress(Exception):
+                            await self._x11.key_press("Escape")
+                        raise UIQueueError(
+                            "moments_privacy_unsupported",
+                            "未能在朋友圈发布页定位到「谁可以看」选项，为保护隐私已取消发表",
+                        )
+                    await self._settle(self._switch_settle_sec)
+                    priv_root = self._require_root()
+                    priv_opt = find_moments_clickable_by_labels(priv_root, ("私密", "仅自己可见", "private", "only me"))
+                    if priv_opt is None or not await self._click_node_or_coords(priv_opt):
+                        with contextlib.suppress(Exception):
+                            await self._x11.key_press("Escape")
+                        raise UIQueueError(
+                            "moments_privacy_unsupported",
+                            "未能选中「私密（仅自己可见）」，为保护隐私已取消发表",
+                        )
+                    await self._settle(self._switch_settle_sec)
+                    done_root = self._require_root()
+                    done_btn = find_moments_clickable_by_labels(done_root, ("完成", "确定", "done", "ok"))
+                    if done_btn is not None:
+                        await self._click_node_or_coords(done_btn)
+                        await self._settle(self._switch_settle_sec)
+                    comp_root = self._require_root()
+
+                if body_text:
+                    input_node = find_moments_composer_input(comp_root)
+                    if input_node is not None and input_node.has_bounds:
+                        await self._x11.click(*input_node.center)
+                        await self._jitter_sleep()
+                    await self._x11.set_clipboard_text(body_text)
+                    await self._jitter_sleep()
+                    await self._x11.hotkey("ctrl", "v")
+                    await self._jitter_sleep()
+                    comp_root = self._require_root()
+
+                submit_btn = find_moments_submit_button(comp_root)
+                if submit_btn is None:
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError(
+                        "moments_ui_unavailable",
+                        "未能在朋友圈编辑页定位到「发表」提交按钮",
+                    )
+
+                if not await self._click_node_or_coords(submit_btn):
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError("moments_ui_unavailable", "未能点击朋友圈「发表」提交按钮")
+
+                submitted = True
+                await self._settle(self._switch_settle_sec)
+
+                wait_fn = getattr(self._watcher, "wait_for_outbound_moment", None)
+                confirmed: dict[str, Any] | None = None
+                if callable(wait_fn):
+                    confirmed = await wait_fn(before_tid, timeout=self._db_confirm_timeout)
+
+                self._last_moments_refresh_at = time.monotonic()
+                await self._restore_chats_tab()
+
+                if confirmed is not None and confirmed.get("id"):
+                    return {
+                        "ok": True,
+                        "state": "succeeded",
+                        "result": {"momentId": str(confirmed["id"])},
+                    }
+
+                return {
+                    "ok": True,
+                    "state": "needs_review",
+                    "result": {},
+                }
+        finally:
+            self._queued_count -= 1
+            if batch_dir is not None:
+                shutil.rmtree(batch_dir, ignore_errors=True)
+            if submitted and sns is not None:
+                for sid in consumed_upload_ids:
+                    sns.consume_upload(sid, delete_file=True)
