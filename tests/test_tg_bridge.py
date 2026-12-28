@@ -4514,6 +4514,211 @@ async def test_history_webapp_controller_avatars_remarks_dates_and_submedia_prox
         store.close()
 
 
+async def test_outgoing_location_datum_reverse_geocoding_venue_reply_and_forward(tmp_path: Path) -> None:
+    import json
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from tg_bridge.geocoding import (
+        ReverseGeocoder,
+        build_tencent_map_marker_url,
+        gcj02_to_wgs84,
+        in_gcj02_region,
+        wgs84_to_gcj02,
+    )
+
+    # 1. Datum boundary & round-trip precision
+    sh_wgs = (31.223100, 121.445200)
+    sh_gcj = wgs84_to_gcj02(*sh_wgs)
+    assert in_gcj02_region(*sh_wgs) is True
+    assert abs(sh_gcj[0] - sh_wgs[0]) > 0.001 or abs(sh_gcj[1] - sh_wgs[1]) > 0.001
+    rt_wgs = gcj02_to_wgs84(*sh_gcj)
+    assert abs(rt_wgs[0] - sh_wgs[0]) < 1e-5 and abs(rt_wgs[1] - sh_wgs[1]) < 1e-5
+
+    # Taiwan & Tokyo must NOT be shifted
+    taipei = (25.033964, 121.564468)
+    tokyo = (35.681236, 139.767125)
+    assert in_gcj02_region(*taipei) is False and wgs84_to_gcj02(*taipei) == taipei
+    assert in_gcj02_region(*tokyo) is False and wgs84_to_gcj02(*tokyo) == tokyo
+
+    # WGS-84 input must be shifted to GCJ-02 inside Tencent Map marker URL
+    marker_from_wgs = build_tencent_map_marker_url(*sh_wgs, coord_system="wgs84")
+    assert f"coord:{sh_gcj[0]:.6f},{sh_gcj[1]:.6f}" in marker_from_wgs
+    assert "apis.map.qq.com/uri/v1/marker" in marker_from_wgs
+
+    # 2. ReverseGeocoder: GCJ-02 -> WGS-84 de-shift for Nominatim + LRU cache + sub-provincial city recovery
+    nominatim_calls: list[tuple[float, float]] = []
+
+    def _geo_transport_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "nominatim.openstreetmap.org":
+            q_lat = float(req.url.params["lat"])
+            q_lon = float(req.url.params["lon"])
+            nominatim_calls.append((q_lat, q_lon))
+            return httpx.Response(
+                200,
+                json={
+                    "name": "静安嘉里中心",
+                    "display_name": "静安嘉里中心, 1515, 南京西路, 静安寺街道, 静安区, 上海市, 200040, 中国",
+                    "address": {
+                        "amenity": "静安嘉里中心",
+                        "house_number": "1515",
+                        "road": "南京西路",
+                        "suburb": "静安寺街道",
+                        "city": "静安区",
+                        "state": "上海市",
+                        "country_code": "cn",
+                    },
+                },
+            )
+        return httpx.Response(503)
+
+    sent_texts: list[dict[str, Any]] = []
+
+    def _wxd_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/send/text":
+            body = json.loads(req.content.decode("utf-8"))
+            sent_texts.append(body)
+            idx = len(sent_texts)
+            return httpx.Response(200, json={"ok": True, "msg_uid": f"wxid_bob:{idx}", "svr_id": f"sv_{idx}"})
+        if req.url.path == "/v1/contacts":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "contacts": [
+                        {
+                            "wxid": "wxid_bob",
+                            "alias": "",
+                            "nickname": "Bob",
+                            "remark": "老鲍",
+                            "is_group": False,
+                            "is_official_account": False,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    store = Store(tmp_path / "loc_out.db")
+    store.owner = 42
+    tg_chat = -10090901
+    store.link("wxid_bob", tg_chat, "老鲍")
+    wechat = WeChatdClient(transport=httpx.MockTransport(_wxd_handler), token="tok")
+    bot = FakeBot()
+    user = FakeUser()
+    cfg = _make_config(tmp_path)
+    cfg.location_coord_system = "gcj02"
+    cfg.location_reverse_geocode = True
+    cfg.location_map_link = True
+    cfg.tg_forward_window_sec = 0.05
+
+    geocoder = ReverseGeocoder(transport=httpx.MockTransport(_geo_transport_handler))
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=user, geocoder=geocoder)
+    try:
+        # Case A: Plain Geo pin (no venue) -> Nominatim queried with de-shifted WGS-84, cached on 2nd send!
+        await core.handle_tg_outgoing(
+            tg_chat=tg_chat,
+            tg_msg_id=801,
+            media_kind="location",
+            location=(sh_gcj[0], sh_gcj[1], ""),
+        )
+        await core.handle_tg_outgoing(
+            tg_chat=tg_chat,
+            tg_msg_id=802,
+            media_kind="location",
+            location=(sh_gcj[0], sh_gcj[1], ""),
+        )
+        assert len(nominatim_calls) == 1
+        assert abs(nominatim_calls[0][0] - sh_wgs[0]) < 1e-4
+        assert abs(nominatim_calls[0][1] - sh_wgs[1]) < 1e-4
+        assert len(sent_texts) == 2
+        first_loc = sent_texts[0]["text"]
+        assert "📍 静安嘉里中心" in first_loc
+        assert "上海市静安区静安寺街道南京西路1515号" in first_loc
+        assert f"https://apis.map.qq.com/uri/v1/marker?marker=coord:{sh_gcj[0]:.6f},{sh_gcj[1]:.6f}&referer=wx" in first_loc
+
+        # Case B: Telegram Venue with both title + address AND reply quote -> preserves venue.address + quote_prefix without calling geocoder!
+        sent_texts.clear()
+        venue_msg = SimpleNamespace(
+            id=803,
+            action=None,
+            via_bot_id=None,
+            sender_id=42,
+            raw_text="",
+            message="",
+            fwd_from=None,
+            reply_to=SimpleNamespace(reply_to_msg_id=700, reply_to_top_id=None, forum_topic=False),
+            grouped_id=None,
+            geo=SimpleNamespace(lat=sh_gcj[0], long=sh_gcj[1]),
+            venue=SimpleNamespace(title="上海虹桥站", address="上海市闵行区申贵路1500号"),
+            voice=None,
+            sticker=None,
+            photo=None,
+            video=None,
+            document=None,
+            media=None,
+        )
+
+        async def _get_reply() -> Any:
+            return SimpleNamespace(raw_text="今晚几点在哪里碰头？", sender=SimpleNamespace(first_name="老鲍", last_name=""))
+
+        venue_ev = SimpleNamespace(
+            chat_id=tg_chat,
+            sender_id=42,
+            is_private=False,
+            message=venue_msg,
+            get_reply_message=_get_reply,
+        )
+        await core.handle_telethon_outgoing_event(venue_ev)
+        assert len(nominatim_calls) == 1  # Zero new geocoder calls when Venue already has title
+        assert len(sent_texts) == 1
+        assert "📍 上海虹桥站" in sent_texts[0]["text"]
+        assert "上海市闵行区申贵路1500号" in sent_texts[0]["text"]
+        assert "apis.map.qq.com/uri/v1/marker" in sent_texts[0]["text"]
+        assert "今晚几点在哪里碰头？" in sent_texts[0]["quote_prefix"]
+
+        # Case C: Forwarded external Telegram Geo pin -> reverse-geocoded + Tencent Map link inside ForwardAggregator!
+        sent_texts.clear()
+        fwd_geo_msg = SimpleNamespace(
+            id=804,
+            action=None,
+            via_bot_id=None,
+            sender_id=42,
+            raw_text="",
+            message="",
+            fwd_from=SimpleNamespace(
+                date=datetime.fromtimestamp(1798425000, tz=UTC),
+                from_id=None,
+                from_name="户外领队",
+                saved_from_peer=None,
+                saved_from_msg_id=None,
+                channel_post=None,
+            ),
+            reply_to=None,
+            grouped_id=None,
+            geo=SimpleNamespace(lat=sh_gcj[0], long=sh_gcj[1]),
+            venue=None,
+            voice=None,
+            sticker=None,
+            photo=None,
+            video=None,
+            document=None,
+            media=None,
+        )
+        await core.handle_telethon_outgoing_event(
+            SimpleNamespace(chat_id=tg_chat, sender_id=42, is_private=False, message=fwd_geo_msg)
+        )
+        await core.flush_tg_forwards(tg_chat, 0)
+        assert len(sent_texts) == 1
+        assert "静安嘉里中心" in sent_texts[0]["text"]
+        assert "apis.map.qq.com/uri/v1/marker" in sent_texts[0]["text"]
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+
 
 
 

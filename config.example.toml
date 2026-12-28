@@ -112,6 +112,14 @@ recall_notice_ttl_s = 5.0
 call_ring_timeout_s = 55
 # 朋友圈实时点赞/评论互动通知推送到 Bot 私聊后的自动清理秒数（设为 -1 则永久保留）
 moment_notice_ttl_s = 3600.0
+# Telegram -> 微信发送地理位置坐标基准、逆地理编码与微信内腾讯地图一键导航短链：
+# location_coord_system = "gcj02"（默认，适配 iOS Apple Maps 及国内火星坐标底图）或 "wgs84"（国际标准 GPS 坐标，国内自动纠偏至 GCJ-02）
+location_coord_system = "gcj02"
+# 纯坐标定位针自动补全中文地标名与省市区门牌（免 Key 默认走 OpenStreetMap Nominatim + 24h LRU 缓存；选填腾讯位置服务或高德 Key 可获国内高精度商户 POI）
+location_reverse_geocode = true
+location_map_link = true
+tencent_map_key = ""
+amap_key = ""
 
 [outbox]
 # Telegram 出站持久队列（tg_outbox）重试退避参数

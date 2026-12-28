@@ -80,6 +80,7 @@ from .forwards import (
     extract_tg_media_uid,
     extract_tg_msg_date,
 )
+from .geocoding import ReverseGeocoder, format_outgoing_location_text
 from .login import RELAY_NUMPAD_PREFIX, PairingGuard, TelegramLoginFlow, WeChatLoginFlow
 from .media import (
     MediaConversionError,
@@ -270,6 +271,11 @@ class BridgeConfig:
     auto_relogin_delay_max_sec: float = 180.0
     auto_relogin_timeout_sec: float = 60.0
     auto_relogin_cooldown_sec: float = 3600.0
+    location_coord_system: str = "gcj02"
+    location_reverse_geocode: bool = True
+    location_map_link: bool = True
+    tencent_map_key: str = ""
+    amap_key: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -563,6 +569,25 @@ def load_config(
                 "3600.0",
             )
         ),
+        location_coord_system=(
+            "wgs84"
+            if _get("LOCATION_COORD_SYSTEM", br_sec.get("location_coord_system"), "gcj02").strip().lower() == "wgs84"
+            else "gcj02"
+        ),
+        location_reverse_geocode=_get(
+            "LOCATION_REVERSE_GEOCODE",
+            br_sec.get("location_reverse_geocode"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        location_map_link=_get(
+            "LOCATION_MAP_LINK",
+            br_sec.get("location_map_link"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        tencent_map_key=_get("TENCENT_MAP_KEY", br_sec.get("tencent_map_key"), "").strip(),
+        amap_key=_get("AMAP_KEY", br_sec.get("amap_key"), "").strip(),
     )
 
 
@@ -621,6 +646,7 @@ class BridgeCore:
         ffmpeg_bin: str = "ffmpeg",
         link_http_client: httpx.AsyncClient | None = None,
         sticker_pack_manager: StickerPackManager | None = None,
+        geocoder: ReverseGeocoder | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -668,6 +694,11 @@ class BridgeCore:
             store,
             article_proxy=config.article_proxy,
             http_client=link_http_client,
+        )
+        self.geocoder = geocoder or ReverseGeocoder(
+            tencent_map_key=config.tencent_map_key,
+            amap_key=config.amap_key,
+            proxy=config.article_proxy or config.tg_proxy,
         )
         self.reader = ReaderServer(
             store,
@@ -3463,7 +3494,7 @@ class BridgeCore:
         media_filename: str = "",
         media_mime: str = "",
         voice_duration: float = 0.0,
-        location: tuple[float, float, str] | None = None,
+        location: tuple[float, float, str] | tuple[float, float, str, str] | None = None,
         side: str = "user",
         grouped_id: str | int | None = None,
     ) -> dict[str, Any] | None:
@@ -3514,9 +3545,16 @@ class BridgeCore:
             res: dict[str, Any] | None = None
             norm_caption = self._normalize_outgoing_text(text)
             if media_kind == "location" and location is not None:
-                lat, lng, label = location
-                loc_text = f"📍 {label}\n({lat}, {lng})" if label else f"📍 位置 ({lat}, {lng})"
-                res = await self.wechat.send_text(thread_id, loc_text)
+                loc_text = await self.format_outgoing_location(location)
+                if norm_caption:
+                    loc_text = f"{loc_text}\n{norm_caption}"
+                quote_prefix = self._build_reply_quote_prefix(
+                    tg_chat,
+                    reply_to_msg_id,
+                    reply_sender_name=reply_sender_name,
+                    reply_text=reply_text,
+                )
+                res = await self.wechat.send_text(thread_id, loc_text, quote_prefix=quote_prefix)
             elif media_kind == "voice" and media_bytes is not None:
                 res = await self._send_outgoing_voice(
                     thread_id,
@@ -4328,14 +4366,16 @@ class BridgeCore:
             f_fname = ""
             f_mime = ""
             f_voice_dur = 0.0
-            f_loc: tuple[float, float, str] | None = None
+            f_loc: tuple[float, float, str] | tuple[float, float, str, str] | None = None
             f_dl: Callable[[], Awaitable[bytes]] | None = None
 
             if getattr(msg, "geo", None) is not None:
                 f_kind = "location"
                 geo = msg.geo
-                v_title = str(getattr(getattr(msg, "venue", None), "title", "") or "")
-                f_loc = (float(geo.lat), float(geo.long), v_title)
+                venue_obj = getattr(msg, "venue", None)
+                v_title = str(getattr(venue_obj, "title", "") or "")
+                v_addr = str(getattr(venue_obj, "address", "") or "")
+                f_loc = (float(geo.lat), float(geo.long), v_title, v_addr)
             elif getattr(msg, "voice", None) is not None:
                 f_kind = "voice"
                 for attr in getattr(getattr(msg, "document", None), "attributes", []) or []:
@@ -4417,7 +4457,7 @@ class BridgeCore:
         media_filename = ""
         media_mime = ""
         voice_duration = 0.0
-        location: tuple[float, float, str] | None = None
+        location: tuple[float, float, str] | tuple[float, float, str, str] | None = None
 
         raw_gid = getattr(msg, "grouped_id", None)
         gid_clean = str(raw_gid).strip() if raw_gid is not None else ""
@@ -4470,8 +4510,10 @@ class BridgeCore:
         if getattr(msg, "geo", None) is not None:
             media_kind = "location"
             geo = msg.geo
-            venue_title = str(getattr(getattr(msg, "venue", None), "title", "") or "")
-            location = (float(geo.lat), float(geo.long), venue_title)
+            venue_obj = getattr(msg, "venue", None)
+            venue_title = str(getattr(venue_obj, "title", "") or "")
+            venue_addr = str(getattr(venue_obj, "address", "") or "")
+            location = (float(geo.lat), float(geo.long), venue_title, venue_addr)
         elif getattr(msg, "voice", None) is not None:
             media_kind = "voice"
             media_bytes = bytes(await download_file_fast(downloader, msg))
@@ -4628,5 +4670,34 @@ class BridgeCore:
         self._notice_tasks.clear()
         self._bg_tasks.clear()
         await self.reader.stop()
+        await self.geocoder.close()
         await self.social.close()
         await self.sticker_packs.close()
+
+    async def format_outgoing_location(
+        self,
+        location: tuple[float, float, str] | tuple[float, float, str, str],
+    ) -> str:
+        """Resolve reverse-geocoded POI/address for plain coordinate pins and format WeChat location text."""
+        lat = float(location[0])
+        lng = float(location[1])
+        title = str(location[2] or "").strip() if len(location) >= 3 else ""
+        address = str(location[3] or "").strip() if len(location) >= 4 else ""
+
+        if not title and not address and self.config.location_reverse_geocode:
+            resolved = await self.geocoder.resolve(
+                lat,
+                lng,
+                coord_system=self.config.location_coord_system,
+            )
+            if resolved is not None:
+                title, address = resolved
+
+        return format_outgoing_location_text(
+            lat,
+            lng,
+            title=title,
+            address=address,
+            coord_system=self.config.location_coord_system,
+            include_map_link=self.config.location_map_link,
+        )

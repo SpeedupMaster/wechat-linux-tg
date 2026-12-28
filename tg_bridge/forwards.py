@@ -28,6 +28,7 @@ from telethon import types, utils
 
 from .client import TargetMismatchError, WeChatdError
 from .formatting import escape_html
+from .geocoding import format_outgoing_location_text
 from .media import MediaConversionError, tg_sticker_to_png_or_gif, wxgf_to_sticker
 
 if TYPE_CHECKING:
@@ -268,13 +269,16 @@ def render_wcdb_item_text(item: dict[str, Any]) -> str:
         poi = str(loc.get("poi_name") or "").strip()
         lbl = str(loc.get("label") or "").strip()
         lat, lng = loc.get("lat"), loc.get("lng")
-        head = " - ".join(p for p in (poi, lbl) if p and p != poi) if poi else (lbl or text or "位置")
-        if poi and lbl and lbl != poi:
-            head = f"{poi} - {lbl}"
-        elif poi:
-            head = poi
-        if lat is not None and lng is not None:
-            return f"📍 {head}\n({lat}, {lng})"
+        if isinstance(lat, (int, float)) and isinstance(lng, (int, float)) and not (lat == 0 and lng == 0):
+            return format_outgoing_location_text(
+                float(lat),
+                float(lng),
+                title=poi or lbl or text,
+                address=lbl if poi else "",
+                coord_system="gcj02",
+                include_map_link=True,
+            )
+        head = f"{poi} - {lbl}" if (poi and lbl and lbl != poi) else (poi or lbl or text or "位置")
         return f"📍 {head}"
 
     if msg_type in ("channels", "channels_live"):
@@ -388,7 +392,7 @@ class ForwardEntry:
     tg_media_filename: str = ""
     tg_media_mime: str = ""
     tg_voice_duration: float = 0.0
-    tg_location: tuple[float, float, str] | None = None
+    tg_location: tuple[float, float, str] | tuple[float, float, str, str] | None = None
     download_fn: Callable[[], Awaitable[bytes]] | None = None
 
 
@@ -709,8 +713,7 @@ class ForwardAggregator:
                 sender = "Telegram 转发"
 
         if entry.tg_media_kind == "location" and entry.tg_location is not None:
-            lat, lng, label = entry.tg_location
-            loc_txt = f"📍 {label}\n({lat}, {lng})" if label else f"📍 位置 ({lat}, {lng})"
+            loc_txt = await self.core.format_outgoing_location(entry.tg_location)
             return {
                 "entry": entry,
                 "src_thread": src_thread,
