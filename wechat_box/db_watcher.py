@@ -760,7 +760,15 @@ class DBWatcher:
             nickname = str(row.get("nick_name") or row.get("nickname") or "").strip()
             remark = str(row.get("remark") or "").strip()
             avatar_url = str(row.get("big_head_url") or row.get("small_head_url") or row.get("avatar_url") or "").strip()
-            contacts[wxid] = {
+            quan_pin = str(row.get("remark_quan_pin") or row.get("quan_pin") or "").strip()
+            py_initial = str(
+                row.get("remark_pin_yin_initial")
+                or row.get("remark_py_initial")
+                or row.get("pin_yin_initial")
+                or row.get("py_initial")
+                or ""
+            ).strip()
+            entry: dict[str, Any] = {
                 "wxid": wxid,
                 "alias": alias,
                 "nickname": nickname,
@@ -769,6 +777,11 @@ class DBWatcher:
                 "is_official_account": wxid.startswith("gh_"),
                 "avatar_url": avatar_url,
             }
+            if quan_pin:
+                entry["quan_pin"] = quan_pin
+            if py_initial:
+                entry["pinyin_initial"] = py_initial
+            contacts[wxid] = entry
 
         self._contacts_cache = contacts
         self._contacts_loaded_at = time.monotonic()

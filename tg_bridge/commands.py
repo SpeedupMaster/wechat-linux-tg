@@ -1,45 +1,119 @@
-"""Owner bot commands: /start, /help, /login, /screen, /vnc, /status, /search, /mode, /forum, /oaforum, /link, /unlink, /sync."""
+"""Owner bot commands & interactive inline pickers (`/find`, `/open`, `/chats`, `/wx`, `/members`, `/rename`, `/avatar`, `/link`, `/addsticker`, etc.)."""
 from __future__ import annotations
 
 import io
 import logging
+import secrets
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
-from .formatting import escape_html
+from telethon import Button
+
+from .formatting import escape_html, format_telegram_jump_url
+from .pinyin import match_contact_score, search_contacts_ranked
 
 if TYPE_CHECKING:
     from .core import BridgeCore
 
 log = logging.getLogger(__name__)
 
+UI_CALLBACK_PREFIX = "wxui:"
+_TG_PAGE_CHAR_CAP = 3600
+
+PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
+    ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
+    ("chats", "查看已绑定的微信会话列表与跳转链接"),
+    ("login", "微信扫码重登 / Telegram 个人号登录（/login tg [qr]）"),
+    ("status", "查看微信守护进程、桥接模式、贴纸包与队列状态"),
+    ("screen", "实时截取 Linux 微信虚拟桌面 PNG 排障"),
+    ("vnc", "查看 noVNC 本地 SSH 隧道安全访问命令"),
+    ("mode", "查看或切换 groups / topics 路由模式"),
+    ("sync", "批量同步所有已绑定会话的微信备注/群名与头像"),
+    ("addsticker", "回复表情/图片收藏到专属 Telegram 贴纸包"),
+    ("help", "查看完整命令帮助"),
+)
+
+GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("wx", "查看当前群/话题绑定的微信会话详情"),
+    ("members", "列出微信群成员（点击即可复制 @昵称）"),
+    ("recall", "回复自己发出的消息撤回对应微信消息"),
+    ("addsticker", "回复表情/图片收藏到专属 Telegram 贴纸包"),
+    ("rename", "同步最新微信备注/群名为当前群或话题标题"),
+    ("avatar", "重新拉取微信头像同步为当前独立群头像"),
+    ("link", "绑定或交互式选择要绑定的微信会话"),
+    ("unlink", "解除当前群或话题的微信绑定"),
+    ("forum", "将当前开启话题的超级群设为默认 Topics 总群"),
+    ("oaforum", "将当前话题超级群设为公众号 (gh_*) 聚合群"),
+    ("help", "查看命令帮助"),
+)
+
 HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 
-• /login [tg] — 获取微信登录二维码/一键重登（加 <code>tg</code> 启动 TG 个人号零明文数字键盘登录）
+<b>📒 导航与会话</b>
+• /find [关键词] — 搜索联系人/群聊（支持拼音首字母如 <code>zs</code>），一键打开会话（别名 /search）
+• /open &lt;关键词|wxid&gt; — 主动为未发来消息的好友/群创建 Telegram 群或话题
+• /chats [关键词] — 查看所有已绑定会话与直达链接（别名 /list）
+• /wx — 在已绑定群/话题内查看对应的微信资料与原始 ID
+• /members [关键词] — 在微信群内列出群成员，点击复制 <code>@昵称</code>（别名 /at）
+
+<b>🔗 绑定、外观与特色</b>
+• /link [关键词|wxid] — 在群/话题内交互式点选或直接绑定微信会话
+• /unlink — 解除当前群组或话题绑定
+• /rename — 刷新当前群/话题标题为最新微信备注或群名（别名 /title）
+• /avatar — 刷新当前独立群的微信头像
+• /sync — 批量同步全部已绑定会话的标题与头像
+• /recall — 回复自己发出的消息撤回微信消息（直接删单条消息也会自动联动撤回）
+• /addsticker [包名] [Emoji] — 回复表情/图片收藏到 Telegram 贴纸包
+• <i>提示：群/话题内以 <code>//</code> 开头的消息仅作内部备忘，不会发往微信</i>
+
+<b>⚙️ 登录与运维</b>
+• /login [tg | tg qr] — 获取微信二维码/重登；加 <code>tg</code> 使用数字键盘或 <code>tg qr</code> 扫码登录 TG 个人号
+• /mode [groups|topics] — 查看或切换独立群 / 话题模式
+• /forum — 在话题超级群内设为默认 Topics 总群
+• /oaforum [off] — 在话题超级群内设为公众号 (<code>gh_*</code>) 聚合群
+• /status — 查看 wechatd 状态、绑定统计与贴纸包归集状态
 • /screen — 实时截取 Linux 微信虚拟桌面 PNG 排障
 • /vnc — 获取 noVNC 本地 SSH 端口转发访问命令
-• /status — 查看 wechatd 状态、桥接模式与绑定统计
-• /search &lt;关键词&gt; — 搜索微信联系人与群聊
-• /mode [groups|topics] — 查看或切换路由模式
-• /forum — 在超级群话题中执行，设为默认话题总群
-• /oaforum [off] — 在超级群中执行，将公众号 (<code>gh_*</code>) 聚合至该话题群（即使在 groups 模式）
-• /link &lt;wxid&gt; — 将当前群组或话题绑定到指定微信会话
-• /unlink — 解除当前群组或话题的微信绑定
-• /recall — 回复自己发出的消息撤回微信端消息（直接删除单条 TG 消息也会自动联动撤回）
-• /sync — 同步所有已绑定会话的最新微信备注/群名与头像
 • /help — 显示此帮助"""
 
 
+def _looks_like_raw_wxid(token: str) -> bool:
+    s = (token or "").strip()
+    if not s or " " in s:
+        return False
+    return s.startswith(("wxid_", "gh_")) or s.endswith(("@chatroom", "@openim", "@im.chatroom")) or s == "filehelper"
+
+
+def _contact_badge(contact: dict[str, Any]) -> str:
+    wxid = str(contact.get("wxid") or "")
+    if contact.get("is_group") or wxid.endswith("@chatroom"):
+        return "👥"
+    if contact.get("is_official_account") or wxid.startswith("gh_"):
+        return "📰"
+    return "👤"
+
+
 class CommandRouter:
-    """Routes slash commands from Telegram owner to BridgeCore / wechatd."""
+    """Routes slash commands and interactive picker callbacks from Telegram owner to BridgeCore."""
 
     def __init__(self, core: BridgeCore) -> None:
         self.core = core
+        self._ui_tokens: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._ui_tokens_cap = 300
 
     def _is_owner(self, sender_id: int) -> bool:
         owner = self.core.store.owner
         if owner is None:
-            return True
+            return not self.core.pairing.active
         return int(sender_id) == int(owner)
+
+    def _register_ui_token(self, payload: dict[str, Any]) -> str:
+        tok = secrets.token_hex(6)
+        self._ui_tokens[tok] = payload
+        while len(self._ui_tokens) > self._ui_tokens_cap:
+            self._ui_tokens.popitem(last=False)
+        return f"{UI_CALLBACK_PREFIX}{tok}"
 
     async def handle_command(
         self,
@@ -50,8 +124,12 @@ class CommandRouter:
         topic_id: int = 0,
         is_private: bool = True,
         is_forum: bool = False,
+        cmd_msg_id: int = 0,
+        reply_to_msg_id: int | None = None,
+        reply_media_bytes: bytes | None = None,
+        reply_media_mime: str = "",
     ) -> str | None:
-        """Dispatch a slash command. Returns text reply (also sent via bot if bot is present)."""
+        """Dispatch a slash command. Returns text reply (also sent via bot)."""
         raw = (text or "").strip()
         if not raw.startswith("/"):
             return None
@@ -60,19 +138,57 @@ class CommandRouter:
         cmd_token = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
+        # Security pairing gate when bridge has no owner and pairing guard is active
+        if self.core.store.owner is None and self.core.pairing.active:
+            if not is_private:
+                return None
+            if cmd_token == "/login":
+                return await self._handle_pairing_attempt(arg=arg, chat_id=chat_id, sender_id=sender_id)
+            if cmd_token in ("/start", "/help"):
+                return await self._reply(
+                    chat_id,
+                    "🔐 <b>桥接尚未完成安全配对</b>\n"
+                    "请查看服务器日志中的一次性配对码，发送：\n"
+                    "<code>/login 配对码</code>",
+                )
+            return None
+
         if cmd_token == "/start":
             return await self._cmd_start(chat_id=chat_id, sender_id=sender_id, is_private=is_private)
 
         if not self._is_owner(sender_id):
             return None
 
+        if cmd_token == "/addsticker":
+            res = await self.core.handle_addsticker_command(
+                arg=arg,
+                tg_chat=chat_id,
+                cmd_msg_id=cmd_msg_id,
+                tg_topic=topic_id,
+                reply_to_msg_id=reply_to_msg_id,
+                reply_media_bytes=reply_media_bytes,
+                reply_media_mime=reply_media_mime,
+            )
+            return str(res.get("status") or "ok")
+
         handlers = {
             "/help": self._cmd_help,
             "/login": self._cmd_login,
+            "/wxlogin": self._cmd_wxlogin,
             "/screen": self._cmd_screen,
             "/vnc": self._cmd_vnc,
             "/status": self._cmd_status,
             "/search": self._cmd_search,
+            "/find": self._cmd_find,
+            "/open": self._cmd_open,
+            "/chats": self._cmd_chats,
+            "/list": self._cmd_chats,
+            "/wx": self._cmd_wx,
+            "/members": self._cmd_members,
+            "/at": self._cmd_members,
+            "/rename": self._cmd_rename,
+            "/title": self._cmd_rename,
+            "/avatar": self._cmd_avatar,
             "/mode": self._cmd_mode,
             "/forum": self._cmd_forum,
             "/oaforum": self._cmd_oaforum,
@@ -95,12 +211,101 @@ class CommandRouter:
             is_forum=is_forum,
         )
 
-    async def _reply(self, chat_id: int, text: str, *, topic_id: int = 0) -> str:
+    async def handle_ui_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle interactive inline button clicks (`wxui:<token>`)."""
+        raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw.startswith(UI_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        if sender_id is None or not self._is_owner(int(sender_id)):
+            return {"status": "forbidden", "toast": "⛔ 无权操作此面板"}
+
+        tok = raw[len(UI_CALLBACK_PREFIX) :].strip()
+        payload = self._ui_tokens.get(tok)
+        if not payload:
+            return {"status": "expired", "toast": "⚠️ 该选择面板已过期，请重新发送命令"}
+
+        action = str(payload.get("action") or "")
+        if action == "cancel":
+            self._ui_tokens.pop(tok, None)
+            await self._edit_or_send(chat_id, msg_id, "已取消操作。")
+            return {"status": "cancelled", "toast": "已取消"}
+
+        if action == "open":
+            wxid = str(payload.get("wxid") or "").strip()
+            self._ui_tokens.pop(tok, None)
+            text, buttons = await self._open_wxid_and_format(wxid)
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)
+            return {"status": "opened", "toast": "✅ 会话已就绪", "wxid": wxid}
+
+        if action == "link":
+            wxid = str(payload.get("wxid") or "").strip()
+            target_chat = int(payload.get("chat_id") or chat_id)
+            target_topic = int(payload.get("topic_id") or 0)
+            self._ui_tokens.pop(tok, None)
+            bound_text = self._bind_chat_or_topic(wxid=wxid, chat_id=target_chat, topic_id=target_topic)
+            await self._edit_or_send(chat_id, msg_id, bound_text)
+            return {"status": "linked", "toast": "✅ 绑定成功", "wxid": wxid}
+
+        return {"status": "unknown", "toast": ""}
+
+    async def _edit_or_send(
+        self,
+        chat_id: int,
+        msg_id: int,
+        text: str,
+        *,
+        buttons: list[list[Any]] | None = None,
+    ) -> None:
+        edit_fn = getattr(self.core.bot, "edit_message", None)
+        if callable(edit_fn) and msg_id > 0:
+            try:
+                await edit_fn(chat_id, msg_id, text, buttons=buttons, parse_mode="html")
+                return
+            except Exception:
+                log.debug("edit_message failed; falling back to send_message", exc_info=True)
+        await self.core.bot.send_message(chat_id, text, buttons=buttons, parse_mode="html")
+
+    async def _reply(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        topic_id: int = 0,
+        buttons: list[list[Any]] | None = None,
+    ) -> str:
         kwargs: dict[str, Any] = {"parse_mode": "html"}
         if topic_id > 0:
             kwargs["reply_to"] = topic_id
+        if buttons:
+            kwargs["buttons"] = buttons
         await self.core.bot.send_message(chat_id, text, **kwargs)
         return text
+
+    async def _handle_pairing_attempt(self, *, arg: str, chat_id: int, sender_id: int) -> str:
+        ok, notice = self.core.pairing.verify(arg, sender_id=sender_id)
+        if not ok:
+            return await self._reply(chat_id, notice)
+        self.core.store.owner = sender_id
+        self.core.store.set("greeted", "1")
+        next_step = (
+            "发送 <code>/login tg</code>（数字键盘）或 <code>/login tg qr</code>（扫码）登录 Telegram 个人号，随后发送 <code>/login</code> 登录微信。"
+            if not self.core.user_ready
+            else "发送 <code>/login</code> 获取微信二维码完成登录。"
+        )
+        msg = (
+            f"{notice}\n"
+            f"👋 已绑定主人账号：<code>{sender_id}</code>（当前模式：<code>{self.core.mode}</code>）\n"
+            f"{next_step}"
+        )
+        return await self._reply(chat_id, msg)
 
     async def _cmd_start(self, *, chat_id: int, sender_id: int, is_private: bool) -> str:
         if self.core.store.owner is None and is_private:
@@ -112,7 +317,7 @@ class CommandRouter:
         msg = (
             "👋 <b>wechat-linux-tg 已就绪</b>\n"
             f"当前路由模式：<code>{mode}</code>\n"
-            "发送 /login 扫码登录微信，/status 查看状态，/help 查看全部命令。"
+            "发送 /login 扫码登录微信，/find 搜索联系人，/status 查看状态，/help 查看全部命令。"
         )
         return await self._reply(chat_id, msg)
 
@@ -126,9 +331,19 @@ class CommandRouter:
             topic_id=topic_id,
         )
 
+    async def _cmd_wxlogin(self, *, chat_id: int, **_kw: Any) -> str:
+        res = await self.core.wx_login.trigger_login(chat_id)
+        return str(res.get("login_state") or "ok")
+
     async def _cmd_login(self, *, arg: str, chat_id: int, sender_id: int, **_kw: Any) -> str:
-        if arg.lower() in ("tg", "telegram", "user"):
-            text, _buttons = await self.core.tg_login.start(sender_id)
+        tokens = [t.lower() for t in arg.split() if t.strip()]
+        if tokens and tokens[0] in ("tg", "telegram", "user"):
+            sub = tokens[1] if len(tokens) > 1 else "phone"
+            method = "qr" if sub == "qr" else ("choose" if sub in ("choose", "method") else "phone")
+            text, _buttons = await self.core.tg_login.start(sender_id, method=method)
+            return text
+        if tokens == ["qr"]:
+            text, _buttons = await self.core.tg_login.start(sender_id, method="qr")
             return text
         res = await self.core.wx_login.trigger_login(chat_id)
         return str(res.get("login_state") or "ok")
@@ -188,6 +403,7 @@ class CommandRouter:
         threads_n = len(store.list_threads())
         topics_n = len(store.list_all_topics())
         outbox_n = store.outbox_count()
+        packs_n = len(store.list_sticker_packs())
         tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
         text = (
             "📊 <b>wechat-linux-tg 状态</b>\n"
@@ -196,33 +412,329 @@ class CommandRouter:
             f"• TG 个人号：{tg_user_ok}\n"
             f"• Forum 群：<code>{store.forum_chat or '-'}</code> | OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
             f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
+            f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
             f"• Outbox 待重试：<code>{outbox_n}</code> | Cursor：<code>{store.get_wechatd_cursor()}</code>"
         )
         return await self._reply(chat_id, text, topic_id=topic_id)
 
-    async def _cmd_search(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
-        kw = arg.strip()
-        if not kw:
-            return await self._reply(chat_id, "用法：<code>/search 关键词</code>", topic_id=topic_id)
-        contacts = await self.core.refresh_contacts()
-        kw_l = kw.lower()
-        matches: list[dict[str, Any]] = []
-        for c in contacts:
-            haystack = " ".join(
-                str(c.get(k) or "") for k in ("wxid", "alias", "nickname", "remark")
-            ).lower()
-            if kw_l in haystack:
-                matches.append(c)
-        if not matches:
-            return await self._reply(chat_id, f"未找到匹配 <code>{escape_html(kw)}</code> 的联系人或群聊。", topic_id=topic_id)
-        lines = [f"🔍 <b>搜索结果</b>（共 {len(matches)} 条，显示前 15 条）："]
-        for c in matches[:15]:
+    # --- Contact discovery & navigation (/find, /search, /open, /chats) ---
+    async def _load_searchable_contacts(self) -> list[dict[str, Any]]:
+        try:
+            contacts = await self.core.refresh_contacts()
+        except Exception:
+            contacts = list(self.core._contacts.values())
+        return [
+            c
+            for c in contacts
+            if str(c.get("wxid") or "").strip()
+            and str(c.get("wxid") or "").strip() not in self.core.config.skip_threads
+        ]
+
+    def _existing_destination(self, wxid: str) -> tuple[int, int] | None:
+        store = self.core.store
+        is_oa = wxid.startswith("gh_")
+        if is_oa and store.oa_forum_chat:
+            hit = store.topic_for_thread(wxid)
+            if hit and hit[0] == store.oa_forum_chat:
+                return hit
+        if self.core.mode == "topics":
+            return store.topic_for_thread(wxid)
+        chat_id = store.chat_for_thread(wxid)
+        return (chat_id, 0) if chat_id is not None else None
+
+    def _build_open_buttons(self, candidates: list[dict[str, Any]], *, max_buttons: int = 8) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for c in candidates[:max_buttons]:
             wxid = str(c.get("wxid") or "")
             name = str(c.get("remark") or c.get("nickname") or wxid)
-            badge = "👥" if c.get("is_group") else ("📰" if c.get("is_official_account") or wxid.startswith("gh_") else "👤")
-            lines.append(f"{badge} {escape_html(name)} — <code>/link {escape_html(wxid)}</code>")
+            badge = _contact_badge(c)
+            dest = self._existing_destination(wxid)
+            if dest is not None:
+                url = format_telegram_jump_url(dest[0], dest[1])
+                if url:
+                    rows.append([Button.url(f"↗️ 打开 {badge} {name[:28]}", url)])
+                    continue
+                cb = self._register_ui_token({"action": "open", "wxid": wxid})
+                rows.append([Button.inline(f"💬 查看 {badge} {name[:28]}（已绑）", cb)])
+            else:
+                cb = self._register_ui_token({"action": "open", "wxid": wxid})
+                rows.append([Button.inline(f"➕ 创建并打开 {badge} {name[:24]}", cb)])
+        return rows
+
+    async def _cmd_search(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        kw = arg.strip()
+        if not kw:
+            return await self._reply(chat_id, "用法：<code>/search 关键词</code>（或发送 <code>/find</code> 浏览联系人）", topic_id=topic_id)
+        return await self._run_find(kw=kw, chat_id=chat_id, topic_id=topic_id, is_private=is_private)
+
+    async def _cmd_find(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        return await self._run_find(kw=arg.strip(), chat_id=chat_id, topic_id=topic_id, is_private=is_private)
+
+    async def _run_find(self, *, kw: str, chat_id: int, topic_id: int, is_private: bool) -> str:
+        contacts = await self._load_searchable_contacts()
+        if kw:
+            matches = search_contacts_ranked(contacts, kw, limit=15)
+        else:
+            # Show already-bound contacts first when /find is called with no arguments
+            matches = sorted(
+                contacts,
+                key=lambda c: (
+                    0 if self._existing_destination(str(c.get("wxid") or "")) is not None else 1,
+                    str(c.get("remark") or c.get("nickname") or c.get("wxid") or ""),
+                ),
+            )[:15]
+
+        if not matches:
+            hint = f"未找到匹配 <code>{escape_html(kw)}</code> 的联系人或群聊（支持汉字、拼音首字母、微信号）。" if kw else "暂无可用微信联系人。"
+            return await self._reply(chat_id, hint, topic_id=topic_id)
+
+        title_line = (
+            f"🔍 <b>搜索结果</b>（显示前 {len(matches)} 条）："
+            if kw
+            else f"📒 <b>微信联系人与群聊</b>（显示前 {len(matches)} 条）："
+        )
+        lines = [title_line]
+        for c in matches:
+            wxid = str(c.get("wxid") or "")
+            name = str(c.get("remark") or c.get("nickname") or wxid)
+            nick = str(c.get("nickname") or "")
+            badge = _contact_badge(c)
+            dest = self._existing_destination(wxid)
+            jump = format_telegram_jump_url(dest[0], dest[1]) if dest else None
+            sub_nick = f"（{escape_html(nick)}）" if (nick and nick != name) else ""
+            link_tag = f' · <a href="{jump}">直达</a>' if jump else (" · 已绑定" if dest else "")
+            lines.append(f"{badge} <b>{escape_html(name)}</b>{sub_nick}{link_tag} — <code>/link {escape_html(wxid)}</code>")
+
+        buttons = self._build_open_buttons(matches) if is_private else None
+        return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id, buttons=buttons)
+
+    async def _open_wxid_and_format(self, wxid: str) -> tuple[str, list[list[Any]] | None]:
+        contact = self.core._contacts.get(wxid)
+        if contact is None:
+            with_refresh = await self._load_searchable_contacts()
+            contact = next((c for c in with_refresh if str(c.get("wxid") or "") == wxid), None)
+
+        is_group = bool(contact.get("is_group")) if contact else wxid.endswith("@chatroom")
+        is_oa = bool(contact.get("is_official_account")) if contact else wxid.startswith("gh_")
+        name = self.core.contact_display_name(wxid, fallback=wxid)
+
+        try:
+            tg_chat, tg_topic = await self.core.resolve_target(
+                wxid,
+                is_group=is_group,
+                is_official_account=is_oa,
+                fallback_name=name,
+            )
+        except Exception as exc:
+            return f"❌ 创建/打开会话失败：<code>{escape_html(str(exc))}</code>", None
+
+        jump = format_telegram_jump_url(tg_chat, tg_topic)
+        loc_desc = f"话题 <code>{tg_chat}:{tg_topic}</code>" if tg_topic > 0 else f"群组 <code>{tg_chat}</code>"
+        text = (
+            f"✅ <b>会话已就绪</b>：{escape_html(name)} (<code>{escape_html(wxid)}</code>)\n"
+            f"绑定位置：{loc_desc}"
+        )
+        buttons = [[Button.url("↗️ 打开 Telegram 会话", jump)]] if jump else None
+        return text, buttons
+
+    async def _cmd_open(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        kw = arg.strip()
+        if not kw:
+            return await self._reply(
+                chat_id,
+                "用法：<code>/open 关键词或wxid</code>（支持备注、昵称、拼音首字母）",
+                topic_id=topic_id,
+            )
+
+        contacts = await self._load_searchable_contacts()
+        exact = next((c for c in contacts if str(c.get("wxid") or "").lower() == kw.lower()), None)
+        if exact is not None:
+            text, buttons = await self._open_wxid_and_format(str(exact["wxid"]))
+            return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+
+        matches = search_contacts_ranked(contacts, kw, limit=8)
+        if not matches:
+            if _looks_like_raw_wxid(kw):
+                text, buttons = await self._open_wxid_and_format(kw)
+                return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+            return await self._reply(chat_id, f"未找到匹配 <code>{escape_html(kw)}</code> 的联系人或群聊。", topic_id=topic_id)
+
+        if len(matches) == 1:
+            text, buttons = await self._open_wxid_and_format(str(matches[0]["wxid"]))
+            return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+
+        buttons = self._build_open_buttons(matches, max_buttons=8)
+        cancel_cb = self._register_ui_token({"action": "cancel"})
+        buttons.append([Button.inline("✖️ 取消", cancel_cb)])
+        return await self._reply(
+            chat_id,
+            f"🔍 找到 {len(matches)} 个匹配 <code>{escape_html(kw)}</code> 的会话，请点击要打开的项：",
+            topic_id=topic_id,
+            buttons=buttons,
+        )
+
+    async def _cmd_chats(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        kw = arg.strip()
+        store = self.core.store
+        entries: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, int]] = set()
+
+        for wx_thread, tg_chat, title, _created in store.list_threads():
+            key = (wx_thread, tg_chat, 0)
+            if key not in seen:
+                seen.add(key)
+                c = self.core._contacts.get(wx_thread) or {"wxid": wx_thread, "nickname": title}
+                entries.append({"wxid": wx_thread, "tg_chat": tg_chat, "tg_topic": 0, "title": title, "contact": c})
+
+        for wx_thread, tg_chat, tg_topic, title, _created in store.list_all_topics():
+            key = (wx_thread, tg_chat, tg_topic)
+            if key not in seen:
+                seen.add(key)
+                c = self.core._contacts.get(wx_thread) or {"wxid": wx_thread, "nickname": title}
+                entries.append({"wxid": wx_thread, "tg_chat": tg_chat, "tg_topic": tg_topic, "title": title, "contact": c})
+
+        if kw:
+            filtered = []
+            for e in entries:
+                cand = {**e["contact"], "wxid": e["wxid"], "display_name": e["title"]}
+                if match_contact_score(cand, kw) is not None:
+                    filtered.append(e)
+            entries = filtered
+
+        if not entries:
+            msg = f"没有匹配 <code>{escape_html(kw)}</code> 的已绑定会话。" if kw else "当前还没有任何已绑定的微信会话。发送 <code>/find</code> 或 <code>/open</code> 主动开启聊天。"
+            return await self._reply(chat_id, msg, topic_id=topic_id)
+
+        lines = [f"🗂 <b>已绑定微信会话</b>（共 {len(entries)} 个，显示前 30 个）："]
+        for e in entries[:30]:
+            wxid = e["wxid"]
+            c = e["contact"]
+            badge = _contact_badge(c)
+            title = e["title"] or self.core.contact_display_name(wxid)
+            tg_chat_id, tg_top = e["tg_chat"], e["tg_topic"]
+            jump = format_telegram_jump_url(tg_chat_id, tg_top)
+            kind_tag = "话题" if tg_top > 0 else "独立群"
+            if jump:
+                lines.append(f"• {badge} <a href=\"{jump}\"><b>{escape_html(title)}</b></a> ({kind_tag}) — <code>{escape_html(wxid)}</code>")
+            else:
+                lines.append(f"• {badge} <b>{escape_html(title)}</b> ({kind_tag} <code>{tg_chat_id}</code>) — <code>{escape_html(wxid)}</code>")
         return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id)
 
+    # --- In-group / in-topic inspection & appearance commands -------------
+    async def _cmd_wx(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        if is_private or chat_id > 0:
+            return await self._reply(chat_id, "请在已绑定微信会话的群组或话题内发送 <code>/wx</code>。", topic_id=topic_id)
+        thread_id = self.core.resolve_thread_for_tg(chat_id, topic_id)
+        if not thread_id:
+            return await self._reply(chat_id, "当前群组/话题尚未绑定微信会话，发送 <code>/link</code> 进行绑定。", topic_id=topic_id)
+
+        c = self.core._contacts.get(thread_id)
+        if c is None:
+            await self._load_searchable_contacts()
+            c = self.core._contacts.get(thread_id) or {}
+
+        is_group = bool(c.get("is_group")) or thread_id.endswith("@chatroom")
+        is_oa = bool(c.get("is_official_account")) or thread_id.startswith("gh_")
+        kind_label = "👥 微信群聊" if is_group else ("📰 公众号/服务号" if is_oa else "👤 微信联系人")
+        disp = self.core.contact_display_name(thread_id)
+        remark = str(c.get("remark") or "").strip()
+        nick = str(c.get("nickname") or "").strip()
+        alias = str(c.get("alias") or "").strip()
+        bind_loc = f"话题 <code>{chat_id}:{topic_id}</code>" if topic_id > 0 else f"群组 <code>{chat_id}</code>"
+
+        lines = [
+            "💬 <b>当前绑定微信会话</b>",
+            f"• 类型：{kind_label}",
+            f"• 显示名：<b>{escape_html(disp)}</b>",
+            f"• 原始 ID：<code>{escape_html(thread_id)}</code>",
+        ]
+        if remark:
+            lines.append(f"• 备注：{escape_html(remark)}")
+        if nick and nick != remark:
+            lines.append(f"• 昵称：{escape_html(nick)}")
+        if alias:
+            lines.append(f"• 微信号：<code>{escape_html(alias)}</code>")
+        lines.append(f"• TG 绑定：{bind_loc}")
+        return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id)
+
+    async def _cmd_members(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        if is_private or chat_id > 0:
+            return await self._reply(chat_id, "请在已绑定微信群聊的 Telegram 群组或话题内发送 <code>/members</code>。", topic_id=topic_id)
+        thread_id = self.core.resolve_thread_for_tg(chat_id, topic_id)
+        if not thread_id:
+            return await self._reply(chat_id, "当前群组/话题尚未绑定微信会话，发送 <code>/link</code> 进行绑定。", topic_id=topic_id)
+        if not thread_id.endswith("@chatroom"):
+            return await self._reply(chat_id, "当前会话不是微信群聊，仅微信群支持查看群成员。", topic_id=topic_id)
+
+        members = await self.core.get_group_members(thread_id, max_age_sec=60.0)
+        kw = arg.strip()
+        if kw:
+            members = search_contacts_ranked(members, kw, limit=500)
+        if not members:
+            msg = f"未找到匹配 <code>{escape_html(kw)}</code> 的群成员。" if kw else "暂未获取到该群成员列表。"
+            return await self._reply(chat_id, msg, topic_id=topic_id)
+
+        item_lines: list[str] = []
+        for m in members:
+            wxid = str(m.get("wxid") or "").strip()
+            contact = self.core._contacts.get(wxid) or {}
+            disp = str(m.get("display_name") or m.get("nickname") or contact.get("nickname") or wxid).strip()
+            remark = str(contact.get("remark") or "").strip()
+            nick = str(m.get("nickname") or contact.get("nickname") or "").strip()
+            extras = [x for x in (remark, nick) if x and x != disp]
+            extra_str = f"（{escape_html(' · '.join(dict.fromkeys(extras)))}）" if extras else ""
+            item_lines.append(f"• <code>@{escape_html(disp)}</code>{extra_str}")
+
+        header = f"👥 <b>群成员</b>（共 {len(members)} 人，点按代码块可复制）：\n"
+        pages: list[str] = []
+        cur = header
+        for ln in item_lines:
+            if len(cur) + len(ln) + 1 > _TG_PAGE_CHAR_CAP and cur != header:
+                pages.append(cur.rstrip())
+                cur = ""
+            cur += ln + "\n"
+        if cur.strip():
+            pages.append(cur.rstrip())
+
+        for page in pages:
+            await self._reply(chat_id, page, topic_id=topic_id)
+        return pages[0] if pages else header
+
+    async def _cmd_rename(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        if is_private or chat_id > 0:
+            return await self._reply(chat_id, "请在已绑定微信会话的群组或话题内发送 <code>/rename</code>。", topic_id=topic_id)
+        thread_id = self.core.resolve_thread_for_tg(chat_id, topic_id)
+        if not thread_id:
+            return await self._reply(chat_id, "当前群组/话题尚未绑定微信会话。", topic_id=topic_id)
+
+        await self._load_searchable_contacts()
+        c = self.core._contacts.get(thread_id) or {}
+        is_group = bool(c.get("is_group")) or thread_id.endswith("@chatroom")
+        new_title = self.core.format_chat_title(thread_id, is_group=is_group)
+        try:
+            await self.core._edit_chat_title(chat_id, new_title, topic_id=topic_id)
+            if topic_id > 0 or self.core.store.topic_for_thread(thread_id) is not None:
+                self.core.store.update_topic_title(thread_id, new_title)
+            if self.core.store.chat_for_thread(thread_id) is not None:
+                self.core.store.update_title(thread_id, new_title)
+            return await self._reply(chat_id, f"✅ 标题已同步为：<b>{escape_html(new_title)}</b>", topic_id=topic_id)
+        except Exception as exc:
+            return await self._reply(chat_id, f"❌ 更新标题失败：<code>{escape_html(str(exc))}</code>", topic_id=topic_id)
+
+    async def _cmd_avatar(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        if is_private or chat_id > 0:
+            return await self._reply(chat_id, "请在已绑定微信会话的独立 Telegram 群组内发送 <code>/avatar</code>。", topic_id=topic_id)
+        if topic_id > 0:
+            return await self._reply(chat_id, "ℹ️ Telegram 话题（Topic）不支持独立自定义群头像，仅独立群组支持同步微信头像。", topic_id=topic_id)
+        thread_id = self.core.resolve_thread_for_tg(chat_id, 0)
+        if not thread_id:
+            return await self._reply(chat_id, "当前群组尚未绑定微信会话。", topic_id=0)
+        ok = await self.core._sync_chat_avatar(chat_id, thread_id)
+        if ok:
+            return await self._reply(chat_id, "✅ 已同步最新微信头像。")
+        return await self._reply(chat_id, "⚠️ 暂未获取到可用的微信头像（或机器人缺少修改群信息权限）。")
+
+    # --- Routing modes & interactive binding ------------------------------
     async def _cmd_mode(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         target = arg.strip().lower()
         if not target:
@@ -264,31 +776,77 @@ class CommandRouter:
             topic_id=topic_id,
         )
 
-    async def _cmd_link(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
-        wxid = arg.strip()
-        if not wxid:
-            return await self._reply(chat_id, "用法：在目标群组或话题中发送 <code>/link &lt;wxid&gt;</code>", topic_id=topic_id)
-        if is_private or chat_id > 0:
-            return await self._reply(chat_id, "请在目标 Telegram 群组或话题内执行 /link。", topic_id=topic_id)
-
-        title = self.core.contact_display_name(wxid)
+    def _bind_chat_or_topic(self, *, wxid: str, chat_id: int, topic_id: int) -> str:
+        c = self.core._contacts.get(wxid) or {}
+        is_group = bool(c.get("is_group")) or wxid.endswith("@chatroom")
+        title = self.core.format_chat_title(wxid, is_group=is_group) if is_group else self.core.contact_display_name(wxid)
         store = self.core.store
         if topic_id > 0 or chat_id in (store.forum_chat, store.oa_forum_chat):
             store.link_topic(wxid, chat_id, topic_id, title)
-            return await self._reply(
-                chat_id,
-                f"✅ 已将当前话题 (<code>{chat_id}:{topic_id}</code>) 绑定到 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。",
-                topic_id=topic_id,
+            return (
+                f"✅ 已将当前话题 (<code>{chat_id}:{topic_id}</code>) 绑定到 "
+                f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
             )
         if self.core.mode == "topics":
             store.link_topic_group(wxid, chat_id, title)
         else:
             store.link(wxid, chat_id, title)
-        return await self._reply(
-            chat_id,
-            f"✅ 已将当前群组 (<code>{chat_id}</code>) 绑定到 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。",
-            topic_id=topic_id,
+        return (
+            f"✅ 已将当前群组 (<code>{chat_id}</code>) 绑定到 "
+            f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
         )
+
+    async def _cmd_link(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
+        if is_private or chat_id > 0:
+            return await self._reply(chat_id, "请在目标 Telegram 群组或话题内执行 /link [关键词或wxid]。", topic_id=topic_id)
+
+        kw = arg.strip()
+        # Direct fast-path if exact known wxid or explicit raw wxid identifier
+        if kw and (kw in self.core._contacts or _looks_like_raw_wxid(kw)):
+            if kw not in self.core._contacts:
+                await self._load_searchable_contacts()
+            text = self._bind_chat_or_topic(wxid=kw, chat_id=chat_id, topic_id=topic_id)
+            return await self._reply(chat_id, text, topic_id=topic_id)
+
+        contacts = await self._load_searchable_contacts()
+        if kw:
+            exact = next((c for c in contacts if str(c.get("wxid") or "").lower() == kw.lower()), None)
+            if exact is not None:
+                text = self._bind_chat_or_topic(wxid=str(exact["wxid"]), chat_id=chat_id, topic_id=topic_id)
+                return await self._reply(chat_id, text, topic_id=topic_id)
+            candidates = search_contacts_ranked(contacts, kw, limit=8)
+        else:
+            candidates = contacts[:8]
+
+        if not candidates:
+            if kw and " " not in kw:
+                text = self._bind_chat_or_topic(wxid=kw, chat_id=chat_id, topic_id=topic_id)
+                return await self._reply(chat_id, text, topic_id=topic_id)
+            hint = (
+                f"未找到匹配 <code>{escape_html(kw)}</code> 的微信会话。"
+                if kw
+                else "暂未加载到微信联系人列表，也可直接发送 <code>/link &lt;wxid&gt;</code>。"
+            )
+            return await self._reply(chat_id, hint, topic_id=topic_id)
+
+        cur_thread = self.core.resolve_thread_for_tg(chat_id, topic_id)
+        rows: list[list[Any]] = []
+        for c in candidates:
+            c_wxid = str(c.get("wxid") or "")
+            name = str(c.get("remark") or c.get("nickname") or c_wxid)
+            badge = _contact_badge(c)
+            suffix = "（当前）" if c_wxid == cur_thread else ("（已绑）" if self._existing_destination(c_wxid) else "")
+            cb = self._register_ui_token(
+                {"action": "link", "wxid": c_wxid, "chat_id": chat_id, "topic_id": topic_id}
+            )
+            rows.append([Button.inline(f"{badge} {name[:26]}{suffix}", cb)])
+        rows.append([Button.inline("✖️ 取消", self._register_ui_token({"action": "cancel"}))])
+
+        prompt = (
+            f"🔗 请点击选择要绑定到当前{'话题' if topic_id > 0 else '群组'}的微信会话"
+            + (f"（搜索：<code>{escape_html(kw)}</code>）：" if kw else "（也可发 <code>/link 关键词</code> 筛选）：")
+        )
+        return await self._reply(chat_id, prompt, topic_id=topic_id, buttons=rows)
 
     async def _cmd_unlink(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:

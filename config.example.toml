@@ -56,14 +56,29 @@ native_voice_out = true
 native_voice_max_s = 120.0
 
 [bridge]
-# 路由模式：groups（独立群）或 topics（单超级群多话题）
+# 路由模式：groups（独立普通群，不占 500 超级群配额，支持升级超级群自动迁移）或 topics（单超级群多话题）
 mode = "groups"
 data_dir = "/app/data"
 db_path = "/app/data/bridge.db"
+# 私聊 / 群聊对应的 Telegram 群名或话题名模板（{name} = 微信备注名/昵称/群名）
+title_direct = "{name}"
+title_group = "👥 {name}"
+# 自动新建独立群之间的最小限速间隔（秒），防止瞬间批量建群触发 Telegram FloodWait
+group_create_min_interval_sec = 20.0
 # 连续图片/视频相册聚合窗口（秒）
 album_debounce_s = 1.2
 # 公众号（gh_*）优先走 /oaforum 聚合话题群，防止新建大量独立群
 oa_forum_enabled = true
+# 公众号文章与带封面的分享链接优先拉取原始高清封面图直出图文卡片（失败自动无损回退 HTML 链接卡）
+oa_cover_photo = true
+# 忽略不桥接的系统微信会话 ID 列表
+skip_threads = ["weixin"]
+# 是否将 Telegram 发出的常见 Unicode Emoji 反向转为微信自带小黄脸代码（如 🙂 -> [微笑]）
+emoji_to_wechat = false
+# 微信表情自动归集为 Telegram Sticker Pack："off"（关闭，仅手动 /addsticker）、"direct"（仅私聊自动归集）、"all"（私聊+群聊全部归集）
+sticker_pack_auto = "off"
+sticker_pack_title_prefix = "微信表情"
+sticker_pack_emoji = "😊"
 # 在 Telegram 中删除单条自发消息（含手机微信发出同步到 TG 的消息）时自动联动撤回微信消息（批量清历史不触发）
 auto_revoke_on_delete = true
 # 撤回成功「↩️ 已从微信撤回」静默提示自动清理秒数

@@ -468,3 +468,72 @@ def normalize_avatar_jpeg(data: bytes) -> bytes:
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="JPEG", quality=90)
         return buf.getvalue()
+
+
+def normalize_static_sticker_webp(data: bytes, *, max_bytes: int = 512 * 1024) -> bytes:
+    """Normalize a static image into a Telegram Sticker Set compliant 512px RGBA WebP (`<= 512 KiB`).
+
+    Telegram `createNewStickerSet` / `addStickerToSet` (`format="static"`) requires one side
+    to equal `512px` and the other side `<= 512px`.
+    """
+    if not data:
+        raise MediaConversionError("Empty static sticker payload")
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                raise MediaConversionError("Invalid sticker image dimensions")
+            rgba = img.convert("RGBA")
+            if max(w, h) != 512:
+                if w >= h:
+                    new_w = 512
+                    new_h = max(1, int(round(h * 512.0 / w)))
+                else:
+                    new_h = 512
+                    new_w = max(1, int(round(w * 512.0 / h)))
+                rgba = rgba.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+            for quality in (90, 75, 55, 40):
+                buf = io.BytesIO()
+                rgba.save(buf, format="WEBP", quality=quality, method=4)
+                out = buf.getvalue()
+                if len(out) <= max_bytes:
+                    return out
+            raise MediaConversionError(f"Normalized WebP sticker still exceeds {max_bytes} bytes")
+    except MediaConversionError:
+        raise
+    except Exception as exc:
+        raise MediaConversionError(f"Failed to normalize static WebP sticker: {exc}") from exc
+
+
+def is_static_image_document(
+    mime: str,
+    filename: str,
+    data: bytes,
+    *,
+    max_bytes: int = 25 * 1024 * 1024,
+) -> bool:
+    """Return True if an uncompressed Telegram document is a static raster image (`<= 25 MiB`)."""
+    if not data or len(data) > max_bytes:
+        return False
+    mime_l = (mime or "").split(";", 1)[0].strip().lower()
+    ext = Path(filename or "").suffix.lower()
+    if mime_l == "image/gif" or ext == ".gif" or data[:6] in (b"GIF87a", b"GIF89a"):
+        return False
+    is_magic_static = (
+        data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data.startswith(b"BM")
+        or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+    )
+    if not is_magic_static and mime_l not in ("image/jpeg", "image/png", "image/webp", "image/bmp"):
+        return False
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                if getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1:
+                    return False
+        except Exception:
+            return False
+    return True
+

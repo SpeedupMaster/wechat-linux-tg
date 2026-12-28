@@ -1800,3 +1800,670 @@ async def test_recall_command_and_tg_delete_auto_revoke_parity(tmp_path: Path) -
         await core.stop()
         await wechat.close()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Category A High-Frequency UX Parity Tests
+# ---------------------------------------------------------------------------
+def test_full_emojis_slash_pua_clusters_and_zero_dep_pinyin() -> None:
+    from tg_bridge.emojis import split_emoji_clusters
+    from tg_bridge.pinyin import char_pinyin_initial, pinyin_initials, search_contacts_ranked
+    from tg_bridge.sticker_packs import parse_addsticker_args
+
+    # Traditional, English, legacy slash codes, and SoftBank PUA
+    assert convert_wechat_emojis("[發呆][Facepalm][Respect]") == "😳🤦😎"
+    assert convert_wechat_emojis("你好/::)送你/:rose！") == "你好🙂送你🌹！"
+    # Slash codes inside URLs or paths MUST NOT be corrupted
+    assert convert_wechat_emojis("https://example.com/:ok/test/:rose") == "https://example.com/:ok/test/:rose"
+    assert convert_wechat_emojis("PUA \ue00e \ue032") == "PUA 👍 🌹"
+
+    # Reverse Unicode -> WeChat bracket codes (including skin-tone & gendered ZWJ, skipping URLs)
+    assert convert_unicode_to_wechat_emojis("👍🏻 🤦‍♂️ https://example.com/🙂") == "[强] [捂脸] https://example.com/🙂"
+
+    # Pure emoji cluster parser & /addsticker argument parsing
+    assert split_emoji_clusters("😂👍🏻🇨🇳") == ["😂", "👍🏻", "🇨🇳"]
+    assert split_emoji_clusters("not_emoji 😂") is None
+    assert parse_addsticker_args("") == (None, None)
+    assert parse_addsticker_args("😂") == (None, "😂")
+    assert parse_addsticker_args("日常搞笑") == ("日常搞笑", None)
+    assert parse_addsticker_args("日常搞笑 😂🔥") == ("日常搞笑", "😂🔥")
+
+    # Zero-dependency GB2312 + polyphonic surname Pinyin initials
+    assert char_pinyin_initial("安") == "A"
+    assert char_pinyin_initial("曾") == "Z"
+    assert char_pinyin_initial("单") == "S"
+    assert char_pinyin_initial("解") == "X"
+    assert char_pinyin_initial("梓") == "Z"
+    assert pinyin_initials("张三") == "zs"
+    assert pinyin_initials("曾小贤") == "zxx"
+
+    contacts = [
+        {"wxid": "wxid_1", "nickname": "李四", "remark": ""},
+        {"wxid": "wxid_2", "nickname": "张三丰", "remark": "张三"},
+        {"wxid": "wxid_3", "nickname": "曾小贤", "remark": ""},
+    ]
+    ranked = search_contacts_ranked(contacts, "zs")
+    assert [c["wxid"] for c in ranked] == ["wxid_2"]
+    ranked_poly = search_contacts_ranked(contacts, "zxx")
+    assert [c["wxid"] for c in ranked_poly] == ["wxid_3"]
+
+
+async def test_pairing_guard_lockout_and_telegram_qr_login(tmp_path: Path) -> None:
+    store = Store(tmp_path / "pair.db")
+    bot = FakeBot()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True})))
+    core = BridgeCore(_make_config(tmp_path), store, wechat, bot, FakeUser(), user_authorized=False)
+
+    try:
+        code = core.start_pairing(bot_username="wxbridge_test_bot")
+        assert len(code) == 8 and core.pairing.active is True
+
+        # Unpaired /start does NOT claim owner when pairing guard is armed!
+        r_unpaired = await core.commands.handle_command(text="/start", chat_id=99, sender_id=99, is_private=True)
+        assert store.owner is None
+        assert "尚未完成安全配对" in (r_unpaired or "")
+
+        # Wrong pairing code increments failure counter; 10 failures lock out!
+        core.pairing.max_failures = 3
+        await core.commands.handle_command(text="/login deadbeef", chat_id=99, sender_id=99, is_private=True)
+        await core.commands.handle_command(text="/login bad00000", chat_id=99, sender_id=99, is_private=True)
+        r_lock = await core.commands.handle_command(text="/login wrong111", chat_id=99, sender_id=99, is_private=True)
+        assert core.pairing.locked is True
+        assert "已锁定" in (r_lock or "")
+        # Even the right code is rejected once locked
+        await core.commands.handle_command(text=f"/login {code}", chat_id=42, sender_id=42, is_private=True)
+        assert store.owner is None
+
+        # Re-arm fresh pairing code and verify valid /login <code> claims owner
+        code2 = core.start_pairing(bot_username="wxbridge_test_bot")
+        r_ok = await core.commands.handle_command(text=f"/login {code2}", chat_id=42, sender_id=42, is_private=True)
+        assert store.owner == 42
+        assert core.pairing.active is False
+        assert "配对验证通过" in (r_ok or "")
+
+        # Telegram QR login flow: initial timeout -> recreate() -> success + deletes QR message + sets user_ready!
+        class FakeQrLogin:
+            def __init__(self) -> None:
+                self.url = "tg://login?token=first_qr_token"
+                self.calls = 0
+
+            async def wait(self, timeout: float = 30.0) -> Any:
+                self.calls += 1
+                if self.calls == 1:
+                    raise TimeoutError("qr expired once")
+                return SimpleNamespace(id=42)
+
+            async def recreate(self) -> None:
+                self.url = "tg://login?token=refreshed_qr_token"
+
+        qr_obj = FakeQrLogin()
+        core.user.qr_login = AsyncMock(return_value=qr_obj)  # type: ignore[attr-defined]
+        assert core.user_ready is False
+
+        await core.commands.handle_command(text="/login tg qr", chat_id=42, sender_id=42, is_private=True)
+        await asyncio.sleep(0.08)
+        assert qr_obj.calls == 2
+        assert core.tg_login.session.stage == "done"
+        assert core.user_ready is True
+        # Both initial and refreshed QR image messages should have been cleaned up
+        deleted_flat = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert len(deleted_flat) >= 2
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_basic_group_creation_supergroup_migration_topic_self_heal_and_bot_menus(tmp_path: Path) -> None:
+    from telethon.errors import RPCError
+
+    store = Store(tmp_path / "mig.db")
+
+    # Callable Telethon-style FakeBot & FakeUser without custom test shortcut to test real MTProto requests!
+    bot_requests: list[Any] = []
+
+    class TelethonBot(FakeBot):
+        async def __call__(self, req: Any) -> Any:
+            bot_requests.append(req)
+            return True
+
+    class TelethonUser:
+        def __init__(self) -> None:
+            self.requests: list[Any] = []
+
+        def is_connected(self) -> bool:
+            return True
+
+        async def get_input_entity(self, peer: Any) -> Any:
+            return SimpleNamespace(peer=peer)
+
+        async def __call__(self, req: Any) -> Any:
+            self.requests.append(req)
+            if isinstance(req, functions.messages.CreateChatRequest):
+                # Emulate Telethon 1.40 messages.InvitedUsers(updates=Updates(chats=[Chat(id=501)]))
+                chat = SimpleNamespace(id=501, title=req.title)
+                return SimpleNamespace(updates=SimpleNamespace(chats=[chat]), missing_invitees=[])
+            return True
+
+    t_bot = TelethonBot()
+    t_user = TelethonUser()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(lambda _: httpx.Response(404)))
+    core = BridgeCore(_make_config(tmp_path, mode="groups"), store, wechat, t_bot, t_user)
+
+    try:
+        # 1. Scoped Bot Command Menu auto-registration
+        assert await core.register_bot_commands() is True
+        scopes = [type(r.scope) for r in bot_requests if isinstance(r, functions.bots.SetBotCommandsRequest)]
+        assert types.BotCommandScopeUsers in scopes
+        assert types.BotCommandScopeChats in scopes
+
+        # 2. Basic Group creation via CreateChatRequest -> negative Basic Group ID (-501) + EditChatAdminRequest
+        chat_id, topic_id = await core.resolve_target("wxid_dave", is_group=False, fallback_name="Dave")
+        assert chat_id == -501 and topic_id == 0
+        assert any(isinstance(r, functions.messages.CreateChatRequest) for r in t_user.requests)
+        assert any(isinstance(r, functions.messages.EditChatAdminRequest) for r in t_user.requests)
+
+        store.map_message(-501, "bot", 11, "wxid_dave", "m11", "s11")
+        core._msg_snippets[(-501, 11)] = ("Dave", "Before upgrade")
+
+        # 3. Seamless Supergroup upgrade migration via MessageActionChatMigrateTo
+        mig_ev = SimpleNamespace(
+            chat_id=-501,
+            sender_id=42,
+            message=SimpleNamespace(
+                id=12,
+                action=types.MessageActionChatMigrateTo(channel_id=987654),
+            ),
+        )
+        await core.handle_telethon_outgoing_event(mig_ev)
+        assert store.chat_for_thread("wxid_dave") == -100987654
+        assert store.tg_for_wx("wxid_dave", "m11", "s11") == (-100987654, 11)
+        assert core._msg_snippets[(-100987654, 11)] == ("Dave", "Before upgrade")
+
+        # 4. Deleted Forum Topic self-healing on TOPIC_DELETED
+        store.set_mode("topics")
+        store.forum_chat = -100777000
+        store.link_topic("wxid_eve", -100777000, 55, "Eve")
+
+        t_bot.fail_next_send = RPCError(request=None, message="TOPIC_DELETED", code=400)
+        await core.handle_event(
+            {
+                "id": 20,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "eve_1",
+                    "thread_id": "wxid_eve",
+                    "svr_id": "sv_eve_1",
+                    "is_sender": False,
+                    "sender_name": "Eve",
+                    "msg_type": "text",
+                    "text": "Topic recreated automatically!",
+                },
+            }
+        )
+        assert len(t_bot.created_topics) == 1
+        new_topic_id = t_bot.created_topics[0]["topic_id"]
+        assert new_topic_id != 55
+        assert store.topic_for_thread("wxid_eve") == (-100777000, new_topic_id)
+        assert t_bot.sent_messages[-1]["reply_to"] == new_topic_id
+        assert "Topic recreated automatically!" in t_bot.sent_messages[-1]["text"]
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_chat_ux_notes_silent_mentions_venue_oacover_and_send_as_file(tmp_path: Path) -> None:
+    png_bytes = _make_png_bytes((200, 60, 60))
+    sent_to_wechat: list[dict[str, Any]] = []
+
+    def wx_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/send/text":
+            body = json.loads(req.content.decode("utf-8"))
+            sent_to_wechat.append({"endpoint": "text", **body})
+            return httpx.Response(200, json={"ok": True, "thread_id": body["thread_id"], "svr_id": "s_txt", "msg_uid": "u_txt"})
+        if req.url.path == "/v1/send/media":
+            body = json.loads(req.content.decode("utf-8"))
+            sent_to_wechat.append({"endpoint": "media", **body})
+            return httpx.Response(200, json={"ok": True, "thread_id": body["thread_id"], "svr_id": "s_med", "msg_uid": "u_med"})
+        return httpx.Response(404)
+
+    def cover_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/cover.png":
+            return httpx.Response(200, headers={"Content-Type": "image/png"}, content=png_bytes)
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "ux.db")
+    store.set("self_wxid", "wxid_me")
+    store.link("room9@chatroom", -1006001, "👥 Team")
+    store.link("gh_tech", -1006002, "Tech OA")
+
+    bot = FakeBot()
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        staging_dir=tmp_path / "staging",
+        transport=httpx.MockTransport(wx_handler),
+    )
+    cover_http = httpx.AsyncClient(transport=httpx.MockTransport(cover_handler))
+    cfg = _make_config(tmp_path)
+    cfg.emoji_to_wechat = False
+    core = BridgeCore(cfg, store, wechat, bot, FakeUser(), link_http_client=cover_http)
+
+    try:
+        # 1. `//` internal note MUST stay strictly in Telegram and never hit wechatd
+        res_note = await core.handle_tg_outgoing(tg_chat=-1006001, tg_msg_id=1, text="  // 仅内部讨论，别发到微信")
+        assert res_note is None
+        assert len(sent_to_wechat) == 0
+
+        # 2. `skip_threads` (`weixin`) is silently ignored
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {"msg_uid": "sys1", "thread_id": "weixin", "svr_id": "1", "msg_type": "text", "text": "Welcome"},
+            }
+        )
+        assert len(bot.sent_messages) == 0
+
+        # 3. Mobile self-sent message sets `silent=True`; group `@me` message renders `🔔@我` and is NOT silent!
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "mob1",
+                    "thread_id": "room9@chatroom",
+                    "is_group": True,
+                    "svr_id": "2",
+                    "is_sender": True,
+                    "sender_name": "我",
+                    "msg_type": "text",
+                    "text": "我在手机上回了一句",
+                },
+            }
+        )
+        assert bot.sent_messages[-1].get("silent") is True
+
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "at1",
+                    "thread_id": "room9@chatroom",
+                    "is_group": True,
+                    "svr_id": "3",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "text",
+                    "text": "@Owner 请看下发布单",
+                    "mentions": ["wxid_me"],
+                },
+            }
+        )
+        assert "🔔@我 · Alice" in bot.sent_messages[-1]["text"]
+        assert not bot.sent_messages[-1].get("silent")
+
+        # 4. Location with POI renders native InputMediaVenue; bare coords fall back to InputMediaGeoPoint
+        await core.handle_event(
+            {
+                "id": 4,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "loc_venue",
+                    "thread_id": "room9@chatroom",
+                    "is_group": True,
+                    "svr_id": "4",
+                    "is_sender": False,
+                    "sender_name": "Bob",
+                    "msg_type": "location",
+                    "location": {"lat": 31.2304, "lng": 121.4737, "poi_name": "外滩", "label": "上海市黄浦区中山东一路"},
+                },
+            }
+        )
+        sent_venue = bot.sent_files[-1]["file"]
+        assert isinstance(sent_venue, types.InputMediaVenue)
+        assert sent_venue.title == "Bob: 外滩"
+        assert sent_venue.address == "上海市黄浦区中山东一路"
+
+        await core.handle_event(
+            {
+                "id": 5,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "loc_bare",
+                    "thread_id": "room9@chatroom",
+                    "is_group": True,
+                    "svr_id": "5",
+                    "is_sender": False,
+                    "sender_name": "Bob",
+                    "msg_type": "location",
+                    "location": {"lat": 31.2304, "lng": 121.4737},
+                },
+            }
+        )
+        assert isinstance(bot.sent_files[-1]["file"], types.InputMediaGeoPoint)
+
+        # 5. Official Account push with raw cover photo -> photo + caption + inline URL button
+        await core.handle_event(
+            {
+                "id": 6,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "oa_1",
+                    "thread_id": "gh_tech",
+                    "svr_id": "6",
+                    "is_sender": False,
+                    "sender_name": "Tech OA",
+                    "msg_type": "link",
+                    "link": {
+                        "url": "https://mp.weixin.qq.com/s/oa1",
+                        "title": "深度长文发布",
+                        "description": "封面图直出测试",
+                        "source_name": "Tech OA",
+                        "thumb_url": "http://cdn.test/cover.png",
+                    },
+                },
+            }
+        )
+        oa_file_msg = bot.sent_files[-1]
+        assert oa_file_msg["file"].name == "cover.png"
+        assert "深度长文发布" in oa_file_msg["caption"]
+        assert oa_file_msg.get("buttons") is not None
+
+        # 6. Telegram "Send as File" static PNG document -> promoted to WeChat original `image`!
+        await core.handle_tg_outgoing(
+            tg_chat=-1006001,
+            tg_msg_id=50,
+            text="原图直达 🙂",
+            media_kind="document",
+            media_bytes=png_bytes,
+            media_filename="lossless.png",
+            media_mime="image/png",
+        )
+        assert sent_to_wechat[-1]["kind"] == "image"
+        # emoji_to_wechat is False by default, so 🙂 stays Unicode 🙂
+        assert sent_to_wechat[-1]["caption"] == "原图直达 🙂"
+    finally:
+        await cover_http.aclose()
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_interactive_commands_find_open_chats_wx_members_rename_avatar_and_link_picker(tmp_path: Path) -> None:
+    png = _make_png_bytes()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        p = req.url.path
+        if p == "/v1/contacts":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "contacts": [
+                        {"wxid": "wxid_zs", "alias": "zhangsan88", "nickname": "张三丰", "remark": "张三", "is_group": False, "is_official_account": False},
+                        {"wxid": "wxid_zxx", "alias": "zengxx", "nickname": "曾小贤", "remark": "", "is_group": False, "is_official_account": False},
+                        {"wxid": "dev@chatroom", "alias": "", "nickname": "研发项目群", "remark": "", "is_group": True, "is_official_account": False},
+                    ],
+                },
+            )
+        if p == "/v1/groups/dev@chatroom/members":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "room_id": "dev@chatroom",
+                    "members": [
+                        {"wxid": "wxid_zs", "nickname": "张三丰", "display_name": "后端张三"},
+                        {"wxid": "wxid_zxx", "nickname": "曾小贤", "display_name": "产品小贤"},
+                    ],
+                },
+            )
+        if p.startswith("/v1/avatars/"):
+            return httpx.Response(200, content=png)
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "nav.db")
+    store.owner = 42
+    bot = FakeBot()
+    user = FakeUser()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    core = BridgeCore(_make_config(tmp_path, mode="groups"), store, wechat, bot, user)
+    cmds = core.commands
+
+    try:
+        # 1. /find with pinyin initials (`zs` -> `张三`) returns inline open button
+        r_find = await cmds.handle_command(text="/find zs", chat_id=42, sender_id=42, is_private=True)
+        assert "张三" in (r_find or "")
+        find_btns = bot.sent_messages[-1].get("buttons")
+        assert find_btns is not None
+        open_cb = (getattr(find_btns[0][0], "data", None) or find_btns[0][0].type.data).decode("utf-8")
+        assert open_cb.startswith("wxui:")
+
+        # Clicking the inline open button creates the bridge group for wxid_zs!
+        cb_res = await cmds.handle_ui_callback(open_cb, sender_id=42, chat_id=42, msg_id=bot.sent_messages[-1]["id"])
+        assert cb_res["status"] == "opened"
+        zs_chat = store.chat_for_thread("wxid_zs")
+        assert zs_chat is not None
+
+        # 2. /open by polyphonic pinyin initials (`zxx` -> `曾小贤`) directly opens/creates group
+        r_open = await cmds.handle_command(text="/open zxx", chat_id=42, sender_id=42, is_private=True)
+        assert "曾小贤" in (r_open or "")
+        assert store.chat_for_thread("wxid_zxx") is not None
+
+        # 3. /chats lists bound sessions with t.me/c/... jump links
+        r_chats = await cmds.handle_command(text="/chats", chat_id=42, sender_id=42, is_private=True)
+        assert "张三" in (r_chats or "") and "曾小贤" in (r_chats or "")
+        assert "https://t.me/c/" in (r_chats or "")
+
+        # 4. Interactive `/link` picker in an unbound group -> tap candidate button to bind `dev@chatroom`!
+        target_grp = -100303030
+        await cmds.handle_command(text="/link yf", chat_id=target_grp, sender_id=42, is_private=False)
+        picker_msg = bot.sent_messages[-1]
+        picker_btns = picker_msg.get("buttons")
+        assert picker_btns is not None
+        link_cb = (getattr(picker_btns[0][0], "data", None) or picker_btns[0][0].type.data).decode("utf-8")
+        link_res = await cmds.handle_ui_callback(link_cb, sender_id=42, chat_id=target_grp, msg_id=picker_msg["id"])
+        assert link_res["status"] == "linked"
+        assert store.chat_for_thread("dev@chatroom") == target_grp
+
+        # 5. /wx, /members (with pinyin filter), /rename, and /avatar inside the bound group
+        r_wx = await cmds.handle_command(text="/wx", chat_id=target_grp, sender_id=42, is_private=False)
+        assert "微信群聊" in (r_wx or "") and "dev@chatroom" in (r_wx or "")
+
+        r_mem = await cmds.handle_command(text="/members hdzs", chat_id=target_grp, sender_id=42, is_private=False)
+        assert "<code>@后端张三</code>" in (r_mem or "")
+        assert "产品小贤" not in (r_mem or "")
+
+        r_ren = await cmds.handle_command(text="/rename", chat_id=target_grp, sender_id=42, is_private=False)
+        assert "👥 研发项目群" in (r_ren or "")
+
+        photos_before = len(bot.updated_photos)
+        r_ava = await cmds.handle_command(text="/avatar", chat_id=target_grp, sender_id=42, is_private=False)
+        assert "已同步最新微信头像" in (r_ava or "")
+        assert len(bot.updated_photos) == photos_before + 1
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_sticker_pack_manual_addsticker_volume_rollover_and_auto_collect(tmp_path: Path) -> None:
+    from tg_bridge.sticker_packs import StickerPackManager
+
+    sticker_img_1 = _make_png_bytes((10, 120, 240))
+    sticker_img_2 = _make_png_bytes((240, 100, 20))
+    sticker_img_3 = _make_png_bytes((60, 220, 80))
+
+    api_calls: list[str] = []
+    created_sets: dict[str, int] = {}
+    flood_auto = {"enabled": False}
+
+    def bot_api_handler(req: httpx.Request) -> httpx.Response:
+        method = req.url.path.rsplit("/", 1)[-1]
+        api_calls.append(method)
+        if flood_auto["enabled"] and method in ("createNewStickerSet", "addStickerToSet"):
+            return httpx.Response(
+                429,
+                json={"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 30", "parameters": {"retry_after": 30}},
+            )
+        if method == "createNewStickerSet":
+            # Verify normalized static WebP payload (512px max dimension) was uploaded
+            assert b"RIFF" in req.content and b"WEBP" in req.content
+            created_sets[f"set_{len(created_sets) + 1}"] = 1
+            return httpx.Response(200, json={"ok": True, "result": True})
+        if method == "addStickerToSet":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        if method == "getStickerSet":
+            body = json.loads(req.content.decode("utf-8"))
+            sname = body["name"]
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": {
+                        "name": sname,
+                        "stickers": [{"file_id": f"fid_{len(api_calls)}", "file_unique_id": f"uid_{len(api_calls)}"}],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    def wx_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/media/stk_1":
+            return httpx.Response(200, headers={"Content-Type": "image/png"}, content=sticker_img_1)
+        if req.url.path == "/v1/media/stk_2":
+            return httpx.Response(200, headers={"Content-Type": "image/png"}, content=sticker_img_2)
+        if req.url.path == "/v1/media/stk_3":
+            return httpx.Response(200, headers={"Content-Type": "image/png"}, content=sticker_img_3)
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "stickers.db")
+    store.owner = 42
+    store.link("wxid_alice", -100701, "Alice")
+    store.link("room1@chatroom", -100702, "👥 群")
+
+    bot = FakeBot()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(wx_handler))
+    sp_http = httpx.AsyncClient(transport=httpx.MockTransport(bot_api_handler))
+    # Cap at 2 items per pack to test automatic volume #2 rollover cleanly!
+    sp_mgr = StickerPackManager(store, bot_token="123:TOK", http_client=sp_http, max_items_per_pack=2)
+    cfg = _make_config(tmp_path)
+    cfg.sticker_pack_auto = "direct"
+    core = BridgeCore(cfg, store, wechat, bot, FakeUser(), sticker_pack_manager=sp_mgr)
+
+    try:
+        # 1. Incoming direct-chat sticker with `sticker_pack_auto = "direct"` -> auto-creates wx_auto_1 pack!
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "stk_1",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "901",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "sticker",
+                },
+            }
+        )
+        first_tg_sticker_id = bot.sent_files[-1]["id"]
+        packs = store.list_sticker_packs()
+        assert len(packs) == 1
+        assert packs[0]["kind"] == "auto" and packs[0]["count"] == 1
+        assert packs[0]["short_name"].startswith("wx_auto_1_by_wxbridge_test_bot")
+
+        # 2. Group sticker under `sticker_pack_auto = "direct"` is NOT auto-collected
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "stk_2",
+                    "thread_id": "room1@chatroom",
+                    "is_group": True,
+                    "svr_id": "902",
+                    "is_sender": False,
+                    "sender_name": "Bob",
+                    "msg_type": "sticker",
+                },
+            }
+        )
+        second_tg_sticker_id = bot.sent_files[-1]["id"]
+        assert store.list_sticker_packs()[0]["count"] == 1
+
+        # 3. Manual `/addsticker 精选 😂` on stk_1 -> creates manual pack + returns inline URL button!
+        await core.commands.handle_command(
+            text="/addsticker 精选 😂",
+            chat_id=-100701,
+            sender_id=42,
+            is_private=False,
+            cmd_msg_id=500,
+            reply_to_msg_id=first_tg_sticker_id,
+        )
+        reply_1 = bot.sent_messages[-1]
+        assert "已收藏到贴纸包 <b>精选</b>" in reply_1["text"]
+        assert reply_1.get("buttons") is not None
+
+        # Repeat `/addsticker 精选 😂` on same sticker -> deduplicated without extra Bot API write!
+        calls_before_dup = len(api_calls)
+        await core.commands.handle_command(
+            text="/addsticker 精选 😂",
+            chat_id=-100701,
+            sender_id=42,
+            is_private=False,
+            cmd_msg_id=501,
+            reply_to_msg_id=first_tg_sticker_id,
+        )
+        assert "已在贴纸包" in bot.sent_messages[-1]["text"]
+        assert len(api_calls) == calls_before_dup
+
+        # Add 2nd sticker (fills pack to max_items_per_pack=2) and 3rd sticker -> rolls over to `精选 #2`!
+        await core.commands.handle_command(
+            text="/addsticker 精选 🔥",
+            chat_id=-100702,
+            sender_id=42,
+            is_private=False,
+            cmd_msg_id=502,
+            reply_to_msg_id=second_tg_sticker_id,
+        )
+        await core.commands.handle_command(
+            text="/addsticker 精选 🤩",
+            chat_id=42,
+            sender_id=42,
+            is_private=True,
+            cmd_msg_id=503,
+            reply_to_msg_id=999,
+            reply_media_bytes=sticker_img_3,
+            reply_media_mime="image/png",
+        )
+        assert "精选 #2" in bot.sent_messages[-1]["text"]
+
+        # 4. Auto-collect gracefully skips HTTP 429 FloodWait without failing incoming sticker delivery!
+        flood_auto["enabled"] = True
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "stk_3",
+                    "thread_id": "wxid_alice",
+                    "is_group": False,
+                    "svr_id": "903",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "sticker",
+                },
+            }
+        )
+        assert len(bot.sent_files) == 3
+    finally:
+        await sp_http.aclose()
+        await core.stop()
+        await wechat.close()
+        store.close()
+

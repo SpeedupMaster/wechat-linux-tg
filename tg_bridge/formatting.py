@@ -1,133 +1,50 @@
-"""Rich message formatting, WeChat emoji mapping, link cards, and offline 49/19 HTML export."""
+"""Rich message formatting, WeChat emoji mapping, link cards/covers, Venue builder, and offline 49/19 HTML export."""
 from __future__ import annotations
 
 import html
+import io
 import re
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from PIL import Image
 
+from .emojis import (
+    WECHAT_EMOJI_MAP,
+    convert_unicode_to_wechat_emojis,
+    convert_wechat_emojis,
+)
 from .store import Store
 
-# Common WeChat bracket emojis <-> Unicode emojis
-WECHAT_EMOJI_MAP: dict[str, str] = {
-    "[微笑]": "🙂",
-    "[撇嘴]": "😒",
-    "[色]": "😍",
-    "[发呆]": "😳",
-    "[得意]": "😎",
-    "[流泪]": "😭",
-    "[害羞]": "😊",
-    "[闭嘴]": "🤐",
-    "[睡]": "😴",
-    "[大哭]": "😢",
-    "[尴尬]": "😅",
-    "[发怒]": "😠",
-    "[调皮]": "😜",
-    "[呲牙]": "😁",
-    "[惊讶]": "😮",
-    "[难过]": "😞",
-    "[抓狂]": "😫",
-    "[吐]": "🤮",
-    "[偷笑]": "🤭",
-    "[愉快]": "😄",
-    "[白眼]": "🙄",
-    "[傲慢]": "😤",
-    "[困]": "😪",
-    "[惊恐]": "😱",
-    "[憨笑]": "😄",
-    "[悠闲]": "😌",
-    "[咒骂]": "🤬",
-    "[疑问]": "❓",
-    "[嘘]": "🤫",
-    "[晕]": "😵",
-    "[衰]": "😩",
-    "[骷髅]": "💀",
-    "[敲打]": "🔨",
-    "[再见]": "👋",
-    "[擦汗]": "😓",
-    "[抠鼻]": "🤔",
-    "[鼓掌]": "👏",
-    "[坏笑]": "😏",
-    "[右哼哼]": "😤",
-    "[鄙视]": "😒",
-    "[委屈]": "🥺",
-    "[快哭了]": "🥹",
-    "[阴险]": "😈",
-    "[亲亲]": "😘",
-    "[可怜]": "🥺",
-    "[笑脸]": "😁",
-    "[生病]": "🤒",
-    "[脸红]": "😳",
-    "[破涕为笑]": "😂",
-    "[恐惧]": "😨",
-    "[失望]": "😔",
-    "[无语]": "😑",
-    "[嘿哈]": "😆",
-    "[捂脸]": "🤦",
-    "[奸笑]": "😏",
-    "[机智]": "🤓",
-    "[皱眉]": "😟",
-    "[耶]": "✌️",
-    "[吃瓜]": "🍉",
-    "[加油]": "💪",
-    "[汗]": "💦",
-    "[天啊]": "😱",
-    "[Emm]": "🤔",
-    "[社会社会]": "😎",
-    "[旺柴]": "🐶",
-    "[好的]": "👌",
-    "[打脸]": "🤦",
-    "[哇]": "🤩",
-    "[翻白眼]": "🙄",
-    "[666]": "🤙",
-    "[让我看看]": "👀",
-    "[叹气]": "😮‍💨",
-    "[苦涩]": "🥲",
-    "[裂开]": "💔",
-    "[嘴唇]": "💋",
-    "[爱心]": "❤️",
-    "[心碎]": "💔",
-    "[拥抱]": "🤗",
-    "[强]": "👍",
-    "[弱]": "👎",
-    "[握手]": "🤝",
-    "[胜利]": "✌️",
-    "[抱拳]": "🙏",
-    "[勾引]": "😉",
-    "[拳头]": "✊",
-    "[OK]": "👌",
-    "[合十]": "🙏",
-    "[啤酒]": "🍺",
-    "[咖啡]": "☕",
-    "[蛋糕]": "🎂",
-    "[玫瑰]": "🌹",
-    "[凋谢]": "🥀",
-    "[菜刀]": "🔪",
-    "[炸弹]": "💣",
-    "[便便]": "💩",
-    "[月亮]": "🌙",
-    "[太阳]": "☀️",
-    "[庆祝]": "🎉",
-    "[礼物]": "🎁",
-    "[红包]": "🧧",
-    "[發]": "🀄",
-    "[福]": "🧧",
-    "[烟花]": "🎆",
-    "[爆竹]": "🧨",
-    "[猪头]": "🐷",
-    "[跳跳]": "🤸",
-    "[发抖]": "🥶",
-    "[转圈]": "💫",
-}
-
-_WECHAT_EMOJI_PATTERN = re.compile("|".join(re.escape(k) for k in sorted(WECHAT_EMOJI_MAP, key=len, reverse=True)))
-_UNICODE_TO_WECHAT: dict[str, str] = {}
-for _k, _v in WECHAT_EMOJI_MAP.items():
-    _UNICODE_TO_WECHAT.setdefault(_v, _k)
-_UNICODE_EMOJI_PATTERN = re.compile("|".join(re.escape(k) for k in sorted(_UNICODE_TO_WECHAT, key=len, reverse=True)))
+__all__ = [
+    "WECHAT_EMOJI_MAP",
+    "build_location_venue",
+    "build_wechat_quote_prefix",
+    "chat_history_filename",
+    "convert_unicode_to_wechat_emojis",
+    "convert_wechat_emojis",
+    "detect_link_platform",
+    "enrich_link_metadata",
+    "escape_html",
+    "fetch_link_cover_photo",
+    "format_chat_history_summary",
+    "format_contact_card",
+    "format_link_card",
+    "format_location",
+    "format_pat",
+    "format_quote_blockquote",
+    "format_red_packet",
+    "format_revoke_notice",
+    "format_sender_header",
+    "format_system",
+    "format_telegram_jump_url",
+    "format_text_message",
+    "format_transfer",
+    "render_chat_history_html",
+    "truncate_text",
+]
 
 _OG_TITLE_RE = re.compile(
     r'<meta[^>]+(?:property|name)=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
@@ -135,6 +52,10 @@ _OG_TITLE_RE = re.compile(
 )
 _OG_DESC_RE = re.compile(
     r'<meta[^>]+(?:property|name)=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
     re.IGNORECASE,
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -145,18 +66,6 @@ def escape_html(text: str | None) -> str:
     return html.escape(str(text or ""), quote=False)
 
 
-def convert_wechat_emojis(text: str) -> str:
-    if not text or "[" not in text:
-        return text
-    return _WECHAT_EMOJI_PATTERN.sub(lambda m: WECHAT_EMOJI_MAP[m.group(0)], text)
-
-
-def convert_unicode_to_wechat_emojis(text: str) -> str:
-    if not text:
-        return text
-    return _UNICODE_EMOJI_PATTERN.sub(lambda m: _UNICODE_TO_WECHAT[m.group(0)], text)
-
-
 def truncate_text(text: str, max_len: int = 200) -> str:
     s = text.strip()
     if len(s) <= max_len:
@@ -164,9 +73,31 @@ def truncate_text(text: str, max_len: int = 200) -> str:
     return s[: max(1, max_len - 1)].rstrip() + "…"
 
 
-def format_sender_header(sender_name: str, *, is_group: bool = False, is_sender: bool = False) -> str:
+def format_telegram_jump_url(tg_chat: int, tg_topic: int = 0, tg_msg: int = 0) -> str | None:
+    """Build a `https://t.me/c/<channel_id>/...` deep link for supergroups and forum topics."""
+    s = str(int(tg_chat))
+    if not (s.startswith("-100") and len(s) > 4):
+        return None
+    channel_id = s[4:]
+    if tg_topic > 0:
+        if tg_msg > 0 and tg_msg != tg_topic:
+            return f"https://t.me/c/{channel_id}/{tg_topic}/{tg_msg}"
+        return f"https://t.me/c/{channel_id}/{tg_topic}"
+    return f"https://t.me/c/{channel_id}/{max(1, int(tg_msg or 1))}"
+
+
+def format_sender_header(
+    sender_name: str,
+    *,
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
     if is_sender:
         return "<b>📱 我 (手机端)</b>\n" if not is_group else f"<b>📱 {escape_html(sender_name or '我')}</b>\n"
+    if mentioned_me:
+        who = escape_html(sender_name or ("群成员" if is_group else ""))
+        return f"<b>🔔@我 · {who}</b>\n" if who else "<b>🔔@我</b>\n"
     if is_group and sender_name:
         return f"<b>{escape_html(sender_name)}</b>\n"
     return ""
@@ -197,11 +128,17 @@ def format_text_message(
     sender_name: str = "",
     is_group: bool = False,
     is_sender: bool = False,
+    mentioned_me: bool = False,
     quote: dict[str, Any] | None = None,
     quote_mapped: bool = False,
 ) -> str:
     parts: list[str] = []
-    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
+    hdr = format_sender_header(
+        sender_name,
+        is_group=is_group,
+        is_sender=is_sender,
+        mentioned_me=mentioned_me,
+    )
     if hdr:
         parts.append(hdr)
     if quote and not quote_mapped:
@@ -211,7 +148,7 @@ def format_text_message(
     return "".join(parts).strip()
 
 
-# --- rich link cards ------------------------------------------------------
+# --- rich link cards & cover fetching -------------------------------------
 def detect_link_platform(url: str, app_name: str = "") -> tuple[str, str]:
     """Return `(badge_emoji, platform_label)` for known platforms."""
     host = (urlparse(url or "").netloc or "").lower()
@@ -234,6 +171,7 @@ def format_link_card(
     sender_name: str = "",
     is_group: bool = False,
     is_sender: bool = False,
+    mentioned_me: bool = False,
     cached_article: dict[str, Any] | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Render a Telegram HTML link card and optional `(button_label, button_url)`."""
@@ -250,7 +188,12 @@ def format_link_card(
     badge, platform = detect_link_platform(url, app_name)
 
     lines: list[str] = []
-    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender).rstrip("\n")
+    hdr = format_sender_header(
+        sender_name,
+        is_group=is_group,
+        is_sender=is_sender,
+        mentioned_me=mentioned_me,
+    ).rstrip("\n")
     if hdr:
         lines.append(hdr)
 
@@ -274,7 +217,7 @@ async def enrich_link_metadata(
     *,
     timeout: float = 5.0,
 ) -> dict[str, Any] | None:
-    """Optionally fetch lightweight OpenGraph metadata and cache it in `article_cache`."""
+    """Optionally fetch lightweight OpenGraph metadata (including `og:image`) and cache in `article_cache`."""
     if not url or not url.startswith(("http://", "https://")):
         return None
     if store is not None:
@@ -287,13 +230,14 @@ async def enrich_link_metadata(
     try:
         resp = await client.get(
             url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.1)"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
         )
         if resp.status_code >= 400:
             return None
         body = resp.text[:65536]
         og_title = _OG_TITLE_RE.search(body)
         og_desc = _OG_DESC_RE.search(body)
+        og_img = _OG_IMAGE_RE.search(body)
         raw_title = og_title.group(1) if og_title else ""
         if not raw_title:
             t_match = _TITLE_RE.search(body)
@@ -305,12 +249,59 @@ async def enrich_link_metadata(
             "account": "",
             "author": "",
             "published": 0,
-            "cover": "",
+            "cover": html.unescape(og_img.group(1)).strip() if og_img else "",
             "content": "",
         }
-        if store is not None and (data["title"] or data["description"]):
+        if store is not None and (data["title"] or data["description"] or data["cover"]):
             store.save_cached_article(url, data)
         return data
+    except Exception:
+        return None
+    finally:
+        if close_client:
+            await client.aclose()
+
+
+async def fetch_link_cover_photo(
+    cover_url: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+    max_bytes: int = 4 * 1024 * 1024,
+    timeout: float = 6.0,
+) -> tuple[bytes, str] | None:
+    """Download and validate an Official Account / article cover photo (`<= 4 MiB`).
+
+    Returns `(image_bytes, filename)` suitable for Telegram photo upload, or `None` on failure.
+    """
+    raw_url = (cover_url or "").strip()
+    if not raw_url.startswith(("http://", "https://")):
+        return None
+
+    close_client = http_client is None
+    client = http_client or httpx.AsyncClient(follow_redirects=True, timeout=timeout)
+    try:
+        resp = await client.get(
+            raw_url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+        )
+        if resp.status_code >= 400:
+            return None
+        raw = resp.content
+        if not raw or len(raw) > max_bytes:
+            return None
+
+        if raw.startswith(b"\xff\xd8\xff"):
+            return raw, "cover.jpg"
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return raw, "cover.png"
+        if raw[:6] in (b"GIF87a", b"GIF89a"):
+            return raw, "cover.gif"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            with Image.open(io.BytesIO(raw)) as img:
+                out = io.BytesIO()
+                img.convert("RGB").save(out, format="JPEG", quality=90)
+                return out.getvalue(), "cover.jpg"
+        return None
     except Exception:
         return None
     finally:
@@ -325,6 +316,7 @@ def format_chat_history_summary(
     sender_name: str = "",
     is_group: bool = False,
     is_sender: bool = False,
+    mentioned_me: bool = False,
     max_preview_items: int = 8,
 ) -> str:
     """Compact in-chat Telegram HTML summary for a WeChat `49/19` combined chat history."""
@@ -333,7 +325,12 @@ def format_chat_history_summary(
     items = chat_history.get("items") or []
 
     lines: list[str] = []
-    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender).rstrip("\n")
+    hdr = format_sender_header(
+        sender_name,
+        is_group=is_group,
+        is_sender=is_sender,
+        mentioned_me=mentioned_me,
+    ).rstrip("\n")
     if hdr:
         lines.append(hdr)
     lines.append(f"🗂 <b>{escape_html(title)}</b> ({len(items)} 条)")
@@ -458,13 +455,36 @@ def format_contact_card(
     sender_name: str = "",
     is_group: bool = False,
     is_sender: bool = False,
+    mentioned_me: bool = False,
 ) -> str:
-    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
     kind = "公众号名片" if card.get("is_official") else "个人名片"
     nick = escape_html(str(card.get("nickname") or card.get("wxid") or "未知"))
     alias = str(card.get("alias") or card.get("wxid") or "").strip()
     extra = f"\n微信号: <code>{escape_html(alias)}</code>" if alias else ""
     return f"{hdr}🪪 <b>[{kind}] {nick}</b>{extra}"
+
+
+def build_location_venue(
+    loc: dict[str, Any],
+    *,
+    sender_prefix: str = "",
+) -> tuple[str, str] | None:
+    """Build `(title, address)` for Telegram `InputMediaVenue`, or `None` if bare coordinates only."""
+    poi = " ".join(str(loc.get("poi_name") or loc.get("name") or "").split())
+    label = " ".join(str(loc.get("label") or loc.get("address") or "").split())
+    if not poi and not label:
+        return None
+
+    base_title = poi or label
+    title = f"{sender_prefix}{base_title}" if sender_prefix else base_title
+    if label and label != base_title:
+        address = label
+    elif loc.get("lat") is not None and loc.get("lng") is not None:
+        address = f"{loc.get('lat')}, {loc.get('lng')}"
+    else:
+        address = base_title
+    return title[:128], address[:256]
 
 
 def format_location(
@@ -473,8 +493,9 @@ def format_location(
     sender_name: str = "",
     is_group: bool = False,
     is_sender: bool = False,
+    mentioned_me: bool = False,
 ) -> str:
-    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
     poi = escape_html(str(loc.get("poi_name") or ""))
     label = escape_html(str(loc.get("label") or ""))
     lat = loc.get("lat")

@@ -9,11 +9,14 @@ import sys
 from typing import Any
 
 from telethon import TelegramClient, events
+from telethon.tl import types
 
 from .client import WeChatdClient
+from .commands import UI_CALLBACK_PREFIX
 from .core import PAY_CALLBACK_PREFIX, BridgeConfig, BridgeCore, load_config, parse_proxy_url
 from .login import NUMPAD_PREFIX
 from .store import Store
+from .tgtransfer import download_file_fast
 
 log = logging.getLogger("tg_bridge")
 
@@ -52,12 +55,9 @@ async def run_bridge(config: BridgeConfig) -> None:
     )
 
     await bot.start(bot_token=config.tg_bot_token)
+    bot_me = await bot.get_me()
     await user.connect()
     user_authorized = bool(await user.is_user_authorized())
-    if not user_authorized:
-        log.warning(
-            "Telegram user session is not authorized yet. Send `/login tg` to your bot in private chat to sign in via inline numpad."
-        )
 
     core = BridgeCore(
         config=config,
@@ -67,6 +67,18 @@ async def run_bridge(config: BridgeConfig) -> None:
         user=user,
         user_authorized=user_authorized,
     )
+
+    # Arm one-time security pairing code when no owner is bound yet
+    if store.owner is None:
+        core.start_pairing(bot_username=str(getattr(bot_me, "username", "") or ""))
+    elif not user_authorized:
+        log.warning(
+            "Telegram user session is not authorized yet. Send `/login tg` or `/login tg qr` to your bot in private chat."
+        )
+
+    # Register scoped `/` command menus for private chat & groups/forums (best-effort)
+    with contextlib.suppress(Exception):
+        await core.register_bot_commands()
 
     # Pre-warm contacts cache (best-effort)
     with contextlib.suppress(Exception):
@@ -79,12 +91,25 @@ async def run_bridge(config: BridgeConfig) -> None:
             core.user_authorized = True
         with contextlib.suppress(Exception):
             await event.answer()
-        with contextlib.suppress(Exception):
-            await event.edit(text, buttons=buttons, parse_mode="html")
+        # In QR stage a separate photo message was sent, so avoid overwriting with text-only edit if QR active
+        if core.tg_login.session.stage != "qr":
+            with contextlib.suppress(Exception):
+                await event.edit(text, buttons=buttons, parse_mode="html")
 
     @bot.on(events.CallbackQuery(pattern=rf"^{PAY_CALLBACK_PREFIX}"))
     async def _on_pay_claim(event: events.CallbackQuery.Event) -> None:
         res = await core.handle_pay_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{UI_CALLBACK_PREFIX}"))
+    async def _on_ui_picker(event: events.CallbackQuery.Event) -> None:
+        res = await core.commands.handle_ui_callback(
             event.data,
             sender_id=event.sender_id,
             chat_id=int(event.chat_id),
@@ -113,8 +138,38 @@ async def run_bridge(config: BridgeConfig) -> None:
                     reply_msg_id = int(raw_reply)
         return topic_id, reply_msg_id
 
+    async def _extract_reply_media_for_addsticker(event: Any) -> tuple[bytes | None, str]:
+        with contextlib.suppress(Exception):
+            replied = await event.get_reply_message()
+            if replied is None:
+                return None, ""
+            if (
+                getattr(replied, "sticker", None) is not None
+                or getattr(replied, "photo", None) is not None
+                or getattr(replied, "document", None) is not None
+            ):
+                mime = str(getattr(getattr(replied, "file", None), "mime_type", "") or "")
+                raw = bytes(await download_file_fast(bot, replied))
+                return raw, mime
+        return None, ""
+
+    def _handle_migration_service_message(message: Any, chat_id: int) -> bool:
+        action = getattr(message, "action", None)
+        if action is None:
+            return False
+        if isinstance(action, types.MessageActionChatMigrateTo) and getattr(action, "channel_id", None):
+            core.handle_chat_migration(chat_id, int(f"-100{action.channel_id}"))
+            return True
+        if isinstance(action, types.MessageActionChannelMigrateFrom) and getattr(action, "chat_id", None):
+            core.handle_chat_migration(-abs(int(action.chat_id)), chat_id)
+            return True
+        return False
+
     @bot.on(events.NewMessage())
     async def _on_bot_message(event: events.NewMessage.Event) -> None:
+        if _handle_migration_service_message(event.message, int(event.chat_id)):
+            return
+
         raw_text = (event.raw_text or "").strip()
         if event.is_private and core.tg_login.session.stage == "password" and raw_text and not raw_text.startswith("/"):
             reply_text, buttons = await core.tg_login.handle_password_message(
@@ -127,7 +182,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
             return
 
-        if raw_text.startswith("/"):
+        if raw_text.startswith("/") and not raw_text.startswith("//"):
             topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
             cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
             if not event.is_private and cmd_token in ("/recall", "/revoke"):
@@ -142,6 +197,13 @@ async def run_bridge(config: BridgeConfig) -> None:
                     )
                 return
 
+            reply_media_bytes: bytes | None = None
+            reply_media_mime = ""
+            if cmd_token == "/addsticker" and reply_msg_id:
+                cached = core._recent_stickers.get((int(event.chat_id), int(reply_msg_id)))
+                if cached is None:
+                    reply_media_bytes, reply_media_mime = await _extract_reply_media_for_addsticker(event)
+
             chat = await event.get_chat()
             await core.commands.handle_command(
                 text=raw_text,
@@ -150,6 +212,10 @@ async def run_bridge(config: BridgeConfig) -> None:
                 topic_id=topic_id,
                 is_private=bool(event.is_private),
                 is_forum=bool(getattr(chat, "forum", False)),
+                cmd_msg_id=int(event.message.id),
+                reply_to_msg_id=reply_msg_id,
+                reply_media_bytes=reply_media_bytes,
+                reply_media_mime=reply_media_mime,
             )
             return
 
@@ -158,10 +224,12 @@ async def run_bridge(config: BridgeConfig) -> None:
 
     @user.on(events.NewMessage(outgoing=True))
     async def _on_user_outgoing(event: events.NewMessage.Event) -> None:
+        if _handle_migration_service_message(event.message, int(event.chat_id)):
+            return
         if event.is_private:
             return
         raw_text = (event.raw_text or "").strip()
-        if raw_text.startswith("/"):
+        if raw_text.startswith("/") and not raw_text.startswith("//"):
             cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
             if cmd_token in ("/recall", "/revoke"):
                 topic_id, reply_msg_id = _extract_topic_and_reply(event.message)

@@ -18,18 +18,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 from telethon import Button
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, RPCError
 from telethon.tl import functions, types
 
 from .client import TargetMismatchError, VoiceUnavailableError, WeChatdClient, WeChatdError
-from .commands import CommandRouter
+from .commands import (
+    GROUP_BOT_COMMANDS,
+    PRIVATE_BOT_COMMANDS,
+    CommandRouter,
+)
 from .formatting import (
+    build_location_venue,
     build_wechat_quote_prefix,
     chat_history_filename,
     convert_unicode_to_wechat_emojis,
     enrich_link_metadata,
     escape_html,
+    fetch_link_cover_photo,
     format_chat_history_summary,
     format_contact_card,
     format_link_card,
@@ -44,16 +51,22 @@ from .formatting import (
     format_transfer,
     render_chat_history_html,
 )
-from .login import TelegramLoginFlow, WeChatLoginFlow
+from .login import PairingGuard, TelegramLoginFlow, WeChatLoginFlow
 from .media import (
     MediaConversionError,
     VoiceSendHook,
     animated_to_webm_sticker,
+    is_static_image_document,
     normalize_avatar_jpeg,
     silk_to_opus,
     tg_sticker_to_png_or_gif,
     tg_voice_to_audio_file,
     tg_voice_to_wav_segments,
+)
+from .sticker_packs import (
+    StickerPackError,
+    StickerPackManager,
+    parse_addsticker_args,
 )
 from .store import Store
 from .tgtransfer import download_file_fast, upload_file_fast
@@ -68,6 +81,7 @@ PAY_CALLBACK_PREFIX = "wxpay:"
 
 _TRANSIENT_ERRORS = (FloodWaitError, ConnectionError, TimeoutError, OSError)
 _MENTION_RE = re.compile(r"@([^\s@]+)")
+_ALL_MENTION_TOKENS = frozenset({"notify@all", "@all", "all"})
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:
@@ -118,6 +132,17 @@ def parse_proxy_url(proxy_url: str) -> tuple[Any, ...] | dict[str, Any] | None:
     return cfg
 
 
+def _is_topic_deleted_error(exc: BaseException) -> bool:
+    """Return True when Telegram reports that a Forum Topic was deleted or invalid."""
+    cls_name = type(exc).__name__
+    if cls_name == "TopicDeletedError":
+        return True
+    msg = str(getattr(exc, "message", "") or str(exc) or "").upper()
+    if any(tok in msg for tok in ("TOPIC_DELETED", "TOPIC_ID_INVALID", "MESSAGE THREAD NOT FOUND")):
+        return True
+    return isinstance(exc, RPCError) and getattr(exc, "code", 0) == 400 and "TOPIC" in msg and "DELETED" in msg
+
+
 @dataclass
 class BridgeConfig:
     tg_api_id: int
@@ -135,7 +160,7 @@ class BridgeConfig:
     novnc_port: int = 6080
     log_level: str = "INFO"
     album_window_sec: float = 0.8
-    group_create_min_interval_sec: float = 3.0
+    group_create_min_interval_sec: float = 20.0
     outbox_max_age_sec: float = 24 * 3600
     outbox_max_items: int = 2000
     outbox_max_retries: int = 0
@@ -143,11 +168,19 @@ class BridgeConfig:
     outbox_max_backoff_sec: float = 300.0
     outbox_poll_interval_sec: float = 5.0
     enrich_links: bool = False
+    oa_cover_photo: bool = True
     voice_out_format: str = "m4a"
     native_voice_out: bool = True
     native_voice_max_sec: float = 120.0
     auto_revoke_on_delete: bool = True
     recall_notice_ttl_sec: float = 5.0
+    title_direct: str = "{name}"
+    title_group: str = "👥 {name}"
+    skip_threads: tuple[str, ...] = ("weixin",)
+    emoji_to_wechat: bool = False
+    sticker_pack_auto: str = "off"
+    sticker_pack_title_prefix: str = "微信表情"
+    sticker_pack_emoji: str = "😊"
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -220,6 +253,18 @@ def load_config(
     data_dir_raw = merged_env.get("BRIDGE_DATA_DIR") or merged_env.get("DATA_DIR") or str(br_sec.get("data_dir") or "data")
     db_path_raw = merged_env.get("BRIDGE_DB_PATH") or str(br_sec.get("db_path") or "")
 
+    # skip_threads: env comma-separated or TOML list
+    if "SKIP_THREADS" in merged_env:
+        skip_threads = tuple(x.strip() for x in merged_env["SKIP_THREADS"].split(",") if x.strip())
+    elif isinstance(br_sec.get("skip_threads"), list):
+        skip_threads = tuple(str(x).strip() for x in br_sec["skip_threads"] if str(x).strip())
+    else:
+        skip_threads = ("weixin",)
+
+    sticker_auto = _get("STICKER_PACK_AUTO", br_sec.get("sticker_pack_auto"), "off").strip().lower()
+    if sticker_auto not in ("off", "direct", "all"):
+        sticker_auto = "off"
+
     return BridgeConfig(
         tg_api_id=int(raw_api_id),
         tg_api_hash=api_hash,
@@ -247,7 +292,7 @@ def load_config(
             _get("ALBUM_WINDOW_SEC", _first_val(br_sec.get("album_window_sec"), br_sec.get("album_debounce_s")), "0.8")
         ),
         group_create_min_interval_sec=float(
-            _get("GROUP_CREATE_MIN_INTERVAL_SEC", br_sec.get("group_create_min_interval_sec"), "3.0")
+            _get("GROUP_CREATE_MIN_INTERVAL_SEC", br_sec.get("group_create_min_interval_sec"), "20.0")
         ),
         outbox_max_age_sec=float(_get("OUTBOX_MAX_AGE_SEC", ob_sec.get("max_age_sec"), str(24 * 3600))),
         outbox_max_items=int(_get("OUTBOX_MAX_ITEMS", ob_sec.get("max_items"), "2000")),
@@ -255,7 +300,8 @@ def load_config(
         outbox_base_backoff_sec=float(_get("OUTBOX_BASE_BACKOFF_SEC", ob_sec.get("base_backoff_s"), "2.0")),
         outbox_max_backoff_sec=float(_get("OUTBOX_MAX_BACKOFF_SEC", ob_sec.get("max_backoff_s"), "300.0")),
         outbox_poll_interval_sec=float(_get("OUTBOX_POLL_INTERVAL_SEC", ob_sec.get("poll_interval_s"), "5.0")),
-        enrich_links=_get("ENRICH_LINKS", br_sec.get("enrich_links"), "0").lower() in ("1", "true", "yes"),
+        enrich_links=_get("ENRICH_LINKS", br_sec.get("enrich_links"), "0").lower() in ("1", "true", "yes", "on"),
+        oa_cover_photo=_get("OA_COVER_PHOTO", br_sec.get("oa_cover_photo"), "1").lower() in ("1", "true", "yes", "on"),
         voice_out_format=_get("VOICE_OUT_FORMAT", br_sec.get("voice_out_format"), "m4a").lower(),
         native_voice_out=_get(
             "NATIVE_VOICE_OUT",
@@ -283,6 +329,15 @@ def load_config(
                 "5.0",
             )
         ),
+        title_direct=_get("TITLE_DIRECT", br_sec.get("title_direct"), "{name}") or "{name}",
+        title_group=_get("TITLE_GROUP", br_sec.get("title_group"), "👥 {name}") or "👥 {name}",
+        skip_threads=skip_threads,
+        emoji_to_wechat=_get("EMOJI_TO_WECHAT", br_sec.get("emoji_to_wechat"), "0").lower()
+        in ("1", "true", "yes", "on"),
+        sticker_pack_auto=sticker_auto,
+        sticker_pack_title_prefix=_get("STICKER_PACK_TITLE_PREFIX", br_sec.get("sticker_pack_title_prefix"), "微信表情")
+        or "微信表情",
+        sticker_pack_emoji=_get("STICKER_PACK_EMOJI", br_sec.get("sticker_pack_emoji"), "😊") or "😊",
     )
 
 
@@ -310,6 +365,8 @@ class BridgeCore:
         voice_send_hook: VoiceSendHook | None = None,
         pilk_module: Any = None,
         ffmpeg_bin: str = "ffmpeg",
+        link_http_client: httpx.AsyncClient | None = None,
+        sticker_pack_manager: StickerPackManager | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -320,10 +377,18 @@ class BridgeCore:
         self.voice_send_hook = voice_send_hook
         self.pilk_module = pilk_module
         self.ffmpeg_bin = ffmpeg_bin
+        self.link_http_client = link_http_client
 
-        self.tg_login = TelegramLoginFlow(user, bot)
+        self.pairing = PairingGuard()
+        self.tg_login = TelegramLoginFlow(user, bot, on_authorized=self._mark_user_authorized)
         self.wx_login = WeChatLoginFlow(wechat, bot, store)
         self.commands = CommandRouter(self)
+        self.sticker_packs = sticker_pack_manager or StickerPackManager(
+            store,
+            bot_token=config.tg_bot_token,
+            proxy=config.tg_proxy,
+            ffmpeg_bin=ffmpeg_bin,
+        )
 
         # In-memory caches & concurrency guards
         self._contacts: dict[str, dict[str, Any]] = {}
@@ -342,12 +407,16 @@ class BridgeCore:
         # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer)
         self._album_buffers: dict[str, _AlbumBuffer] = {}
 
-        # Cached bot username/id for group invitation
+        # Cached bot username/id for group invitation & sticker pack short_name
         self._bot_entity: Any = None
         self._bot_id: int | None = None
 
         # Recent text snippets for outgoing reply quote context: (tg_chat, tg_msg) -> (sender_name, text)
         self._msg_snippets: dict[tuple[int, int], tuple[str, str]] = {}
+
+        # Tiny bounded cache of recent sticker bytes for instant `/addsticker`
+        self._recent_stickers: OrderedDict[tuple[int, int], tuple[bytes, str]] = OrderedDict()
+        self._recent_stickers_cap = 32
 
         # In-flight manual payment/red-packet callback tokens preventing double-tap races
         self._pay_inflight: set[str] = set()
@@ -358,8 +427,43 @@ class BridgeCore:
         self._handled_tg_deletes: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._handled_recall_cmds: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._notice_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         self._stop_event = asyncio.Event()
+
+    def _mark_user_authorized(self) -> None:
+        self.user_authorized = True
+
+    def start_pairing(self, *, bot_username: str = "") -> str:
+        """Arm the one-time pairing guard when no owner is bound yet."""
+        return self.pairing.start(
+            bot_username=bot_username,
+            reason=f"wechat-linux-tg has no owner yet (mode={self.mode}).",
+        )
+
+    async def register_bot_commands(self) -> bool:
+        """Register scoped Telegram `/` command menus for private chats and groups/forums."""
+        scopes = (
+            (types.BotCommandScopeUsers(), PRIVATE_BOT_COMMANDS),
+            (types.BotCommandScopeChats(), GROUP_BOT_COMMANDS),
+        )
+        custom_setter = getattr(self.bot, "set_bot_commands", None)
+        if callable(custom_setter):
+            await custom_setter(scopes)
+            return True
+
+        if not callable(self.bot):
+            return False
+
+        ok = True
+        for scope, items in scopes:
+            cmds = [types.BotCommand(command=cmd, description=desc) for cmd, desc in items]
+            try:
+                await self.bot(functions.bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=cmds))
+            except Exception as exc:
+                ok = False
+                log.warning("Could not set bot commands for %s: %s", type(scope).__name__, exc)
+        return ok
 
     @property
     def mode(self) -> str:
@@ -375,6 +479,33 @@ class BridgeCore:
             return bool(self.user_authorized)
         fn = getattr(self.user, "is_connected", None)
         return bool(fn()) if callable(fn) else True
+
+    def is_skipped_thread(self, thread_id: str) -> bool:
+        tid = (thread_id or "").strip()
+        return bool(tid and tid in self.config.skip_threads)
+
+    def _is_mentioned_me(self, data: dict[str, Any]) -> bool:
+        if bool(data.get("is_sender")):
+            return False
+        thread_id = str(data.get("thread_id") or "").strip()
+        is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
+        if not is_group:
+            return False
+        self_wxid = (self.store.get("self_wxid") or "").strip()
+        raw_mentions = data.get("mentions")
+        if isinstance(raw_mentions, list):
+            for item in raw_mentions:
+                tok = str(item or "").strip()
+                if not tok:
+                    continue
+                if tok.lower() in _ALL_MENTION_TOKENS:
+                    return True
+                if self_wxid and tok == self_wxid:
+                    return True
+        text = str(data.get("text") or "")
+        if "@所有人" in text or "@All" in text:
+            return True
+        return False
 
     def _claim_tg_msg(self, tg_chat: int, tg_msg_id: int) -> bool:
         key = (int(tg_chat), int(tg_msg_id))
@@ -411,9 +542,11 @@ class BridgeCore:
 
     def format_chat_title(self, wx_id: str, *, is_group: bool = False, fallback: str = "") -> str:
         name = self.contact_display_name(wx_id, fallback=fallback)
-        if is_group and not name.startswith("👥"):
-            return f"👥 {name}"
-        return name
+        tmpl = (self.config.title_group if is_group else self.config.title_direct) or "{name}"
+        if is_group and name.startswith("👥") and tmpl.lstrip().startswith("👥"):
+            return name
+        rendered = tmpl.replace("{name}", name).strip()
+        return rendered or name
 
     async def get_group_members(self, room_id: str, *, max_age_sec: float = 300.0) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -436,6 +569,38 @@ class BridgeCore:
             return True
         return thread_id.startswith("gh_")
 
+    def handle_chat_migration(self, old_chat_id: int, new_chat_id: int) -> bool:
+        """Seamlessly migrate SQLite bindings, msgmap, and caches when a Basic Group upgrades to a Supergroup."""
+        old_raw = int(old_chat_id)
+        new_raw = int(new_chat_id)
+        old_chat = old_raw if old_raw < 0 else -abs(old_raw)
+        new_s = str(abs(new_raw))
+        if str(new_raw).startswith("-100"):
+            new_chat = new_raw
+        else:
+            new_chat = int(f"-100{new_s}")
+        if old_chat == new_chat:
+            return False
+
+        self.store.migrate_chat(old_chat, new_chat)
+        if self.store.forum_chat == old_chat:
+            self.store.forum_chat = new_chat
+        if self.store.oa_forum_chat == old_chat:
+            self.store.oa_forum_chat = new_chat
+
+        for (cid, mid), val in list(self._msg_snippets.items()):
+            if cid == old_chat:
+                self._msg_snippets[(new_chat, mid)] = val
+                self._msg_snippets.pop((cid, mid), None)
+
+        for (cid, mid), sval in list(self._recent_stickers.items()):
+            if cid == old_chat:
+                self._recent_stickers[(new_chat, mid)] = sval
+                self._recent_stickers.pop((cid, mid), None)
+
+        log.info("Migrated upgraded Telegram group %s -> %s", old_chat, new_chat)
+        return True
+
     async def resolve_target(
         self,
         thread_id: str,
@@ -450,7 +615,7 @@ class BridgeCore:
         1. If `is_official_account` and `oa_forum_chat` is configured -> topic in `oa_forum_chat`
            (EVEN WHEN `mode == "groups"`!).
         2. If `mode == "topics"` -> existing topic/standalone group in `topics`, or create topic in `forum_chat`.
-        3. If `mode == "groups"` -> existing chat in `threads`, or create Telegram group silently via `user`.
+        3. If `mode == "groups"` -> existing chat in `threads`, or create Telegram Basic Group silently via `user`.
         """
         async with self._route_lock(thread_id):
             is_oa = is_official_account or thread_id.startswith("gh_")
@@ -491,9 +656,25 @@ class BridgeCore:
             self.store.link(thread_id, chat_id, title)
             return chat_id, 0
 
+    async def _recreate_deleted_topic(
+        self,
+        thread_id: str,
+        *,
+        is_group: bool = False,
+        is_official_account: bool = False,
+        fallback_name: str = "",
+    ) -> tuple[int, int]:
+        """Unlink a deleted Telegram Forum Topic and create a replacement topic transparently."""
+        self.store.unlink_topic(thread_id)
+        return await self.resolve_target(
+            thread_id,
+            is_group=is_group,
+            is_official_account=is_official_account,
+            fallback_name=fallback_name,
+        )
+
     async def _create_forum_topic(self, forum_chat: int, title: str, *, icon_color: int) -> int:
         clean_title = (title or "WeChat")[:128]
-        # Support custom test helper on mock client OR real Telethon CreateForumTopicRequest
         creator = getattr(self.bot, "create_forum_topic", None)
         if callable(creator):
             res = await creator(forum_chat, title=clean_title, icon_color=icon_color)
@@ -524,6 +705,14 @@ class BridgeCore:
             self._bot_id = getattr(me, "id", None)
         return self._bot_entity
 
+    @staticmethod
+    def _extract_created_chat(result: Any) -> Any:
+        chats = getattr(result, "chats", None)
+        if not chats:
+            inner = getattr(result, "updates", None)
+            chats = getattr(inner, "chats", None)
+        return chats[0] if chats else None
+
     async def _create_bridge_group(self, thread_id: str, title: str) -> int:
         if self.user is None:
             raise RuntimeError("groups mode auto-creation requires an authenticated Telethon `user` client")
@@ -538,39 +727,64 @@ class BridgeCore:
             bot_me = await self._ensure_bot_identity()
             bot_ref = getattr(bot_me, "username", None) or bot_me
 
-            # Support custom test helper OR real Telethon MTProto channel/megagroup creation
+            # Support custom test helper OR real Telethon MTProto Basic Group creation
             helper = getattr(self.user, "create_bridge_group", None)
             if callable(helper):
                 chat_id = int(await helper(clean_title, bot=bot_ref))
             else:
-                created = await self.user(
-                    functions.channels.CreateChannelRequest(
-                        title=clean_title,
-                        about=f"WeChat bridge: {thread_id}",
-                        megagroup=True,
-                    )
-                )
-                channel = created.chats[0]
-                chat_id = int(f"-100{channel.id}")
                 bot_input = await self.user.get_input_entity(bot_ref)
-                await self.user(functions.channels.InviteToChannelRequest(channel=channel, users=[bot_input]))
-                with contextlib.suppress(Exception):
-                    await self.user(
-                        functions.channels.EditAdminRequest(
-                            channel=channel,
-                            user_id=bot_input,
-                            admin_rights=types.ChatAdminRights(
-                                change_info=True,
-                                post_messages=True,
-                                edit_messages=True,
-                                delete_messages=True,
-                                invite_users=True,
-                                pin_messages=True,
-                                manage_topics=True,
-                            ),
-                            rank="WeChat Bridge",
+                chat_id = 0
+                try:
+                    # Prefer Basic Group (CreateChatRequest) so we don't consume the 500 supergroup/channel quota!
+                    created_basic = await self.user(
+                        functions.messages.CreateChatRequest(
+                            users=[bot_input],
+                            title=clean_title,
                         )
                     )
+                    basic_chat = self._extract_created_chat(created_basic)
+                    if basic_chat is not None and getattr(basic_chat, "id", None):
+                        raw_cid = abs(int(basic_chat.id))
+                        chat_id = -raw_cid
+                        with contextlib.suppress(Exception):
+                            await self.user(
+                                functions.messages.EditChatAdminRequest(
+                                    chat_id=raw_cid,
+                                    user_id=bot_input,
+                                    is_admin=True,
+                                )
+                            )
+                except Exception:
+                    log.debug("CreateChatRequest failed for %s; falling back to supergroup", thread_id, exc_info=True)
+
+                if chat_id == 0:
+                    created = await self.user(
+                        functions.channels.CreateChannelRequest(
+                            title=clean_title,
+                            about=f"WeChat bridge: {thread_id}",
+                            megagroup=True,
+                        )
+                    )
+                    channel = self._extract_created_chat(created)
+                    chat_id = int(f"-100{channel.id}")
+                    await self.user(functions.channels.InviteToChannelRequest(channel=channel, users=[bot_input]))
+                    with contextlib.suppress(Exception):
+                        await self.user(
+                            functions.channels.EditAdminRequest(
+                                channel=channel,
+                                user_id=bot_input,
+                                admin_rights=types.ChatAdminRights(
+                                    change_info=True,
+                                    post_messages=True,
+                                    edit_messages=True,
+                                    delete_messages=True,
+                                    invite_users=True,
+                                    pin_messages=True,
+                                    manage_topics=True,
+                                ),
+                                rank="WeChat Bridge",
+                            )
+                        )
 
             self._last_group_created_at = time.monotonic()
 
@@ -740,7 +954,7 @@ class BridgeCore:
 
     async def _handle_message_created(self, data: dict[str, Any], *, from_outbox: bool = False) -> None:
         thread_id = str(data.get("thread_id") or "").strip()
-        if not thread_id:
+        if not thread_id or self.is_skipped_thread(thread_id):
             return
         msg_uid = str(data.get("msg_uid") or "").strip()
         svr_id = str(data.get("svr_id") or "").strip()
@@ -781,11 +995,12 @@ class BridgeCore:
             )
             return
 
+        fallback_name = sender_name if not is_group else thread_id
         tg_chat, tg_topic = await self.resolve_target(
             thread_id,
             is_group=is_group,
             is_official_account=is_oa,
-            fallback_name=sender_name if not is_group else thread_id,
+            fallback_name=fallback_name,
         )
 
         # Resolve Telegram reply_to if quoting a mapped message
@@ -813,14 +1028,36 @@ class BridgeCore:
         if thread_id in self._album_buffers:
             await self.flush_album(thread_id)
 
-        await self._deliver_single_message(
-            data=data,
-            thread_id=thread_id,
-            tg_chat=tg_chat,
-            tg_topic=tg_topic,
-            reply_to=reply_to,
-            quote_mapped=quote_mapped,
-        )
+        try:
+            await self._deliver_single_message(
+                data=data,
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                reply_to=reply_to,
+                quote_mapped=quote_mapped,
+            )
+        except Exception as exc:
+            if tg_topic > 0 and _is_topic_deleted_error(exc):
+                log.info("Forum topic %s:%s deleted; recreating topic for %s", tg_chat, tg_topic, thread_id)
+                tg_chat, tg_topic = await self._recreate_deleted_topic(
+                    thread_id,
+                    is_group=is_group,
+                    is_official_account=is_oa,
+                    fallback_name=fallback_name,
+                )
+                new_reply_to = tg_topic if (tg_topic > 0 and not quote_mapped) else reply_to
+                await self._deliver_single_message(
+                    data=data,
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    reply_to=new_reply_to,
+                    quote_mapped=quote_mapped,
+                )
+            else:
+                raise
+
         # Mark mobile/WeChat-originated self-sent messages in `sent` after delivery so `/recall`
         # and Telegram single-message delete auto-revoke work on phone-sent messages too!
         if is_sender and svr_id:
@@ -859,10 +1096,12 @@ class BridgeCore:
         reply_to: int | None,
         quote_mapped: bool,
     ) -> None:
+        _ = tg_topic
         msg_uid = str(data.get("msg_uid") or "")
         svr_id = str(data.get("svr_id") or "")
         is_sender = bool(data.get("is_sender"))
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
+        mentioned_me = self._is_mentioned_me(data)
         sender_name = str(data.get("sender_name") or "")
         msg_type = str(data.get("msg_type") or "unknown").lower()
         text = str(data.get("text") or "")
@@ -872,6 +1111,9 @@ class BridgeCore:
         send_kw: dict[str, Any] = {"parse_mode": "html"}
         if reply_to:
             send_kw["reply_to"] = reply_to
+        # Mute mobile self-sent sync messages so the user's phone notifications don't double-ring
+        if is_sender and not mentioned_me:
+            send_kw["silent"] = True
 
         if msg_type == "text":
             rendered = format_text_message(
@@ -879,6 +1121,7 @@ class BridgeCore:
                 sender_name=sender_name,
                 is_group=is_group,
                 is_sender=is_sender,
+                mentioned_me=mentioned_me,
                 quote=quote,
                 quote_mapped=quote_mapped,
             )
@@ -892,12 +1135,14 @@ class BridgeCore:
         if msg_type == "image":
             await self._deliver_media_item(
                 data=data, thread_id=thread_id, tg_chat=tg_chat, send_kw=send_kw,
-                fallback_label="[图片]", quote_mapped=quote_mapped,
+                fallback_label="[图片]", quote_mapped=quote_mapped, mentioned_me=mentioned_me,
             )
             return
 
         if msg_type == "voice":
-            await self._deliver_voice(data=data, thread_id=thread_id, tg_chat=tg_chat, send_kw=send_kw)
+            await self._deliver_voice(
+                data=data, thread_id=thread_id, tg_chat=tg_chat, send_kw=send_kw, mentioned_me=mentioned_me,
+            )
             return
 
         if msg_type in ("video", "file"):
@@ -906,11 +1151,14 @@ class BridgeCore:
                 fallback_label="[视频]" if msg_type == "video" else "[文件]",
                 force_document=(msg_type == "file"),
                 quote_mapped=quote_mapped,
+                mentioned_me=mentioned_me,
             )
             return
 
         if msg_type == "sticker":
-            await self._deliver_sticker(data=data, thread_id=thread_id, tg_chat=tg_chat, send_kw=send_kw)
+            await self._deliver_sticker(
+                data=data, thread_id=thread_id, tg_chat=tg_chat, send_kw=send_kw, mentioned_me=mentioned_me,
+            )
             return
 
         if msg_type == "link":
@@ -918,17 +1166,35 @@ class BridgeCore:
             url = str(link.get("url") or "")
             cached = self.store.get_cached_article(url) if url else None
             if cached is None and self.config.enrich_links and url:
-                cached = await enrich_link_metadata(url, self.store)
+                cached = await enrich_link_metadata(url, self.store, self.link_http_client)
             rendered, btn_label, btn_url = format_link_card(
                 link,
                 sender_name=sender_name,
                 is_group=is_group,
                 is_sender=is_sender,
+                mentioned_me=mentioned_me,
                 cached_article=cached,
             )
             if btn_label and btn_url:
                 send_kw["buttons"] = [[Button.url(btn_label, btn_url)]]
-            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+
+            cover_url = str(
+                link.get("thumb_url")
+                or link.get("cover")
+                or (cached or {}).get("cover")
+                or ""
+            ).strip()
+            sent = None
+            if self.config.oa_cover_photo and cover_url:
+                cover_hit = await fetch_link_cover_photo(cover_url, http_client=self.link_http_client)
+                if cover_hit is not None:
+                    cover_bytes, cover_name = cover_hit
+                    buf = io.BytesIO(cover_bytes)
+                    buf.name = cover_name
+                    sent = await self.bot.send_file(tg_chat, buf, caption=rendered, **send_kw)
+
+            if sent is None:
+                sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(
                 sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
                 sender_name=sender_name, snippet_text=str(link.get("title") or url),
@@ -940,7 +1206,11 @@ class BridgeCore:
                 "title": "聊天记录", "desc": text, "items": [],
             }
             summary = format_chat_history_summary(
-                ch, sender_name=sender_name, is_group=is_group, is_sender=is_sender,
+                ch,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
             )
             html_bytes = render_chat_history_html(ch)
             fname = chat_history_filename(ch)
@@ -957,7 +1227,13 @@ class BridgeCore:
 
         if msg_type == "card":
             card = data.get("card") if isinstance(data.get("card"), dict) else {}
-            rendered = format_contact_card(card, sender_name=sender_name, is_group=is_group, is_sender=is_sender)
+            rendered = format_contact_card(
+                card,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
             sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(
                 sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
@@ -968,10 +1244,39 @@ class BridgeCore:
         if msg_type == "location":
             loc = data.get("location") if isinstance(data.get("location"), dict) else {}
             lat, lng = loc.get("lat"), loc.get("lng")
-            rendered = format_location(loc, sender_name=sender_name, is_group=is_group, is_sender=is_sender)
+            rendered = format_location(
+                loc,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
             if lat is not None and lng is not None:
-                geo = types.InputMediaGeoPoint(types.InputGeoPoint(lat=float(lat), long=float(lng)))
-                sent = await self.bot.send_file(tg_chat, geo, caption=rendered, **send_kw)
+                if is_sender:
+                    sender_prefix = "📱 我: "
+                elif mentioned_me:
+                    sender_prefix = f"🔔@我 · {sender_name or '群成员'}: "
+                elif is_group and sender_name:
+                    sender_prefix = f"{sender_name}: "
+                else:
+                    sender_prefix = ""
+
+                venue_pair = build_location_venue(loc, sender_prefix=sender_prefix)
+                if venue_pair is not None:
+                    v_title, v_addr = venue_pair
+                    venue = types.InputMediaVenue(
+                        geo_point=types.InputGeoPoint(lat=float(lat), long=float(lng)),
+                        title=v_title,
+                        address=v_addr,
+                        provider="",
+                        venue_id="",
+                        venue_type="",
+                    )
+                    venue_kw = {k: v for k, v in send_kw.items() if k != "parse_mode"}
+                    sent = await self.bot.send_file(tg_chat, venue, **venue_kw)
+                else:
+                    geo = types.InputMediaGeoPoint(types.InputGeoPoint(lat=float(lat), long=float(lng)))
+                    sent = await self.bot.send_file(tg_chat, geo, caption=rendered, **send_kw)
             else:
                 sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(
@@ -1058,6 +1363,7 @@ class BridgeCore:
             sender_name=sender_name,
             is_group=is_group,
             is_sender=is_sender,
+            mentioned_me=mentioned_me,
             quote=quote,
             quote_mapped=quote_mapped,
         )
@@ -1076,6 +1382,7 @@ class BridgeCore:
         fallback_label: str,
         force_document: bool = False,
         quote_mapped: bool = False,
+        mentioned_me: bool = False,
     ) -> None:
         msg_uid = str(data.get("msg_uid") or "")
         svr_id = str(data.get("svr_id") or "")
@@ -1086,7 +1393,9 @@ class BridgeCore:
         quote = data.get("quote") if isinstance(data.get("quote"), dict) else None
 
         caption_parts: list[str] = []
-        hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender).rstrip("\n")
+        hdr = format_sender_header(
+            sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me,
+        ).rstrip("\n")
         if hdr:
             caption_parts.append(hdr)
         if quote and not quote_mapped:
@@ -1149,6 +1458,7 @@ class BridgeCore:
         thread_id: str,
         tg_chat: int,
         send_kw: dict[str, Any],
+        mentioned_me: bool = False,
     ) -> None:
         msg_uid = str(data.get("msg_uid") or "")
         svr_id = str(data.get("svr_id") or "")
@@ -1156,7 +1466,9 @@ class BridgeCore:
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
         media = data.get("media") if isinstance(data.get("media"), dict) else {}
-        caption = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender).rstrip("\n") or None
+        caption = format_sender_header(
+            sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me,
+        ).rstrip("\n") or None
 
         raw: bytes | None = None
         if msg_uid:
@@ -1200,13 +1512,16 @@ class BridgeCore:
         thread_id: str,
         tg_chat: int,
         send_kw: dict[str, Any],
+        mentioned_me: bool = False,
     ) -> None:
         msg_uid = str(data.get("msg_uid") or "")
         svr_id = str(data.get("svr_id") or "")
         is_sender = bool(data.get("is_sender"))
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
-        hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender).rstrip("\n")
+        hdr = format_sender_header(
+            sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me,
+        ).rstrip("\n")
 
         raw: bytes | None = None
         mime = ""
@@ -1224,15 +1539,150 @@ class BridgeCore:
             payload, out_mime = await animated_to_webm_sticker(raw, ffmpeg_bin=self.ffmpeg_bin)
             buf = io.BytesIO(payload)
             buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.gif"
+            cached_bytes, cached_mime = payload, out_mime
         else:
             buf = io.BytesIO(raw)
             buf.name = "sticker.webp" if "webp" in mime.lower() else "sticker.png"
+            cached_bytes, cached_mime = raw, mime or "image/webp"
 
         sent = await self.bot.send_file(tg_chat, buf, caption=hdr or None, **send_kw)
         self._record_tg_msg(
             sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
             sender_name=sender_name, snippet_text="[表情]",
         )
+        sent_id = getattr(sent, "id", None)
+        if sent_id is not None:
+            self._recent_stickers[(int(tg_chat), int(sent_id))] = (cached_bytes, cached_mime)
+            while len(self._recent_stickers) > self._recent_stickers_cap:
+                self._recent_stickers.popitem(last=False)
+
+        auto_mode = self.config.sticker_pack_auto
+        if (
+            not is_sender
+            and auto_mode in ("all", "direct")
+            and (auto_mode == "all" or not is_group)
+            and self.store.owner is not None
+        ):
+            await self._auto_collect_sticker(cached_bytes, cached_mime)
+
+    async def _auto_collect_sticker(self, raw_bytes: bytes, mime: str) -> None:
+        owner = self.store.owner
+        if owner is None:
+            return
+        try:
+            bot_me = await self._ensure_bot_identity()
+            bot_username = str(getattr(bot_me, "username", "") or "bot")
+            await self.sticker_packs.collect_sticker(
+                owner_id=int(owner),
+                bot_username=bot_username,
+                raw_bytes=raw_bytes,
+                mime=mime,
+                kind="auto",
+                title_prefix=self.config.sticker_pack_title_prefix,
+                default_emoji=self.config.sticker_pack_emoji,
+                is_auto=True,
+            )
+        except Exception as exc:
+            log.debug("Background auto-collect sticker skipped: %s", exc)
+
+    # --- manual /addsticker command ---------------------------------------
+    async def handle_addsticker_command(
+        self,
+        *,
+        arg: str = "",
+        tg_chat: int,
+        cmd_msg_id: int = 0,
+        tg_topic: int = 0,
+        reply_to_msg_id: int | None = None,
+        reply_media_bytes: bytes | None = None,
+        reply_media_mime: str = "",
+    ) -> dict[str, Any]:
+        """Collect a replied WeChat or Telegram sticker/image into a Telegram Sticker Pack."""
+        reply_target = cmd_msg_id if cmd_msg_id > 0 else (tg_topic if tg_topic > 0 else None)
+        kw_reply: dict[str, Any] = {"parse_mode": "html"}
+        if reply_target:
+            kw_reply["reply_to"] = reply_target
+
+        owner = self.store.owner
+        if owner is None:
+            await self.bot.send_message(tg_chat, "⚠️ 尚未绑定主人账号，请先私聊机器人完成登录。", **kw_reply)
+            return {"status": "no_owner"}
+
+        effective_reply = (
+            int(reply_to_msg_id)
+            if (reply_to_msg_id is not None and int(reply_to_msg_id) > 0 and int(reply_to_msg_id) != int(tg_topic))
+            else None
+        )
+        if not effective_reply and reply_media_bytes is None:
+            await self.bot.send_message(
+                tg_chat,
+                "请<b>回复</b>要收藏的表情或图片消息，再发送 <code>/addsticker [包名] [Emoji]</code>。",
+                **kw_reply,
+            )
+            return {"status": "no_reply"}
+
+        try:
+            alias, emoji = parse_addsticker_args(arg)
+        except ValueError:
+            await self.bot.send_message(tg_chat, "⚠️ 该贴纸包名称为系统保留别名，请换一个名称。", **kw_reply)
+            return {"status": "reserved_alias"}
+
+        raw_bytes = reply_media_bytes
+        mime = reply_media_mime
+        if raw_bytes is None and effective_reply is not None:
+            cached = self._recent_stickers.get((int(tg_chat), effective_reply))
+            if cached is not None:
+                raw_bytes, mime = cached
+            else:
+                entry = self.store.wx_entry_for_tg(tg_chat, effective_reply, side="bot") or self.store.wx_entry_for_tg(
+                    tg_chat, effective_reply, side="user"
+                )
+                if entry and entry[1]:
+                    with contextlib.suppress(WeChatdError):
+                        raw_bytes, mime = await self.wechat.download_media(str(entry[1]), tier="full")
+
+        if not raw_bytes:
+            await self.bot.send_message(tg_chat, "⚠️ 未能读取被回复消息的表情或图片内容。", **kw_reply)
+            return {"status": "no_media"}
+
+        try:
+            bot_me = await self._ensure_bot_identity()
+            bot_username = str(getattr(bot_me, "username", "") or "bot")
+            res = await self.sticker_packs.collect_sticker(
+                owner_id=int(owner),
+                bot_username=bot_username,
+                raw_bytes=raw_bytes,
+                mime=mime,
+                kind="manual",
+                alias=alias,
+                emoji=emoji,
+                title_prefix=self.config.sticker_pack_title_prefix,
+                default_emoji=self.config.sticker_pack_emoji,
+                is_auto=False,
+            )
+        except ValueError:
+            await self.bot.send_message(tg_chat, "⚠️ 该贴纸包名称为系统保留别名，请换一个名称。", **kw_reply)
+            return {"status": "reserved_alias"}
+        except (StickerPackError, MediaConversionError) as exc:
+            await self.bot.send_message(
+                tg_chat,
+                f"❌ 收藏贴纸失败：<code>{escape_html(str(exc))}</code>",
+                **kw_reply,
+            )
+            return {"status": "error", "message": str(exc)}
+
+        title = escape_html(str(res.get("title") or "微信表情收藏"))
+        url = str(res.get("url") or "")
+        count = int(res.get("count") or 1)
+        used_emoji = escape_html(str(res.get("emoji") or "😊"))
+        if res.get("status") == "duplicate":
+            text = f"ℹ️ 这张表情已在贴纸包 <b>{title}</b> 中（共 <code>{count}</code> 张，{used_emoji}）"
+        else:
+            text = f"✅ 已收藏到贴纸包 <b>{title}</b>（第 <code>{count}</code> 张，{used_emoji}）"
+        if url:
+            kw_reply["buttons"] = [[Button.url("📦 打开贴纸包", url)]]
+        await self.bot.send_message(tg_chat, text, **kw_reply)
+        return res
 
     # --- album aggregation ------------------------------------------------
     async def _enqueue_album_item(self, thread_id: str, tg_chat: int, tg_topic: int, data: dict[str, Any]) -> None:
@@ -1301,18 +1751,22 @@ class BridgeCore:
 
         first = valid_items[0]
         is_group = bool(first.get("is_group")) or thread_id.endswith("@chatroom")
+        is_sender = bool(first.get("is_sender"))
         caption = format_sender_header(
             str(first.get("sender_name") or ""),
             is_group=is_group,
-            is_sender=bool(first.get("is_sender")),
+            is_sender=is_sender,
         ).rstrip("\n") or None
 
         send_kw: dict[str, Any] = {"parse_mode": "html"}
         if buf.tg_topic > 0:
             send_kw["reply_to"] = buf.tg_topic
+        if is_sender:
+            send_kw["silent"] = True
 
+        target_chat = buf.tg_chat
         try:
-            sent_list = await self.bot.send_file(buf.tg_chat, files, caption=caption, **send_kw)
+            sent_list = await self.bot.send_file(target_chat, files, caption=caption, **send_kw)
         except _TRANSIENT_ERRORS as exc:
             for item in valid_items:
                 self.store.enqueue_outbox(
@@ -1324,13 +1778,30 @@ class BridgeCore:
                     last_error=str(exc),
                 )
             return
+        except Exception as exc:
+            if buf.tg_topic > 0 and _is_topic_deleted_error(exc):
+                is_oa = self.is_official_account_thread(thread_id, first)
+                fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
+                target_chat, new_topic = await self._recreate_deleted_topic(
+                    thread_id,
+                    is_group=is_group,
+                    is_official_account=is_oa,
+                    fallback_name=fallback_name,
+                )
+                for bio in files:
+                    bio.seek(0)
+                if new_topic > 0:
+                    send_kw["reply_to"] = new_topic
+                sent_list = await self.bot.send_file(target_chat, files, caption=caption, **send_kw)
+            else:
+                raise
 
         sent_msgs = sent_list if isinstance(sent_list, list) else [sent_list]
         for msg_obj, item in zip(sent_msgs, valid_items, strict=False):
             item_svr = str(item.get("svr_id") or "")
             self._record_tg_msg(
                 msg_obj,
-                tg_chat=buf.tg_chat,
+                tg_chat=target_chat,
                 thread_id=thread_id,
                 msg_uid=str(item.get("msg_uid") or ""),
                 svr_id=item_svr,
@@ -1345,7 +1816,7 @@ class BridgeCore:
         thread_id = str(data.get("thread_id") or "").strip()
         svr_id = str(data.get("svr_id") or "").strip()
         replace_text = str(data.get("replace_text") or "")
-        if not thread_id:
+        if not thread_id or self.is_skipped_thread(thread_id):
             return
         if svr_id and (thread_id, svr_id) in self._tg_recalls:
             self._tg_recalls.discard((thread_id, svr_id))
@@ -1377,6 +1848,7 @@ class BridgeCore:
             hit = self.store.thread_for_topic(tg_chat, tg_topic)
             if hit:
                 return hit
+        # In a forum supergroup (`forum_chat` / `oa_forum_chat`), General topic (0) is NOT bound unless explicitly linked
         hit = self.store.thread_for_topic(tg_chat, 0)
         if hit:
             return hit
@@ -1434,6 +1906,11 @@ class BridgeCore:
         excerpt = (snippet[1] if snippet and snippet[1] else reply_text) or "[消息]"
         return build_wechat_quote_prefix(who, excerpt)
 
+    def _normalize_outgoing_text(self, text: str) -> str:
+        if self.config.emoji_to_wechat:
+            return convert_unicode_to_wechat_emojis(text or "")
+        return text or ""
+
     async def handle_tg_outgoing(
         self,
         *,
@@ -1453,6 +1930,10 @@ class BridgeCore:
         side: str = "user",
     ) -> dict[str, Any] | None:
         """Forward an outgoing Telegram message to WeChat via `wechatd` with echo dedup guard."""
+        # Internal note: messages starting with `//` stay strictly in Telegram
+        if (text or "").lstrip().startswith("//"):
+            return None
+
         thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
         if not thread_id:
             return None
@@ -1460,6 +1941,7 @@ class BridgeCore:
         inflight_ev = self._begin_inflight_send(thread_id)
         try:
             res: dict[str, Any] | None = None
+            norm_caption = self._normalize_outgoing_text(text)
             if media_kind == "location" and location is not None:
                 lat, lng, label = location
                 loc_text = f"📍 {label}\n({lat}, {lng})" if label else f"📍 位置 ({lat}, {lng})"
@@ -1469,25 +1951,33 @@ class BridgeCore:
                     thread_id,
                     media_bytes,
                     voice_duration=voice_duration,
-                    caption=text,
+                    caption=norm_caption,
                 )
             elif media_kind == "sticker" and media_bytes is not None:
                 conv_bytes, conv_name, wx_kind = await tg_sticker_to_png_or_gif(
                     media_bytes, media_mime, ffmpeg_bin=self.ffmpeg_bin,
                 )
                 res = await self.wechat.send_media(
-                    thread_id, wx_kind, conv_bytes, filename=conv_name, caption=text,
+                    thread_id, wx_kind, conv_bytes, filename=conv_name, caption=norm_caption,
                 )
             elif media_kind in ("photo", "video", "document") and media_bytes is not None:
-                wx_kind = "image" if media_kind == "photo" else ("video" if media_kind == "video" else "file")
+                if media_kind == "photo":
+                    wx_kind = "image"
+                elif media_kind == "video":
+                    wx_kind = "video"
+                elif is_static_image_document(media_mime, media_filename, media_bytes):
+                    # Telegram "Send as File" static raster image (<= 25 MiB) -> deliver as lossless WeChat image!
+                    wx_kind = "image"
+                else:
+                    wx_kind = "file"
                 fname = media_filename or (
                     "photo.jpg" if wx_kind == "image" else ("video.mp4" if wx_kind == "video" else "file.bin")
                 )
                 res = await self.wechat.send_media(
-                    thread_id, wx_kind, media_bytes, filename=fname, caption=text,
+                    thread_id, wx_kind, media_bytes, filename=fname, caption=norm_caption,
                 )
             else:
-                out_text = convert_unicode_to_wechat_emojis(text or "")
+                out_text = norm_caption
                 quote_prefix = self._build_reply_quote_prefix(
                     tg_chat,
                     reply_to_msg_id,
@@ -1572,7 +2062,7 @@ class BridgeCore:
                     if caption.strip():
                         cap_res = await self.wechat.send_text(
                             thread_id,
-                            convert_unicode_to_wechat_emojis(caption.strip()),
+                            self._normalize_outgoing_text(caption.strip()),
                         )
                         cap_svr = str(cap_res.get("svr_id") or "")
                         if cap_svr:
@@ -2047,6 +2537,19 @@ class BridgeCore:
         tg_chat = int(event.chat_id)
         tg_msg_id = int(msg.id)
 
+        # Detect Basic Group -> Supergroup migration service actions automatically
+        action = getattr(msg, "action", None)
+        if action is not None:
+            mig_to = getattr(action, "channel_id", None)
+            if isinstance(action, types.MessageActionChatMigrateTo) and mig_to:
+                self.handle_chat_migration(tg_chat, int(f"-100{mig_to}"))
+                return None
+            mig_from = getattr(action, "chat_id", None)
+            if isinstance(action, types.MessageActionChannelMigrateFrom) and mig_from:
+                self.handle_chat_migration(-abs(int(mig_from)), tg_chat)
+                return None
+            return None
+
         # Ignore bot-originated messages to avoid loops
         await self._ensure_bot_identity()
         sender_id = getattr(msg, "sender_id", None)
@@ -2063,7 +2566,8 @@ class BridgeCore:
                 return None
 
         text = str(getattr(msg, "raw_text", "") or "")
-        if text.startswith("/"):
+        # Ignore slash commands AND `//` internal Telegram-only notes
+        if text.startswith("/") or text.lstrip().startswith("//"):
             return None
 
         # Deduplicate across `user` and `bot` listeners in supergroups so each message forwards at most once.
@@ -2075,7 +2579,11 @@ class BridgeCore:
         reply_to_msg_id: int | None = None
         if reply_to_hdr is not None:
             if getattr(reply_to_hdr, "forum_topic", False):
-                tg_topic = int(getattr(reply_to_hdr, "reply_to_top_id", None) or getattr(reply_to_hdr, "reply_to_msg_id", 0) or 0)
+                tg_topic = int(
+                    getattr(reply_to_hdr, "reply_to_top_id", None)
+                    or getattr(reply_to_hdr, "reply_to_msg_id", 0)
+                    or 0
+                )
                 raw_reply = getattr(reply_to_hdr, "reply_to_msg_id", None)
                 if raw_reply and int(raw_reply) != tg_topic:
                     reply_to_msg_id = int(raw_reply)
@@ -2131,6 +2639,7 @@ class BridgeCore:
         elif getattr(msg, "document", None) is not None:
             media_kind = "document"
             media_filename = str(getattr(msg.file, "name", "") or "file.bin")
+            media_mime = str(getattr(msg.file, "mime_type", "") or "")
             media_bytes = bytes(await download_file_fast(downloader, msg))
 
         return await self.handle_tg_outgoing(
@@ -2227,11 +2736,14 @@ class BridgeCore:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        await self.tg_login.stop()
         for tid in list(self._album_buffers):
             with contextlib.suppress(Exception):
                 await self.flush_album(tid)
-        for task in list(self._notice_tasks):
+        for task in list(self._notice_tasks) + list(self._bg_tasks):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._notice_tasks.clear()
+        self._bg_tasks.clear()
+        await self.sticker_packs.close()

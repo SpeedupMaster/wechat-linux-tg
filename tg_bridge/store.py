@@ -1008,3 +1008,153 @@ class Store:
             if expired > 0 or overflow > 0:
                 self._add_outbox_drop_stats(expired=expired, overflow=overflow, now=ts)
         return expired, overflow
+
+    # --- sticker_packs & sticker_pack_items -------------------------------
+    def find_sticker_item_in_alias(self, kind: str, alias: str, content_hash: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT p.short_name, p.title, p.volume, p.count, i.file_id, i.emoji "
+            "FROM sticker_pack_items i "
+            "JOIN sticker_packs p ON p.short_name = i.short_name "
+            "WHERE p.kind = ? AND p.alias = ? AND i.content_hash = ? "
+            "LIMIT 1",
+            (kind, alias, content_hash),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "short_name": str(row[0]),
+            "title": str(row[1]),
+            "volume": int(row[2]),
+            "count": int(row[3]),
+            "file_id": str(row[4]),
+            "emoji": str(row[5]),
+        }
+
+    def get_active_sticker_pack(self, kind: str, alias: str, *, max_items: int = 120) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT short_name, kind, alias, volume, title, count, is_full "
+            "FROM sticker_packs "
+            "WHERE kind = ? AND alias = ? AND is_full = 0 AND count < ? "
+            "ORDER BY volume DESC LIMIT 1",
+            (kind, alias, int(max_items)),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "short_name": str(row[0]),
+            "kind": str(row[1]),
+            "alias": str(row[2]),
+            "volume": int(row[3]),
+            "title": str(row[4]),
+            "count": int(row[5]),
+            "is_full": bool(row[6]),
+        }
+
+    def next_sticker_pack_volume(self, kind: str, alias: str) -> int:
+        row = self.db.execute(
+            "SELECT COALESCE(MAX(volume), 0) FROM sticker_packs WHERE kind = ? AND alias = ?",
+            (kind, alias),
+        ).fetchone()
+        return (int(row[0]) if row else 0) + 1
+
+    def upsert_sticker_pack(
+        self,
+        short_name: str,
+        *,
+        kind: str,
+        alias: str,
+        volume: int,
+        title: str,
+        count: int = 0,
+        is_full: bool = False,
+    ) -> None:
+        now = int(time.time())
+        self.db.execute(
+            "INSERT INTO sticker_packs(short_name, kind, alias, volume, title, count, is_full, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(short_name) DO UPDATE SET "
+            "title = excluded.title, count = excluded.count, is_full = excluded.is_full, updated_at = excluded.updated_at",
+            (short_name, kind, alias, int(volume), title, int(count), 1 if is_full else 0, now, now),
+        )
+
+    def mark_sticker_pack_full(self, short_name: str, *, count: int | None = None) -> None:
+        now = int(time.time())
+        if count is None:
+            self.db.execute(
+                "UPDATE sticker_packs SET is_full = 1, updated_at = ? WHERE short_name = ?",
+                (now, short_name),
+            )
+        else:
+            self.db.execute(
+                "UPDATE sticker_packs SET is_full = 1, count = ?, updated_at = ? WHERE short_name = ?",
+                (int(count), now, short_name),
+            )
+
+    def delete_sticker_pack(self, short_name: str) -> None:
+        with self._tx():
+            self.db.execute("DELETE FROM sticker_pack_items WHERE short_name = ?", (short_name,))
+            self.db.execute("DELETE FROM sticker_packs WHERE short_name = ?", (short_name,))
+
+    def add_sticker_pack_item(
+        self,
+        short_name: str,
+        content_hash: str,
+        *,
+        file_id: str,
+        file_unique_id: str = "",
+        tg_doc_id: int = 0,
+        sticker_format: str = "static",
+        emoji: str = "😊",
+        max_items: int = 120,
+    ) -> int:
+        now = int(time.time())
+        with self._tx():
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO sticker_pack_items("
+                "short_name, content_hash, file_id, file_unique_id, tg_doc_id, sticker_format, emoji, created_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    short_name,
+                    content_hash,
+                    file_id or content_hash,
+                    file_unique_id,
+                    int(tg_doc_id),
+                    sticker_format,
+                    emoji,
+                    now,
+                ),
+            )
+            inserted = max(0, cur.rowcount)
+            cnt_row = self.db.execute(
+                "SELECT count FROM sticker_packs WHERE short_name = ?",
+                (short_name,),
+            ).fetchone()
+            base_count = int(cnt_row[0]) if cnt_row else 0
+            new_count = base_count + inserted
+            is_full = 1 if new_count >= int(max_items) else 0
+            self.db.execute(
+                "UPDATE sticker_packs SET count = ?, is_full = CASE WHEN is_full = 1 THEN 1 ELSE ? END, updated_at = ? "
+                "WHERE short_name = ?",
+                (new_count, is_full, now, short_name),
+            )
+            return new_count
+
+    def list_sticker_packs(self) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT short_name, kind, alias, volume, title, count, is_full, updated_at "
+            "FROM sticker_packs ORDER BY updated_at DESC, volume DESC"
+        ).fetchall()
+        return [
+            {
+                "short_name": str(r[0]),
+                "kind": str(r[1]),
+                "alias": str(r[2]),
+                "volume": int(r[3]),
+                "title": str(r[4]),
+                "count": int(r[5]),
+                "is_full": bool(r[6]),
+                "updated_at": int(r[7]),
+            }
+            for r in rows
+        ]
+
