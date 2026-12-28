@@ -47,16 +47,26 @@ from .formatting import (
     enrich_link_metadata,
     escape_html,
     fetch_link_cover_photo,
+    format_call_record,
+    format_channels_card,
     format_chat_history_summary,
     format_contact_card,
+    format_favorite_note,
+    format_group_announcement,
+    format_group_note,
     format_link_card,
     format_location,
+    format_location_sharing,
+    format_mini_program_meta,
+    format_oa_secondary_articles,
     format_pat,
     format_quote_blockquote,
     format_red_packet,
     format_revoke_notice,
     format_sender_header,
+    format_split_bill,
     format_system,
+    format_template_notification,
     format_text_message,
     format_transfer,
     render_chat_history_html,
@@ -72,6 +82,7 @@ from .media import (
     tg_sticker_to_png_or_gif,
     tg_voice_to_audio_file,
     tg_voice_to_wav_segments,
+    wxgf_to_sticker,
 )
 from .reader import ReaderServer
 from .social import (
@@ -845,11 +856,23 @@ class BridgeCore:
         await self._sync_chat_avatar(chat_id, thread_id)
         return chat_id
 
+    async def _fetch_contact_avatar_bytes(self, wx_id: str, fallback_url: str = "") -> bytes | None:
+        clean_id = (wx_id or "").strip()
+        if clean_id:
+            with contextlib.suppress(Exception):
+                raw_avatar = await self.wechat.avatar(clean_id)
+                if raw_avatar:
+                    return raw_avatar
+        url = (fallback_url or str((self._contacts.get(clean_id) or {}).get("avatar_url") or "")).strip()
+        if url.startswith(("http://", "https://")):
+            cover_client = self.link_http_client or (self.social._ensure_http() if self.config.article_proxy else None)
+            hit = await fetch_link_cover_photo(url, http_client=cover_client)
+            if hit is not None:
+                return hit[0]
+        return None
+
     async def _sync_chat_avatar(self, chat_id: int, wx_id: str) -> bool:
-        try:
-            raw_avatar = await self.wechat.avatar(wx_id)
-        except Exception:
-            return False
+        raw_avatar = await self._fetch_contact_avatar_bytes(wx_id)
         if not raw_avatar:
             return False
         try:
@@ -1016,6 +1039,8 @@ class BridgeCore:
         is_oa = self.is_official_account_thread(thread_id, data)
         sender_name = str(data.get("sender_name") or "").strip()
         msg_type = str(data.get("msg_type") or "unknown").lower()
+        if msg_type in ("ignored", "message.ignored"):
+            return
 
         # Self-sent deduplication (including concurrent SSE-before-HTTP-return race guard!)
         if is_sender:
@@ -1155,6 +1180,7 @@ class BridgeCore:
         quote: dict[str, Any] | None = None,
         quote_mapped: bool = False,
         extra_text: str = "",
+        extra_html: str = "",
     ) -> str | None:
         parts: list[str] = []
         hdr = format_sender_header(
@@ -1170,6 +1196,9 @@ class BridgeCore:
         clean_note = (extra_text or "").strip()
         if clean_note:
             parts.append(escape_html(convert_wechat_emojis(clean_note)))
+        clean_html = (extra_html or "").strip()
+        if clean_html:
+            parts.append(clean_html)
         joined = "\n".join(p for p in parts if p).strip()
         return joined or None
 
@@ -1256,9 +1285,26 @@ class BridgeCore:
         if user_note.strip():
             rendered = f"{rendered}\n💬 {escape_html(convert_wechat_emojis(user_note.strip()))}"
 
+        bot_uname = await self._get_bot_username() if self.reader.enabled else ""
+        wrap_url = (
+            (lambda u: self.reader.build_article_url(u, bot_username=bot_uname))
+            if self.reader.enabled
+            else None
+        )
+        extra_blocks = [
+            blk
+            for blk in (
+                format_oa_secondary_articles(link.get("articles"), wrap_url=wrap_url),
+                format_mini_program_meta(link.get("mini_program")),
+            )
+            if blk
+        ]
+        extra_html = "\n".join(extra_blocks)
+        if extra_html:
+            rendered = f"{rendered}\n{extra_html}"
+
         if effective_url:
             if self.reader.enabled:
-                bot_uname = await self._get_bot_username()
                 reader_url = self.reader.build_article_url(effective_url, bot_username=bot_uname)
                 if reader_url:
                     send_kw["buttons"] = [
@@ -1315,6 +1361,7 @@ class BridgeCore:
                     quote=quote,
                     quote_mapped=quote_mapped,
                     extra_text=user_note,
+                    extra_html=extra_html,
                 )
                 buf = io.BytesIO(card_png)
                 buf.name = "link_card.png"
@@ -1539,12 +1586,10 @@ class BridgeCore:
             if self.config.render_image_cards:
                 card_wxid = str(card.get("wxid") or card.get("username") or "").strip()
                 is_oa_card = bool(card.get("is_official")) or card_wxid.startswith("gh_")
-                avatar_bytes: bytes | None = None
-                if card_wxid:
-                    with contextlib.suppress(Exception):
-                        av = await self.wechat.avatar(card_wxid)
-                        if av:
-                            avatar_bytes = av
+                avatar_bytes = await self._fetch_contact_avatar_bytes(
+                    card_wxid,
+                    fallback_url=str(card.get("avatar_url") or ""),
+                )
                 card_png = await asyncio.to_thread(
                     render_contact_card,
                     nickname=convert_wechat_emojis(str(card.get("nickname") or "")),
@@ -1781,6 +1826,157 @@ class BridgeCore:
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
 
+        if msg_type == "call":
+            call_info = data.get("call") if isinstance(data.get("call"), dict) else {"text": text}
+            rendered = format_call_record(
+                call_info,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=str(call_info.get("text") or "[通话]"),
+            )
+            return
+
+        if msg_type in ("channels", "channels_live"):
+            ch_info = data.get("channels") if isinstance(data.get("channels"), dict) else {"title": text}
+            is_live = msg_type == "channels_live"
+            rendered = format_channels_card(
+                ch_info,
+                is_live=is_live,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
+            thumb_url = str(ch_info.get("thumb_url") or "").strip()
+            sent = None
+            if thumb_url.startswith(("http://", "https://")) and (
+                self.config.oa_cover_photo or self.config.render_image_cards
+            ):
+                cover_client = self.link_http_client or (
+                    self.social._ensure_http() if self.config.article_proxy else None
+                )
+                cover_hit = await fetch_link_cover_photo(thumb_url, http_client=cover_client)
+                if cover_hit is not None:
+                    cover_bytes, cover_name = cover_hit
+                    buf = io.BytesIO(cover_bytes)
+                    buf.name = cover_name
+                    sent = await self.bot.send_file(tg_chat, buf, caption=rendered, **send_kw)
+            if sent is None:
+                sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent,
+                tg_chat=tg_chat,
+                thread_id=thread_id,
+                msg_uid=msg_uid,
+                svr_id=svr_id,
+                sender_name=sender_name,
+                snippet_text=str(ch_info.get("title") or ("[视频号直播]" if is_live else "[视频号]")),
+            )
+            return
+
+        if msg_type == "group_note":
+            note = data.get("note") if isinstance(data.get("note"), dict) else {"title": "群接龙", "raw": text}
+            rendered = format_group_note(
+                note,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=str(note.get("title") or "[群接龙]"),
+            )
+            return
+
+        if msg_type == "group_announcement":
+            note = data.get("note") if isinstance(data.get("note"), dict) else {"text": text}
+            rendered = format_group_announcement(
+                note,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=str(note.get("text") or "[群公告]"),
+            )
+            return
+
+        if msg_type == "note":
+            note = data.get("note") if isinstance(data.get("note"), dict) else {"title": "收藏笔记", "excerpt": text}
+            rendered = format_favorite_note(
+                note,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=str(note.get("title") or "[收藏笔记]"),
+            )
+            return
+
+        if msg_type == "template_notification":
+            notif = data.get("note") if isinstance(data.get("note"), dict) else {"title": text or "服务通知"}
+            rendered = format_template_notification(
+                notif,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+                mentioned_me=mentioned_me,
+            )
+            notif_url = str(notif.get("url") or "").strip()
+            if notif_url.startswith(("http://", "https://")):
+                send_kw["buttons"] = [[Button.url("🔗 查看详情", notif_url)]]
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=str(notif.get("title") or "[服务通知]"),
+            )
+            return
+
+        if msg_type == "split_bill":
+            payment = data.get("payment") if isinstance(data.get("payment"), dict) else None
+            rendered = format_split_bill(
+                payment,
+                text=text,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+            )
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=text or "[群收款]",
+            )
+            return
+
+        if msg_type == "location_sharing":
+            rendered = format_location_sharing(
+                text,
+                sender_name=sender_name,
+                is_group=is_group,
+                is_sender=is_sender,
+            )
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text="[实时位置共享]",
+            )
+            return
+
         if msg_type == "system":
             sent = await self.bot.send_message(tg_chat, format_system(text), **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
@@ -1934,6 +2130,35 @@ class BridgeCore:
             sender_name=sender_name, snippet_text="[语音]",
         )
 
+    async def _download_sticker_cdn(
+        self,
+        cdn_url: str,
+        *,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> bytes | None:
+        url = (cdn_url or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return None
+        close_client = self.link_http_client is None
+        client = self.link_http_client or httpx.AsyncClient(follow_redirects=True, timeout=8.0)
+        try:
+            resp = await client.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+                follow_redirects=True,
+            )
+            if resp.status_code >= 400:
+                return None
+            body = resp.content
+            if not body or len(body) > max_bytes:
+                return None
+            return body
+        except Exception:
+            return None
+        finally:
+            if close_client:
+                await client.aclose()
+
     async def _deliver_sticker(
         self,
         *,
@@ -1948,31 +2173,84 @@ class BridgeCore:
         is_sender = bool(data.get("is_sender"))
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
+        media = data.get("media") if isinstance(data.get("media"), dict) else {}
+        cdn_url = str(media.get("cdn_url") or "").strip()
         hdr = format_sender_header(
             sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me,
         ).rstrip("\n")
 
         raw: bytes | None = None
         mime = ""
+        tried_cdn = False
         if msg_uid:
             with contextlib.suppress(WeChatdError):
                 raw, mime = await self.wechat.download_media(msg_uid, tier="full")
+        if not raw and cdn_url:
+            tried_cdn = True
+            raw = await self._download_sticker_cdn(cdn_url)
+            mime = ""
         if not raw:
             text = f"{hdr + chr(10) if hdr else ''}🙂 [表情]"
             sent = await self.bot.send_message(tg_chat, text, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
 
-        is_gif = raw[:6] in (b"GIF87a", b"GIF89a") or "gif" in mime.lower()
-        if is_gif:
-            payload, out_mime = await animated_to_webm_sticker(raw, ffmpeg_bin=self.ffmpeg_bin)
-            buf = io.BytesIO(payload)
-            buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.gif"
-            cached_bytes, cached_mime = payload, out_mime
-        else:
-            buf = io.BytesIO(raw)
-            buf.name = "sticker.webp" if "webp" in mime.lower() else "sticker.png"
-            cached_bytes, cached_mime = raw, mime or "image/webp"
+        buf: io.BytesIO | None = None
+        cached_bytes: bytes = raw
+        cached_mime: str = mime
+
+        is_wxgf = raw[:4] == b"wxgf" or "wxgf" in mime.lower()
+        if is_wxgf:
+            try:
+                payload, out_mime = await wxgf_to_sticker(raw, ffmpeg_bin=self.ffmpeg_bin)
+                buf = io.BytesIO(payload)
+                buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.webp"
+                cached_bytes, cached_mime = payload, out_mime
+            except MediaConversionError as exc:
+                log.debug("WXGF sticker transcode failed (%s); trying CDN fallback if available", exc)
+                if cdn_url and not tried_cdn:
+                    cdn_raw = await self._download_sticker_cdn(cdn_url)
+                    if cdn_raw:
+                        if cdn_raw[:4] == b"wxgf":
+                            with contextlib.suppress(MediaConversionError):
+                                payload, out_mime = await wxgf_to_sticker(cdn_raw, ffmpeg_bin=self.ffmpeg_bin)
+                                buf = io.BytesIO(payload)
+                                buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.webp"
+                                cached_bytes, cached_mime = payload, out_mime
+                        else:
+                            raw = cdn_raw
+                            mime = ""
+                            is_wxgf = False
+                if buf is None and is_wxgf:
+                    text = f"{hdr + chr(10) if hdr else ''}🙂 [表情]"
+                    sent = await self.bot.send_message(tg_chat, text, **send_kw)
+                    self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
+                    return
+
+        if buf is None:
+            is_webm = raw[:4] == b"\x1a\x45\xdf\xa3" or "webm" in mime.lower()
+            is_gif = raw[:6] in (b"GIF87a", b"GIF89a") or "gif" in mime.lower()
+            if is_webm:
+                buf = io.BytesIO(raw)
+                buf.name = "sticker.webm"
+                cached_bytes, cached_mime = raw, "video/webm"
+            elif is_gif:
+                payload, out_mime = await animated_to_webm_sticker(raw, ffmpeg_bin=self.ffmpeg_bin)
+                buf = io.BytesIO(payload)
+                buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.gif"
+                cached_bytes, cached_mime = payload, out_mime
+            elif (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or "webp" in mime.lower():
+                buf = io.BytesIO(raw)
+                buf.name = "sticker.webp"
+                cached_bytes, cached_mime = raw, "image/webp"
+            elif raw.startswith(b"\xff\xd8\xff") or "jpeg" in mime.lower():
+                buf = io.BytesIO(raw)
+                buf.name = "sticker.jpg"
+                cached_bytes, cached_mime = raw, "image/jpeg"
+            else:
+                buf = io.BytesIO(raw)
+                buf.name = "sticker.png"
+                cached_bytes, cached_mime = raw, mime or "image/png"
 
         sent = await self.bot.send_file(tg_chat, buf, caption=hdr or None, **send_kw)
         self._record_tg_msg(

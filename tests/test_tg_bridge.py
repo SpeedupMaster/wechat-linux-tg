@@ -60,10 +60,12 @@ from tg_bridge.media import (
     SILK_SAMPLE_RATE,
     MediaConversionError,
     animated_to_webm_sticker,
+    extract_wxgf_partitions,
     silk_to_opus,
     strip_silk_header,
     tg_sticker_to_png_or_gif,
     tg_voice_to_audio_file,
+    wxgf_to_sticker,
 )
 from tg_bridge.reader import ReaderServer
 from tg_bridge.social import (
@@ -3007,5 +3009,381 @@ async def test_core_visual_cards_text_share_upgrade_and_inplace_payment_dimming(
         await core.stop()
         await wechat.close()
         store.close()
+
+
+async def test_wxgf_partition_extractor_and_transcode() -> None:
+    # 1. Multi-partition WXGF container (Annex-B HEVC alpha stream + ISO-BMFF ftyp color stream)
+    hevc_alpha = b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff" + b"\x11" * 32
+    mp4_color = b"\x00\x00\x00\x18ftyphevc\x00\x00\x00\x00hevc" + b"\x22" * 64
+    wxgf_blob = b"wxgf\x10\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00" + hevc_alpha + mp4_color
+
+    parts = extract_wxgf_partitions(wxgf_blob)
+    assert len(parts) == 2
+    assert parts[0] == hevc_alpha
+    assert parts[1] == mp4_color
+
+    with pytest.raises(MediaConversionError):
+        extract_wxgf_partitions(b"not_wxgf_header")
+
+    # 2. wxgf_to_sticker: 2-stream alphamerge -> VP9 WebM (`video/webm`)
+    fake_webm = b"\x1a\x45\xdf\xa3FAKE_VP9_WEBM_STICKER"
+
+    async def fake_ffmpeg_webm(cmd: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 30.0) -> bytes:
+        _ = (stdin_bytes, timeout)
+        out_file = Path(cmd[-1])
+        out_file.write_bytes(fake_webm)
+        return b""
+
+    with patch("tg_bridge.media._run_subprocess", side_effect=fake_ffmpeg_webm):
+        out_bytes, out_mime = await wxgf_to_sticker(wxgf_blob)
+    assert out_mime == "video/webm"
+    assert out_bytes == fake_webm
+
+    # 3. wxgf_to_sticker: when WebM transcode fails, falls back to 1st-frame 512px RGBA WebP (`image/webp`)
+    frame_png = _make_png_bytes((30, 160, 240))
+
+    async def fake_ffmpeg_png_fallback(
+        cmd: list[str], *, stdin_bytes: bytes | None = None, timeout: float = 30.0
+    ) -> bytes:
+        _ = (stdin_bytes, timeout)
+        out_file = Path(cmd[-1])
+        if out_file.suffix == ".webm":
+            raise MediaConversionError("vp9 unavailable")
+        out_file.write_bytes(frame_png)
+        return b""
+
+    with patch("tg_bridge.media._run_subprocess", side_effect=fake_ffmpeg_png_fallback):
+        fb_bytes, fb_mime = await wxgf_to_sticker(wxgf_blob)
+    assert fb_mime == "image/webp"
+    with Image.open(io.BytesIO(fb_bytes)) as im_webp:
+        assert im_webp.format == "WEBP"
+        assert max(im_webp.size) == 512
+
+
+async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_path: Path) -> None:
+    # Nested 49/19 HTML & partial-text quote unit checks
+    q_html = format_quote_blockquote(
+        {
+            "sender_name": "鲍勃",
+            "type": "file",
+            "text": "架构规范.pdf",
+            "partial_text": "零注入双容器隔离",
+        }
+    )
+    assert "鲍勃" in q_html and "「零注入双容器隔离」" in q_html and "架构规范.pdf" in q_html
+
+    nested_html = render_chat_history_html(
+        {
+            "title": "主群聊天记录",
+            "items": [
+                {
+                    "sender": "爱丽丝",
+                    "time": "10:00",
+                    "type": "chat_history",
+                    "content": "子群记录",
+                    "nested_title": "研发子群记录",
+                    "nested_items": [
+                        {"sender": "查理", "time": "09:45", "type": "text", "content": "全链路压测通过"}
+                    ],
+                }
+            ],
+        }
+    ).decode("utf-8")
+    assert '<details class="nested">' in nested_html
+    assert "研发子群记录" in nested_html
+    assert "全链路压测通过" in nested_html
+
+    # End-to-end BridgeCore delivery of all Category B message types, WXGF + CDN stickers, and HTTP avatar fallback
+    cover_png = _make_png_bytes((240, 120, 40))
+    avatar_png = _make_png_bytes((60, 180, 120))
+    cdn_webp = _make_webp_bytes()
+    hevc_part = b"\x00\x00\x00\x18ftyphevc\x00\x00\x00\x00hevc" + b"\x33" * 48
+    wxgf_raw = b"wxgf\x10\x00\x00\x00\x00\x00\x00\x01" + hevc_part
+
+    def ext_http_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == "https://finder.qpic.cn/ch_cover.png":
+            return httpx.Response(200, content=cover_png, headers={"Content-Type": "image/png"})
+        if u == "https://wx.qlogo.cn/wecom_avatar.png":
+            return httpx.Response(200, content=avatar_png, headers={"Content-Type": "image/png"})
+        if u == "https://emoji.qpic.cn/cdn_fallback.webp":
+            return httpx.Response(200, content=cdn_webp, headers={"Content-Type": "image/webp"})
+        return httpx.Response(404)
+
+    def wechatd_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/media/m_st_wxgf":
+            return httpx.Response(200, content=wxgf_raw, headers={"Content-Type": "image/wxgf"})
+        if req.url.path == "/v1/media/m_st_cdn":
+            return httpx.Response(404, json={"error": "not_on_disk"})
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "catb_bridge.db")
+    store.owner = 42
+    store.link("wxid_alice", -1009901, "Alice")
+
+    cfg = _make_config(tmp_path)
+    cfg.render_image_cards = False
+    cfg.oa_cover_photo = True
+    cfg.web_app_url = "https://reader.example.com"
+
+    bot = FakeBot()
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(ext_http_handler), follow_redirects=False)
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(wechatd_handler))
+    core = BridgeCore(cfg, store, wechat, bot, FakeUser(), link_http_client=ext_http)
+
+    fake_webm = b"\x1a\x45\xdf\xa3WXGF_TRANSCODED_WEBM"
+
+    async def fake_wxgf_transcode(data: bytes, *, ffmpeg_bin: str = "ffmpeg", max_bytes: int = 262144) -> tuple[bytes, str]:
+        _ = (ffmpeg_bin, max_bytes)
+        assert data.startswith(b"wxgf")
+        return fake_webm, "video/webm"
+
+    try:
+        # 0. `message.ignored` must not create a group or send anything
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_ign_1",
+                    "thread_id": "wxid_unlinked",
+                    "svr_id": "0",
+                    "msg_type": "message.ignored",
+                },
+            }
+        )
+        assert not bot.sent_messages and not bot.sent_files
+
+        # 1. VoIP video call (`call`)
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_call_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_call_1",
+                    "msg_type": "call",
+                    "call": {"media": "video", "text": "通话时长 08:15"},
+                },
+            }
+        )
+        assert "📹 <b>视频通话</b>：通话时长 08:15" in bot.sent_messages[-1]["text"]
+
+        # 2. Channels post (`channels` with cover photo) & Channels Live (`channels_live`)
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_ch_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_ch_1",
+                    "msg_type": "channels",
+                    "channels": {
+                        "author": "极客公园",
+                        "title": "年度硬件拆解",
+                        "duration_sec": 65.0,
+                        "thumb_url": "https://finder.qpic.cn/ch_cover.png",
+                    },
+                },
+            }
+        )
+        assert "🎬 <b>视频号 · 极客公园</b> (1:05)" in (bot.sent_files[-1]["caption"] or "")
+
+        await core.handle_event(
+            {
+                "id": 4,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_chlive_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_chlive_1",
+                    "msg_type": "channels_live",
+                    "channels": {"host": "央视新闻", "title": "晚间直播", "live_status": "live"},
+                },
+            }
+        )
+        assert "🔴 <b>视频号直播 · 央视新闻</b>（直播中）" in bot.sent_messages[-1]["text"]
+
+        # 3. Group solitaire, announcement, favorite note, template notification (with button), split bill, location sharing
+        for idx, (mtype, extra, expected_sub) in enumerate(
+            [
+                ("group_note", {"note": {"title": "露营报名", "entries": ["1. Alice", "2. Bob"]}}, "群接龙 · 露营报名"),
+                ("group_announcement", {"note": {"text": "今晚十点停机维护"}}, "群公告"),
+                ("note", {"note": {"title": "读书摘录", "excerpt": "深入理解计算机系统", "media_count": 2}}, "含 2 个媒体附件"),
+                (
+                    "template_notification",
+                    {
+                        "note": {
+                            "title": "支付成功凭证",
+                            "source_name": "微信支付",
+                            "url": "https://pay.weixin.qq.com/receipt/1",
+                            "fields": [{"key": "付款金额", "value": "￥66.00"}],
+                        }
+                    },
+                    "微信支付 · 支付成功凭证",
+                ),
+                ("split_bill", {"text": "群收款：晚餐 AA"}, "[群收款]"),
+                ("location_sharing", {"text": "发起了位置共享"}, "[实时位置共享]"),
+            ],
+            start=10,
+        ):
+            await core.handle_event(
+                {
+                    "id": idx,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": f"m_rich_{idx}",
+                        "thread_id": "wxid_alice",
+                        "svr_id": f"sv_rich_{idx}",
+                        "msg_type": mtype,
+                        **extra,
+                    },
+                }
+            )
+            assert expected_sub in bot.sent_messages[-1]["text"]
+            if mtype == "template_notification":
+                btn = bot.sent_messages[-1]["buttons"][0][0]
+                btn_url = getattr(btn, "url", None) or getattr(getattr(btn, "type", None), "url", "")
+                assert btn_url == "https://pay.weixin.qq.com/receipt/1"
+
+        # 4. Multi-article OA push (`articles`) + Mini Program metadata (`mini_program`)
+        await core.handle_event(
+            {
+                "id": 20,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_oa_multi",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_oa_multi",
+                    "msg_type": "link",
+                    "link": {
+                        "title": "头条文章",
+                        "url": "https://mp.weixin.qq.com/s/item1",
+                        "source_name": "科技周刊",
+                        "articles": [
+                            {"title": "头条文章", "url": "https://mp.weixin.qq.com/s/item1"},
+                            {"title": "二条深度分析", "url": "https://mp.weixin.qq.com/s/item2"},
+                        ],
+                    },
+                },
+            }
+        )
+        oa_txt = bot.sent_messages[-1]["text"]
+        assert "本期同推（共 2 篇）" in oa_txt
+        assert "二条深度分析" in oa_txt
+        assert "https://reader.example.com/read/" in oa_txt
+
+        await core.handle_event(
+            {
+                "id": 21,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_weapp",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_weapp",
+                    "msg_type": "link",
+                    "link": {
+                        "title": "咖啡点单小程序",
+                        "url": "",
+                        "source_name": "瑞幸咖啡",
+                        "app_type": 33,
+                        "mini_program": {
+                            "app_id": "wx_luckin_app",
+                            "app_username": "gh_luckin@app",
+                            "page_path": "pages/order/index",
+                        },
+                    },
+                },
+            }
+        )
+        mp_txt = bot.sent_messages[-1]["text"]
+        assert "<blockquote expandable>" in mp_txt
+        assert "wx_luckin_app" in mp_txt
+        assert "pages/order/index" in mp_txt
+
+        # 5. WeCom contact card (text mode shows 企业/地区/签名; image card mode falls back to HTTP `avatar_url`)
+        wecom_card_payload = {
+            "wxid": "wm_zhang@openim",
+            "nickname": "张顾问",
+            "card_kind": "wecom",
+            "organization": "腾讯云计算",
+            "region": "广东 深圳",
+            "signature": "企业架构服务",
+            "avatar_url": "https://wx.qlogo.cn/wecom_avatar.png",
+        }
+        await core.handle_event(
+            {
+                "id": 22,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_wecom_txt",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_wecom_txt",
+                    "msg_type": "card",
+                    "card": wecom_card_payload,
+                },
+            }
+        )
+        card_txt = bot.sent_messages[-1]["text"]
+        assert "[企业微信名片] 张顾问" in card_txt
+        assert "企业: 腾讯云计算" in card_txt
+
+        cfg.render_image_cards = True
+        await core.handle_event(
+            {
+                "id": 23,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_wecom_img",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_wecom_img",
+                    "msg_type": "card",
+                    "card": wecom_card_payload,
+                },
+            }
+        )
+        assert bot.sent_files[-1]["file"].name == "contact_card.png"
+
+        # 6. WXGF sticker transcode (`sticker.webm`) & CDN download fallback (`sticker.webp`)
+        with patch("tg_bridge.core.wxgf_to_sticker", side_effect=fake_wxgf_transcode):
+            await core.handle_event(
+                {
+                    "id": 24,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_st_wxgf",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "sv_st_wxgf",
+                        "msg_type": "sticker",
+                        "media": {"mime": "image/wxgf"},
+                    },
+                }
+            )
+        assert bot.sent_files[-1]["file"].name == "sticker.webm"
+        assert bot.sent_files[-1]["file"].getvalue() == fake_webm
+
+        await core.handle_event(
+            {
+                "id": 25,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_st_cdn",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_st_cdn",
+                    "msg_type": "sticker",
+                    "media": {"cdn_url": "https://emoji.qpic.cn/cdn_fallback.webp"},
+                },
+            }
+        )
+        assert bot.sent_files[-1]["file"].name == "sticker.webp"
+        assert bot.sent_files[-1]["file"].getvalue() == cdn_webp
+    finally:
+        await ext_http.aclose()
+        await core.stop()
+        await wechat.close()
+        store.close()
+
 
 

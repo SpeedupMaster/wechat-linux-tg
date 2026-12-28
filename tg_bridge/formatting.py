@@ -107,7 +107,16 @@ def format_quote_blockquote(quote: dict[str, Any] | None) -> str:
     if not quote:
         return ""
     sender = escape_html(str(quote.get("sender_name") or ""))
-    body = escape_html(convert_wechat_emojis(truncate_text(str(quote.get("text") or ""), 240)))
+    full_text = str(quote.get("text") or "").strip()
+    partial = str(quote.get("partial_text") or "").strip()
+    qtype = str(quote.get("type") or "text").strip().lower()
+    if partial and full_text and qtype not in ("", "text") and partial != full_text:
+        raw_text = f"{full_text} · 「{partial}」"
+    elif partial:
+        raw_text = f"「{partial}」"
+    else:
+        raw_text = full_text
+    body = escape_html(convert_wechat_emojis(truncate_text(raw_text, 240)))
     if sender and body:
         return f"<blockquote><b>{sender}</b>: {body}</blockquote>\n"
     if body:
@@ -358,13 +367,7 @@ def chat_history_filename(chat_history: dict[str, Any]) -> str:
     return f"{cleaned}.html"
 
 
-def render_chat_history_html(chat_history: dict[str, Any]) -> bytes:
-    """Render a self-contained, offline single-file `.html` viewer for a `49/19` record."""
-    title = html.escape(str(chat_history.get("title") or "合并转发的聊天记录"))
-    desc = html.escape(str(chat_history.get("desc") or ""))
-    items = chat_history.get("items") or []
-    generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-
+def _render_history_items_html(items: list[dict[str, Any]], *, depth: int = 0) -> str:
     rows_html: list[str] = []
     for idx, item in enumerate(items, start=1):
         sender = html.escape(str(item.get("sender") or "未知"))
@@ -372,18 +375,42 @@ def render_chat_history_html(chat_history: dict[str, Any]) -> bytes:
         mtype = html.escape(str(item.get("type") or "text"))
         raw_content = convert_wechat_emojis(str(item.get("content") or ""))
         content = html.escape(raw_content).replace("\n", "<br>")
+        url = str(item.get("url") or "").strip()
+        if url.startswith(("http://", "https://")) and content:
+            content = f'<a href="{html.escape(url, quote=True)}" rel="noopener noreferrer">{content}</a>'
         if not content:
             content = f'<span class="tag">[{mtype}]</span>'
         type_badge = f'<span class="badge">{mtype}</span>' if mtype and mtype != "text" else ""
+
+        nested_block = ""
+        nested_items = item.get("nested_items")
+        if isinstance(nested_items, list) and nested_items and depth < 4:
+            ntitle = html.escape(convert_wechat_emojis(str(item.get("nested_title") or "聊天记录")))
+            inner_html = _render_history_items_html(nested_items, depth=depth + 1)
+            nested_block = (
+                f'<details class="nested"><summary>🗂 {ntitle}（共 {len(nested_items)} 条）</summary>'
+                f'<div class="nested-list">{inner_html}</div></details>'
+            )
+
         rows_html.append(
             f'<article class="msg" data-idx="{idx}">'
             f'<header class="meta"><span class="sender">{sender}</span>{type_badge}'
             f'<time class="time">{ts}</time></header>'
             f'<div class="body">{content}</div>'
+            f"{nested_block}"
             f"</article>"
         )
+    return "\n".join(rows_html)
 
-    items_block = "\n".join(rows_html) if rows_html else '<p class="empty">（无消息条目）</p>'
+
+def render_chat_history_html(chat_history: dict[str, Any]) -> bytes:
+    """Render a self-contained, offline single-file `.html` viewer for a `49/19` record (with nested forwards)."""
+    title = html.escape(str(chat_history.get("title") or "合并转发的聊天记录"))
+    desc = html.escape(str(chat_history.get("desc") or ""))
+    items = chat_history.get("items") or []
+    generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+    items_block = _render_history_items_html(items) if items else '<p class="empty">（无消息条目）</p>'
     desc_block = f'<p class="desc">{desc}</p>' if desc else ""
 
     doc = f"""<!doctype html>
@@ -429,6 +456,10 @@ main {{ max-width: 760px; margin: 0 auto; }}
   background: var(--badge-bg); color: var(--badge-fg);
 }}
 .body {{ font-size: 14px; word-break: break-word; }}
+.body a {{ color: var(--accent); text-decoration: none; }}
+.nested {{ margin-top: 8px; border-left: 3px solid var(--border); padding-left: 10px; }}
+.nested summary {{ cursor: pointer; font-size: 13px; color: var(--accent); font-weight: 500; }}
+.nested-list {{ margin-top: 8px; }}
 .empty {{ text-align: center; color: var(--muted); padding: 28px 0; }}
 </style>
 </head>
@@ -449,7 +480,48 @@ main {{ max-width: 760px; margin: 0 auto; }}
     return doc.encode("utf-8")
 
 
-# --- misc message types ---------------------------------------------------
+def format_oa_secondary_articles(
+    articles: Any,
+    *,
+    wrap_url: Any = None,
+) -> str:
+    """Format items `2..N` of a multi-article Official Account push below the lead card."""
+    if not isinstance(articles, list) or len(articles) <= 1:
+        return ""
+    lines = [f"📰 <b>本期同推（共 {len(articles)} 篇）</b>"]
+    for pos, item in enumerate(articles[1:], start=2):
+        if not isinstance(item, dict):
+            continue
+        title = convert_wechat_emojis(str(item.get("title") or item.get("digest") or "阅读文章").strip())
+        raw_url = str(item.get("url") or "").strip()
+        if raw_url.startswith(("http://", "https://")):
+            href = (wrap_url(raw_url) if callable(wrap_url) else None) or raw_url
+            lines.append(f'{pos}. <a href="{html.escape(href, quote=True)}">{escape_html(title)}</a>')
+        else:
+            lines.append(f"{pos}. {escape_html(title)}")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def format_mini_program_meta(mini_program: Any) -> str:
+    """Format WeChat Mini Program `AppID` / `app_username` / `page_path` into an expandable blockquote."""
+    if not isinstance(mini_program, dict):
+        return ""
+    app_id = str(mini_program.get("app_id") or "").strip()
+    app_user = str(mini_program.get("app_username") or "").strip()
+    page_path = str(mini_program.get("page_path") or "").strip()
+    rows: list[str] = []
+    if app_id:
+        rows.append(f"AppID：<code>{escape_html(app_id)}</code>")
+    if app_user:
+        rows.append(f"原始ID：<code>{escape_html(app_user)}</code>")
+    if page_path:
+        rows.append(f"路径：<code>{escape_html(page_path)}</code>")
+    if not rows:
+        return ""
+    return "<blockquote expandable>" + "\n".join(rows) + "</blockquote>"
+
+
+# --- misc & Category B rich message types ---------------------------------
 def format_contact_card(
     card: dict[str, Any],
     *,
@@ -459,11 +531,190 @@ def format_contact_card(
     mentioned_me: bool = False,
 ) -> str:
     hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
-    kind = "公众号名片" if card.get("is_official") else "个人名片"
-    nick = escape_html(str(card.get("nickname") or card.get("wxid") or "未知"))
-    alias = str(card.get("alias") or card.get("wxid") or "").strip()
-    extra = f"\n微信号: <code>{escape_html(alias)}</code>" if alias else ""
-    return f"{hdr}🪪 <b>[{kind}] {nick}</b>{extra}"
+    card_kind = str(card.get("card_kind") or "").strip().lower()
+    if card_kind == "wecom":
+        icon, kind = "🏢", "企业微信名片"
+    elif card_kind == "kefu":
+        icon, kind = "🎧", "微信客服名片"
+    elif card_kind == "channels":
+        icon, kind = "🎬", "视频号名片"
+    elif card.get("is_official") or card_kind == "official":
+        icon, kind = "📰", "公众号名片"
+    else:
+        icon, kind = "🪪", "个人名片"
+
+    nick = escape_html(convert_wechat_emojis(str(card.get("nickname") or card.get("wxid") or "未知")))
+    details: list[str] = []
+    if org := str(card.get("organization") or "").strip():
+        details.append(f"企业: {escape_html(org)}")
+    if cert := str(card.get("cert_info") or "").strip():
+        details.append(f"认证: {escape_html(cert)}")
+    if reg := str(card.get("region") or "").strip():
+        details.append(f"地区: {escape_html(reg)}")
+    if sig := str(card.get("signature") or "").strip():
+        details.append(f"签名: {escape_html(convert_wechat_emojis(sig))}")
+    alias = str(card.get("alias") or "").strip()
+    wxid = str(card.get("wxid") or "").strip()
+    if alias:
+        details.append(f"微信号: <code>{escape_html(alias)}</code>")
+    elif wxid and not wxid.startswith("wxid_"):
+        details.append(f"账号: <code>{escape_html(wxid)}</code>")
+    elif wxid:
+        details.append(f"微信号: <code>{escape_html(wxid)}</code>")
+
+    extra = ("\n" + "\n".join(details)) if details else ""
+    return f"{hdr}{icon} <b>[{kind}] {nick}</b>{extra}"
+
+
+def format_call_record(
+    call: dict[str, Any],
+    *,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
+    is_video = str(call.get("media") or "") == "video"
+    icon, label = ("📹", "视频通话") if is_video else ("📞", "语音通话")
+    detail = escape_html(str(call.get("text") or "").strip())
+    return f"{hdr}{icon} <b>{label}</b>：{detail}" if detail else f"{hdr}{icon} <b>{label}</b>"
+
+
+def format_channels_card(
+    channels: dict[str, Any],
+    *,
+    is_live: bool = False,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
+    if is_live:
+        host = escape_html(convert_wechat_emojis(str(channels.get("host") or "").strip()))
+        live_status = str(channels.get("live_status") or "")
+        icon = "🔴" if live_status == "live" else "📺"
+        badge = "（直播中）" if live_status == "live" else ("（直播已结束）" if live_status == "ended" else "")
+        head = f"{icon} <b>视频号直播 · {host}</b>{badge}" if host else f"{icon} <b>视频号直播</b>{badge}"
+    else:
+        author = escape_html(convert_wechat_emojis(str(channels.get("author") or "").strip()))
+        dur = float(channels.get("duration_sec") or 0.0)
+        dur_tag = f" ({int(dur) // 60}:{int(dur) % 60:02d})" if dur >= 1.0 else ""
+        head = f"🎬 <b>视频号 · {author}</b>{dur_tag}" if author else f"🎬 <b>视频号</b>{dur_tag}"
+
+    title = escape_html(convert_wechat_emojis(truncate_text(str(channels.get("title") or "").strip(), 320)))
+    if title:
+        return f"{hdr}{head}\n<blockquote>{title}</blockquote>"
+    return f"{hdr}{head}"
+
+
+def format_group_note(
+    note: dict[str, Any],
+    *,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
+    title = escape_html(convert_wechat_emojis(str(note.get("title") or "群接龙").strip()))
+    entries = note.get("entries") if isinstance(note.get("entries"), list) else []
+    head = f"{hdr}📋 <b>群接龙 · {title}</b>" if title and title != "群接龙" else f"{hdr}📋 <b>群接龙</b>"
+    if entries:
+        body = "\n".join(escape_html(convert_wechat_emojis(str(e))) for e in entries[:30])
+        return f"{head}\n<blockquote>{body}</blockquote>"
+    raw = escape_html(convert_wechat_emojis(truncate_text(str(note.get("raw") or ""), 400)))
+    return f"{head}\n<blockquote>{raw}</blockquote>" if raw else head
+
+
+def format_group_announcement(
+    note: dict[str, Any],
+    *,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
+    body = escape_html(convert_wechat_emojis(truncate_text(str(note.get("text") or "").strip(), 800)))
+    if body:
+        return f"{hdr}📢 <b>群公告</b>\n<blockquote>{body}</blockquote>"
+    return f"{hdr}📢 <b>群公告</b>"
+
+
+def format_favorite_note(
+    note: dict[str, Any],
+    *,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
+    title = escape_html(convert_wechat_emojis(str(note.get("title") or "收藏笔记").strip()))
+    excerpt = escape_html(convert_wechat_emojis(truncate_text(str(note.get("excerpt") or "").strip(), 500)))
+    media_cnt = int(note.get("media_count") or 0)
+    badge = f"（含 {media_cnt} 个媒体附件）" if media_cnt > 0 else ""
+    lines = [f"{hdr}📝 <b>收藏笔记</b>{badge}"]
+    if title and title != "收藏笔记":
+        lines.append(f"<b>{title}</b>")
+    if excerpt and excerpt != title:
+        lines.append(f"<blockquote>{excerpt}</blockquote>")
+    return "\n".join(lines)
+
+
+def format_template_notification(
+    note: dict[str, Any],
+    *,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+    mentioned_me: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me)
+    src = escape_html(str(note.get("source_name") or "").strip())
+    title = escape_html(convert_wechat_emojis(str(note.get("title") or "服务通知").strip()))
+    head = f"{hdr}🔔 <b>{src} · {title}</b>" if (src and src != title) else f"{hdr}🔔 <b>{title}</b>"
+    fields = note.get("fields") if isinstance(note.get("fields"), list) else []
+    f_lines: list[str] = []
+    for f in fields[:16]:
+        if not isinstance(f, dict):
+            continue
+        k = escape_html(str(f.get("key") or "").strip().rstrip(":："))
+        v = escape_html(convert_wechat_emojis(str(f.get("value") or "").strip()))
+        if k and v:
+            f_lines.append(f"<b>{k}</b>：{v}")
+        elif v or k:
+            f_lines.append(v or k)
+    if f_lines:
+        return f"{head}\n<blockquote>" + "\n".join(f_lines) + "</blockquote>"
+    return head
+
+
+def format_split_bill(
+    payment: dict[str, Any] | None,
+    *,
+    text: str = "",
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
+    title = escape_html(str((payment or {}).get("title") or text or "请在微信手机端查看或支付"))
+    return f"{hdr}🧾 <b>[群收款]</b> {title}"
+
+
+def format_location_sharing(
+    text: str,
+    *,
+    sender_name: str = "",
+    is_group: bool = False,
+    is_sender: bool = False,
+) -> str:
+    hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
+    detail = escape_html(text or "发起了实时位置共享")
+    return f"{hdr}📍 <b>[实时位置共享]</b> {detail}"
 
 
 def build_location_venue(

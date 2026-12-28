@@ -19,6 +19,7 @@ from wechat_box.dat_decrypt import (
     V4_MAGIC_V2,
     decrypt_dat_bytes,
     decrypt_dat_file,
+    detect_media_mime,
     stream_decrypted_dat,
 )
 from wechat_box.db_watcher import DBWatcher
@@ -1325,3 +1326,795 @@ async def test_db_watcher_inspect_revocable_message_and_wait_confirm(tmp_path: P
     finally:
         await watcher.stop()
         pool.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Category B: WXGF Dat Decryptor, Rich WCDB Parser & Cross-DB Mutations
+# ---------------------------------------------------------------------------
+
+
+def test_dat_decrypt_wxgf_pdf_zip_wav_ogg_detection() -> None:
+    # 1. WeChat WXGF container XORed with V3 1-byte key 0xA7
+    wxgf_plain = b"wxgf\x10\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x18ftyphevc"
+    wxgf_enc = bytes(b ^ 0xA7 for b in wxgf_plain)
+    dec_wxgf, mime_wxgf = decrypt_dat_bytes(wxgf_enc)
+    assert dec_wxgf == wxgf_plain
+    assert mime_wxgf == "image/wxgf"
+
+    # 2. PDF XORed with V3 1-byte key 0x3C
+    pdf_plain = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+    pdf_enc = bytes(b ^ 0x3C for b in pdf_plain)
+    dec_pdf, mime_pdf = decrypt_dat_bytes(pdf_enc)
+    assert dec_pdf == pdf_plain
+    assert mime_pdf == "application/pdf"
+
+    # 3. Direct magic MIME detection for ZIP, WAV, and OGG
+    assert detect_media_mime(b"PK\x03\x04\x14\x00\x00\x00archive") == "application/zip"
+    assert detect_media_mime(b"RIFF\x24\x00\x00\x00WAVEfmt ") == "audio/wav"
+    assert detect_media_mime(b"OggS\x00\x02\x00\x00\x00\x00opus") == "audio/ogg"
+
+
+def test_parser_category_b_rich_types_and_subtypes() -> None:
+    names = {
+        "wxid_alice": "爱丽丝",
+        "wxid_bob": "鲍勃",
+        "wxid_charlie": "查理",
+    }
+    def resolver(wxid: str) -> str:
+        return names.get(wxid, wxid)
+
+    # 1. Type 50 VoIP voice & video call records (XML + Protobuf bubble fallback)
+    voip_voice = parse_wcdb_message(
+        {
+            "local_id": 101,
+            "server_id": "90101",
+            "local_type": 50,
+            "create_time": 1735020001,
+            "is_sender": 0,
+            "message_content": "<msg><VoIPBubbleMsg><msg>通话时长 12:34</msg><room_type>1</room_type></VoIPBubbleMsg></msg>",
+        },
+        "wxid_alice",
+    )["data"]
+    assert voip_voice["msg_type"] == "call"
+    assert voip_voice["call"] == {
+        "media": "voice",
+        "text": "通话时长 12:34",
+        "duration_text": "12:34",
+        "status": "completed",
+    }
+
+    voip_video = parse_wcdb_message(
+        {
+            "local_id": 102,
+            "server_id": "90102",
+            "local_type": 50,
+            "create_time": 1735020002,
+            "is_sender": 1,
+            "message_content": "<voipinvitemsg><invitetype>0</invitetype><status>2</status></voipinvitemsg>",
+        },
+        "wxid_alice",
+    )["data"]
+    assert voip_video["msg_type"] == "call"
+    assert voip_video["call"]["media"] == "video"
+    assert voip_video["call"]["text"] == "已取消"
+
+    pb_text = "聊天时长 05:20".encode()
+    pb_voip = b"\x0a" + bytes([len(pb_text)]) + pb_text
+    voip_pb = parse_wcdb_message(
+        {
+            "local_id": 103,
+            "server_id": "90103",
+            "local_type": 50,
+            "create_time": 1735020003,
+            "is_sender": 0,
+            "message_content": pb_voip,
+        },
+        "wxid_alice",
+    )["data"]
+    assert voip_pb["msg_type"] == "call"
+    assert voip_pb["call"]["text"] == "聊天时长 05:20"
+
+    # 2. Type 62 Short Video
+    sv = parse_wcdb_message(
+        {
+            "local_id": 104,
+            "server_id": "90104",
+            "local_type": 62,
+            "create_time": 1735020004,
+            "is_sender": 0,
+            "message_content": '<msg><videomsg md5="abcd1234" playlength="8" length="45678" /></msg>',
+        },
+        "wxid_alice",
+    )["data"]
+    assert sv["msg_type"] == "video"
+    assert sv["media"]["duration_sec"] == 8
+
+    # 3. Extended Contact Cards: Type 66 WeCom (@openim), Type 67 Kefu, 49/50 Channels card
+    wecom_card = parse_wcdb_message(
+        {
+            "local_id": 105,
+            "server_id": "90105",
+            "local_type": 66,
+            "create_time": 1735020005,
+            "is_sender": 0,
+            "message_content": (
+                '<msg username="wm_user@openim" nickname="张经理" province="广东" city="深圳" '
+                'sign="专注企业服务" bigheadimgurl="https://wx.qlogo.cn/wecom.jpg" '
+                'openimdesc="腾讯科技" />'
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert wecom_card["msg_type"] == "card"
+    assert wecom_card["card"]["card_kind"] == "wecom"
+    assert wecom_card["card"]["organization"] == "腾讯科技"
+    assert wecom_card["card"]["region"] == "广东 深圳"
+    assert wecom_card["card"]["signature"] == "专注企业服务"
+    assert wecom_card["card"]["avatar_url"] == "https://wx.qlogo.cn/wecom.jpg"
+
+    kefu_card = parse_wcdb_message(
+        {
+            "local_id": 106,
+            "server_id": "90106",
+            "local_type": 67,
+            "create_time": 1735020006,
+            "is_sender": 0,
+            "message_content": '<msg username="kf_001@kefu.openim" nickname="官方客服" />',
+        },
+        "wxid_alice",
+    )["data"]
+    assert kefu_card["card"]["card_kind"] == "kefu"
+
+    ch_card = parse_wcdb_message(
+        {
+            "local_id": 107,
+            "server_id": "90107",
+            "local_type": (50 << 32) | 49,
+            "create_time": 1735020007,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>50</type><title>极客视频号</title>"
+                "<finderNameCard><username>v2_finder_01</username><nickname>极客公园</nickname>"
+                "<auth_job>科技媒体官方账号</auth_job><headUrl>https://wx.qlogo.cn/ch.jpg</headUrl>"
+                "</finderNameCard></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert ch_card["msg_type"] == "card"
+    assert ch_card["card"]["card_kind"] == "channels"
+    assert ch_card["card"]["nickname"] == "极客公园"
+    assert ch_card["card"]["cert_info"] == "科技媒体官方账号"
+
+    # 4. Type 47 Sticker CDN metadata & 49/8 Shared App Sticker
+    st47 = parse_wcdb_message(
+        {
+            "local_id": 108,
+            "server_id": "90108",
+            "local_type": 47,
+            "create_time": 1735020008,
+            "is_sender": 0,
+            "message_content": (
+                '<msg><emoji md5="e1e2e3e4" cdnurl="http://emoji.qpic.cn/wx_emoji/1" '
+                'aeskey="aes_123" productid="com.tencent. yellow" width="240" height="240" /></msg>'
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert st47["msg_type"] == "sticker"
+    assert st47["media"]["cdn_url"] == "http://emoji.qpic.cn/wx_emoji/1"
+    assert st47["media"]["aes_key"] == "aes_123"
+    assert st47["media"]["product_id"] == "com.tencent. yellow"
+
+    st49_8 = parse_wcdb_message(
+        {
+            "local_id": 109,
+            "server_id": "90109",
+            "local_type": (8 << 32) | 49,
+            "create_time": 1735020009,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>8</type><title>[表情]</title>"
+                "<appattach><emoticonmd5>aabbccdd1122</emoticonmd5><totallen>20480</totallen></appattach>"
+                "</appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert st49_8["msg_type"] == "sticker"
+    assert st49_8["media"]["md5"] == "aabbccdd1122"
+
+    # 5. 49/51 Video Channels Post & 49/63 Channels Live
+    ch_post = parse_wcdb_message(
+        {
+            "local_id": 110,
+            "server_id": "90110",
+            "local_type": (51 << 32) | 49,
+            "create_time": 1735020010,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>51</type><finderFeed><nickname>航拍中国</nickname>"
+                "<desc>壮美山河延时摄影</desc><mediaList><media>"
+                "<thumbUrl>https://finder.qpic.cn/cover1.jpg</thumbUrl>"
+                "<videoPlayDuration>125</videoPlayDuration></media></mediaList>"
+                "</finderFeed></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert ch_post["msg_type"] == "channels"
+    assert ch_post["channels"]["author"] == "航拍中国"
+    assert ch_post["channels"]["title"] == "壮美山河延时摄影"
+    assert ch_post["channels"]["duration_sec"] == pytest.approx(125.0)
+    assert ch_post["channels"]["thumb_url"] == "https://finder.qpic.cn/cover1.jpg"
+
+    ch_live = parse_wcdb_message(
+        {
+            "local_id": 111,
+            "server_id": "90111",
+            "local_type": (63 << 32) | 49,
+            "create_time": 1735020011,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>63</type><finderLive><nickname>央视新闻</nickname>"
+                "<desc>神舟发射直播</desc><liveStatus>1</liveStatus>"
+                "<coverUrl>https://finder.qpic.cn/live.jpg</coverUrl></finderLive></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert ch_live["msg_type"] == "channels_live"
+    assert ch_live["channels"]["host"] == "央视新闻"
+    assert ch_live["channels"]["live_status"] == "live"
+
+    # 6. 49/53 Group Solitaire, 49/87 Announcement, 49/24 Note, 49/17 Location Sharing, 49/62 Pat, 49/2002 Split Bill
+    solitaire = parse_wcdb_message(
+        {
+            "local_id": 112,
+            "server_id": "90112",
+            "local_type": (53 << 32) | 49,
+            "create_time": 1735020012,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>53</type><title>#接龙\n周末羽毛球报名\n1. 爱丽丝\n2. 鲍勃</title></appmsg></msg>",
+        },
+        "123@chatroom",
+    )["data"]
+    assert solitaire["msg_type"] == "group_note"
+    assert solitaire["note"]["title"] == "周末羽毛球报名"
+    assert solitaire["note"]["entries"] == ["1. 爱丽丝", "2. 鲍勃"]
+
+    ann = parse_wcdb_message(
+        {
+            "local_id": 113,
+            "server_id": "90113",
+            "local_type": (87 << 32) | 49,
+            "create_time": 1735020013,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>87</type><textannouncement>全体成员：周五下午三点发布新版本</textannouncement></appmsg></msg>",
+        },
+        "123@chatroom",
+    )["data"]
+    assert ann["msg_type"] == "group_announcement"
+    assert "周五下午三点" in ann["note"]["text"]
+
+    note_record = (
+        "&lt;recordinfo&gt;&lt;datalist&gt;"
+        "&lt;dataitem datatype=&quot;1&quot;&gt;&lt;datadesc&gt;会议纪要第一段&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;dataitem datatype=&quot;2&quot;&gt;&lt;datatitle&gt;白板照片&lt;/datatitle&gt;&lt;/dataitem&gt;"
+        "&lt;/datalist&gt;&lt;/recordinfo&gt;"
+    )
+    fav_note = parse_wcdb_message(
+        {
+            "local_id": 114,
+            "server_id": "90114",
+            "local_type": (24 << 32) | 49,
+            "create_time": 1735020014,
+            "is_sender": 0,
+            "message_content": f"<msg><appmsg><type>24</type><title>架构评审笔记</title><recorditem>{note_record}</recorditem></appmsg></msg>",
+        },
+        "wxid_alice",
+    )["data"]
+    assert fav_note["msg_type"] == "note"
+    assert fav_note["note"]["media_count"] == 1
+    assert "会议纪要第一段" in fav_note["note"]["excerpt"]
+
+    loc_share = parse_wcdb_message(
+        {
+            "local_id": 115,
+            "server_id": "90115",
+            "local_type": (17 << 32) | 49,
+            "create_time": 1735020015,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>17</type><title>我发起了位置共享</title></appmsg></msg>",
+        },
+        "wxid_alice",
+    )["data"]
+    assert loc_share["msg_type"] == "location_sharing"
+
+    pat62 = parse_wcdb_message(
+        {
+            "local_id": 116,
+            "server_id": "90116",
+            "local_type": (62 << 32) | 49,
+            "create_time": 1735020016,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>62</type><patMsg><records><record>"
+                "<templete>${wxid_alice} 拍了拍 ${wxid_bob} 的脑袋</templete>"
+                "</record></records></patMsg></appmsg></msg>"
+            ),
+        },
+        "123@chatroom",
+        sender_name_resolver=resolver,
+    )["data"]
+    assert pat62["msg_type"] == "pat"
+    assert pat62["text"] == "爱丽丝 拍了拍 鲍勃 的脑袋"
+
+    split_bill = parse_wcdb_message(
+        {
+            "local_id": 117,
+            "server_id": "90117",
+            "local_type": (2002 << 32) | 49,
+            "create_time": 1735020017,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>2002</type><title>群收款：聚餐人均 ￥60</title></appmsg></msg>",
+        },
+        "123@chatroom",
+    )["data"]
+    assert split_bill["msg_type"] == "split_bill"
+
+    # 7. 49/74 & 49/131 upload-in-progress ignored vs 49/130 file variant
+    uploading = parse_wcdb_message(
+        {
+            "local_id": 118,
+            "server_id": "0",
+            "local_type": (74 << 32) | 49,
+            "create_time": 1735020018,
+            "is_sender": 1,
+            "message_content": "<msg><appmsg><type>74</type><title>draft.zip</title></appmsg></msg>",
+        },
+        "wxid_alice",
+    )
+    assert uploading["event_type"] == "message.ignored"
+
+    file130 = parse_wcdb_message(
+        {
+            "local_id": 119,
+            "server_id": "90119",
+            "local_type": (130 << 32) | 49,
+            "create_time": 1735020019,
+            "is_sender": 0,
+            "message_content": "<msg><appmsg><type>130</type><title>slides.pptx</title><appattach><totallen>4096</totallen><fileext>pptx</fileext></appattach></appmsg></msg>",
+        },
+        "wxid_alice",
+    )["data"]
+    assert file130["msg_type"] == "file"
+    assert file130["media"]["filename"] == "slides.pptx"
+
+    # 8. Multi-article OA push (<mmreader><category><item>), Service Notification (<template_detail>), Mini Program (<weappinfo>)
+    oa_multi = parse_wcdb_message(
+        {
+            "local_id": 120,
+            "server_id": "90120",
+            "local_type": (5 << 32) | 49,
+            "create_time": 1735020020,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>5</type><title>头条：Linux 7.0 发布</title>"
+                "<url>https://mp.weixin.qq.com/s/lead_post</url>"
+                "<mmreader><publisher><nickname>内核观察</nickname></publisher>"
+                "<category count=\"2\">"
+                "<item><title>头条：Linux 7.0 发布</title><url>https://mp.weixin.qq.com/s/lead_post</url><cover>https://mmbiz.qpic.cn/1.jpg</cover><digest>重大更新</digest></item>"
+                "<item><title>次条：Rust 驱动生态盘点</title><url>https://mp.weixin.qq.com/s/second_post</url><digest>副篇摘要</digest></item>"
+                "</category></mmreader></appmsg></msg>"
+            ),
+        },
+        "gh_kernel",
+    )["data"]
+    assert oa_multi["msg_type"] == "link"
+    assert oa_multi["link"]["source_name"] == "内核观察"
+    assert oa_multi["link"]["thumb_url"] == "https://mmbiz.qpic.cn/1.jpg"
+    assert len(oa_multi["link"]["articles"]) == 2
+    assert oa_multi["link"]["articles"][1]["title"] == "次条：Rust 驱动生态盘点"
+
+    svc_notif = parse_wcdb_message(
+        {
+            "local_id": 121,
+            "server_id": "90121",
+            "local_type": (5 << 32) | 49,
+            "create_time": 1735020021,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>5</type><title>支付成功通知</title><url>https://pay.weixin.qq.com/detail/1</url>"
+                "<sourcedisplayname>微信支付</sourcedisplayname>"
+                "<mmreader><template_header><title>微信支付凭证</title></template_header>"
+                "<template_detail><line_content>"
+                "<topline><key><word>付款金额</word></key><value><word>￥128.00</word></value></topline>"
+                "<lines><line><key><word>收款商户</word></key><value><word>星巴克咖啡</word></value></line></lines>"
+                "</line_content></template_detail></mmreader></appmsg></msg>"
+            ),
+        },
+        "gh_wxpay",
+    )["data"]
+    assert svc_notif["msg_type"] == "template_notification"
+    assert svc_notif["note"]["title"] == "微信支付凭证"
+    assert svc_notif["note"]["fields"] == [
+        {"key": "付款金额", "value": "￥128.00"},
+        {"key": "收款商户", "value": "星巴克咖啡"},
+    ]
+
+    mini_prog = parse_wcdb_message(
+        {
+            "local_id": 122,
+            "server_id": "90122",
+            "local_type": (33 << 32) | 49,
+            "create_time": 1735020022,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>33</type><title>瑞幸咖啡点单</title><sourcedisplayname>瑞幸咖啡</sourcedisplayname>"
+                "<weappinfo><appid>wx_luckin_01</appid><username>gh_luckin@app</username>"
+                "<pagepath>pages/menu/index.html?shop=12</pagepath></weappinfo></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert mini_prog["msg_type"] == "link"
+    assert mini_prog["link"]["app_type"] == 33
+    assert mini_prog["link"]["mini_program"] == {
+        "app_id": "wx_luckin_01",
+        "app_username": "gh_luckin@app",
+        "page_path": "pages/menu/index.html?shop=12",
+    }
+
+    # 9. Recursive 49/57 <refermsg> quoting rich AppMsg (49/6 file) + <partialtext>
+    quoted_file_xml = (
+        "&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;6&lt;/type&gt;&lt;title&gt;系统架构图.pdf&lt;/title&gt;&lt;/appmsg&gt;&lt;/msg&gt;"
+    )
+    rich_quote = parse_wcdb_message(
+        {
+            "local_id": 123,
+            "server_id": "90123",
+            "local_type": (57 << 32) | 49,
+            "create_time": 1735020023,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>57</type><title>第 3 页需要补充时序图</title>"
+                f"<refermsg><type>49</type><svrid>90050</svrid><displayname>鲍勃</displayname>"
+                f"<content>{quoted_file_xml}</content>"
+                "<partialtext><text>核心链路</text></partialtext></refermsg></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert rich_quote["quote"] == {
+        "svr_id": "90050",
+        "sender_name": "鲍勃",
+        "type": "file",
+        "text": "[文件] 系统架构图.pdf",
+        "partial_text": "核心链路",
+    }
+
+    # 10. Nested multi-level 49/19 combined chat history (datatype="17" <recordxml>)
+    leaf_record = (
+        "&lt;recordinfo&gt;&lt;title&gt;子群聊天记录&lt;/title&gt;&lt;datalist&gt;"
+        "&lt;dataitem datatype=&quot;1&quot;&gt;&lt;sourcename&gt;查理&lt;/sourcename&gt;"
+        "&lt;sourcetime&gt;09:30&lt;/sourcetime&gt;&lt;datadesc&gt;底层日志已确认&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;/datalist&gt;&lt;/recordinfo&gt;"
+    )
+    outer_record = (
+        "&lt;recordinfo&gt;&lt;title&gt;外部转发记录&lt;/title&gt;&lt;datalist&gt;"
+        "&lt;dataitem datatype=&quot;17&quot;&gt;&lt;sourcename&gt;鲍勃&lt;/sourcename&gt;"
+        "&lt;sourcetime&gt;10:00&lt;/sourcetime&gt;&lt;datatitle&gt;子群聊天记录&lt;/datatitle&gt;"
+        f"&lt;recordxml&gt;{leaf_record}&lt;/recordxml&gt;&lt;/dataitem&gt;"
+        "&lt;/datalist&gt;&lt;/recordinfo&gt;"
+    )
+    nested_hist = parse_wcdb_message(
+        {
+            "local_id": 124,
+            "server_id": "90124",
+            "local_type": (19 << 32) | 49,
+            "create_time": 1735020024,
+            "is_sender": 0,
+            "message_content": f"<msg><appmsg><type>19</type><title>外部转发记录</title><recorditem>{outer_record}</recorditem></appmsg></msg>",
+        },
+        "wxid_alice",
+    )["data"]
+    assert nested_hist["msg_type"] == "chat_history"
+    top_item = nested_hist["chat_history"]["items"][0]
+    assert top_item["type"] == "chat_history"
+    assert top_item["nested_title"] == "子群聊天记录"
+    assert top_item["nested_items"] == [
+        {"sender": "查理", "time": "09:30", "type": "text", "content": "底层日志已确认"}
+    ]
+
+    # 11. 10002 <sysmsg type="sysmsgtemplate"> rendering vs internal control XML / cancelled voice suppression
+    sys_tmpl = parse_wcdb_message(
+        {
+            "local_id": 125,
+            "server_id": "90125",
+            "local_type": 10002,
+            "create_time": 1735020025,
+            "is_sender": 0,
+            "message_content": (
+                '<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile">'
+                "<template><![CDATA[\"$username$\"邀请\"$names$\"加入了群聊]]></template>"
+                "<link_list>"
+                '<link name="username" type="link_profile"><memberlist><member><username>wxid_alice</username><nickname>爱丽丝</nickname></member></memberlist></link>'
+                '<link name="names" type="link_profile"><separator>、</separator><memberlist>'
+                "<member><username>wxid_bob</username><nickname>鲍勃</nickname></member>"
+                "<member><username>wxid_charlie</username><nickname>查理</nickname></member>"
+                "</memberlist></link>"
+                "</link_list></content_template></sysmsgtemplate></sysmsg>"
+            ),
+        },
+        "123@chatroom",
+    )["data"]
+    assert sys_tmpl["msg_type"] == "system"
+    assert sys_tmpl["text"] == '"爱丽丝"邀请"鲍勃、查理"加入了群聊'
+
+    ctrl_ignored = parse_wcdb_message(
+        {
+            "local_id": 126,
+            "server_id": "90126",
+            "local_type": 10002,
+            "create_time": 1735020026,
+            "is_sender": 0,
+            "message_content": '<sysmsg type="functionmsg"><functionmsg><cgi>/cgi-bin/micromsg-bin/addmsg</cgi></functionmsg></sysmsg>',
+        },
+        "123@chatroom",
+    )
+    assert ctrl_ignored["event_type"] == "message.ignored"
+
+    cancelled_voice = parse_wcdb_message(
+        {
+            "local_id": 127,
+            "server_id": "0",
+            "local_type": 34,
+            "create_time": 1735020027,
+            "is_sender": 0,
+            "message_content": '<msg><voicemsg voicelength="0" cancel="1" /></msg>',
+        },
+        "wxid_alice",
+    )
+    assert cancelled_voice["event_type"] == "message.ignored"
+
+
+async def test_db_watcher_cross_dbs_emoticon_openim_and_tail_mutations(tmp_path: Path) -> None:
+    account_root = tmp_path / "xwechat_files" / "wxid_me"
+    db_storage = account_root / "db_storage"
+    media_root = account_root / "msg"
+    emoticon_files = account_root / "emoticon"
+    for d in (
+        db_storage / "message",
+        db_storage / "contact",
+        db_storage / "head_image",
+        db_storage / "emoticon",
+        media_root,
+        emoticon_files,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # 1. contact.db with extended columns + chat_room + chat_room_info_detail
+    c_conn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    c_conn.executescript(
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            remark TEXT,
+            nick_name TEXT,
+            small_head_url TEXT,
+            big_head_url TEXT,
+            signature TEXT,
+            province TEXT,
+            city TEXT,
+            verify_flag INTEGER
+        );
+        CREATE TABLE chatroom_member (
+            room_id TEXT,
+            wxid TEXT,
+            nickname TEXT,
+            display_name TEXT
+        );
+        CREATE TABLE chat_room (
+            username TEXT PRIMARY KEY,
+            owner TEXT
+        );
+        CREATE TABLE chat_room_info_detail (
+            room_username TEXT PRIMARY KEY,
+            announcement TEXT
+        );
+        """
+    )
+    c_conn.execute(
+        "INSERT INTO contact VALUES ('wxid_alice', 'alice_wx', '老备注', 'Alice', '', 'https://avatar/alice', '保持热爱', '浙江', '杭州', 0)"
+    )
+    c_conn.execute(
+        "INSERT INTO contact VALUES ('888@chatroom', '', '核心架构群', 'Arch Group', '', '', '', '', '', 0)"
+    )
+    c_conn.execute("INSERT INTO chatroom_member VALUES ('888@chatroom', 'wxid_alice', 'Alice', '爱丽丝')")
+    c_conn.execute("INSERT INTO chat_room VALUES ('888@chatroom', 'wxid_alice')")
+    c_conn.execute("INSERT INTO chat_room_info_detail VALUES ('888@chatroom', '每周三晚八点技术分享')")
+    c_conn.commit()
+    c_conn.close()
+
+    # 2. openim_contact.db (must NOT shadow contact.db, and must enrich WeCom company name)
+    o_conn = sqlite3.connect(db_storage / "contact" / "openim_contact.db")
+    o_conn.executescript(
+        """
+        CREATE TABLE openim_wording_info (
+            wording_id TEXT PRIMARY KEY,
+            wording TEXT
+        );
+        CREATE TABLE openim_contact (
+            username TEXT PRIMARY KEY,
+            nick_name TEXT,
+            remark TEXT,
+            big_head_url TEXT,
+            desc_wording_id TEXT
+        );
+        """
+    )
+    o_conn.execute("INSERT INTO openim_wording_info VALUES ('w_001', '字节跳动')")
+    o_conn.execute(
+        "INSERT INTO openim_contact VALUES ('wm_zhang@openim', '张工', '字节张工', 'https://avatar/wecom', 'w_001')"
+    )
+    o_conn.commit()
+    o_conn.close()
+
+    # 3. head_image.db using legacy ContactHeadImg1 schema
+    h_conn = sqlite3.connect(db_storage / "head_image" / "head_image.db")
+    h_conn.execute("CREATE TABLE ContactHeadImg1 (usrName TEXT PRIMARY KEY, smallHeadBuf BLOB)")
+    h_conn.execute(
+        "INSERT INTO ContactHeadImg1 VALUES (?, ?)",
+        ("wm_zhang@openim", b"\x89PNG\r\n\x1a\nAVATAR_PNG"),
+    )
+    h_conn.commit()
+    h_conn.close()
+
+    # 4. emoticon.db + sibling emoticon/<md5> plaintext WXGF file
+    sticker_md5 = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+    e_conn = sqlite3.connect(db_storage / "emoticon" / "emoticon.db")
+    e_conn.execute("CREATE TABLE kCustomEmoticonTable (md5 TEXT PRIMARY KEY, cdn_url TEXT, thumb_url TEXT)")
+    e_conn.execute(
+        "INSERT INTO kCustomEmoticonTable VALUES (?, ?, ?)",
+        (sticker_md5, "https://emoji.qpic.cn/cdn_wxgf_1", "https://emoji.qpic.cn/thumb_1"),
+    )
+    e_conn.commit()
+    e_conn.close()
+    (emoticon_files / sticker_md5).write_bytes(b"wxgf\x10\x00\x00\x00\x00\x00\x00\x01ftyphevc")
+
+    # 5. message_0.db seeded with one historical row so flood guard finishes cleanly
+    msg_db = db_storage / "message" / "message_0.db"
+    t_alice = f"Msg_{hashlib.md5(b'wxid_alice').hexdigest()}"
+    m_conn = sqlite3.connect(msg_db)
+    m_conn.execute("CREATE TABLE Name2Id (user_name TEXT)")
+    m_conn.execute("INSERT INTO Name2Id VALUES ('wxid_alice')")
+    m_conn.execute(
+        f'CREATE TABLE "{t_alice}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, '
+        "create_time INTEGER, is_sender INTEGER, message_content BLOB)"
+    )
+    m_conn.execute(f'INSERT INTO "{t_alice}" VALUES (1, "99001", 1, 1735000001, 0, "seed")')
+    m_conn.commit()
+    m_conn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "catb_events.db",
+        media_root=media_root,
+        poll_interval=0.05,
+        media_wait_timeout=0.3,
+        self_wxid="wxid_me",
+    )
+    try:
+        assert await watcher.poll_once() == 0
+
+        # A. Contact merge: contact.db + openim_contact.db + group owner/announcement + ContactHeadImg1 avatar
+        contacts = {c["wxid"]: c for c in watcher.get_contacts()}
+        assert "wxid_alice" in contacts
+        assert contacts["wxid_alice"]["region"] == "浙江 杭州"
+        assert contacts["wxid_alice"]["signature"] == "保持热爱"
+        assert "wm_zhang@openim" in contacts
+        assert contacts["wm_zhang@openim"]["is_wecom"] is True
+        assert contacts["wm_zhang@openim"]["organization"] == "字节跳动"
+
+        grp_info = watcher.get_group_members("888@chatroom")
+        assert grp_info is not None
+        assert grp_info["owner"] == "wxid_alice"
+        assert grp_info["announcement"] == "每周三晚八点技术分享"
+
+        av = watcher.get_avatar("wm_zhang@openim")
+        assert av is not None and av[1] == "image/png"
+
+        # B. Contact remark update emits `contact.updated` SSE event
+        c_upd = sqlite3.connect(db_storage / "contact" / "contact.db")
+        c_upd.execute("UPDATE contact SET remark = '新备注爱丽丝' WHERE username = 'wxid_alice'")
+        c_upd.commit()
+        c_upd.close()
+        watcher._contacts_loaded_at = 0.0  # force immediate reload on next poll
+        await watcher.poll_once()
+        evs_after_contact = watcher.get_events_after(0)
+        assert any(
+            e["type"] == "contact.updated"
+            and e["data"]["wxid"] == "wxid_alice"
+            and e["data"]["remark"] == "新备注爱丽丝"
+            for e in evs_after_contact
+        )
+        cursor_id = evs_after_contact[-1]["id"]
+
+        # C. Sticker cross-DB `emoticon.db` CDN enrichment + sibling `emoticon/` WXGF magic MIME detection
+        m2 = sqlite3.connect(msg_db)
+        m2.execute(
+            f'INSERT INTO "{t_alice}" VALUES (2, "99002", 47, 1735000010, 0, ?)',
+            (f'<msg><emoji md5="{sticker_md5}" len="128" /></msg>',),
+        )
+        # Also insert a 49/74 upload-in-progress placeholder (local_id=3) -> MUST be suppressed!
+        m2.execute(
+            f'INSERT INTO "{t_alice}" VALUES (3, "0", ?, 1735000011, 1, ?)',
+            (
+                (74 << 32) | 49,
+                "<msg><appmsg><type>74</type><title>spec_v2.pdf</title></appmsg></msg>",
+            ),
+        )
+        # And a normal incoming text row (local_id=4, svr_id="99004") that will later be recalled in-place!
+        m2.execute(
+            f'INSERT INTO "{t_alice}" VALUES (4, "99004", 1, 1735000012, 0, "稍后会被原地撤回的消息")'
+        )
+        m2.commit()
+        m2.close()
+
+        await watcher.poll_once()
+        batch1 = watcher.get_events_after(cursor_id)
+        # Only local_id=2 (sticker) and local_id=4 (text) should be emitted; local_id=3 (49/74) is suppressed!
+        assert [e["data"].get("local_id") for e in batch1] == [2, 4]
+        st_ev = batch1[0]["data"]
+        assert st_ev["msg_type"] == "sticker"
+        assert st_ev["media"]["available"] is True
+        assert st_ev["media"]["cdn_url"] == "https://emoji.qpic.cn/cdn_wxgf_1"
+        assert st_ev["media"]["thumb_url"] == "https://emoji.qpic.cn/thumb_1"
+        assert st_ev["media"]["mime"] == "image/wxgf"
+
+        resolved_st = watcher.resolve_media("wxid_alice:2", tier="full")
+        assert resolved_st is not None
+        assert resolved_st["is_dat"] is False
+        assert resolved_st["mime"] == "image/wxgf"
+        cursor_id = batch1[-1]["id"]
+
+        # D. Tail-window in-place mutation 1 (`49/74 -> 49/6` file upload completion)
+        #    and mutation 2 (`local_type=1 -> 10000` in-place recall notice)
+        (media_root / "spec_v2.pdf").write_bytes(b"%PDF-1.7\nfinished upload\n")
+        m3 = sqlite3.connect(msg_db)
+        m3.execute(
+            f'UPDATE "{t_alice}" SET server_id = "99003", local_type = ?, message_content = ? WHERE local_id = 3',
+            (
+                (6 << 32) | 49,
+                "<msg><appmsg><type>6</type><title>spec_v2.pdf</title>"
+                "<appattach><totallen>24</totallen><fileext>pdf</fileext></appattach></appmsg></msg>",
+            ),
+        )
+        m3.execute(
+            f'UPDATE "{t_alice}" SET local_type = 10000, message_content = ? WHERE local_id = 4',
+            ('"新备注爱丽丝" 撤回了一条消息',),
+        )
+        m3.commit()
+        m3.close()
+
+        await watcher.poll_once()
+        batch2 = watcher.get_events_after(cursor_id)
+        file_ev = next((e for e in batch2 if e["type"] == "message.created"), None)
+        rev_ev = next((e for e in batch2 if e["type"] == "message.revoked"), None)
+        assert file_ev is not None
+        assert file_ev["data"]["local_id"] == 3
+        assert file_ev["data"]["msg_type"] == "file"
+        assert file_ev["data"]["media"]["filename"] == "spec_v2.pdf"
+        assert file_ev["data"]["media"]["available"] is True
+
+        assert rev_ev is not None
+        assert rev_ev["data"]["local_id"] == 4
+        assert rev_ev["data"]["svr_id"] == "99004"
+        assert "撤回了一条消息" in rev_ev["data"]["replace_text"]
+    finally:
+        await watcher.stop()
+        pool.close()
+

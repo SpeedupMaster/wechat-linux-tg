@@ -293,14 +293,17 @@ class WeChatdServer:
         info = self._watcher.get_group_members(room_id)
         if info is None:
             return _error_response("not_found", f"Group {room_id!r} not found", 404)
-        return web.json_response(
-            {
-                "ok": True,
-                "room_id": str(info.get("room_id", room_id)),
-                "title": str(info.get("title", "")),
-                "members": list(info.get("members", [])),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "room_id": str(info.get("room_id", room_id)),
+            "title": str(info.get("title", "")),
+            "members": list(info.get("members", [])),
+        }
+        if info.get("owner"):
+            payload["owner"] = str(info["owner"])
+        if info.get("announcement"):
+            payload["announcement"] = str(info["announcement"])
+        return web.json_response(payload)
 
     async def _handle_avatar(self, request: web.Request) -> web.Response:
         wx_id = request.match_info["wx_id"]

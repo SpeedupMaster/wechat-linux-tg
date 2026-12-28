@@ -157,7 +157,11 @@ class DBWatcher:
 
         self._contacts_cache: dict[str, dict[str, Any]] = {}
         self._contacts_loaded_at: float = 0.0
+        self._contacts_initial_synced: bool = False
+        self._emoticon_cache: dict[str, dict[str, str]] = {}
+        self._emoticon_loaded_at: float = 0.0
         self._name2id_cache: dict[str, dict[str, str]] = {}
+        self._tail_row_states: dict[tuple[str, str], dict[int, tuple[str, str, str]]] = {}
 
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -421,9 +425,27 @@ class DBWatcher:
         return msg_dbs
 
     def _find_contact_db(self) -> str | None:
+        dbs = self.pool.list_databases()
+        for db in dbs:
+            if Path(db).name.lower() == "contact.db":
+                return db
+        for db in dbs:
+            name = Path(db).name.lower()
+            if "contact" in name and "openim" not in name:
+                return db
+        return None
+
+    def _find_openim_contact_db(self) -> str | None:
         for db in self.pool.list_databases():
             name = Path(db).name.lower()
-            if name == "contact.db" or "contact" in name:
+            if name in ("openim_contact.db", "openim.db") or "openim" in name:
+                return db
+        return None
+
+    def _find_emoticon_db(self) -> str | None:
+        for db in self.pool.list_databases():
+            name = Path(db).name.lower()
+            if name in ("emoticon.db", "emotion.db") or "emoticon" in name or "emotion" in name:
                 return db
         return None
 
@@ -433,6 +455,91 @@ class DBWatcher:
             if "head_image" in name or "avatar" in name:
                 return db
         return None
+
+    def _refresh_emoticon_cache_if_needed(self, *, force: bool = False) -> None:
+        if not force and self._emoticon_cache and (time.monotonic() - self._emoticon_loaded_at) < 10.0:
+            return
+        emo_db = self._find_emoticon_db()
+        if not emo_db:
+            return
+        try:
+            tables = [
+                str(r["name"])
+                for r in self.pool.query(emo_db, "SELECT name FROM sqlite_master WHERE type='table'")
+                if r.get("name")
+            ]
+        except Exception as exc:
+            logger.debug("Emoticon DB table list failed on %s: %s", emo_db, exc)
+            return
+
+        cache: dict[str, dict[str, str]] = {}
+        for tname in tables:
+            tlow = tname.lower()
+            if "emoticon" not in tlow and "emotion" not in tlow and "emoji" not in tlow:
+                continue
+            try:
+                rows = self.pool.query(emo_db, f'SELECT * FROM "{tname}"')
+            except Exception:
+                continue
+            for row in rows:
+                md5 = str(row.get("md5") or row.get("MD5") or "").strip().lower()
+                if not md5:
+                    continue
+                cdn_url = str(
+                    row.get("cdn_url")
+                    or row.get("cdnUrl")
+                    or row.get("extern_url")
+                    or row.get("externUrl")
+                    or ""
+                ).strip()
+                thumb_url = str(row.get("thumb_url") or row.get("thumbUrl") or "").strip()
+                encrypt_url = str(row.get("encrypt_url") or row.get("encryptUrl") or "").strip()
+                aes_key = str(row.get("aes_key") or row.get("aesKey") or "").strip()
+                if cdn_url or thumb_url or encrypt_url:
+                    prev = cache.get(md5, {})
+                    cache[md5] = {
+                        "cdn_url": cdn_url or prev.get("cdn_url", ""),
+                        "thumb_url": thumb_url or prev.get("thumb_url", ""),
+                        "encrypt_url": encrypt_url or prev.get("encrypt_url", ""),
+                        "aes_key": aes_key or prev.get("aes_key", ""),
+                    }
+        self._emoticon_cache = cache
+        self._emoticon_loaded_at = time.monotonic()
+
+    def lookup_emoticon(self, md5: str) -> dict[str, str] | None:
+        """Look up sticker CDN/thumb URL metadata by MD5 from `emoticon.db`."""
+        clean_md5 = (md5 or "").strip().lower()
+        if not clean_md5:
+            return None
+        self._refresh_emoticon_cache_if_needed(force=False)
+        hit = self._emoticon_cache.get(clean_md5)
+        if hit is None and (time.monotonic() - self._emoticon_loaded_at) >= 2.0:
+            self._refresh_emoticon_cache_if_needed(force=True)
+            hit = self._emoticon_cache.get(clean_md5)
+        return hit
+
+    def _enrich_sticker_cdn_meta(self, data: dict[str, Any], media_hints: dict[str, Any]) -> None:
+        if data.get("msg_type") != "sticker":
+            return
+        media = data.get("media")
+        if not isinstance(media, dict):
+            return
+        md5 = str(media.get("md5") or media_hints.get("md5") or "").strip().lower()
+        if not md5:
+            return
+        emo = self.lookup_emoticon(md5)
+        if not emo:
+            return
+        cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
+        if cand_url.startswith(("http://", "https://")) and not media.get("cdn_url"):
+            media["cdn_url"] = cand_url
+            media_hints.setdefault("cdn_url", cand_url)
+        if emo.get("thumb_url") and not media.get("thumb_url"):
+            media["thumb_url"] = emo["thumb_url"]
+        if emo.get("encrypt_url") and not media.get("encrypt_url"):
+            media["encrypt_url"] = emo["encrypt_url"]
+        if emo.get("aes_key") and not media.get("aes_key"):
+            media["aes_key"] = emo["aes_key"]
 
     def _load_name2id_map(self, db_rel: str) -> dict[str, str]:
         """Map `Msg_<md5(user_name)>` (lowercase) -> `user_name` for a message DB."""
@@ -478,8 +585,149 @@ class DBWatcher:
             return contact.get("remark") or contact.get("nickname") or wxid
         return wxid
 
+    def _record_tail_state(
+        self,
+        db_rel: str,
+        table_name: str,
+        local_id: int,
+        event_type: str,
+        msg_type: str,
+        svr_id: str,
+    ) -> None:
+        state_map = self._tail_row_states.setdefault((db_rel, table_name), {})
+        state_map[int(local_id)] = (event_type, msg_type, svr_id)
+        if len(state_map) > 48:
+            for old_lid in sorted(state_map)[: len(state_map) - 32]:
+                state_map.pop(old_lid, None)
+
+    def _seed_tail_window(
+        self,
+        db_rel: str,
+        table_name: str,
+        thread_id: str,
+        name_map: dict[str, str],
+    ) -> None:
+        try:
+            tail_rows = self.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" ORDER BY local_id DESC LIMIT 16',
+            )
+        except Exception:
+            return
+        for raw_row in reversed(tail_rows):
+            lid = int(raw_row.get("local_id", 0))
+            if lid <= 0:
+                continue
+            effective_thread = str(raw_row.get("thread_id") or "") or thread_id or table_name
+            enriched = dict(raw_row)
+            if not enriched.get("sender_id") and enriched.get("real_sender_id") is not None:
+                mapped = name_map.get(f"id:{enriched['real_sender_id']}", "")
+                if mapped:
+                    enriched["sender_id"] = mapped
+            parsed = parse_wcdb_message(
+                enriched,
+                effective_thread,
+                self_wxid=self.self_wxid,
+                sender_name_resolver=self._resolve_sender_name,
+            )
+            dt = parsed["data"]
+            self._record_tail_state(
+                db_rel,
+                table_name,
+                lid,
+                str(parsed["event_type"]),
+                str(dt.get("msg_type") or ""),
+                str(dt.get("svr_id") or ""),
+            )
+
+    def _check_tail_mutations(
+        self,
+        db_rel: str,
+        table_name: str,
+        cursor: int,
+        thread_id: str,
+        name_map: dict[str, str],
+    ) -> int:
+        """Detect in-place WCDB row updates (`49/74 -> 49/6` file completion & in-place recall)."""
+        state_map = self._tail_row_states.get((db_rel, table_name))
+        if not state_map or cursor <= 0:
+            return 0
+        try:
+            tail_rows = self.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id <= ? ORDER BY local_id DESC LIMIT 16',
+                (int(cursor),),
+            )
+        except Exception:
+            return 0
+
+        emitted = 0
+        for raw_row in reversed(tail_rows):
+            lid = int(raw_row.get("local_id", 0))
+            prev = state_map.get(lid)
+            if prev is None:
+                continue
+            prev_ev, prev_mtype, prev_svr = prev
+            raw_type = int(raw_row.get("local_type", raw_row.get("type", raw_row.get("Type", 0))) or 0)
+            base_type = raw_type & 0xFFFFFFFF
+
+            check_file_upgrade = prev_mtype == "file_pending" and base_type == 49
+            check_inplace_revoke = (
+                base_type in (10000, 10002)
+                and prev_ev != "message.revoked"
+                and prev_mtype not in ("system", "pat")
+            )
+            if not (check_file_upgrade or check_inplace_revoke):
+                continue
+
+            effective_thread = str(raw_row.get("thread_id") or "") or thread_id or table_name
+            enriched = dict(raw_row)
+            if not enriched.get("sender_id") and enriched.get("real_sender_id") is not None:
+                mapped = name_map.get(f"id:{enriched['real_sender_id']}", "")
+                if mapped:
+                    enriched["sender_id"] = mapped
+            parsed = parse_wcdb_message(
+                enriched,
+                effective_thread,
+                self_wxid=self.self_wxid,
+                sender_name_resolver=self._resolve_sender_name,
+            )
+            ev_type = str(parsed["event_type"])
+            dt = parsed["data"]
+            m_hints = parsed["media_hints"]
+
+            if check_file_upgrade and ev_type == "message.created" and dt.get("msg_type") == "file":
+                self._record_tail_state(db_rel, table_name, lid, ev_type, "file", str(dt.get("svr_id") or prev_svr))
+                if self._handle_media_message(dt, m_hints):
+                    emitted += 1
+            elif check_inplace_revoke:
+                if ev_type == "message.revoked":
+                    rev_payload = dict(dt)
+                    if not rev_payload.get("svr_id") and prev_svr:
+                        rev_payload["svr_id"] = prev_svr
+                    self._record_tail_state(db_rel, table_name, lid, "message.revoked", "system", str(rev_payload.get("svr_id") or ""))
+                    self.emit_event("message.revoked", rev_payload)
+                    emitted += 1
+                elif dt.get("msg_type") == "system":
+                    txt = str(dt.get("text") or "")
+                    if any(k in txt.lower() for k in ("撤回了一条消息", "recalled a message")):
+                        rev_svr = prev_svr or str(dt.get("svr_id") or "")
+                        self._record_tail_state(db_rel, table_name, lid, "message.revoked", "system", rev_svr)
+                        self.emit_event(
+                            "message.revoked",
+                            {
+                                "thread_id": effective_thread,
+                                "svr_id": rev_svr,
+                                "local_id": lid,
+                                "replace_text": txt,
+                            },
+                        )
+                        emitted += 1
+
+        return emitted
+
     async def poll_once(self) -> int:
-        """Scan message DBs once, applying first-login flood guard and emitting new events."""
+        """Scan message DBs once, applying first-login flood guard, tail mutation check, and emitting events."""
         self._refresh_contacts_if_needed(force=False)
         self._infer_self_identity()
         msg_dbs = self._list_message_dbs()
@@ -500,6 +748,7 @@ class DBWatcher:
             name_map = self._load_name2id_map(db_rel)
             for t_row in table_rows:
                 table_name = str(t_row["name"])
+                thread_id = name_map.get(table_name.lower(), "")
                 cursor = self._get_cursor(db_rel, table_name)
 
                 if cursor is None:
@@ -511,9 +760,12 @@ class DBWatcher:
                         )
                         max_id = int(max_rows[0]["max_id"]) if max_rows else 0
                         self._set_cursor(db_rel, table_name, max_id)
+                        self._seed_tail_window(db_rel, table_name, thread_id, name_map)
                         continue
                     cursor = 0
                     self._set_cursor(db_rel, table_name, 0)
+                else:
+                    emitted += self._check_tail_mutations(db_rel, table_name, cursor, thread_id, name_map)
 
                 new_rows = self.pool.query(
                     db_rel,
@@ -523,7 +775,6 @@ class DBWatcher:
                 if not new_rows:
                     continue
 
-                thread_id = name_map.get(table_name.lower(), "")
                 max_seen = cursor
                 for raw_row in new_rows:
                     row_local_id = int(raw_row.get("local_id", 0))
@@ -552,8 +803,20 @@ class DBWatcher:
                     event_type = parsed["event_type"]
                     data = parsed["data"]
                     media_hints = parsed["media_hints"]
+                    self._record_tail_state(
+                        db_rel,
+                        table_name,
+                        row_local_id,
+                        event_type,
+                        str(data.get("msg_type") or ""),
+                        str(data.get("svr_id") or ""),
+                    )
+
+                    if event_type == "message.ignored":
+                        continue
 
                     if event_type == "message.created" and data.get("msg_type") in _MEDIA_MSG_TYPES:
+                        self._enrich_sticker_cdn_meta(data, media_hints)
                         dispatched_now = self._handle_media_message(data, media_hints)
                         if dispatched_now:
                             emitted += 1
@@ -573,7 +836,7 @@ class DBWatcher:
         data: dict[str, Any],
         media_hints: dict[str, Any],
     ) -> tuple[Path | None, Path | None]:
-        """Locate full and thumbnail local media files under `media_root`."""
+        """Locate full and thumbnail local media files under `media_root` and account emoticon/cache dirs."""
         full_path: Path | None = None
         thumb_path: Path | None = None
 
@@ -583,10 +846,12 @@ class DBWatcher:
             except OSError:
                 return False
 
+        account_root = self.pool.db_storage_dir.parent
+
         # 1. Explicit path hints from packed_info / BytesExtra
         for raw_hint in media_hints.get("paths", ()):
             p = Path(raw_hint)
-            candidates = [p] if p.is_absolute() else [self.media_root / p, self.pool.db_storage_dir.parent / p]
+            candidates = [p] if p.is_absolute() else [self.media_root / p, account_root / p]
             for cand in candidates:
                 if _is_nonempty(cand):
                     name_low = cand.name.lower()
@@ -595,22 +860,30 @@ class DBWatcher:
                     else:
                         full_path = full_path or cand
 
-        # 2. Search by MD5 / filename / svr_id under media_root
+        # 2. Search by MD5 / filename / svr_id under media_root and sibling emoticon/FileStorage directories
         media_meta = data.get("media") or {}
         md5 = str(media_meta.get("md5") or media_hints.get("md5") or "").strip().lower()
         filename = str(media_meta.get("filename") or media_hints.get("filename") or "").strip()
         svr_id = str(data.get("svr_id") or "").strip()
+        search_tokens = [tok.lower() for tok in (md5, filename, svr_id) if tok]
 
-        if self.media_root.exists() and (full_path is None or thumb_path is None):
-            search_tokens = [tok for tok in (md5, filename, svr_id) if tok]
-            if search_tokens:
-                for cand in self.media_root.rglob("*"):
+        if search_tokens and (full_path is None or thumb_path is None):
+            search_roots: list[Path] = []
+            if self.media_root.exists():
+                search_roots.append(self.media_root)
+            for extra_name in ("emoticon", "CustomEmoticon", "FileStorage", "cache", "temp"):
+                cand_dir = account_root / extra_name
+                if cand_dir.is_dir() and cand_dir not in search_roots and not cand_dir.is_relative_to(self.media_root):
+                    search_roots.append(cand_dir)
+
+            for root_dir in search_roots:
+                for cand in root_dir.rglob("*"):
                     if not _is_nonempty(cand):
                         continue
                     if cand.suffix.lower() in (".db", ".db-wal", ".db-shm", ".sqlite", ".json"):
                         continue
                     cname = cand.name.lower()
-                    if not any(tok.lower() in cname for tok in search_tokens):
+                    if not any(tok in cname for tok in search_tokens):
                         continue
                     if "_t." in cname or "thumb" in cname:
                         thumb_path = thumb_path or cand
@@ -618,6 +891,8 @@ class DBWatcher:
                         full_path = full_path or cand
                     if full_path is not None and thumb_path is not None:
                         break
+                if full_path is not None and thumb_path is not None:
+                    break
 
         return full_path, thumb_path
 
@@ -682,8 +957,19 @@ class DBWatcher:
         if full_path is not None:
             try:
                 media["size"] = full_path.stat().st_size
+                if not self._is_dat_file(full_path):
+                    with full_path.open("rb") as fh:
+                        magic_mime = detect_media_mime(fh.read(16))
+                    if magic_mime != "application/octet-stream":
+                        media["mime"] = magic_mime
             except OSError:
                 pass
+        elif data.get("msg_type") == "sticker" and not media.get("cdn_url"):
+            emo = self.lookup_emoticon(str(media.get("md5") or ""))
+            if emo:
+                cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
+                if cand_url.startswith(("http://", "https://")):
+                    media["cdn_url"] = cand_url
         data["media"] = media
         self._record_media_index(data, full_path, thumb_path)
         self.emit_event("message.created", data)
@@ -739,19 +1025,123 @@ class DBWatcher:
     # Contacts, group members, avatars, media & outbound confirmation
     # ------------------------------------------------------------------
 
+    def _load_openim_contacts(self) -> dict[str, dict[str, Any]]:
+        openim_db = self._find_openim_contact_db()
+        if not openim_db:
+            return {}
+        try:
+            tables = {
+                str(r["name"])
+                for r in self.pool.query(openim_db, "SELECT name FROM sqlite_master WHERE type='table'")
+                if r.get("name")
+            }
+        except Exception:
+            return {}
+
+        wordings: dict[str, str] = {}
+        for wtable in ("openim_wording_info", "OpenIMWordingInfo"):
+            if wtable in tables:
+                try:
+                    for row in self.pool.query(openim_db, f'SELECT * FROM "{wtable}"'):
+                        wid = str(row.get("wording_id") or row.get("wordingId") or "").strip()
+                        wtxt = str(row.get("wording") or "").strip()
+                        if wid and wtxt:
+                            wordings[wid] = wtxt
+                except Exception:
+                    pass
+
+        out: dict[str, dict[str, Any]] = {}
+        for ctable in ("openim_contact", "OpenIMContact"):
+            if ctable not in tables:
+                continue
+            try:
+                rows = self.pool.query(openim_db, f'SELECT * FROM "{ctable}"')
+            except Exception:
+                continue
+            for row in rows:
+                wxid = str(row.get("username") or row.get("wxid") or "").strip()
+                if not wxid:
+                    continue
+                nick = str(row.get("nick_name") or row.get("nickname") or "").strip()
+                remark = str(row.get("remark") or "").strip()
+                avatar_url = str(row.get("big_head_url") or row.get("small_head_url") or "").strip()
+                wid = str(row.get("desc_wording_id") or row.get("wording_id") or "").strip()
+                org = str(row.get("company") or row.get("organization") or wordings.get(wid, "")).strip()
+                quan_pin = str(row.get("remark_quan_pin") or row.get("quan_pin") or "").strip()
+                py_initial = str(
+                    row.get("remark_pin_yin_initial")
+                    or row.get("remark_py_initial")
+                    or row.get("pin_yin_initial")
+                    or row.get("py_initial")
+                    or ""
+                ).strip()
+                entry: dict[str, Any] = {
+                    "wxid": wxid,
+                    "alias": "",
+                    "nickname": nick,
+                    "remark": remark,
+                    "is_group": False,
+                    "is_official_account": False,
+                    "is_wecom": True,
+                    "avatar_url": avatar_url,
+                }
+                if org:
+                    entry["organization"] = org
+                if quan_pin:
+                    entry["quan_pin"] = quan_pin
+                if py_initial:
+                    entry["pinyin_initial"] = py_initial
+                out[wxid] = entry
+        return out
+
     def _refresh_contacts_if_needed(self, *, force: bool = False) -> None:
         if not force and self._contacts_cache and (time.monotonic() - self._contacts_loaded_at) < 5.0:
             return
         contact_db = self._find_contact_db()
-        if not contact_db:
-            return
-        try:
-            rows = self.pool.query(contact_db, "SELECT * FROM contact")
-        except Exception as exc:
-            logger.debug("Contact query failed on %s: %s", contact_db, exc)
+        openim_entries = self._load_openim_contacts()
+        if not contact_db and not openim_entries:
             return
 
-        contacts: dict[str, dict[str, Any]] = {}
+        rows: list[dict[str, Any]] = []
+        room_meta: dict[str, dict[str, Any]] = {}
+        if contact_db:
+            try:
+                rows = self.pool.query(contact_db, "SELECT * FROM contact")
+            except Exception as exc:
+                logger.debug("Contact query failed on %s: %s", contact_db, exc)
+                if not openim_entries:
+                    return
+            try:
+                ctables = {
+                    str(r["name"])
+                    for r in self.pool.query(contact_db, "SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if "chat_room" in ctables:
+                    for r in self.pool.query(contact_db, "SELECT * FROM chat_room"):
+                        rid = str(r.get("username") or r.get("room_id") or "").strip()
+                        if not rid:
+                            continue
+                        owner = str(r.get("owner") or r.get("room_owner") or "").strip()
+                        ann = str(r.get("announcement") or r.get("notice") or "").strip()
+                        raw_mlist = str(r.get("member_list") or r.get("members") or "")
+                        mcount = len([x for x in raw_mlist.split(";") if x.strip()]) if raw_mlist else 0
+                        room_meta[rid] = {"owner": owner, "announcement": ann, "member_count": mcount}
+                if "chat_room_info_detail" in ctables:
+                    for r in self.pool.query(contact_db, "SELECT * FROM chat_room_info_detail"):
+                        rid = str(
+                            r.get("username")
+                            or r.get("room_username")
+                            or r.get("chat_room_name")
+                            or r.get("room_id")
+                            or ""
+                        ).strip()
+                        ann = str(r.get("announcement") or r.get("notice") or "").strip()
+                        if rid and ann:
+                            room_meta.setdefault(rid, {})["announcement"] = ann
+            except Exception:
+                pass
+
+        contacts: dict[str, dict[str, Any]] = dict(openim_entries)
         for row in rows:
             wxid = str(row.get("username") or row.get("wxid") or "").strip()
             if not wxid:
@@ -768,26 +1158,71 @@ class DBWatcher:
                 or row.get("py_initial")
                 or ""
             ).strip()
+            signature = str(row.get("signature") or row.get("sign") or "").strip()
+            province = str(row.get("province") or "").strip()
+            city = str(row.get("city") or "").strip()
+            country = str(row.get("country") or "").strip()
+            reg_parts = [
+                p
+                for p in (country if country.upper() not in ("", "CN", "CHN", "CHINA") and country != "中国" else "", province, city)
+                if p
+            ]
+            region = " ".join(dict.fromkeys(reg_parts))
+            verify_flag = int(row.get("verify_flag") or row.get("cert_flag") or 0)
+            is_oa = wxid.startswith("gh_") or (not wxid.endswith("@chatroom") and not wxid.endswith("@openim") and verify_flag >= 8)
+
             entry: dict[str, Any] = {
                 "wxid": wxid,
                 "alias": alias,
                 "nickname": nickname,
                 "remark": remark,
                 "is_group": wxid.endswith("@chatroom"),
-                "is_official_account": wxid.startswith("gh_"),
+                "is_official_account": is_oa,
                 "avatar_url": avatar_url,
             }
+            if wxid.endswith("@openim"):
+                entry["is_wecom"] = True
+                prev_oim = openim_entries.get(wxid)
+                if prev_oim and prev_oim.get("organization"):
+                    entry["organization"] = prev_oim["organization"]
             if quan_pin:
                 entry["quan_pin"] = quan_pin
             if py_initial:
                 entry["pinyin_initial"] = py_initial
+            if signature:
+                entry["signature"] = signature
+            if region:
+                entry["region"] = region
+            if wxid in room_meta:
+                rm = room_meta[wxid]
+                if rm.get("owner"):
+                    entry["owner"] = rm["owner"]
+                if rm.get("announcement"):
+                    entry["announcement"] = rm["announcement"]
+                if rm.get("member_count"):
+                    entry["member_count"] = rm["member_count"]
             contacts[wxid] = entry
 
+        prev_contacts = self._contacts_cache
+        was_synced = self._contacts_initial_synced
         self._contacts_cache = contacts
         self._contacts_loaded_at = time.monotonic()
+        self._contacts_initial_synced = True
         if contacts:
             self.is_ready = True
         self._infer_self_identity()
+
+        # Emit `contact.updated` when existing contact remark/nickname/alias/avatar changes after startup
+        if was_synced and prev_contacts:
+            for wxid, entry in contacts.items():
+                old = prev_contacts.get(wxid)
+                if old is not None and (
+                    old.get("remark") != entry.get("remark")
+                    or old.get("nickname") != entry.get("nickname")
+                    or old.get("alias") != entry.get("alias")
+                    or old.get("avatar_url") != entry.get("avatar_url")
+                ):
+                    self.emit_event("contact.updated", entry)
 
     def _infer_self_identity(self) -> None:
         """Auto-discover `self_wxid` and `self_nickname` from account directory & contacts."""
@@ -817,7 +1252,7 @@ class DBWatcher:
                 self.self_nickname = str(self_contact["nickname"])
 
     def get_contacts(self) -> list[dict[str, Any]]:
-        """Return all known contacts from `contact.db`."""
+        """Return all known contacts from `contact.db` and `openim_contact.db`."""
         self._refresh_contacts_if_needed(force=True)
         return sorted(self._contacts_cache.values(), key=lambda c: c["wxid"])
 
@@ -875,13 +1310,17 @@ class DBWatcher:
         }
 
     def get_group_members(self, room_id: str) -> dict[str, Any] | None:
-        """Return group title and member list for `room_id` (`*@chatroom`)."""
+        """Return group title, owner/announcement metadata, and member list for `room_id` (`*@chatroom`)."""
         self._refresh_contacts_if_needed(force=False)
         contact_db = self._find_contact_db()
         group_contact = self._contacts_cache.get(room_id)
         title = ""
+        owner = ""
+        announcement = ""
         if group_contact:
             title = group_contact["remark"] or group_contact["nickname"] or room_id
+            owner = str(group_contact.get("owner") or "")
+            announcement = str(group_contact.get("announcement") or "")
 
         members: list[dict[str, Any]] = []
         if contact_db is not None:
@@ -913,7 +1352,7 @@ class DBWatcher:
                                 "avatar_url": str(row.get("avatar_url") or c.get("avatar_url") or ""),
                             }
                         )
-                elif "chat_room" in tables:
+                if "chat_room" in tables:
                     rows = self.pool.query(
                         contact_db,
                         "SELECT * FROM chat_room WHERE username = ?",
@@ -921,62 +1360,92 @@ class DBWatcher:
                     )
                     if rows:
                         r = rows[0]
-                        raw_list = r.get("member_list") or r.get("members") or ""
-                        disp_list = str(r.get("display_name_list") or "")
-                        wxids: list[str] = []
-                        disp_names: list[str] = []
-                        if isinstance(raw_list, str) and raw_list:
-                            wxids = [x.strip() for x in raw_list.split(";") if x.strip()]
-                            disp_names = disp_list.split(";") if disp_list else []
-                        elif r.get("ext_buffer"):
-                            ext_raw = decompress_wcdb_field(r["ext_buffer"])
-                            if isinstance(ext_raw, bytes):
-                                strs = extract_protobuf_strings(ext_raw)
-                                wxids = [s for s in strs if s.startswith("wxid_") or "@" not in s and len(s) >= 4]
-                        for idx, wxid in enumerate(wxids):
-                            c = self._contacts_cache.get(wxid, {})
-                            nick = str(c.get("nickname") or wxid)
-                            disp = (
-                                disp_names[idx].strip()
-                                if idx < len(disp_names) and disp_names[idx].strip()
-                                else str(c.get("remark") or nick)
-                            )
-                            members.append(
-                                {
-                                    "wxid": wxid,
-                                    "nickname": nick,
-                                    "display_name": disp,
-                                    "avatar_url": str(c.get("avatar_url") or ""),
-                                }
-                            )
+                        owner = owner or str(r.get("owner") or r.get("room_owner") or "").strip()
+                        announcement = announcement or str(r.get("announcement") or r.get("notice") or "").strip()
+                        if not members:
+                            raw_list = r.get("member_list") or r.get("members") or ""
+                            disp_list = str(r.get("display_name_list") or "")
+                            wxids: list[str] = []
+                            disp_names: list[str] = []
+                            if isinstance(raw_list, str) and raw_list:
+                                wxids = [x.strip() for x in raw_list.split(";") if x.strip()]
+                                disp_names = disp_list.split(";") if disp_list else []
+                            elif r.get("ext_buffer"):
+                                ext_raw = decompress_wcdb_field(r["ext_buffer"])
+                                if isinstance(ext_raw, bytes):
+                                    strs = extract_protobuf_strings(ext_raw)
+                                    wxids = [s for s in strs if s.startswith("wxid_") or "@" not in s and len(s) >= 4]
+                            for idx, wxid in enumerate(wxids):
+                                c = self._contacts_cache.get(wxid, {})
+                                nick = str(c.get("nickname") or wxid)
+                                disp = (
+                                    disp_names[idx].strip()
+                                    if idx < len(disp_names) and disp_names[idx].strip()
+                                    else str(c.get("remark") or nick)
+                                )
+                                members.append(
+                                    {
+                                        "wxid": wxid,
+                                        "nickname": nick,
+                                        "display_name": disp,
+                                        "avatar_url": str(c.get("avatar_url") or ""),
+                                    }
+                                )
             except Exception as exc:
                 logger.debug("Group member query failed for %s: %s", room_id, exc)
 
         if group_contact is None and not members:
             return None
 
-        return {
+        result: dict[str, Any] = {
             "room_id": room_id,
             "title": title or room_id,
             "members": members,
         }
+        if owner:
+            result["owner"] = owner
+        if announcement:
+            result["announcement"] = announcement
+        return result
 
     def get_avatar(self, wx_id: str) -> tuple[bytes, str] | None:
-        """Fetch raw avatar image bytes and MIME type for `wx_id` from `head_image.db`."""
+        """Fetch raw avatar image bytes and MIME type for `wx_id` across WeChat 4.x `head_image` schemas."""
         head_db = self._find_head_image_db()
         if head_db is not None:
             try:
-                rows = self.pool.query(
-                    head_db,
-                    "SELECT image_buffer FROM head_image WHERE username = ? LIMIT 1",
-                    (wx_id,),
-                )
-                if rows and rows[0].get("image_buffer"):
-                    raw = bytes(rows[0]["image_buffer"])
-                    mime = detect_media_mime(raw)
-                    if mime == "application/octet-stream":
-                        mime = "image/jpeg"
-                    return raw, mime
+                tables = {
+                    str(r["name"])
+                    for r in self.pool.query(head_db, "SELECT name FROM sqlite_master WHERE type='table'")
+                    if r.get("name")
+                }
+                queries: list[tuple[str, str]] = []
+                if "head_image" in tables:
+                    queries.append(("head_image", "username"))
+                for alt_table, alt_col in (
+                    ("ContactHeadImg1", "usrName"),
+                    ("contact_head_img", "username"),
+                    ("ContactHeadImgUrl", "usrName"),
+                ):
+                    if alt_table in tables:
+                        queries.append((alt_table, alt_col))
+
+                for tname, key_col in queries:
+                    rows = self.pool.query(
+                        head_db,
+                        f'SELECT * FROM "{tname}" WHERE "{key_col}" = ? LIMIT 1',
+                        (wx_id,),
+                    )
+                    if not rows:
+                        continue
+                    row = rows[0]
+                    for buf_col in ("image_buffer", "big_head_buf", "small_head_buf", "smallHeadBuf", "buf"):
+                        blob = row.get(buf_col)
+                        if blob:
+                            raw = bytes(blob)
+                            mime = detect_media_mime(raw)
+                            if mime == "application/octet-stream":
+                                mime = "image/jpeg"
+                            return raw, mime
             except Exception as exc:
                 logger.debug("Avatar query failed for %s: %s", wx_id, exc)
         return None

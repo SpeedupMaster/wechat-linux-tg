@@ -537,3 +537,171 @@ def is_static_image_document(
             return False
     return True
 
+
+def extract_wxgf_partitions(data: bytes) -> list[bytes]:
+    """Extract embedded ISO-BMFF (`ftyp`) or Annex-B HEVC partitions from a WeChat `wxgf` container."""
+    if len(data) < 16 or data[:4] != b"wxgf":
+        raise MediaConversionError("Not a valid WXGF payload")
+
+    header_len = int(data[4])
+    start_scan = min(max(4, header_len), 64)
+
+    # Scan for embedded ISO-BMFF (`ftyp`) MP4/HEVC partitions (1 stream or 2 alpha+color streams)
+    ftyp_offsets: list[int] = []
+    pos = start_scan
+    while True:
+        idx = data.find(b"ftyp", pos)
+        if idx < 0:
+            break
+        if idx >= 4:
+            box_len = int.from_bytes(data[idx - 4 : idx], "big")
+            if 8 <= box_len <= 128 and (idx - 4) >= 4:
+                ftyp_offsets.append(idx - 4)
+        pos = idx + 4
+
+    if ftyp_offsets:
+        partitions: list[bytes] = []
+        first_ftyp = ftyp_offsets[0]
+        if first_ftyp > start_scan + 16:
+            pre_annex_b = data.find(b"\x00\x00\x00\x01", start_scan, first_ftyp)
+            if pre_annex_b >= 4 and (first_ftyp - pre_annex_b) > 16:
+                partitions.append(data[pre_annex_b:first_ftyp])
+        for i, off in enumerate(ftyp_offsets):
+            end = ftyp_offsets[i + 1] if (i + 1) < len(ftyp_offsets) else len(data)
+            if end > off + 16:
+                partitions.append(data[off:end])
+        if partitions:
+            return partitions
+
+    # Fallback: raw Annex-B HEVC bitstream (`00 00 00 01`) after WXGF header
+    annex_b = data.find(b"\x00\x00\x00\x01", start_scan)
+    if annex_b >= 4:
+        return [data[annex_b:]]
+
+    raise MediaConversionError("WXGF container contains no recognizable ISO-BMFF or Annex-B stream")
+
+
+async def wxgf_to_sticker(
+    data: bytes,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    max_bytes: int = WEBM_MAX_BYTES,
+) -> tuple[bytes, str]:
+    """Decode a WeChat `wxgf` animated/static sticker into Telegram VP9 `.webm` or `.webp`."""
+    partitions = extract_wxgf_partitions(data)
+
+    with tempfile.TemporaryDirectory(prefix="wxbridge_wxgf_") as tmp:
+        tmp_dir = Path(tmp)
+        part_paths: list[Path] = []
+        for idx, part in enumerate(partitions[:2]):
+            ext = ".mp4" if len(part) >= 8 and part[4:8] == b"ftyp" else ".hevc"
+            p = tmp_dir / f"part_{idx}{ext}"
+            p.write_bytes(part)
+            part_paths.append(p)
+
+        out_webm = tmp_dir / "out.webm"
+        scale_expr = (
+            "scale=w='if(gte(iw,ih),min(512,iw),-2)':"
+            "h='if(gte(iw,ih),-2,min(512,ih))':flags=lanczos,"
+            "fps=min(30\\,source_fps)"
+        )
+
+        # If two partitions exist (alpha mask + color stream), attempt alphamerge first
+        if len(part_paths) == 2:
+            for color_idx, alpha_idx in ((1, 0), (0, 1)):
+                cmd_alpha = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(part_paths[color_idx]),
+                    "-i",
+                    str(part_paths[alpha_idx]),
+                    "-t",
+                    "3.0",
+                    "-an",
+                    "-filter_complex",
+                    f"[1:v]format=gray[a];[0:v][a]alphamerge,{scale_expr}[v]",
+                    "-map",
+                    "[v]",
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-pix_fmt",
+                    "yuva420p",
+                    "-b:v",
+                    "220k",
+                    "-auto-alt-ref",
+                    "0",
+                    "-f",
+                    "webm",
+                    str(out_webm),
+                ]
+                try:
+                    await _run_subprocess(cmd_alpha, timeout=25.0)
+                    if out_webm.is_file():
+                        webm_bytes = out_webm.read_bytes()
+                        if webm_bytes and len(webm_bytes) <= max_bytes:
+                            return webm_bytes, "video/webm"
+                except MediaConversionError:
+                    continue
+
+        # Single-stream transcode (pick largest partition as primary color stream)
+        primary = max(part_paths, key=lambda p: p.stat().st_size)
+        for bitrate in ("240k", "140k"):
+            cmd_single = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(primary),
+                "-t",
+                "3.0",
+                "-an",
+                "-vf",
+                scale_expr,
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-b:v",
+                bitrate,
+                "-auto-alt-ref",
+                "0",
+                "-f",
+                "webm",
+                str(out_webm),
+            ]
+            try:
+                await _run_subprocess(cmd_single, timeout=25.0)
+                if out_webm.is_file():
+                    webm_bytes = out_webm.read_bytes()
+                    if webm_bytes and len(webm_bytes) <= max_bytes:
+                        return webm_bytes, "video/webm"
+            except MediaConversionError:
+                break
+
+        # Final fallback: extract first frame as PNG and normalize to 512px WebP
+        out_png = tmp_dir / "frame0.png"
+        cmd_png = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(primary),
+            "-frames:v",
+            "1",
+            str(out_png),
+        ]
+        await _run_subprocess(cmd_png, timeout=20.0)
+        if not out_png.is_file() or out_png.stat().st_size == 0:
+            raise MediaConversionError("ffmpeg could not decode WXGF sticker stream")
+        webp = normalize_static_sticker_webp(out_png.read_bytes())
+        return webp, "image/webp"
+
+

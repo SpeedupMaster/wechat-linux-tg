@@ -12,7 +12,12 @@ from typing import Any
 import httpx
 
 from .emojis import extract_emoji_list, is_emoji_token
-from .media import MediaConversionError, animated_to_webm_sticker, normalize_static_sticker_webp
+from .media import (
+    MediaConversionError,
+    animated_to_webm_sticker,
+    normalize_static_sticker_webp,
+    wxgf_to_sticker,
+)
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -194,14 +199,23 @@ async def prepare_sticker_upload(
         fname, out_mime = _FMT_FILE_INFO["video"]
         return raw_bytes, fname, out_mime, "video"
 
-    # 3. Animated GIF -> VP9 WebM video sticker (falls back to first-frame static WebP if ffmpeg fails)
+    # 3. WeChat WXGF container -> VP9 WebM video sticker or static 512px WebP
+    if raw_bytes[:4] == b"wxgf" or "wxgf" in mime_l:
+        wxgf_bytes, out_mime = await wxgf_to_sticker(raw_bytes, ffmpeg_bin=ffmpeg_bin)
+        if out_mime == "video/webm":
+            fname, vmime = _FMT_FILE_INFO["video"]
+            return wxgf_bytes, fname, vmime, "video"
+        fname, smime = _FMT_FILE_INFO["static"]
+        return wxgf_bytes, fname, smime, "static"
+
+    # 4. Animated GIF -> VP9 WebM video sticker (falls back to first-frame static WebP if ffmpeg fails)
     if raw_bytes[:6] in (b"GIF87a", b"GIF89a") or "gif" in mime_l:
         webm_bytes, out_mime = await animated_to_webm_sticker(raw_bytes, ffmpeg_bin=ffmpeg_bin)
         if out_mime == "video/webm":
             fname, vmime = _FMT_FILE_INFO["video"]
             return webm_bytes, fname, vmime, "video"
 
-    # 4. Static image (WebP / PNG / JPEG / fallback GIF frame) -> 512px RGBA WebP <= 512 KiB
+    # 5. Static image (WebP / PNG / JPEG / fallback GIF frame) -> 512px RGBA WebP <= 512 KiB
     webp_bytes = await asyncio.to_thread(normalize_static_sticker_webp, raw_bytes)
     fname, smime = _FMT_FILE_INFO["static"]
     return webp_bytes, fname, smime, "static"

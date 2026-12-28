@@ -33,7 +33,7 @@ _TAIL_SIGNATURES: tuple[tuple[str, bytes], ...] = (
 
 
 def detect_media_mime(data: bytes) -> str:
-    """Detect MIME type from plaintext media magic bytes."""
+    """Detect MIME type from plaintext media magic bytes (including WeChat `wxgf` containers)."""
     if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
         return "image/jpeg"
     if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -44,8 +44,12 @@ def detect_media_mime(data: bytes) -> str:
         return "image/gif"
     if len(data) >= 4 and data[:4] == b"GIF8":
         return "image/gif"
+    if len(data) >= 4 and data[:4] == b"wxgf":
+        return "image/wxgf"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
     if len(data) >= 8 and data[4:8] == b"ftyp":
         return "video/mp4"
     if len(data) >= 14 and data[:2] == b"BM":
@@ -54,6 +58,12 @@ def detect_media_mime(data: bytes) -> str:
             return "image/bmp"
     if data.startswith(b"#!SILK_V3") or data.startswith(b"\x02#!SILK_V3"):
         return "audio/silk"
+    if len(data) >= 4 and data[:4] == b"OggS":
+        return "audio/ogg"
+    if len(data) >= 5 and data[:5] == b"%PDF-":
+        return "application/pdf"
+    if len(data) >= 4 and data[:4] == b"PK\x03\x04":
+        return "application/zip"
     return "application/octet-stream"
 
 
@@ -98,6 +108,18 @@ def _discover_v3_xor_key(header: bytes) -> tuple[int, str] | None:
     ):
         return k_gif, "image/gif"
 
+    # WeChat WXGF (HEVC + alpha animated/static image): 77 78 67 66 ("wxgf")
+    # In WXGF headers byte 4 is header length (typically <= 0x40), helping avoid 4-byte collisions.
+    if len(header) >= 5:
+        k_wxgf = header[0] ^ 0x77
+        if (
+            (header[1] ^ k_wxgf) == 0x78
+            and (header[2] ^ k_wxgf) == 0x67
+            and (header[3] ^ k_wxgf) == 0x66
+            and 4 <= (header[4] ^ k_wxgf) <= 128
+        ):
+            return k_wxgf, "image/wxgf"
+
     # WebP: RIFF....WEBP
     if len(header) >= 12:
         k_webp = header[0] ^ 0x52
@@ -121,6 +143,17 @@ def _discover_v3_xor_key(header: bytes) -> tuple[int, str] | None:
             and (header[7] ^ k_mp4) == 0x70
         ):
             return k_mp4, "video/mp4"
+
+    # PDF: 25 50 44 46 2D ("%PDF-")
+    if len(header) >= 5:
+        k_pdf = header[0] ^ 0x25
+        if (
+            (header[1] ^ k_pdf) == 0x50
+            and (header[2] ^ k_pdf) == 0x44
+            and (header[3] ^ k_pdf) == 0x46
+            and (header[4] ^ k_pdf) == 0x2D
+        ):
+            return k_pdf, "application/pdf"
 
     # BMP: 42 4D + reserved 4 zero bytes at offset 6..10
     if len(header) >= 14:
