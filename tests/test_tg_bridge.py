@@ -3386,4 +3386,357 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
         store.close()
 
 
+# ---------------------------------------------------------------------------
+# Auto-Relogin (`auto_relogin`) Tests
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_auto_relogin_happy_path_and_persistent_cooldown(tmp_path: Path) -> None:
+    login_calls: list[dict[str, Any]] = []
+    status_polls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal status_polls
+        if req.url.path == "/v1/auth/login":
+            raw = req.content.decode("utf-8") if req.content else "{}"
+            body = json.loads(raw) if raw else {}
+            login_calls.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "action": "clicked_relogin",
+                    "login_state": "confirm_wait",
+                    "image_png_b64": "",
+                    "message": "Clicked 进入微信",
+                },
+            )
+        if req.url.path == "/v1/status":
+            status_polls += 1
+            st = "online" if status_polls >= 2 else "confirm_wait"
+            return httpx.Response(
+                200,
+                json={"ok": True, "login_state": st, "wxid": "wxid_me", "nickname": "主人微信"},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 424242
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    bot = FakeBot()
+    cfg = _make_config(tmp_path)
+    cfg.auto_relogin = True
+    cfg.auto_relogin_delay_min_sec = 0.03
+    cfg.auto_relogin_delay_max_sec = 0.05
+    cfg.auto_relogin_timeout_sec = 2.0
+    cfg.auto_relogin_cooldown_sec = 3600.0
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=FakeUser())
+    core.wx_login.poll_interval_sec = 0.02
+
+    try:
+        # Mark WeChat initially online
+        await core.handle_event(
+            {"id": 1, "type": "auth.changed", "data": {"login_state": "online", "wxid": "wxid_me", "nickname": "主人微信"}}
+        )
+        bot.sent_messages.clear()
+
+        # Drop to qr_ready (signed out) -> schedules one-shot delayed auto-relogin
+        await core.handle_event(
+            {"id": 2, "type": "auth.changed", "data": {"login_state": "qr_ready", "wxid": "wxid_me", "logout_reason": "signed_out"}}
+        )
+        assert any("自动尝试重新登录一次" in m["text"] for m in bot.sent_messages)
+        assert bot.sent_messages[-1].get("buttons") is not None
+
+        # Wait for the background auto-relogin task to complete
+        assert core.wx_login._auto_task is not None
+        await asyncio.wait_for(core.wx_login._auto_task, timeout=2.0)
+
+        assert len(login_calls) == 1
+        assert login_calls[0].get("allow_qr") is False
+        assert any("自动重新登录并恢复在线" in m["text"] for m in bot.sent_messages)
+        assert store.get("auto_relogin_last_ts") is not None
+
+        # Simulate WeChat emitting online event, then dropping offline AGAIN within the 1h cooldown
+        await core.handle_event(
+            {"id": 3, "type": "auth.changed", "data": {"login_state": "online", "wxid": "wxid_me", "nickname": "主人微信"}}
+        )
+        bot.sent_messages.clear()
+        await core.handle_event(
+            {"id": 4, "type": "auth.changed", "data": {"login_state": "qr_ready", "wxid": "wxid_me"}}
+        )
+        assert len(login_calls) == 1  # Cooldown blocked the 2nd auto-relogin!
+        assert any("冷却" in m["text"] and "不会自动登录" in m["text"] for m in bot.sent_messages)
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_relogin_skips_kicked_and_supports_cancel_and_qr_required(tmp_path: Path) -> None:
+    from tg_bridge.login import WX_AUTH_CALLBACK_PREFIX
+
+    login_calls: list[dict[str, Any]] = []
+    login_action_to_return = "qr_required"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/auth/login":
+            raw = req.content.decode("utf-8") if req.content else "{}"
+            login_calls.append(json.loads(raw) if raw else {})
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "action": login_action_to_return,
+                    "login_state": "qr_ready",
+                    "image_png_b64": "",
+                    "message": "当前需要扫码登录，无法自动完成",
+                },
+            )
+        return httpx.Response(200, json={"ok": True, "login_state": "qr_ready"})
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 424242
+    store.set("self_wxid", "wxid_me")
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    bot = FakeBot()
+    cfg = _make_config(tmp_path)
+    cfg.auto_relogin = True
+    cfg.auto_relogin_delay_min_sec = 10.0
+    cfg.auto_relogin_delay_max_sec = 10.0
+    cfg.auto_relogin_cooldown_sec = 3600.0
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=FakeUser())
+
+    try:
+        # Subcase A: Kicked by another device -> NEVER schedules auto-relogin!
+        await core.handle_event(
+            {"id": 1, "type": "auth.changed", "data": {"login_state": "qr_ready", "logout_reason": "kicked"}}
+        )
+        assert core.wx_login._auto_task is None
+        assert len(login_calls) == 0
+        assert any("另一台" in m["text"] and "不会自动重新登录" in m["text"] for m in bot.sent_messages)
+
+        # Reset via online transition, then test Subcase B: owner cancels pending auto-relogin via inline button
+        await core.handle_event(
+            {"id": 2, "type": "auth.changed", "data": {"login_state": "online", "wxid": "wxid_me"}}
+        )
+        bot.sent_messages.clear()
+        await core.handle_event(
+            {"id": 3, "type": "auth.changed", "data": {"login_state": "qr_ready", "logout_reason": "signed_out"}}
+        )
+        wait_msg = bot.sent_messages[-1]
+        assert core.wx_login._auto_task is not None and not core.wx_login._auto_task.done()
+
+        cb_res = await core.wx_login.handle_callback(
+            f"{WX_AUTH_CALLBACK_PREFIX}cancel_auto",
+            sender_id=424242,
+            chat_id=424242,
+            msg_id=wait_msg["id"],
+        )
+        assert cb_res["status"] == "cancelled"
+        await asyncio.sleep(0.02)
+        assert len(login_calls) == 0
+        assert any("已取消本次微信自动重新登录" in e["text"] for e in bot.edited_messages)
+
+        # Reset via online transition, then test Subcase C: silent attempt sees qr_required -> stops cleanly, zero QR image sent
+        await core.handle_event(
+            {"id": 4, "type": "auth.changed", "data": {"login_state": "online", "wxid": "wxid_me"}}
+        )
+        bot.sent_messages.clear()
+        bot.sent_files.clear()
+        core.wx_login.delay_min_sec = 0.02
+        core.wx_login.delay_max_sec = 0.03
+        await core.handle_event(
+            {"id": 5, "type": "auth.changed", "data": {"login_state": "qr_ready", "logout_reason": "signed_out"}}
+        )
+        assert core.wx_login._auto_task is not None
+        await asyncio.wait_for(core.wx_login._auto_task, timeout=2.0)
+        assert len(login_calls) == 1
+        assert bot.sent_files == []  # Never pushes unsolicited QR image during silent relogin
+        assert any("需要扫码登录" in m["text"] and "不再自动重试" in m["text"] for m in bot.sent_messages)
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Outgoing Telegram Album Batching & Partial Retry Tests
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_tg_outgoing_album_debounce_mapping_echo_suppression_and_partial_retry(tmp_path: Path) -> None:
+    from tg_bridge.core import ALBUM_RETRY_CALLBACK_PREFIX
+
+    batch_calls: list[dict[str, Any]] = []
+    next_mode = "full"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/send/media_batch":
+            body = json.loads(req.content.decode("utf-8"))
+            batch_calls.append(body)
+            files = body.get("files") or []
+            if next_mode == "partial_1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "thread_id": body["thread_id"],
+                        "partial": True,
+                        "total": len(files),
+                        "confirmed_count": 1,
+                        "items": [{"local_id": 21, "svr_id": "sv_21", "msg_uid": f"{body['thread_id']}:21"}],
+                        "caption_result": None,
+                    },
+                )
+            base_id = 11 if len(batch_calls) == 1 else 22
+            items = [
+                {
+                    "local_id": base_id + idx,
+                    "svr_id": f"sv_{base_id + idx}",
+                    "msg_uid": f"{body['thread_id']}:{base_id + idx}",
+                }
+                for idx in range(len(files))
+            ]
+            cap_res = (
+                {"local_id": base_id + len(files), "svr_id": f"sv_{base_id + len(files)}", "msg_uid": f"{body['thread_id']}:{base_id + len(files)}"}
+                if (body.get("caption") or body.get("quote_prefix") or body.get("mentions"))
+                else None
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "thread_id": body["thread_id"],
+                    "partial": False,
+                    "total": len(files),
+                    "confirmed_count": len(items),
+                    "items": items,
+                    "caption_result": cap_res,
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 424242
+    store.link("wxid_alice", -1003001, "Alice")
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        staging_dir=staging_dir,
+        transport=httpx.MockTransport(handler),
+    )
+    bot = FakeBot()
+    cfg = _make_config(tmp_path)
+    cfg.tg_album_window_sec = 0.05
+    cfg.tg_album_max_wait_sec = 0.3
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=FakeUser())
+    core._msg_snippets[(-1003001, 10)] = ("爱丽丝", "周末拍得怎么样？")
+
+    try:
+        # 1. Rapid 3-item TG album arriving out-of-order (203, 201, 202) -> debounced, sorted by tg_msg_id ASC, sent as ONE batch!
+        await asyncio.gather(
+            core.handle_tg_outgoing(
+                tg_chat=-1003001,
+                tg_msg_id=203,
+                grouped_id="alb_001",
+                media_kind="video",
+                media_bytes=b"mp4-3",
+                media_filename="p3.mp4",
+            ),
+            core.handle_tg_outgoing(
+                tg_chat=-1003001,
+                tg_msg_id=201,
+                grouped_id="alb_001",
+                text="周末照片",
+                reply_to_msg_id=10,
+                media_kind="photo",
+                media_bytes=_make_png_bytes((255, 0, 0)),
+                media_filename="p1.jpg",
+            ),
+            core.handle_tg_outgoing(
+                tg_chat=-1003001,
+                tg_msg_id=202,
+                grouped_id="alb_001",
+                media_kind="photo",
+                media_bytes=_make_png_bytes((0, 255, 0)),
+                media_filename="p2.jpg",
+            ),
+        )
+        await asyncio.sleep(0.12)
+
+        assert len(batch_calls) == 1
+        sent_batch = batch_calls[0]
+        assert [f["filename"] for f in sent_batch["files"]] == ["p1.jpg", "p2.jpg", "p3.mp4"]
+        assert sent_batch["caption"] == "周末照片"
+        assert "爱丽丝" in sent_batch["quote_prefix"] and "周末拍得怎么样" in sent_batch["quote_prefix"]
+
+        # Every TG message ID maps individually to its WeChat item, and all 4 svr_ids (3 media + 1 caption) suppress SSE echoes
+        assert store.wx_entry_for_tg(-1003001, 201, side="user") == ("wxid_alice", "wxid_alice:11", "sv_11")
+        assert store.wx_entry_for_tg(-1003001, 202, side="user") == ("wxid_alice", "wxid_alice:12", "sv_12")
+        assert store.wx_entry_for_tg(-1003001, 203, side="user") == ("wxid_alice", "wxid_alice:13", "sv_13")
+        for sv in ("sv_11", "sv_12", "sv_13", "sv_14"):
+            assert store.is_sent("wxid_alice", sv) is True
+
+        # Incoming self-sent SSE echo for photo #2 (`sv_12`) is suppressed cleanly
+        before_cnt = len(bot.sent_messages) + len(bot.sent_files)
+        await core.handle_event(
+            {
+                "id": 99,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:12",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_12",
+                    "is_sender": True,
+                    "msg_type": "image",
+                },
+            }
+        )
+        assert len(bot.sent_messages) + len(bot.sent_files) == before_cnt
+
+        # 2. Partial confirmation (1 of 3 confirmed) -> posts inline retry button; clicking retry sends ONLY remaining 2 items!
+        next_mode = "partial_1"
+        bot.sent_messages.clear()
+        for mid, fname in ((301, "a1.jpg"), (302, "a2.jpg"), (303, "a3.jpg")):
+            await core.handle_tg_outgoing(
+                tg_chat=-1003001,
+                tg_msg_id=mid,
+                grouped_id="alb_002",
+                media_kind="photo",
+                media_bytes=_make_png_bytes((10, 20, 30)),
+                media_filename=fname,
+            )
+        await asyncio.sleep(0.12)
+
+        assert len(batch_calls) == 2
+        assert store.wx_entry_for_tg(-1003001, 301, side="user") == ("wxid_alice", "wxid_alice:21", "sv_21")
+        assert store.wx_entry_for_tg(-1003001, 302, side="user") is None
+        warn_msg = bot.sent_messages[-1]
+        assert "成功 1 项" in warn_msg["text"]
+        retry_btn = warn_msg["buttons"][0][0]
+        retry_data = (getattr(retry_btn, "data", None) or retry_btn.type.data).decode("utf-8")
+        assert retry_data.startswith(ALBUM_RETRY_CALLBACK_PREFIX)
+
+        next_mode = "full"
+        retry_res = await core.handle_album_retry_callback(
+            retry_data,
+            sender_id=424242,
+            chat_id=-1003001,
+            msg_id=warn_msg["id"],
+        )
+        assert retry_res["status"] == "retried_ok"
+        assert len(batch_calls) == 3
+        assert [f["filename"] for f in batch_calls[2]["files"]] == ["a2.jpg", "a3.jpg"]
+        assert store.wx_entry_for_tg(-1003001, 302, side="user") == ("wxid_alice", "wxid_alice:22", "sv_22")
+        assert store.wx_entry_for_tg(-1003001, 303, side="user") == ("wxid_alice", "wxid_alice:23", "sv_23")
+        assert any("已补发成功" in e["text"] for e in bot.edited_messages)
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+
+
 

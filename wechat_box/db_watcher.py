@@ -1658,10 +1658,16 @@ class DBWatcher:
         except Exception:
             return 0
 
-    def _query_outbound_after(self, thread_id: str, after_local_id: int) -> dict[str, Any] | None:
+    def _query_outbound_list_after(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         found = self._find_thread_table(thread_id)
         if found is None:
-            return None
+            return []
         db_rel, table_name = found
         try:
             cols = self._table_columns(db_rel, table_name)
@@ -1671,9 +1677,10 @@ class DBWatcher:
                 (int(after_local_id),),
             )
         except Exception:
-            return None
+            return []
 
         name_map = self._load_name2id_map(db_rel)
+        out: list[dict[str, Any]] = []
         for row in rows:
             is_outbound = False
             if "is_sender" in cols and row.get("is_sender") is not None:
@@ -1689,12 +1696,20 @@ class DBWatcher:
             local_id = int(row["local_id"])
             svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
             svr_id = "" if svr_raw is None else str(svr_raw)
-            return {
-                "local_id": local_id,
-                "svr_id": svr_id,
-                "msg_uid": f"{thread_id}:{local_id}",
-            }
-        return None
+            out.append(
+                {
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": f"{thread_id}:{local_id}",
+                }
+            )
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def _query_outbound_after(self, thread_id: str, after_local_id: int) -> dict[str, Any] | None:
+        hits = self._query_outbound_list_after(thread_id, after_local_id, limit=1)
+        return hits[0] if hits else None
 
     async def wait_for_outbound_message(
         self,
@@ -1703,21 +1718,37 @@ class DBWatcher:
         timeout: float = 8.0,
     ) -> dict[str, Any] | None:
         """Wait for an outbound (`is_sender=1`) row with `local_id > after_local_id`."""
-        hit = self._query_outbound_after(thread_id, after_local_id)
-        if hit is not None:
-            return hit
+        hits = await self.wait_for_outbound_messages(thread_id, after_local_id, expected_count=1, timeout=timeout)
+        return hits[0] if hits else None
+
+    async def wait_for_outbound_messages(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        expected_count: int = 1,
+        timeout: float = 12.0,
+    ) -> list[dict[str, Any]]:
+        """Wait for up to `expected_count` outbound (`is_sender=1`) rows with `local_id > after_local_id`.
+
+        Returns all confirmed outbound rows up to `expected_count` in `local_id ASC` order
+        (returns partial list `0 <= len < expected_count` if `timeout` elapses first).
+        """
+        need = max(1, int(expected_count))
+        hits = self._query_outbound_list_after(thread_id, after_local_id, limit=need)
+        if len(hits) >= need:
+            return hits[:need]
 
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             waiter = asyncio.Event()
             self._wal_waiters.append(waiter)
             try:
-                hit = self._query_outbound_after(thread_id, after_local_id)
-                if hit is not None:
-                    return hit
+                hits = self._query_outbound_list_after(thread_id, after_local_id, limit=need)
+                if len(hits) >= need:
+                    return hits[:need]
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    return hits
                 try:
                     await asyncio.wait_for(waiter.wait(), timeout=min(self.poll_interval, remaining))
                 except TimeoutError:

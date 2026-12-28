@@ -12,7 +12,7 @@ import secrets
 import time
 import tomllib
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -109,6 +109,7 @@ TOPIC_COLOR_DIRECT = 0x6FB9F0
 TOPIC_COLOR_GROUP = 0x8EEE98
 TOPIC_COLOR_OFFICIAL = 0xCB86DB
 PAY_CALLBACK_PREFIX = "wxpay:"
+ALBUM_RETRY_CALLBACK_PREFIX = "wxmb:"
 
 _TRANSIENT_ERRORS = (FloodWaitError, ConnectionError, TimeoutError, OSError)
 _MENTION_RE = re.compile(r"@([^\s@]+)")
@@ -192,6 +193,8 @@ class BridgeConfig:
     novnc_port: int = 6080
     log_level: str = "INFO"
     album_window_sec: float = 0.8
+    tg_album_window_sec: float = 0.7
+    tg_album_max_wait_sec: float = 2.5
     group_create_min_interval_sec: float = 20.0
     outbox_max_age_sec: float = 24 * 3600
     outbox_max_items: int = 2000
@@ -222,6 +225,11 @@ class BridgeConfig:
     call_ring_timeout_sec: int = 55
     voip_video_quality: str = "360p"
     voip_auto_orientation: bool = True
+    auto_relogin: bool = False
+    auto_relogin_delay_min_sec: float = 45.0
+    auto_relogin_delay_max_sec: float = 180.0
+    auto_relogin_timeout_sec: float = 60.0
+    auto_relogin_cooldown_sec: float = 3600.0
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -339,6 +347,20 @@ def load_config(
         album_window_sec=float(
             _get("ALBUM_WINDOW_SEC", _first_val(br_sec.get("album_window_sec"), br_sec.get("album_debounce_s")), "0.8")
         ),
+        tg_album_window_sec=float(
+            _get(
+                "TG_ALBUM_WINDOW_SEC",
+                _first_val(br_sec.get("tg_album_window_sec"), br_sec.get("tg_album_debounce_s")),
+                "0.7",
+            )
+        ),
+        tg_album_max_wait_sec=float(
+            _get(
+                "TG_ALBUM_MAX_WAIT_SEC",
+                _first_val(br_sec.get("tg_album_max_wait_sec"), br_sec.get("tg_album_max_wait_s")),
+                "2.5",
+            )
+        ),
         group_create_min_interval_sec=float(
             _get("GROUP_CREATE_MIN_INTERVAL_SEC", br_sec.get("group_create_min_interval_sec"), "20.0")
         ),
@@ -443,6 +465,44 @@ def load_config(
             "1",
         ).lower()
         in ("1", "true", "yes", "on"),
+        auto_relogin=_get("AUTO_RELOGIN", br_sec.get("auto_relogin"), "0").lower()
+        in ("1", "true", "yes", "on"),
+        auto_relogin_delay_min_sec=float(
+            _get(
+                "AUTO_RELOGIN_DELAY_MIN",
+                _first_val(br_sec.get("auto_relogin_delay_min"), br_sec.get("auto_relogin_delay_min_s")),
+                "45.0",
+            )
+        ),
+        auto_relogin_delay_max_sec=float(
+            _get(
+                "AUTO_RELOGIN_DELAY_MAX",
+                _first_val(br_sec.get("auto_relogin_delay_max"), br_sec.get("auto_relogin_delay_max_s")),
+                "180.0",
+            )
+        ),
+        auto_relogin_timeout_sec=float(
+            _get(
+                "AUTO_RELOGIN_TIMEOUT_SEC",
+                _first_val(
+                    br_sec.get("auto_relogin_timeout_seconds"),
+                    br_sec.get("auto_relogin_timeout_s"),
+                    br_sec.get("auto_relogin_timeout_sec"),
+                ),
+                "60.0",
+            )
+        ),
+        auto_relogin_cooldown_sec=float(
+            _get(
+                "AUTO_RELOGIN_COOLDOWN_SEC",
+                _first_val(
+                    br_sec.get("auto_relogin_cooldown_seconds"),
+                    br_sec.get("auto_relogin_cooldown_s"),
+                    br_sec.get("auto_relogin_cooldown_sec"),
+                ),
+                "3600.0",
+            )
+        ),
     )
 
 
@@ -452,6 +512,32 @@ class _AlbumBuffer:
     tg_chat: int
     tg_topic: int
     items: list[dict[str, Any]] = field(default_factory=list)
+    task: asyncio.Task[Any] | None = None
+
+
+@dataclass
+class _TgOutAlbumEntry:
+    tg_msg_id: int
+    side: str
+    media_kind: str
+    media_bytes: bytes | None = None
+    download_fn: Callable[[], Awaitable[bytes]] | None = None
+    media_filename: str = ""
+    media_mime: str = ""
+    text: str = ""
+    reply_to_msg_id: int | None = None
+    reply_sender_name: str = ""
+    reply_text: str = ""
+
+
+@dataclass
+class _TgOutAlbumBuffer:
+    grouped_id: str
+    thread_id: str
+    tg_chat: int
+    tg_topic: int
+    started_at: float
+    items: list[_TgOutAlbumEntry] = field(default_factory=list)
     task: asyncio.Task[Any] | None = None
 
 
@@ -508,7 +594,7 @@ class BridgeCore:
             on_authorized=self._mark_relay_authorized,
             validate_authorized=self.calls.validate_relay_not_owner,
         )
-        self.wx_login = WeChatLoginFlow(wechat, bot, store)
+        self.wx_login = WeChatLoginFlow(wechat, bot, store, config=config)
         self.commands = CommandRouter(self)
         self.moments = MomentsService(self)
         self.sticker_packs = sticker_pack_manager or StickerPackManager(
@@ -547,6 +633,14 @@ class BridgeCore:
 
         # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer)
         self._album_buffers: dict[str, _AlbumBuffer] = {}
+
+        # Outgoing Telegram media album aggregation buffers ((tg_chat, tg_topic) -> _TgOutAlbumBuffer)
+        self._tg_out_albums: dict[tuple[int, int], _TgOutAlbumBuffer] = {}
+        self._tg_out_album_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._tg_out_album_inflight: dict[tuple[int, int], asyncio.Task[Any]] = {}
+        self._album_retries: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._album_retries_cap = 24
+        self._album_retry_inflight: set[str] = set()
 
         # Cached bot username/id for group invitation & sticker pack short_name
         self._bot_entity: Any = None
@@ -2738,6 +2832,439 @@ class BridgeCore:
             return convert_unicode_to_wechat_emojis(text or "")
         return text or ""
 
+    def _classify_outgoing_wx_media(
+        self,
+        media_kind: str,
+        media_mime: str,
+        media_filename: str,
+        media_bytes: bytes,
+    ) -> tuple[str, str]:
+        if media_kind == "photo":
+            wx_kind = "image"
+        elif media_kind == "video":
+            wx_kind = "video"
+        elif is_static_image_document(media_mime, media_filename, media_bytes):
+            wx_kind = "image"
+        else:
+            wx_kind = "file"
+        fname = media_filename or (
+            "photo.jpg" if wx_kind == "image" else ("video.mp4" if wx_kind == "video" else "file.bin")
+        )
+        return wx_kind, fname
+
+    def _record_outgoing_wx_mapping(
+        self,
+        *,
+        tg_chat: int,
+        tg_msg_id: int,
+        side: str,
+        thread_id: str,
+        msg_uid: str,
+        svr_id: str,
+        text: str = "",
+    ) -> None:
+        if svr_id:
+            self.store.add_sent(thread_id, svr_id)
+        self.store.map_message(tg_chat, side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
+        if int(tg_chat) < -1000000000000:
+            other_side = "bot" if side == "user" else "user"
+            self.store.map_message(tg_chat, other_side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
+        if text:
+            self._msg_snippets[(tg_chat, tg_msg_id)] = ("我", text)
+
+    def _register_album_retry(
+        self,
+        *,
+        tg_chat: int,
+        tg_topic: int,
+        thread_id: str,
+        entries: list[_TgOutAlbumEntry],
+        batch_items: list[dict[str, Any]],
+        caption: str = "",
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> str:
+        tok = secrets.token_urlsafe(8)[:12]
+        self._album_retries[tok] = {
+            "tg_chat": int(tg_chat),
+            "tg_topic": int(tg_topic),
+            "thread_id": thread_id,
+            "entries": list(entries),
+            "batch_items": list(batch_items),
+            "caption": caption,
+            "quote_prefix": quote_prefix,
+            "mentions": list(mentions or []),
+        }
+        while len(self._album_retries) > self._album_retries_cap:
+            self._album_retries.popitem(last=False)
+        return tok
+
+    async def _enqueue_tg_outgoing_album_item(
+        self,
+        *,
+        grouped_id: str,
+        thread_id: str,
+        tg_chat: int,
+        tg_topic: int,
+        entry: _TgOutAlbumEntry,
+    ) -> None:
+        key = (int(tg_chat), int(tg_topic))
+        existing = self._tg_out_albums.get(key)
+        if existing is not None and (existing.grouped_id != grouped_id or existing.thread_id != thread_id):
+            await self.flush_tg_outgoing_album(tg_chat, tg_topic)
+            existing = None
+
+        now = time.monotonic()
+        if existing is None:
+            buf = _TgOutAlbumBuffer(
+                grouped_id=grouped_id,
+                thread_id=thread_id,
+                tg_chat=int(tg_chat),
+                tg_topic=int(tg_topic),
+                started_at=now,
+            )
+            self._tg_out_albums[key] = buf
+        else:
+            buf = existing
+
+        buf.items.append(entry)
+        if buf.task and not buf.task.done():
+            buf.task.cancel()
+        buf.task = None
+
+        if len(buf.items) >= 10:
+            self._spawn_tg_out_album_flush(key, buf)
+            return
+
+        debounce = max(0.01, float(self.config.tg_album_window_sec))
+        max_wait = max(debounce, float(self.config.tg_album_max_wait_sec))
+        remaining = max(0.0, max_wait - (now - buf.started_at))
+        delay = min(debounce, remaining)
+
+        async def _delayed(target_buf: _TgOutAlbumBuffer = buf, wait_s: float = delay) -> None:
+            try:
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                if self._tg_out_albums.get(key) is target_buf:
+                    self._tg_out_albums.pop(key, None)
+                    target_buf.task = None
+                    await self._run_tg_out_album_serialized(key, target_buf)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.exception("Outgoing Telegram album batch failed for %s -> %s", tg_chat, thread_id)
+
+        task = asyncio.create_task(_delayed())
+        buf.task = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _spawn_tg_out_album_flush(self, key: tuple[int, int], buf: _TgOutAlbumBuffer) -> asyncio.Task[Any]:
+        if self._tg_out_albums.get(key) is buf:
+            self._tg_out_albums.pop(key, None)
+        if buf.task and not buf.task.done():
+            buf.task.cancel()
+        buf.task = None
+        task = asyncio.create_task(self._run_tg_out_album_serialized(key, buf))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def flush_tg_outgoing_album(self, tg_chat: int, tg_topic: int = 0) -> None:
+        """Flush any buffered or in-flight outgoing Telegram album for `(tg_chat, tg_topic)` to preserve ordering."""
+        key = (int(tg_chat), int(tg_topic))
+        buf = self._tg_out_albums.pop(key, None)
+        if buf is not None:
+            if buf.task and not buf.task.done() and buf.task is not asyncio.current_task():
+                buf.task.cancel()
+            buf.task = None
+            await self._run_tg_out_album_serialized(key, buf)
+            return
+        inflight = self._tg_out_album_inflight.get(key)
+        if inflight is not None and not inflight.done() and inflight is not asyncio.current_task():
+            with contextlib.suppress(Exception):
+                await asyncio.shield(inflight)
+
+    async def _run_tg_out_album_serialized(self, key: tuple[int, int], buf: _TgOutAlbumBuffer) -> None:
+        lock = self._tg_out_album_locks.setdefault(key, asyncio.Lock())
+        cur = asyncio.current_task()
+        if cur is not None:
+            self._tg_out_album_inflight[key] = cur
+        try:
+            async with lock:
+                await self._deliver_tg_outgoing_album(buf)
+        finally:
+            if self._tg_out_album_inflight.get(key) is cur:
+                self._tg_out_album_inflight.pop(key, None)
+            if not lock.locked() and key not in self._tg_out_albums and key not in self._tg_out_album_inflight:
+                self._tg_out_album_locks.pop(key, None)
+
+    async def _deliver_tg_outgoing_album(self, buf: _TgOutAlbumBuffer) -> dict[str, Any] | None:
+        entries = sorted(buf.items, key=lambda e: int(e.tg_msg_id))
+        if not entries:
+            return None
+
+        # Single-item fallback: send through standard single-item media path
+        if len(entries) == 1:
+            one = entries[0]
+            raw_bytes = one.media_bytes
+            if raw_bytes is None and one.download_fn is not None:
+                raw_bytes = await one.download_fn()
+            return await self.handle_tg_outgoing(
+                tg_chat=buf.tg_chat,
+                tg_msg_id=one.tg_msg_id,
+                text=one.text,
+                tg_topic=buf.tg_topic,
+                reply_to_msg_id=one.reply_to_msg_id,
+                reply_sender_name=one.reply_sender_name,
+                reply_text=one.reply_text,
+                media_kind=one.media_kind,
+                media_bytes=raw_bytes,
+                media_filename=one.media_filename,
+                media_mime=one.media_mime,
+                side=one.side,
+                grouped_id=None,
+            )
+
+        ready_entries: list[_TgOutAlbumEntry] = []
+        batch_items: list[dict[str, Any]] = []
+        for entry in entries:
+            raw = entry.media_bytes
+            if raw is None and entry.download_fn is not None:
+                try:
+                    raw = await entry.download_fn()
+                except Exception as exc:
+                    log.warning("Failed downloading TG album item %s: %s", entry.tg_msg_id, exc)
+                    continue
+            if raw is None:
+                continue
+            entry.media_bytes = raw
+            wx_kind, fname = self._classify_outgoing_wx_media(
+                entry.media_kind,
+                entry.media_mime,
+                entry.media_filename,
+                raw,
+            )
+            ready_entries.append(entry)
+            batch_items.append({"data": raw, "filename": fname, "kind": wx_kind})
+
+        if not batch_items:
+            return None
+
+        caption_parts = [self._normalize_outgoing_text(e.text.strip()) for e in ready_entries if e.text.strip()]
+        combined_caption = "\n".join(p for p in caption_parts if p)
+        quote_prefix = ""
+        for e in ready_entries:
+            if e.reply_to_msg_id:
+                quote_prefix = self._build_reply_quote_prefix(
+                    buf.tg_chat,
+                    e.reply_to_msg_id,
+                    reply_sender_name=e.reply_sender_name,
+                    reply_text=e.reply_text,
+                )
+                if quote_prefix:
+                    break
+        mentions = await self._extract_group_mentions(buf.thread_id, combined_caption) if combined_caption else []
+
+        return await self._execute_album_batch_send(
+            tg_chat=buf.tg_chat,
+            tg_topic=buf.tg_topic,
+            thread_id=buf.thread_id,
+            entries=ready_entries,
+            batch_items=batch_items,
+            caption=combined_caption,
+            quote_prefix=quote_prefix,
+            mentions=mentions,
+        )
+
+    async def _execute_album_batch_send(
+        self,
+        *,
+        tg_chat: int,
+        tg_topic: int,
+        thread_id: str,
+        entries: list[_TgOutAlbumEntry],
+        batch_items: list[dict[str, Any]],
+        caption: str = "",
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        first_msg_id = entries[0].tg_msg_id
+        inflight_ev = self._begin_inflight_send(thread_id)
+        try:
+            res = await self.wechat.send_media_batch(
+                thread_id,
+                batch_items,
+                caption=caption,
+                quote_prefix=quote_prefix,
+                mentions=mentions,
+            )
+            confirmed = list(res.get("items") or [])
+            for entry, hit in zip(entries, confirmed, strict=False):
+                self._record_outgoing_wx_mapping(
+                    tg_chat=tg_chat,
+                    tg_msg_id=entry.tg_msg_id,
+                    side=entry.side,
+                    thread_id=thread_id,
+                    msg_uid=str(hit.get("msg_uid") or ""),
+                    svr_id=str(hit.get("svr_id") or ""),
+                    text=entry.text,
+                )
+
+            cap_res = res.get("caption_result")
+            if isinstance(cap_res, dict) and cap_res.get("svr_id"):
+                self.store.add_sent(thread_id, str(cap_res["svr_id"]))
+
+            confirmed_n = len(confirmed)
+            total_n = len(entries)
+            if bool(res.get("partial")) or confirmed_n < total_n:
+                rem_entries = entries[confirmed_n:]
+                rem_items = batch_items[confirmed_n:]
+                rem_count = len(rem_items)
+                tok = self._register_album_retry(
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    thread_id=thread_id,
+                    entries=rem_entries,
+                    batch_items=rem_items,
+                    caption=caption if not cap_res else "",
+                    quote_prefix=quote_prefix if not cap_res else "",
+                    mentions=mentions if not cap_res else None,
+                )
+                await self.bot.send_message(
+                    tg_chat,
+                    f"⚠️ <b>相册批量发送部分完成</b>：成功 {confirmed_n} 项，未确认 {rem_count} 项。",
+                    reply_to=rem_entries[0].tg_msg_id if rem_entries else first_msg_id,
+                    buttons=[[Button.inline(f"🔄 重试未发送项 ({rem_count})", f"{ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]],
+                    parse_mode="html",
+                )
+            return res
+        except TargetMismatchError as exc:
+            await self.bot.send_message(
+                tg_chat,
+                f"⛔ 相册发送已中止（防发错群校验未通过）：<code>{escape_html(exc.message)}</code>",
+                reply_to=first_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except WeChatdError as exc:
+            rem_count = len(batch_items)
+            tok = self._register_album_retry(
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                thread_id=thread_id,
+                entries=entries,
+                batch_items=batch_items,
+                caption=caption,
+                quote_prefix=quote_prefix,
+                mentions=mentions,
+            )
+            await self.bot.send_message(
+                tg_chat,
+                f"❌ 相册发送到微信失败：<code>{escape_html(exc.message)}</code>",
+                reply_to=first_msg_id,
+                buttons=[[Button.inline(f"🔄 重试发送相册 ({rem_count})", f"{ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]],
+                parse_mode="html",
+            )
+            return None
+        finally:
+            self._end_inflight_send(thread_id, inflight_ev)
+
+    async def handle_album_retry_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle `[🔄 重试未发送项 (N)]` inline button clicks (`wxmb:<token>`)."""
+        raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw.startswith(ALBUM_RETRY_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden", "toast": "⛔ 无权操作此重试按钮", "alert": True}
+
+        tok = raw[len(ALBUM_RETRY_CALLBACK_PREFIX) :].strip()
+        rec = self._album_retries.get(tok)
+        if rec is None:
+            return {"status": "expired", "toast": "⚠️ 该相册重试缓存已过期，请重新发送", "alert": True}
+        if tok in self._album_retry_inflight:
+            return {"status": "busy", "toast": "⏳ 正在重试发送中，请稍候…"}
+
+        self._album_retry_inflight.add(tok)
+        try:
+            entries: list[_TgOutAlbumEntry] = list(rec["entries"])
+            batch_items: list[dict[str, Any]] = list(rec["batch_items"])
+            thread_id = str(rec["thread_id"])
+            tg_chat = int(rec["tg_chat"])
+            caption = str(rec.get("caption") or "")
+            quote_prefix = str(rec.get("quote_prefix") or "")
+            mentions = list(rec.get("mentions") or [])
+
+            inflight_ev = self._begin_inflight_send(thread_id)
+            try:
+                res = await self.wechat.send_media_batch(
+                    thread_id,
+                    batch_items,
+                    caption=caption,
+                    quote_prefix=quote_prefix,
+                    mentions=mentions,
+                )
+            finally:
+                self._end_inflight_send(thread_id, inflight_ev)
+
+            confirmed = list(res.get("items") or [])
+            for entry, hit in zip(entries, confirmed, strict=False):
+                self._record_outgoing_wx_mapping(
+                    tg_chat=tg_chat,
+                    tg_msg_id=entry.tg_msg_id,
+                    side=entry.side,
+                    thread_id=thread_id,
+                    msg_uid=str(hit.get("msg_uid") or ""),
+                    svr_id=str(hit.get("svr_id") or ""),
+                    text=entry.text,
+                )
+            cap_res = res.get("caption_result")
+            if isinstance(cap_res, dict) and cap_res.get("svr_id"):
+                self.store.add_sent(thread_id, str(cap_res["svr_id"]))
+
+            confirmed_n = len(confirmed)
+            total_n = len(entries)
+            edit_fn = getattr(self.bot, "edit_message", None)
+            if not bool(res.get("partial")) and confirmed_n >= total_n:
+                self._album_retries.pop(tok, None)
+                done_text = f"✅ <b>剩余 {confirmed_n} 项相册媒体已补发成功</b>"
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, done_text, buttons=None, parse_mode="html")
+                return {"status": "retried_ok", "toast": "✅ 相册已补发成功"}
+
+            # Still partial: keep only remaining unconfirmed items in token
+            rec["entries"] = entries[confirmed_n:]
+            rec["batch_items"] = batch_items[confirmed_n:]
+            if cap_res:
+                rec["caption"] = ""
+                rec["quote_prefix"] = ""
+                rec["mentions"] = []
+            rem_left = len(rec["batch_items"])
+            if callable(edit_fn):
+                with contextlib.suppress(Exception):
+                    await edit_fn(
+                        chat_id,
+                        msg_id,
+                        f"⚠️ <b>补发部分完成</b>：本次成功 {confirmed_n} 项，仍余 {rem_left} 项未确认。",
+                        buttons=[[Button.inline(f"🔄 继续重试 ({rem_left})", f"{ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]],
+                        parse_mode="html",
+                    )
+            return {"status": "partial", "toast": f"⚠️ 仍余 {rem_left} 项未确认"}
+        except WeChatdError as exc:
+            return {"status": "error", "toast": f"❌ 重试失败：{exc.message[:40]}", "alert": True}
+        finally:
+            self._album_retry_inflight.discard(tok)
+
     async def handle_tg_outgoing(
         self,
         *,
@@ -2755,6 +3282,7 @@ class BridgeCore:
         voice_duration: float = 0.0,
         location: tuple[float, float, str] | None = None,
         side: str = "user",
+        grouped_id: str | int | None = None,
     ) -> dict[str, Any] | None:
         """Forward an outgoing Telegram message to WeChat via `wechatd` with echo dedup guard."""
         # Internal note: messages starting with `//` stay strictly in Telegram
@@ -2764,6 +3292,37 @@ class BridgeCore:
         thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
         if not thread_id:
             return None
+
+        gid_clean = str(grouped_id).strip() if grouped_id is not None else ""
+        if (
+            gid_clean
+            and self.config.tg_album_window_sec > 0
+            and media_kind in ("photo", "video", "document")
+            and media_bytes is not None
+        ):
+            await self._enqueue_tg_outgoing_album_item(
+                grouped_id=gid_clean,
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                entry=_TgOutAlbumEntry(
+                    tg_msg_id=int(tg_msg_id),
+                    side=side,
+                    media_kind=media_kind,
+                    media_bytes=media_bytes,
+                    media_filename=media_filename,
+                    media_mime=media_mime,
+                    text=text,
+                    reply_to_msg_id=reply_to_msg_id,
+                    reply_sender_name=reply_sender_name,
+                    reply_text=reply_text,
+                ),
+            )
+            return {"status": "buffered_album", "grouped_id": gid_clean}
+
+        # Preserve ordering: flush any buffered outgoing album for this chat/topic before sending a standalone message
+        if (int(tg_chat), int(tg_topic)) in self._tg_out_albums or (int(tg_chat), int(tg_topic)) in self._tg_out_album_inflight:
+            await self.flush_tg_outgoing_album(tg_chat, tg_topic)
 
         inflight_ev = self._begin_inflight_send(thread_id)
         try:
@@ -3475,6 +4034,54 @@ class BridgeCore:
         location: tuple[float, float, str] | None = None
 
         downloader = self.bot if via_bot else (self.user or self.bot)
+        raw_gid = getattr(msg, "grouped_id", None)
+        gid_clean = str(raw_gid).strip() if raw_gid is not None else ""
+
+        # Fast-path for grouped album media: register into album buffer BEFORE awaiting large downloads
+        # so mixed large-video + small-photo albums never split or reorder during download!
+        if gid_clean and self.config.tg_album_window_sec > 0:
+            alb_kind: str | None = None
+            alb_fname = ""
+            alb_mime = ""
+            if getattr(msg, "photo", None) is not None:
+                alb_kind = "photo"
+                alb_fname = "photo.jpg"
+            elif getattr(msg, "video", None) is not None:
+                alb_kind = "video"
+                alb_fname = str(getattr(msg.file, "name", "") or "video.mp4")
+            elif getattr(msg, "document", None) is not None and getattr(msg, "voice", None) is None and getattr(msg, "sticker", None) is None:
+                alb_kind = "document"
+                alb_fname = str(getattr(msg.file, "name", "") or "file.bin")
+                alb_mime = str(getattr(msg.file, "mime_type", "") or "")
+
+            if alb_kind is not None:
+                thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+                if not thread_id:
+                    return None
+
+                async def _lazy_dl() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg))
+
+                await self._enqueue_tg_outgoing_album_item(
+                    grouped_id=gid_clean,
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    entry=_TgOutAlbumEntry(
+                        tg_msg_id=tg_msg_id,
+                        side="bot" if via_bot else "user",
+                        media_kind=alb_kind,
+                        download_fn=_lazy_dl,
+                        media_filename=alb_fname,
+                        media_mime=alb_mime,
+                        text=text,
+                        reply_to_msg_id=reply_to_msg_id,
+                        reply_sender_name=reply_sender,
+                        reply_text=reply_text,
+                    ),
+                )
+                return {"status": "buffered_album", "grouped_id": gid_clean}
+
         if getattr(msg, "geo", None) is not None:
             media_kind = "location"
             geo = msg.geo
@@ -3600,10 +4207,14 @@ class BridgeCore:
         self._stop_event.set()
         await self.tg_login.stop()
         await self.relay_login.stop()
+        await self.wx_login.stop()
         await self.calls.stop()
         for tid in list(self._album_buffers):
             with contextlib.suppress(Exception):
                 await self.flush_album(tid)
+        for out_chat, out_topic in list(self._tg_out_albums):
+            with contextlib.suppress(Exception):
+                await self.flush_tg_outgoing_album(out_chat, out_topic)
         for task in list(self._notice_tasks) + list(self._bg_tasks):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

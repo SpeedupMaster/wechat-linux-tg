@@ -1693,4 +1693,230 @@ async def test_atspi_pillow_outgoing_bubble_and_server_revoke_flows(wechatd_env:
             assert ("key_press", "Escape") in x11.events
 
 
+@pytest.mark.asyncio
+async def test_detect_logout_reason_and_silent_relogin(tmp_path: Path) -> None:
+    from wechat_box.atspi_tree import detect_logout_reason
+
+    watcher = FakeDBWatcher()
+    x11 = FakeX11Backend()
+    atspi = FakeAtspiBackend()
+    queue = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+
+    # 1. Kicked takeover dialog floating over background main chat window -> NOT online, silent relogin skips!
+    kicked_tree = _make_main_chat_tree("老张")
+    kicked_tree.children.append(
+        AtspiNode(
+            role="dialog",
+            name="提示",
+            bounds=(440, 260, 400, 200),
+            children=[
+                AtspiNode(role="label", name="你的账号在另一台电脑登录，如非本人操作请及时修改密码。", bounds=(460, 300, 360, 48)),
+                AtspiNode(role="push button", name="确定", bounds=(590, 400, 100, 36), actions=["click"]),
+            ],
+        )
+    )
+    assert detect_logout_reason(kicked_tree) == "kicked"
+    assert detect_login_state(kicked_tree, True) == "qr_ready"
+
+    atspi.root = kicked_tree
+    kicked_res = await queue.trigger_login_action(allow_qr=False)
+    assert kicked_res["action"] == "kicked"
+    assert kicked_res["logout_reason"] == "kicked"
+    assert atspi.clicked_nodes == []
+    assert x11.events == []
+
+    # 2. Signed-out modal ("已退出微信" + [确定]) -> dismisses [确定] -> clicks [进入微信] -> online!
+    signed_out_modal = _make_main_chat_tree("老张")
+    signed_out_modal.children.append(
+        AtspiNode(
+            role="dialog",
+            name="提示",
+            bounds=(440, 260, 400, 200),
+            children=[
+                AtspiNode(role="label", name="已在手机上退出微信", bounds=(460, 300, 360, 40)),
+                AtspiNode(role="push button", name="确定", bounds=(590, 400, 100, 36), actions=["click"]),
+            ],
+        )
+    )
+    assert detect_logout_reason(signed_out_modal) == "signed_out"
+    assert detect_login_state(signed_out_modal, True) == "qr_ready"
+
+    relogin_card = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="label", name="微信登录", bounds=(540, 160, 200, 32)),
+            AtspiNode(role="push button", name="进入微信", bounds=(520, 460, 240, 44), actions=["click"]),
+            AtspiNode(role="push button", name="切换账号", bounds=(580, 520, 120, 28), actions=["click"]),
+        ],
+    )
+
+    def _on_atspi_click(node: AtspiNode) -> None:
+        if node.display_text == "确定":
+            atspi.root = relogin_card
+        elif node.display_text == "进入微信":
+            atspi.root = _make_main_chat_tree("文件传输助手")
+
+    atspi.root = signed_out_modal
+    atspi.on_click_hook = _on_atspi_click
+    relogin_res = await queue.trigger_login_action(allow_qr=False)
+    assert relogin_res["action"] == "clicked_relogin"
+    assert relogin_res["login_state"] == "online"
+    assert relogin_res["image_png_b64"] == ""
+    assert atspi.clicked_nodes == ["确定", "进入微信"]
+
+    # 3. QR-only screen via HTTP endpoint: allow_qr=False returns qr_required with empty image; default captures QR!
+    qr_only_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="label", name="扫码登录", bounds=(560, 150, 160, 30)),
+            AtspiNode(role="image", name="二维码", bounds=(510, 220, 260, 260)),
+        ],
+    )
+    atspi.root = qr_only_tree
+    atspi.on_click_hook = None
+    x11.events.clear()
+
+    server = WeChatdServer(
+        token="tok-auto",
+        watcher=watcher,
+        ui_queue=queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        base = f"http://127.0.0.1:{server.bound_port}"
+        headers = {"Authorization": "Bearer tok-auto"}
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{base}/v1/auth/login", headers=headers, json={"allow_qr": False}) as r:
+                assert r.status == 200
+                silent_body = await r.json()
+                assert silent_body["action"] == "qr_required"
+                assert silent_body["image_png_b64"] == ""
+                assert not any(ev[0] == "capture_screen" for ev in x11.events)
+
+            async with session.post(f"{base}/v1/auth/login", headers=headers) as r:
+                assert r.status == 200
+                manual_body = await r.json()
+                assert manual_body["action"] == "qr_captured"
+                assert len(manual_body["image_png_b64"]) > 20
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_send_media_batch_chunking_caption_and_anti_wrong_chat(tmp_path: Path) -> None:
+    watcher = FakeDBWatcher()
+    watcher.targets["wxid_zs"] = {"expected_titles": ["老张"], "search_term": "老张", "is_group": False}
+    watcher.targets["123@chatroom"] = {"expected_titles": ["项目群"], "search_term": "项目群", "is_group": True}
+
+    x11 = FakeX11Backend()
+    atspi = FakeAtspiBackend(_make_main_chat_tree("李四"))
+    queue = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        mention_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token="tok-batch",
+        watcher=watcher,
+        ui_queue=queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        base = f"http://127.0.0.1:{server.bound_port}"
+        headers = {"Authorization": "Bearer tok-batch"}
+        files_10: list[Path] = []
+        for i in range(10):
+            fp = tmp_path / f"img_{i + 1:02d}.jpg"
+            fp.write_bytes(_make_png_bytes(12, 12))
+            files_10.append(fp)
+
+        async with aiohttp.ClientSession() as session:
+            # 1. Anti-wrong-chat check: header stays "李四" when targeting "老张" -> 409 target_mismatch, zero clipboard paste!
+            async with session.post(
+                f"{base}/v1/send/media_batch",
+                headers=headers,
+                json={
+                    "thread_id": "wxid_zs",
+                    "files": [{"file_path": str(files_10[0]), "kind": "image"}, {"file_path": str(files_10[1]), "kind": "image"}],
+                },
+            ) as r:
+                assert r.status == 409
+                err = await r.json()
+                assert err["error"] == "target_mismatch"
+                assert not any(ev[0] == "clipboard_files" for ev in x11.events)
+
+            # 2. 10-item batch in "项目群 (12)" -> chunks into 9 + 1 file clipboard pastes + @鲍勃 + quote + caption
+            atspi.root = _make_main_chat_tree("项目群 (12)", mention_candidates=["鲍勃", "爱丽丝"])
+            x11.events.clear()
+            async with session.post(
+                f"{base}/v1/send/media_batch",
+                headers=headers,
+                json={
+                    "thread_id": "123@chatroom",
+                    "files": [{"file_path": str(p), "filename": p.name, "kind": "image"} for p in files_10],
+                    "caption": "@鲍勃 看这组图",
+                    "quote_prefix": "「老张: 发一下现场照片」\n- - - - - - - - - - - - - - -\n",
+                    "mentions": [{"wxid": "wxid_bob", "display_name": "鲍勃"}],
+                },
+            ) as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ok"] is True
+                assert body["partial"] is False
+                assert len(body["items"]) == 10
+                assert body["caption_result"]["svr_id"] != ""
+
+                file_pastes = [ev[1] for ev in x11.events if ev[0] == "clipboard_files"]
+                assert len(file_pastes) == 2
+                assert len(file_pastes[0]) == 9
+                assert len(file_pastes[1]) == 1
+                assert "鲍勃" in atspi.clicked_nodes
+                assert x11.last_text is not None and "看这组图" in x11.last_text and "发一下现场照片" in x11.last_text
+
+            # 3. Multipart fallback (when staging_dir is not shared)
+            form = aiohttp.FormData()
+            form.add_field(
+                "meta",
+                json.dumps(
+                    {
+                        "thread_id": "123@chatroom",
+                        "files": [{"filename": "a.jpg", "kind": "image"}, {"filename": "b.mp4", "kind": "video"}],
+                    }
+                ),
+                content_type="application/json",
+            )
+            form.add_field("file_0", files_10[0].read_bytes(), filename="a.jpg", content_type="image/jpeg")
+            form.add_field("file_1", b"fake-mp4-bytes", filename="b.mp4", content_type="video/mp4")
+            async with session.post(f"{base}/v1/send/media_batch", headers=headers, data=form) as r:
+                assert r.status == 200
+                mp_body = await r.json()
+                assert mp_body["ok"] is True
+                assert len(mp_body["items"]) == 2
+    finally:
+        await server.stop()
+
+
+
+
 

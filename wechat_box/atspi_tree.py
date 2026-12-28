@@ -73,6 +73,42 @@ _SWITCH_ACCOUNT_LABELS: tuple[str, ...] = (
     "switch account",
 )
 
+_KICKED_LOGOUT_KEYWORDS: tuple[str, ...] = (
+    "另一台电脑",
+    "另一台设备",
+    "其他设备登录",
+    "其他电脑登录",
+    "已在别处登录",
+    "在别处登录",
+    "logged in on another",
+    "another device",
+    "another computer",
+)
+
+_SIGNED_OUT_KEYWORDS: tuple[str, ...] = (
+    "已退出微信",
+    "已在手机上退出",
+    "已退出登录",
+    "你的微信已退出",
+    "登录已过期",
+    "登录状态已失效",
+    "signed out",
+    "logged out",
+    "session expired",
+)
+
+_LOGOUT_DISMISS_LABELS: frozenset[str] = frozenset(
+    {
+        "确定",
+        "我知道了",
+        "知道了",
+        "好",
+        "好的",
+        "ok",
+        "got it",
+    }
+)
+
 _HEADER_IGNORE_LABELS: frozenset[str] = frozenset(
     {
         "最小化",
@@ -426,6 +462,33 @@ def _contains_any(texts: Iterable[str], keywords: Sequence[str]) -> bool:
     return False
 
 
+def detect_logout_reason(root: AtspiNode | None) -> str:
+    """Detect whether a sign-out or another-device takeover dialog is visible.
+
+    Returns `'kicked'`, `'signed_out'`, or `''`.
+    """
+    if root is None:
+        return ""
+    texts = _collect_visible_texts(root)
+    if _contains_any(texts, _KICKED_LOGOUT_KEYWORDS):
+        return "kicked"
+    if _contains_any(texts, _SIGNED_OUT_KEYWORDS):
+        return "signed_out"
+    return ""
+
+
+def find_logout_notice_dismiss_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate a modal confirmation button ('确定' / 'OK') on a WeChat sign-out alert dialog."""
+    if root is None:
+        return None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role in {"push button", "button"} and node.display_text.strip().lower() in _LOGOUT_DISMISS_LABELS:
+            return node
+    return None
+
+
 def detect_login_state(root: AtspiNode | None, wechat_running: bool) -> str:
     """Determine WeChat login state from the AT-SPI2 tree.
 
@@ -439,6 +502,10 @@ def detect_login_state(root: AtspiNode | None, wechat_running: bool) -> str:
         return "security_verify"
     if _contains_any(texts, _CONFIRM_WAIT_KEYWORDS):
         return "confirm_wait"
+
+    # A sign-out / takeover modal floating over the background chat workspace means signed out, not online!
+    if detect_logout_reason(root):
+        return "qr_ready"
 
     # Check for main logged-in workspace indicators first (search box, chat input, nav tabs).
     has_search = find_search_input(root) is not None

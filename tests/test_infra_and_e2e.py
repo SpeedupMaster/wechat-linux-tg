@@ -97,6 +97,10 @@ def test_env_and_config_examples() -> None:
     assert cfg["media"]["voip_video_quality"] == "360p"
     assert cfg["media"]["voip_video_auto_orientation"] is True
     assert cfg["bridge"]["call_ring_timeout_s"] == 55
+    assert cfg["bridge"]["tg_album_debounce_s"] == 0.7
+    assert cfg["bridge"]["auto_relogin"] is False
+    assert cfg["bridge"]["auto_relogin_delay_min"] < cfg["bridge"]["auto_relogin_delay_max"]
+    assert cfg["bridge"]["auto_relogin_cooldown_seconds"] == 3600
 
 
 # ---------------------------------------------------------------------------
@@ -1535,4 +1539,231 @@ async def test_e2e_mobile_self_sent_and_tg_delete_remote_revoke_closed_loop(tmp_
         store.close()
         await server.stop()
         await watcher.stop()
+
+
+async def test_e2e_auto_relogin_and_tg_album_batch_closed_loop(tmp_path: Path) -> None:
+    """Real cross-service E2E over HTTP/SSE + shared staging + SQLite WCDB:
+    1. Outbound 3-item Telegram `grouped_id` album + caption -> single `/v1/send/media_batch` ->
+       multi-file clipboard paste -> 4 WCDB `is_sender=1` rows -> per-item mapping & zero SSE echo!
+    2. WeChat drops to signed-out dialog ('已在手机上退出微信' + [确定]) -> SSE `auth.changed` ->
+       delayed silent `auto_relogin` dismisses [确定], clicks [进入微信], verifies online & persists cooldown!
+    """
+    import asyncio
+    import sqlite3
+    import time
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0007"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.03,
+        bootstrap_from_zero=False,
+    )
+    await watcher.poll_once()
+
+    class _DynamicAtspi(_E2EFakeAtspi):
+        def __init__(self) -> None:
+            super().__init__("Alice")
+            self.mode = "online"  # online | signed_out_modal | relogin_card
+
+        def get_wechat_root(self):
+            if self.mode == "online":
+                return super().get_wechat_root()
+            if self.mode == "signed_out_modal":
+                root = super().get_wechat_root()
+                root.children.append(
+                    AtspiNode(
+                        role="dialog",
+                        name="提示",
+                        bounds=(440, 260, 400, 200),
+                        children=[
+                            AtspiNode(role="label", name="已在手机上退出微信", bounds=(460, 300, 360, 40)),
+                            AtspiNode(role="push button", name="确定", bounds=(590, 400, 100, 36), actions=["click"]),
+                        ],
+                    )
+                )
+                return root
+            return AtspiNode(
+                role="application",
+                name="wechat",
+                bounds=(0, 0, 1280, 800),
+                children=[
+                    AtspiNode(role="label", name="微信登录", bounds=(540, 160, 200, 32)),
+                    AtspiNode(role="push button", name="进入微信", bounds=(520, 460, 240, 44), actions=["click"]),
+                ],
+            )
+
+        def click_node(self, node) -> bool:
+            txt = node.display_text
+            if txt == "确定" and self.mode == "signed_out_modal":
+                self.mode = "relogin_card"
+                return True
+            if txt == "进入微信" and self.mode == "relogin_card":
+                self.mode = "online"
+                return True
+            return super().click_node(node)
+
+    atspi = _DynamicAtspi()
+    t_alice = _e2e_msg_table("wxid_alice")
+    next_local_id = 50
+
+    x11 = _E2EFakeX11()
+
+    def _on_return() -> None:
+        nonlocal next_local_id
+        now_ts = int(time.time())
+        conn = sqlite3.connect(msg_db)
+        # If the most recent clipboard action was `clip_files`, insert N outbound media rows; if `clip_text`, 1 text row!
+        clip_ev = next((ev for ev in reversed(x11.events) if ev[0] in ("clip_files", "clip_text")), None)
+        if clip_ev and clip_ev[0] == "clip_files":
+            for fname in clip_ev[1]:
+                next_local_id += 1
+                ltype = 43 if str(fname).endswith(".mp4") else 3
+                conn.execute(
+                    f'INSERT INTO "{t_alice}" VALUES (?, ?, ?, ?, 1, "<msg/>", NULL, NULL)',
+                    (next_local_id, f"99{next_local_id}", ltype, now_ts),
+                )
+        elif clip_ev and clip_ev[0] == "clip_text":
+            next_local_id += 1
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (?, ?, 1, ?, 1, ?, NULL, NULL)',
+                (next_local_id, f"99{next_local_id}", now_ts, str(clip_ev[1])),
+            )
+        conn.commit()
+        conn.close()
+
+    x11.on_return = _on_return
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 42
+    tg_chat = -1005550088888
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        tg_album_window_sec=0.05,
+        auto_relogin=True,
+        auto_relogin_delay_min_sec=0.03,
+        auto_relogin_delay_max_sec=0.05,
+        auto_relogin_timeout_sec=2.0,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+    sse_task = asyncio.create_task(core.run_sse_loop())
+
+    try:
+        # Part 1: Send a 3-item Telegram album (2 photos + 1 video + caption) -> single multi-file clipboard paste!
+        await asyncio.gather(
+            core.handle_tg_outgoing(
+                tg_chat=tg_chat,
+                tg_msg_id=501,
+                grouped_id="e2e_alb_1",
+                text="E2E相册附言",
+                media_kind="photo",
+                media_bytes=_make_e2e_png(16, 16, (200, 10, 10)),
+                media_filename="one.jpg",
+            ),
+            core.handle_tg_outgoing(
+                tg_chat=tg_chat,
+                tg_msg_id=502,
+                grouped_id="e2e_alb_1",
+                media_kind="photo",
+                media_bytes=_make_e2e_png(16, 16, (10, 200, 10)),
+                media_filename="two.jpg",
+            ),
+            core.handle_tg_outgoing(
+                tg_chat=tg_chat,
+                tg_msg_id=503,
+                grouped_id="e2e_alb_1",
+                media_kind="video",
+                media_bytes=b"fake-video-payload",
+                media_filename="three.mp4",
+            ),
+        )
+        await asyncio.sleep(0.25)
+        await watcher.poll_once()
+        await asyncio.sleep(0.1)
+
+        assert len(x11.clipboard_files) == 1
+        assert [p.name for p in x11.clipboard_files[0]] == ["one.jpg", "two.jpg", "three.mp4"]
+        assert store.wx_entry_for_tg(tg_chat, 501, side="user") == ("wxid_alice", "wxid_alice:51", "9951")
+        assert store.wx_entry_for_tg(tg_chat, 502, side="user") == ("wxid_alice", "wxid_alice:52", "9952")
+        assert store.wx_entry_for_tg(tg_chat, 503, side="user") == ("wxid_alice", "wxid_alice:53", "9953")
+        # Zero self-sent echoes bounced back to Telegram!
+        assert bot.sent_messages == []
+        assert bot.sent_files == []
+
+        # Part 2: Live SSE `auth.changed` online -> signed_out_modal -> auto_relogin clicks [确定] + [进入微信] -> online!
+        watcher.emit_event("auth.changed", {"login_state": "online", "wxid": "wxid_me", "nickname": "E2E主人"})
+        await asyncio.sleep(0.08)
+        bot.sent_messages.clear()
+
+        atspi.mode = "signed_out_modal"
+        watcher.emit_event(
+            "auth.changed",
+            {"login_state": "qr_ready", "wxid": "wxid_me", "logout_reason": "signed_out"},
+        )
+        await asyncio.sleep(0.25)
+
+        assert atspi.mode == "online"
+        assert any("自动尝试重新登录一次" in m["text"] for m in bot.sent_messages)
+        assert any("自动重新登录并恢复在线" in m["text"] for m in bot.sent_messages)
+        assert store.get("auto_relogin_last_ts") is not None
+    finally:
+        import contextlib
+
+        await core.stop()
+        sse_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sse_task
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+
 

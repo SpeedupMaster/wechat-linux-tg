@@ -186,8 +186,9 @@ class WeChatdClient:
     async def status(self) -> dict[str, Any]:
         return await self._request_json("GET", "/v1/status")
 
-    async def auth_login(self) -> dict[str, Any]:
-        return await self._request_json("POST", "/v1/auth/login", timeout=60.0)
+    async def auth_login(self, *, allow_qr: bool = True) -> dict[str, Any]:
+        json_body = None if allow_qr else {"allow_qr": False}
+        return await self._request_json("POST", "/v1/auth/login", json_body=json_body, timeout=60.0)
 
     async def auth_screen(self) -> bytes:
         resp = await self._client.get("/v1/auth/screen", headers=self._auth_headers())
@@ -406,6 +407,86 @@ class WeChatdClient:
             },
             files={"file": (safe_name, raw, "application/octet-stream")},
             timeout=120.0,
+        )
+
+    async def send_media_batch(
+        self,
+        thread_id: str,
+        items: list[dict[str, Any]],
+        *,
+        caption: str = "",
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Send an ordered batch of media items (`[{data, filename, kind}, ...]`) via `POST /v1/send/media_batch`."""
+        if not items:
+            raise ValueError("send_media_batch requires at least one media item")
+
+        if self._can_use_staging():
+            assert self.staging_dir is not None
+            stage_subdir = self.staging_dir / f"batch_{secrets.token_hex(8)}"
+            stage_subdir.mkdir(parents=True, exist_ok=True)
+            try:
+                file_entries: list[dict[str, str]] = []
+                for idx, item in enumerate(items):
+                    kind = str(item.get("kind") or "file").strip() or "file"
+                    data = item["data"]
+                    raw_name = str(item.get("filename") or "").strip()
+                    inferred = raw_name or (data.name if isinstance(data, Path) else f"{kind}_{idx + 1}.bin")
+                    safe_name = _sanitize_filename(inferred, fallback=f"{kind}_{idx + 1}.bin")
+                    slot_dir = stage_subdir / f"{idx:02d}"
+                    slot_dir.mkdir(parents=True, exist_ok=True)
+                    staged_path = slot_dir / safe_name
+                    if isinstance(data, Path):
+                        shutil.copyfile(data, staged_path)
+                    else:
+                        staged_path.write_bytes(bytes(data))
+                    file_entries.append(
+                        {
+                            "file_path": str(staged_path),
+                            "filename": safe_name,
+                            "kind": kind,
+                        }
+                    )
+                body: dict[str, Any] = {
+                    "thread_id": thread_id,
+                    "files": file_entries,
+                    "caption": caption,
+                    "quote_prefix": quote_prefix,
+                    "mentions": mentions or [],
+                }
+                return await self._request_json("POST", "/v1/send/media_batch", json_body=body, timeout=180.0)
+            finally:
+                shutil.rmtree(stage_subdir, ignore_errors=True)
+
+        meta_files: list[dict[str, str]] = []
+        mp_files: list[tuple[str, tuple[str, bytes, str]]] = []
+        for idx, item in enumerate(items):
+            kind = str(item.get("kind") or "file").strip() or "file"
+            data = item["data"]
+            raw_name = str(item.get("filename") or "").strip()
+            inferred = raw_name or (data.name if isinstance(data, Path) else f"{kind}_{idx + 1}.bin")
+            safe_name = _sanitize_filename(inferred, fallback=f"{kind}_{idx + 1}.bin")
+            raw_bytes = data.read_bytes() if isinstance(data, Path) else bytes(data)
+            meta_files.append({"filename": safe_name, "kind": kind})
+            mp_files.append((f"file_{idx}", (safe_name, raw_bytes, "application/octet-stream")))
+
+        meta_json = json.dumps(
+            {
+                "thread_id": thread_id,
+                "files": meta_files,
+                "caption": caption,
+                "quote_prefix": quote_prefix,
+                "mentions": mentions or [],
+            },
+            ensure_ascii=False,
+        )
+        return await self._request_json(
+            "POST",
+            "/v1/send/media_batch",
+            data={"meta": meta_json},
+            files=mp_files,
+            timeout=180.0,
         )
 
     async def send_voice(

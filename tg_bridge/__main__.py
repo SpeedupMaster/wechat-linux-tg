@@ -14,8 +14,15 @@ from telethon.tl import types
 from .calls import CALL_CALLBACK_PREFIX
 from .client import WeChatdClient
 from .commands import UI_CALLBACK_PREFIX
-from .core import PAY_CALLBACK_PREFIX, BridgeConfig, BridgeCore, load_config, parse_proxy_url
-from .login import NUMPAD_PREFIX, RELAY_NUMPAD_PREFIX
+from .core import (
+    ALBUM_RETRY_CALLBACK_PREFIX,
+    PAY_CALLBACK_PREFIX,
+    BridgeConfig,
+    BridgeCore,
+    load_config,
+    parse_proxy_url,
+)
+from .login import NUMPAD_PREFIX, RELAY_NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .store import Store
 from .tgtransfer import download_file_fast
 
@@ -154,6 +161,28 @@ async def run_bridge(config: BridgeConfig) -> None:
     @bot.on(events.CallbackQuery(pattern=rf"^{UI_CALLBACK_PREFIX}"))
     async def _on_ui_picker(event: events.CallbackQuery.Event) -> None:
         res = await core.commands.handle_ui_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{WX_AUTH_CALLBACK_PREFIX}"))
+    async def _on_wx_auth_control(event: events.CallbackQuery.Event) -> None:
+        res = await core.wx_login.handle_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{ALBUM_RETRY_CALLBACK_PREFIX}"))
+    async def _on_album_retry(event: events.CallbackQuery.Event) -> None:
+        res = await core.handle_album_retry_callback(
             event.data,
             sender_id=event.sender_id,
             chat_id=int(event.chat_id),

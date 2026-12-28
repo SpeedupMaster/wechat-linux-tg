@@ -21,7 +21,7 @@ from urllib.parse import unquote
 
 from aiohttp import web
 
-from wechat_box.atspi_tree import AtspiBackend, detect_login_state
+from wechat_box.atspi_tree import AtspiBackend, detect_login_state, detect_logout_reason
 from wechat_box.sns import SnsError, SnsManager
 from wechat_box.ui_queue import UIQueue, UIQueueError
 
@@ -163,6 +163,7 @@ class WeChatdServer:
         app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
         app.router.add_post("/v1/send/text", self._handle_send_text)
         app.router.add_post("/v1/send/media", self._handle_send_media)
+        app.router.add_post("/v1/send/media_batch", self._handle_send_media_batch)
         app.router.add_post("/v1/send/voice", self._handle_send_voice)
         app.router.add_post("/v1/pay/claim", self._handle_pay_claim)
         app.router.add_post("/v1/revoke", self._handle_revoke)
@@ -219,12 +220,14 @@ class WeChatdServer:
         wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
         root = self._atspi.get_wechat_root() if wechat_running else None
         login_state = detect_login_state(root, wechat_running)
+        logout_reason = detect_logout_reason(root)
         voip_snap = self._voip.get_snapshot() if self._voip is not None else {}
 
         return {
             "ok": True,
             "wechat_pid": wechat_pid,
             "login_state": login_state,
+            "logout_reason": logout_reason,
             "wxid": str(getattr(self._watcher, "self_wxid", "") or ""),
             "nickname": str(getattr(self._watcher, "self_nickname", "") or ""),
             "db_ready": bool(getattr(self._watcher, "is_ready", False)),
@@ -248,8 +251,19 @@ class WeChatdServer:
     async def _handle_status(self, _request: web.Request) -> web.Response:
         return web.json_response(self._compute_status())
 
-    async def _handle_auth_login(self, _request: web.Request) -> web.Response:
-        result = await self._ui_queue.trigger_login_action()
+    async def _handle_auth_login(self, request: web.Request) -> web.Response:
+        allow_qr = True
+        if request.can_read_body:
+            raw = await request.read()
+            if raw.strip():
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    return _error_response("bad_request", "Request body must be valid JSON", 400)
+                if not isinstance(body, dict):
+                    return _error_response("bad_request", "JSON body must be an object", 400)
+                allow_qr = bool(body.get("allow_qr", True))
+        result = await self._ui_queue.trigger_login_action(allow_qr=allow_qr)
         return web.json_response(result)
 
     async def _handle_auth_screen(self, _request: web.Request) -> web.Response:
@@ -588,6 +602,118 @@ class WeChatdServer:
         finally:
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+
+    async def _handle_send_media_batch(self, request: web.Request) -> web.Response:
+        content_type = (request.content_type or "").lower()
+        if content_type.startswith("multipart/"):
+            return await self._handle_send_media_batch_multipart(request)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be JSON or multipart/form-data", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        thread_id = str(body.get("thread_id") or "").strip()
+        raw_files = body.get("files")
+        if not thread_id or not isinstance(raw_files, list) or not raw_files:
+            return _error_response("bad_request", "thread_id and non-empty files list are required", 400)
+
+        paths: list[Path] = []
+        for entry in raw_files:
+            if isinstance(entry, str):
+                fp = entry.strip()
+            elif isinstance(entry, dict):
+                fp = str(entry.get("file_path") or "").strip()
+            else:
+                fp = ""
+            if not fp:
+                return _error_response("bad_request", "Each files entry must specify file_path", 400)
+            paths.append(Path(fp))
+
+        caption = str(body.get("caption") or "")
+        quote_prefix = str(body.get("quote_prefix") or "")
+        mentions_raw = body.get("mentions")
+        mentions = [m for m in mentions_raw if isinstance(m, dict)] if isinstance(mentions_raw, list) else None
+
+        result = await self._ui_queue.send_media_batch(
+            thread_id=thread_id,
+            file_paths=paths,
+            caption=caption,
+            quote_prefix=quote_prefix,
+            mentions=mentions,
+        )
+        return web.json_response(result)
+
+    async def _handle_send_media_batch_multipart(self, request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        meta: dict[str, Any] = {}
+        temp_root: Path | None = None
+        saved_files: list[tuple[int, Path]] = []
+
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        temp_root = Path(tempfile.mkdtemp(prefix="wxbatch_", dir=str(self.staging_dir)))
+        try:
+            seq = 0
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                field_name = part.name or ""
+                if field_name == "meta":
+                    raw_meta = await part.text()
+                    try:
+                        parsed = json.loads(raw_meta)
+                        if isinstance(parsed, dict):
+                            meta = parsed
+                    except ValueError:
+                        return _error_response("bad_request", "multipart 'meta' must be valid JSON", 400)
+                elif field_name.startswith("file"):
+                    idx = seq
+                    if "_" in field_name:
+                        tail = field_name.rsplit("_", 1)[-1]
+                        if tail.isdigit():
+                            idx = int(tail)
+                    seq += 1
+                    meta_files = meta.get("files") if isinstance(meta.get("files"), list) else []
+                    desired = ""
+                    if 0 <= idx < len(meta_files) and isinstance(meta_files[idx], dict):
+                        desired = str(meta_files[idx].get("filename") or "").strip()
+                    fname = _sanitize_filename(desired or part.filename or f"item_{idx}.bin")
+                    slot_dir = temp_root / f"{idx:02d}"
+                    slot_dir.mkdir(parents=True, exist_ok=True)
+                    dest = slot_dir / fname
+                    with dest.open("wb") as out:
+                        while True:
+                            chunk = await part.read_chunk(65536)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                    saved_files.append((idx, dest))
+
+            thread_id = str(meta.get("thread_id") or "").strip()
+            if not thread_id or not saved_files:
+                return _error_response("bad_request", "multipart 'meta.thread_id' and file_* parts are required", 400)
+
+            saved_files.sort(key=lambda pair: pair[0])
+            ordered_paths = [p for _, p in saved_files]
+            caption = str(meta.get("caption") or "")
+            quote_prefix = str(meta.get("quote_prefix") or "")
+            mentions_raw = meta.get("mentions")
+            mentions = [m for m in mentions_raw if isinstance(m, dict)] if isinstance(mentions_raw, list) else None
+
+            result = await self._ui_queue.send_media_batch(
+                thread_id=thread_id,
+                file_paths=ordered_paths,
+                caption=caption,
+                quote_prefix=quote_prefix,
+                mentions=mentions,
+            )
+            return web.json_response(result)
+        finally:
+            if temp_root is not None:
+                shutil.rmtree(temp_root, ignore_errors=True)
 
     async def _handle_send_voice(self, request: web.Request) -> web.Response:
         content_type = (request.content_type or "").lower()

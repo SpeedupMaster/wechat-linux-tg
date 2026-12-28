@@ -6,7 +6,9 @@ import base64
 import contextlib
 import io
 import logging
+import random
 import secrets
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -22,7 +24,21 @@ log = logging.getLogger(__name__)
 
 NUMPAD_PREFIX = "tglogin:"
 RELAY_NUMPAD_PREFIX = "tgrelay:"
+WX_AUTH_CALLBACK_PREFIX = "wxauth:"
+AUTO_RELOGIN_LAST_TS_KEY = "auto_relogin_last_ts"
 MAX_PAIRING_FAILURES = 10
+
+
+def _fmt_zh_duration(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s} 秒"
+    if s < 3600:
+        m, rem = divmod(s, 60)
+        return f"{m} 分 {rem} 秒" if rem else f"{m} 分钟"
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h} 小时 {m} 分钟" if m else f"{h} 小时"
 
 
 def render_qr_png(url: str, *, scale: int = 8, border: int = 2) -> bytes:
@@ -523,23 +539,134 @@ class TelegramLoginFlow:
 
 
 class WeChatLoginFlow:
-    """Drives `/login` QR push via `POST /v1/auth/login` and auto-updates on `auth.changed`."""
+    """Drives `/login` QR push, `auth.changed` notifications, and delayed one-shot `auto_relogin`."""
 
-    def __init__(self, wechat: WeChatdClient, bot: Any, store: Store) -> None:
+    def __init__(
+        self,
+        wechat: WeChatdClient,
+        bot: Any,
+        store: Store,
+        *,
+        config: Any | None = None,
+    ) -> None:
         self.wechat = wechat
         self.bot = bot
         self.store = store
+        self.config = config
         self.active_qr_message: tuple[int, int] | None = None
+
+        # Optional per-instance overrides (otherwise read live from `self.config`)
+        self.delay_min_sec: float | None = None
+        self.delay_max_sec: float | None = None
+        self.timeout_sec: float | None = None
+        self.cooldown_sec: float | None = None
+        self.poll_interval_sec: float = 2.0
+
+        self._was_online: bool = bool(store.get("self_wxid"))
+        self._last_state: str = ""
+        self._auto_attempted: bool = False
+        self._auto_phase: str = ""  # "" | "waiting" | "running"
+        self._auto_task: asyncio.Task[Any] | None = None
+        self._auto_cancel = asyncio.Event()
+        self._online_event = asyncio.Event()
+        self._login_lock = asyncio.Lock()
+
+    @property
+    def auto_relogin_enabled(self) -> bool:
+        return bool(getattr(self.config, "auto_relogin", False))
+
+    def _effective_delay_bounds(self) -> tuple[float, float]:
+        low = (
+            float(self.delay_min_sec)
+            if self.delay_min_sec is not None
+            else float(getattr(self.config, "auto_relogin_delay_min_sec", 45.0))
+        )
+        high = (
+            float(self.delay_max_sec)
+            if self.delay_max_sec is not None
+            else float(getattr(self.config, "auto_relogin_delay_max_sec", 180.0))
+        )
+        low = max(0.0, low)
+        high = max(low, high)
+        return low, high
+
+    def _effective_timeout_sec(self) -> float:
+        val = (
+            float(self.timeout_sec)
+            if self.timeout_sec is not None
+            else float(getattr(self.config, "auto_relogin_timeout_sec", 60.0))
+        )
+        return max(1.0, val)
+
+    def _effective_cooldown_sec(self) -> float:
+        val = (
+            float(self.cooldown_sec)
+            if self.cooldown_sec is not None
+            else float(getattr(self.config, "auto_relogin_cooldown_sec", 3600.0))
+        )
+        return max(0.0, val)
+
+    def _cooldown_remaining(self, *, now: float | None = None) -> float:
+        cooldown = self._effective_cooldown_sec()
+        if cooldown <= 0:
+            return 0.0
+        raw = self.store.get(AUTO_RELOGIN_LAST_TS_KEY)
+        if not raw:
+            return 0.0
+        try:
+            last_ts = float(raw)
+        except ValueError:
+            return 0.0
+        ts = time.time() if now is None else float(now)
+        return max(0.0, cooldown - max(0.0, ts - last_ts))
+
+    def _record_auto_relogin_ts(self, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        self.store.set(AUTO_RELOGIN_LAST_TS_KEY, f"{ts:.3f}")
+
+    @staticmethod
+    def _manual_login_buttons() -> list[list[Any]]:
+        return [[Button.inline("🔄 手动重新登录", f"{WX_AUTH_CALLBACK_PREFIX}manual")]]
+
+    @staticmethod
+    def _waiting_auto_buttons() -> list[list[Any]]:
+        return [
+            [
+                Button.inline("⚡ 立即手动登录", f"{WX_AUTH_CALLBACK_PREFIX}manual"),
+                Button.inline("✖️ 取消本次自动重登", f"{WX_AUTH_CALLBACK_PREFIX}cancel_auto"),
+            ]
+        ]
+
+    def _cancel_auto_task(self) -> None:
+        self._auto_cancel.set()
+        task, self._auto_task = self._auto_task, None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        if self._auto_phase == "waiting":
+            self._auto_phase = ""
+
+    async def stop(self) -> None:
+        self._auto_cancel.set()
+        task, self._auto_task = self._auto_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._auto_phase = ""
 
     async def trigger_login(self, chat_id: int) -> dict[str, Any]:
         """Request login QR / one-click relogin from `wechatd` and push result to `chat_id`."""
-        res = await self.wechat.auth_login()
+        self._cancel_auto_task()
+        async with self._login_lock:
+            res = await self.wechat.auth_login(allow_qr=True)
         login_state = str(res.get("login_state") or "offline")
         action = str(res.get("action") or "")
         message = str(res.get("message") or "")
         img_b64 = str(res.get("image_png_b64") or "").strip()
 
         if login_state == "online":
+            self._was_online = True
+            self._auto_attempted = False
             text = f"✅ 微信已在线。{f'（{message}）' if message else ''}"
             await self.bot.send_message(chat_id, text, parse_mode="html")
             self.active_qr_message = None
@@ -569,15 +696,66 @@ class WeChatLoginFlow:
             self.active_qr_message = (int(chat_id), int(msg_id))
         return res
 
+    async def handle_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle `wxauth:manual` and `wxauth:cancel_auto` inline buttons."""
+        raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw.startswith(WX_AUTH_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden", "toast": "⛔ 无权操作此登录按钮", "alert": True}
+
+        action = raw[len(WX_AUTH_CALLBACK_PREFIX) :].strip()
+        if action == "cancel_auto":
+            self._auto_attempted = True
+            self._cancel_auto_task()
+            text = (
+                "⏹️ <b>已取消本次微信自动重新登录</b>\n"
+                "如需恢复在线，请点击下方按钮或发送 <code>/login</code> 手动登录。"
+            )
+            edit_fn = getattr(self.bot, "edit_message", None)
+            if callable(edit_fn):
+                with contextlib.suppress(Exception):
+                    await edit_fn(chat_id, msg_id, text, buttons=self._manual_login_buttons(), parse_mode="html")
+                    return {"status": "cancelled", "toast": "已取消本次自动重新登录"}
+            await self.bot.send_message(chat_id, text, buttons=self._manual_login_buttons(), parse_mode="html")
+            return {"status": "cancelled", "toast": "已取消本次自动重新登录"}
+
+        if action == "manual":
+            self._auto_attempted = True
+            self._cancel_auto_task()
+            target_chat = int(owner or chat_id)
+            await self.trigger_login(target_chat)
+            return {"status": "manual_triggered", "toast": "📱 已触发手动登录"}
+
+        return {"status": "unknown", "toast": ""}
+
     async def on_auth_changed(self, data: dict[str, Any]) -> None:
         """React to `auth.changed` SSE events from `wechatd`."""
-        login_state = str(data.get("login_state") or "")
-        wxid = str(data.get("wxid") or "")
-        nickname = str(data.get("nickname") or "")
+        login_state = str(data.get("login_state") or "").strip()
+        logout_reason = str(data.get("logout_reason") or "").strip().lower()
+        wxid = str(data.get("wxid") or "").strip()
+        nickname = str(data.get("nickname") or "").strip()
         if wxid:
             self.store.set("self_wxid", wxid)
 
         if login_state == "online":
+            was_running_auto = self._auto_phase == "running"
+            self._was_online = True
+            self._last_state = "online"
+            self._auto_attempted = False
+            self._online_event.set()
+            if self._auto_phase == "waiting":
+                self._cancel_auto_task()
+
             who = f"{nickname} ({wxid})" if nickname and wxid else (nickname or wxid or "已登录")
             notice = f"✅ <b>微信登录成功</b>：{who}"
             if self.active_qr_message is not None:
@@ -588,15 +766,255 @@ class WeChatLoginFlow:
                     return
                 except Exception:
                     log.debug("Failed to edit QR message; falling back to send_message", exc_info=True)
-            owner = self.store.owner
+            if not was_running_auto:
+                owner = self.store.owner
+                if owner:
+                    await self.bot.send_message(owner, notice, parse_mode="html")
+            return
+
+        self._online_event.clear()
+        owner = self.store.owner
+
+        if login_state == "security_verify":
+            self._last_state = login_state
+            self._auto_attempted = True
+            self._cancel_auto_task()
             if owner:
-                await self.bot.send_message(owner, notice, parse_mode="html")
-        elif login_state in ("offline", "security_verify"):
-            owner = self.store.owner
+                await self.bot.send_message(
+                    owner,
+                    "⚠️ <b>微信触发安全验证</b>：<code>security_verify</code>\n"
+                    "已停止自动重登，请发送 <code>/screen</code> 或通过 <code>/vnc</code> 查看桌面弹窗。",
+                    buttons=self._manual_login_buttons(),
+                    parse_mode="html",
+                )
+            return
+
+        if login_state not in ("qr_ready", "offline"):
+            self._last_state = login_state
+            return
+
+        self._last_state = login_state
+
+        # 1. Kicked by another computer/device -> NEVER auto-relogin so we don't kick the other device offline!
+        if logout_reason == "kicked":
+            self._auto_attempted = True
+            self._cancel_auto_task()
             if owner:
+                extra = "为避免把另一台设备顶下线，本次<b>不会自动重新登录</b>；" if self.auto_relogin_enabled else ""
+                await self.bot.send_message(
+                    owner,
+                    "⚠️ <b>微信已在另一台设备登录</b>\n"
+                    f"{extra}如需切回本服务，请点击下方按钮或发送 <code>/login</code> 手动登录。",
+                    buttons=self._manual_login_buttons(),
+                    parse_mode="html",
+                )
+            return
+
+        # 2. If auto_relogin is disabled (or WeChat has never logged in on this bridge yet), keep standard manual prompt
+        has_account = self._was_online or bool(self.store.get("self_wxid"))
+        if not self.auto_relogin_enabled or not has_account:
+            if owner and login_state in ("offline", "qr_ready"):
                 hint = "请发送 /login 重新扫码或使用 /screen /vnc 排查。"
                 await self.bot.send_message(
                     owner,
                     f"⚠️ <b>微信状态变更</b>：<code>{login_state}</code>\n{hint}",
+                    buttons=self._manual_login_buttons(),
                     parse_mode="html",
                 )
+            return
+
+        # 3. Auto-relogin already waiting/running or already attempted in this sign-out episode
+        if self._auto_phase in ("waiting", "running"):
+            return
+        if self._auto_attempted:
+            if owner:
+                await self.bot.send_message(
+                    owner,
+                    "⚠️ <b>微信已退出登录</b>：本次掉线已尝试过自动登录，请点击下方按钮或发送 <code>/login</code> 手动登录。",
+                    buttons=self._manual_login_buttons(),
+                    parse_mode="html",
+                )
+            return
+
+        # 4. Persistent cooldown guard across restarts
+        rem = self._cooldown_remaining()
+        if rem > 0:
+            self._auto_attempted = True
+            cooldown = self._effective_cooldown_sec()
+            if owner:
+                await self.bot.send_message(
+                    owner,
+                    f"⚠️ <b>微信已退出登录</b>：距离上次自动重登不足 {_fmt_zh_duration(cooldown)}"
+                    f"（冷却剩余约 {_fmt_zh_duration(rem)}），为避免触发风控，本次不会自动登录。\n"
+                    "请点击下方按钮或发送 <code>/login</code> 手动登录。",
+                    buttons=self._manual_login_buttons(),
+                    parse_mode="html",
+                )
+            return
+
+        # 5. Schedule single delayed auto-relogin with randomized human-like jitter
+        self._auto_attempted = True
+        low, high = self._effective_delay_bounds()
+        delay = random.uniform(low, high) if high > low else low
+        self._auto_cancel.clear()
+        self._auto_phase = "waiting"
+        self._auto_task = asyncio.create_task(self._run_auto_relogin(delay))
+
+        if owner:
+            when = f"约 {_fmt_zh_duration(delay)}后" if delay >= 1.0 else "稍后"
+            await self.bot.send_message(
+                owner,
+                f"⚠️ <b>微信已退出登录</b>，将在{when}自动尝试重新登录一次"
+                "（需手机微信已开启「自动登录该设备」；失败则不再自动重试）。\n"
+                "你也可以点击下方按钮立即手动登录，或取消本次自动重登。",
+                buttons=self._waiting_auto_buttons(),
+                parse_mode="html",
+            )
+
+    async def _run_auto_relogin(self, delay: float) -> None:
+        """Wait randomized delay, verify signed-out state, click '进入微信' once, and await online confirmation."""
+        owner = self.store.owner
+        try:
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self._auto_cancel.wait(), timeout=delay)
+                    return
+                except TimeoutError:
+                    pass
+
+            if self._auto_cancel.is_set() or self._last_state == "online":
+                return
+            if self._login_lock.locked():
+                return
+
+            async with self._login_lock:
+                if self._auto_cancel.is_set() or self._last_state == "online":
+                    return
+                self._auto_phase = "running"
+                self._record_auto_relogin_ts()
+                res = await self.wechat.auth_login(allow_qr=False)
+
+            action = str(res.get("action") or "")
+            st = str(res.get("login_state") or "")
+            if st == "online" or action == "already_online":
+                self._was_online = True
+                self._auto_attempted = False
+                if owner:
+                    await self.bot.send_message(owner, "✅ 微信掉线后已自动重新登录并恢复在线。", parse_mode="html")
+                return
+
+            if action == "kicked":
+                if owner:
+                    await self.bot.send_message(
+                        owner,
+                        "⚠️ 微信自动登录已跳过（检测到账号在另一台设备登录），不再自动重试。",
+                        buttons=self._manual_login_buttons(),
+                        parse_mode="html",
+                    )
+                return
+
+            if action == "qr_required":
+                if owner:
+                    await self.bot.send_message(
+                        owner,
+                        "⚠️ 微信自动登录未完成（当前需要扫码登录，无法自动完成），不再自动重试。\n"
+                        "请点击下方按钮或发送 <code>/login</code> 手动扫码登录。",
+                        buttons=self._manual_login_buttons(),
+                        parse_mode="html",
+                    )
+                return
+
+            if action == "offline" or st == "offline":
+                if owner:
+                    await self.bot.send_message(
+                        owner,
+                        "⚠️ 微信自动登录未完成（微信进程当前未就绪），不再自动重试。\n"
+                        "请稍后点击下方按钮或发送 <code>/status</code> 检查状态。",
+                        buttons=self._manual_login_buttons(),
+                        parse_mode="html",
+                    )
+                return
+
+            if st == "security_verify":
+                if owner:
+                    await self.bot.send_message(
+                        owner,
+                        "⚠️ 微信自动登录遇到安全验证弹窗，不再自动重试。请发送 <code>/screen</code> 或通过 <code>/vnc</code> 处理。",
+                        buttons=self._manual_login_buttons(),
+                        parse_mode="html",
+                    )
+                return
+
+            # Wait up to `timeout_sec` for WeChat to reach `online` (via SSE `_online_event` or `/v1/status` poll)
+            deadline = time.monotonic() + self._effective_timeout_sec()
+            poll = max(0.02, float(self.poll_interval_sec))
+            while time.monotonic() < deadline:
+                if self._auto_cancel.is_set():
+                    return
+                if self._online_event.is_set() or self._last_state == "online":
+                    self._was_online = True
+                    self._auto_attempted = False
+                    if owner:
+                        await self.bot.send_message(owner, "✅ 微信掉线后已自动重新登录并恢复在线。", parse_mode="html")
+                    return
+                rem_wait = max(0.01, min(poll, deadline - time.monotonic()))
+                try:
+                    await asyncio.wait_for(self._online_event.wait(), timeout=rem_wait)
+                    if self._online_event.is_set():
+                        self._was_online = True
+                        self._auto_attempted = False
+                        if owner:
+                            await self.bot.send_message(owner, "✅ 微信掉线后已自动重新登录并恢复在线。", parse_mode="html")
+                        return
+                except TimeoutError:
+                    pass
+                if self._auto_cancel.is_set():
+                    return
+                try:
+                    snap = await self.wechat.status()
+                except Exception:
+                    continue
+                snap_state = str(snap.get("login_state") or "")
+                if snap_state == "online":
+                    wxid = str(snap.get("wxid") or "").strip()
+                    if wxid:
+                        self.store.set("self_wxid", wxid)
+                    self._was_online = True
+                    self._last_state = "online"
+                    self._auto_attempted = False
+                    if owner:
+                        await self.bot.send_message(owner, "✅ 微信掉线后已自动重新登录并恢复在线。", parse_mode="html")
+                    return
+                if snap_state == "security_verify":
+                    if owner:
+                        await self.bot.send_message(
+                            owner,
+                            "⚠️ 微信自动登录遇到安全验证弹窗，不再自动重试。请发送 <code>/screen</code> 查看。",
+                            buttons=self._manual_login_buttons(),
+                            parse_mode="html",
+                        )
+                    return
+
+            if owner and not self._auto_cancel.is_set():
+                await self.bot.send_message(
+                    owner,
+                    "⚠️ 微信自动登录超时（可能需要在手机微信开启「自动登录该设备」或手动点击确认），不再自动重试。\n"
+                    "请点击下方按钮或发送 <code>/login</code> 手动登录。",
+                    buttons=self._manual_login_buttons(),
+                    parse_mode="html",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Auto-relogin failed: %s", exc, exc_info=True)
+            if owner and not self._auto_cancel.is_set():
+                await self.bot.send_message(
+                    owner,
+                    f"⚠️ 微信自动登录失败（<code>{exc}</code>），不再自动重试。请点击下方按钮手动登录。",
+                    buttons=self._manual_login_buttons(),
+                    parse_mode="html",
+                )
+        finally:
+            self._auto_phase = ""
+            if self._auto_task is asyncio.current_task():
+                self._auto_task = None

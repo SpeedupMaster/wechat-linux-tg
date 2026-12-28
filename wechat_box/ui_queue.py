@@ -30,9 +30,11 @@ from wechat_box.atspi_tree import (
     AtspiBackend,
     AtspiNode,
     detect_login_state,
+    detect_logout_reason,
     find_chat_input_box,
     find_chats_nav_button,
     find_context_menu_revoke_item,
+    find_logout_notice_dismiss_button,
     find_mention_popup_candidates,
     find_moments_camera_button,
     find_moments_clickable_by_labels,
@@ -145,6 +147,10 @@ def _crop_png_region(png_bytes: bytes, bounds: tuple[int, int, int, int], *, pad
             return out.getvalue()
     except Exception:
         return png_bytes
+
+
+MAX_FILES_PER_PASTE = 9
+MAX_BATCH_MEDIA_FILES = 99
 
 
 class UIQueue:
@@ -316,36 +322,67 @@ class UIQueue:
         finally:
             self._queued_count -= 1
 
-    async def trigger_login_action(self, *, template_png: bytes | None = None) -> dict[str, Any]:
-        """Trigger one-click relogin if available or capture the latest QR login image."""
+    async def trigger_login_action(
+        self,
+        *,
+        template_png: bytes | None = None,
+        allow_qr: bool = True,
+    ) -> dict[str, Any]:
+        """Trigger one-click relogin if available, or capture QR login image when `allow_qr=True`."""
         self._queued_count += 1
         try:
             async with self._lock:
                 running = self._wechat_running_fn()
                 root = self._atspi.get_wechat_root() if running else None
                 state = detect_login_state(root, running)
+                logout_reason = detect_logout_reason(root)
 
                 if state == "offline":
                     return {
                         "ok": True,
                         "action": "offline",
                         "login_state": "offline",
+                        "logout_reason": logout_reason,
                         "image_png_b64": "",
                         "message": "WeChat is currently offline or starting up.",
                     }
 
                 if state == "online":
-                    screen = await self._x11.capture_screen_png()
+                    img_b64 = ""
+                    if allow_qr:
+                        screen = await self._x11.capture_screen_png()
+                        img_b64 = base64.b64encode(screen).decode("ascii")
                     return {
                         "ok": True,
                         "action": "already_online",
                         "login_state": "online",
-                        "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                        "logout_reason": "",
+                        "image_png_b64": img_b64,
                         "message": "WeChat is already logged in.",
+                    }
+
+                if not allow_qr and logout_reason == "kicked":
+                    return {
+                        "ok": True,
+                        "action": "kicked",
+                        "login_state": state,
+                        "logout_reason": "kicked",
+                        "image_png_b64": "",
+                        "message": "检测到微信已在另一台设备登录，跳过自动重新登录。",
                     }
 
                 if state == "qr_ready" and root is not None:
                     target = find_relogin_or_qr_target(root)
+                    # If a sign-out alert dialog ('已退出微信' + [确定]) is blocking the login card, dismiss it once.
+                    if target["kind"] != "relogin_button" and logout_reason:
+                        dismiss_btn = find_logout_notice_dismiss_button(root)
+                        if dismiss_btn is not None:
+                            await self._click_node_or_coords(dismiss_btn)
+                            await self._settle(self._switch_settle_sec)
+                            root = self._atspi.get_wechat_root()
+                            state = detect_login_state(root, self._wechat_running_fn())
+                            target = find_relogin_or_qr_target(root) if root is not None else target
+
                     if target["kind"] == "relogin_button":
                         node = target.get("node")
                         if isinstance(node, AtspiNode):
@@ -356,13 +393,27 @@ class UIQueue:
                         await self._settle(self._switch_settle_sec)
                         new_root = self._atspi.get_wechat_root()
                         new_state = detect_login_state(new_root, self._wechat_running_fn())
-                        screen = await self._x11.capture_screen_png()
+                        img_b64 = ""
+                        if allow_qr:
+                            screen = await self._x11.capture_screen_png()
+                            img_b64 = base64.b64encode(screen).decode("ascii")
                         return {
                             "ok": True,
                             "action": "clicked_relogin",
                             "login_state": new_state,
-                            "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                            "logout_reason": detect_logout_reason(new_root),
+                            "image_png_b64": img_b64,
                             "message": f"Clicked {target['label']!r}; current state is {new_state}.",
+                        }
+
+                    if not allow_qr:
+                        return {
+                            "ok": True,
+                            "action": "qr_required",
+                            "login_state": state,
+                            "logout_reason": logout_reason,
+                            "image_png_b64": "",
+                            "message": "当前需要扫码登录，无法自动完成",
                         }
 
                     screen = await self._x11.capture_screen_png()
@@ -394,12 +445,16 @@ class UIQueue:
                     }
 
                 # confirm_wait or security_verify
-                screen = await self._x11.capture_screen_png()
+                img_b64 = ""
+                if allow_qr:
+                    screen = await self._x11.capture_screen_png()
+                    img_b64 = base64.b64encode(screen).decode("ascii")
                 return {
                     "ok": True,
                     "action": state,
                     "login_state": state,
-                    "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                    "logout_reason": logout_reason,
+                    "image_png_b64": img_b64,
                     "message": (
                         "Please confirm login on your phone."
                         if state == "confirm_wait"
@@ -489,6 +544,191 @@ class UIQueue:
                     "local_id": local_id,
                     "svr_id": svr_id,
                     "msg_uid": msg_uid,
+                }
+        finally:
+            self._queued_count -= 1
+
+    async def _wait_outbound_n(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        expected_count: int,
+        *,
+        timeout: float,
+    ) -> list[dict[str, Any]]:
+        batch_fn = getattr(self._watcher, "wait_for_outbound_messages", None)
+        if callable(batch_fn):
+            res = await batch_fn(
+                thread_id,
+                after_local_id,
+                expected_count=expected_count,
+                timeout=timeout,
+            )
+            return list(res or [])
+
+        confirmed: list[dict[str, Any]] = []
+        cursor_id = int(after_local_id)
+        per_item_timeout = max(0.5, timeout / max(1, expected_count))
+        for _ in range(expected_count):
+            one = await self._watcher.wait_for_outbound_message(
+                thread_id,
+                cursor_id,
+                timeout=per_item_timeout,
+            )
+            if one is None:
+                break
+            confirmed.append(one)
+            cursor_id = max(cursor_id, int(one["local_id"]))
+        return confirmed
+
+    async def _paste_and_send_text_in_active_chat(
+        self,
+        root: AtspiNode,
+        *,
+        thread_id: str,
+        is_group: bool,
+        before_local_id: int,
+        text: str,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        if is_group and mentions:
+            for mention in mentions:
+                display_name = str(mention.get("display_name") or "").strip()
+                if not display_name:
+                    continue
+                await self._x11.type_text(f"@{display_name}")
+                await self._settle(self._mention_settle_sec)
+                popup_root = self._atspi.get_wechat_root()
+                candidate = (
+                    find_mention_popup_candidates(popup_root, display_name) if popup_root is not None else None
+                )
+                if candidate is not None:
+                    clicked = await self._click_node_or_coords(candidate)
+                    if not clicked:
+                        await self._x11.key_press("Return")
+                        await self._jitter_sleep()
+                else:
+                    await self._x11.type_text(" ")
+                    await self._jitter_sleep()
+
+        body = text
+        if quote_prefix:
+            if quote_prefix.endswith("\n") or not body:
+                body = f"{quote_prefix}{body}"
+            else:
+                body = f"{quote_prefix}\n{body}"
+
+        if body:
+            await self._x11.set_clipboard_text(body)
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "v")
+            await self._jitter_sleep()
+
+        await self._trigger_send_key(root)
+        return await self._watcher.wait_for_outbound_message(
+            thread_id,
+            before_local_id,
+            timeout=self._db_confirm_timeout,
+        )
+
+    async def send_media_batch(
+        self,
+        thread_id: str,
+        file_paths: Sequence[Path | str],
+        *,
+        caption: str = "",
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Paste and send a batch of media files (chunked at <=9 per paste) under one UI lock + title check."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not file_paths:
+            raise UIQueueError("bad_request", "file_paths must contain at least one file")
+        if len(file_paths) > MAX_BATCH_MEDIA_FILES:
+            raise UIQueueError("bad_request", f"Batch size {len(file_paths)} exceeds maximum {MAX_BATCH_MEDIA_FILES}")
+
+        resolved_paths: list[Path] = []
+        for raw_p in file_paths:
+            p = Path(raw_p)
+            if not p.is_file():
+                raise UIQueueError("media_not_found", f"Media file does not exist: {p}")
+            resolved_paths.append(p.resolve())
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(thread_id)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+                cursor_local_id = int(self._watcher.get_max_local_id(thread_id))
+                root = await self._ensure_active_chat(target)
+                await self._focus_chat_input(root)
+
+                confirmed_items: list[dict[str, Any]] = []
+                partial = False
+
+                for start in range(0, len(resolved_paths), MAX_FILES_PER_PASTE):
+                    chunk = resolved_paths[start : start + MAX_FILES_PER_PASTE]
+                    await self._x11.set_clipboard_files(chunk)
+                    await self._jitter_sleep()
+                    await self._x11.hotkey("ctrl", "v")
+                    await self._jitter_sleep()
+                    await self._trigger_send_key(root)
+
+                    chunk_timeout = max(self._db_confirm_timeout, 4.0 + 1.5 * len(chunk))
+                    chunk_hits = await self._wait_outbound_n(
+                        thread_id,
+                        cursor_local_id,
+                        len(chunk),
+                        timeout=chunk_timeout,
+                    )
+                    for hit in chunk_hits:
+                        lid = int(hit["local_id"])
+                        sid = str(hit["svr_id"])
+                        uid = str(hit.get("msg_uid") or f"{thread_id}:{lid}")
+                        confirmed_items.append({"local_id": lid, "svr_id": sid, "msg_uid": uid})
+                        cursor_local_id = max(cursor_local_id, lid)
+
+                    if len(chunk_hits) < len(chunk):
+                        if not confirmed_items:
+                            raise UIQueueError(
+                                "db_confirm_timeout",
+                                f"Timed out waiting for outbound batch media DB confirmation on {thread_id}",
+                            )
+                        partial = True
+                        break
+
+                caption_result: dict[str, Any] | None = None
+                caption_clean = caption.strip()
+                has_trailing_text = bool(caption_clean or quote_prefix.strip() or mentions)
+                if confirmed_items and not partial and has_trailing_text:
+                    is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
+                    cap_hit = await self._paste_and_send_text_in_active_chat(
+                        root,
+                        thread_id=thread_id,
+                        is_group=is_group,
+                        before_local_id=cursor_local_id,
+                        text=caption_clean,
+                        quote_prefix=quote_prefix,
+                        mentions=mentions,
+                    )
+                    if cap_hit is not None:
+                        c_lid = int(cap_hit["local_id"])
+                        c_sid = str(cap_hit["svr_id"])
+                        c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
+                        caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
+
+                return {
+                    "ok": True,
+                    "thread_id": thread_id,
+                    "total": len(resolved_paths),
+                    "confirmed_count": len(confirmed_items),
+                    "partial": partial,
+                    "items": confirmed_items,
+                    "caption_result": caption_result,
                 }
         finally:
             self._queued_count -= 1

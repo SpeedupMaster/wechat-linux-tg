@@ -2118,3 +2118,67 @@ async def test_db_watcher_cross_dbs_emoticon_openim_and_tail_mutations(tmp_path:
         await watcher.stop()
         pool.close()
 
+
+async def test_wait_for_outbound_messages_batch_and_partial(tmp_path: Path) -> None:
+    import hashlib
+
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+
+    account_root = tmp_path / "xwechat_files" / "wxid_me"
+    db_storage = account_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True, exist_ok=True)
+    msg_db = db_storage / "message" / "message_0.db"
+    t_alice = "Msg_" + hashlib.md5(b"wxid_alice").hexdigest()
+
+    conn = sqlite3.connect(msg_db)
+    conn.executescript(
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id VALUES (1, 'wxid_me'), (2, 'wxid_alice');
+        CREATE TABLE "{t_alice}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id TEXT,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        INSERT INTO "{t_alice}" VALUES (1, '99001', 1, 1735000001, 0, 'init');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, tmp_path / "events.db", media_root=account_root, poll_interval=0.02, self_wxid="wxid_me")
+    await watcher.start()
+    try:
+        async def _insert_rows() -> None:
+            await asyncio.sleep(0.03)
+            c = sqlite3.connect(msg_db)
+            c.execute(f'INSERT INTO "{t_alice}" VALUES (2, "99101", 3, 1735000002, 1, "<msg/>")')
+            c.execute(f'INSERT INTO "{t_alice}" VALUES (3, "99999", 1, 1735000003, 0, "inbound noise")')
+            c.execute(f'INSERT INTO "{t_alice}" VALUES (4, "99102", 3, 1735000004, 1, "<msg/>")')
+            c.execute(f'INSERT INTO "{t_alice}" VALUES (5, "99103", 43, 1735000005, 1, "<msg/>")')
+            c.commit()
+            c.close()
+
+        writer = asyncio.create_task(_insert_rows())
+        confirmed = await watcher.wait_for_outbound_messages("wxid_alice", after_local_id=1, expected_count=3, timeout=1.0)
+        await writer
+        assert [r["svr_id"] for r in confirmed] == ["99101", "99102", "99103"]
+        assert [r["local_id"] for r in confirmed] == [2, 4, 5]
+
+        # Partial confirmation: request 3 after local_id=5 when only 1 new outbound row arrives before timeout
+        c2 = sqlite3.connect(msg_db)
+        c2.execute(f'INSERT INTO "{t_alice}" VALUES (6, "99104", 3, 1735000006, 1, "<msg/>")')
+        c2.commit()
+        c2.close()
+        partial = await watcher.wait_for_outbound_messages("wxid_alice", after_local_id=5, expected_count=3, timeout=0.06)
+        assert [r["svr_id"] for r in partial] == ["99104"]
+    finally:
+        await watcher.stop()
+        pool.close()
+
+

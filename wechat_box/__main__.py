@@ -391,22 +391,30 @@ class WeChatBoxDaemon:
             self._pool.keys.update(keys)
 
     async def _auth_poll_loop(self) -> None:
-        last_signature: tuple[str, str, str] | None = None
+        from wechat_box.atspi_tree import detect_logout_reason
+
+        last_signature: tuple[str, str, str, str] | None = None
         while not self._stop_event.is_set():
             try:
                 running = self.supervisor.is_wechat_running
                 root = self.atspi.get_wechat_root() if running else None
                 state = detect_login_state(root, running)
+                logout_reason = detect_logout_reason(root)
                 wxid = str(getattr(self._watcher, "self_wxid", "") or "")
                 nickname = str(getattr(self._watcher, "self_nickname", "") or "")
-                sig = (state, wxid, nickname)
+                sig = (state, wxid, nickname, logout_reason)
                 if sig != last_signature:
                     last_signature = sig
-                    self._watcher.emit_event(
-                        "auth.changed",
-                        {"login_state": state, "wxid": wxid, "nickname": nickname},
+                    payload: dict[str, Any] = {"login_state": state, "wxid": wxid, "nickname": nickname}
+                    if logout_reason:
+                        payload["logout_reason"] = logout_reason
+                    self._watcher.emit_event("auth.changed", payload)
+                    logger.info(
+                        "Auth state changed: state=%s reason=%s wxid=%s",
+                        state,
+                        logout_reason or "-",
+                        wxid or "<unknown>",
                     )
-                    logger.info("Auth state changed: state=%s wxid=%s", state, wxid or "<unknown>")
             except asyncio.CancelledError:
                 raise
             except Exception:

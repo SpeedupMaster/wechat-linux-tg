@@ -69,8 +69,17 @@ title_direct = "{name}"
 title_group = "👥 {name}"
 # 自动新建独立群之间的最小限速间隔（秒），防止瞬间批量建群触发 Telegram FloodWait
 group_create_min_interval_sec = 20.0
-# 连续图片/视频相册聚合窗口（秒）
+# 连续图片/视频相册聚合窗口（秒）：微信 -> Telegram 收信相册防抖与 Telegram -> 微信批量粘贴外发防抖
 album_debounce_s = 1.2
+tg_album_debounce_s = 0.7
+tg_album_max_wait_s = 2.5
+# 微信意外掉线后拟人随机延迟自动重新登录一次（默认关闭；需在手机微信开启「自动登录该设备」）
+# 防风控保护：检测到账号在另一台电脑登录时自动跳过防互踢；单次掉线仅尝试一次，失败或需扫码立即停止；内置 1 小时持久化冷却
+auto_relogin = false
+auto_relogin_delay_min = 45
+auto_relogin_delay_max = 180
+auto_relogin_timeout_seconds = 60
+auto_relogin_cooldown_seconds = 3600
 # 公众号（gh_*）优先走 /oaforum 聚合话题群，防止新建大量独立群
 oa_forum_enabled = true
 # 公众号文章与带封面的分享链接优先拉取原始高清封面图直出图文卡片（失败自动无损回退 HTML 链接卡）
