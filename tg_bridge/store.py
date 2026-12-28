@@ -748,6 +748,10 @@ class Store:
                 if row:
                     return str(row[0])
 
+    def article_url(self, aid: str) -> str | None:
+        row = self.db.execute("SELECT url FROM articles WHERE id=?", (str(aid),)).fetchone()
+        return str(row[0]) if row else None
+
     def _next_cache_ts(self) -> int:
         self._cache_seq = max(self._cache_seq + 1, int(time.time() * 1_000_000))
         return self._cache_seq
@@ -805,12 +809,24 @@ class Store:
                 )
 
     # --- chat_histories ---------------------------------------------------
-    def history_id(self, wx_msg: str, wx_thread: str, wx_server: str | int | None = None) -> str:
+    def history_id(
+        self,
+        wx_msg: str,
+        wx_thread: str,
+        wx_server: str | int | None = None,
+        *,
+        source_json: str = "",
+    ) -> str:
         norm_srv = self._norm_id(wx_server) or ""
-        row = self.db.execute("SELECT id, wx_server FROM chat_histories WHERE wx_msg=?", (wx_msg,)).fetchone()
+        row = self.db.execute(
+            "SELECT id, wx_server, source_json FROM chat_histories WHERE wx_msg=?",
+            (wx_msg,),
+        ).fetchone()
         if row:
             if norm_srv and not row[1]:
                 self.db.execute("UPDATE chat_histories SET wx_server=? WHERE id=?", (norm_srv, row[0]))
+            if source_json and not row[2]:
+                self.db.execute("UPDATE chat_histories SET source_json=? WHERE id=?", (source_json, row[0]))
             return str(row[0])
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         while True:
@@ -819,7 +835,7 @@ class Store:
                 self.db.execute(
                     "INSERT INTO chat_histories(id, wx_msg, wx_thread, wx_server, source_json, created_at) "
                     "VALUES(?,?,?,?,?,?)",
-                    (hid, wx_msg, wx_thread, norm_srv, "", int(time.time())),
+                    (hid, wx_msg, wx_thread, norm_srv, source_json, int(time.time())),
                 )
                 self._maybe_prune()
                 return hid
@@ -827,6 +843,19 @@ class Store:
                 row = self.db.execute("SELECT id FROM chat_histories WHERE wx_msg=?", (wx_msg,)).fetchone()
                 if row:
                     return str(row[0])
+
+    def get_chat_history(self, hid: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT source_json FROM chat_histories WHERE id=?",
+            (str(hid),),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            parsed = json.loads(str(row[0]))
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
 
     # --- tg_outbox (durable retry queue) ----------------------------------
     @staticmethod

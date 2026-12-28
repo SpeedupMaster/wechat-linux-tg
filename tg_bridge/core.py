@@ -23,12 +23,22 @@ from telethon import Button
 from telethon.errors import FloodWaitError, RPCError
 from telethon.tl import functions, types
 
+from .cards import (
+    extract_text_link,
+    identify_link_source,
+    render_chat_history_card,
+    render_contact_card,
+    render_link_card,
+    render_red_packet_card,
+    render_transfer_card,
+)
 from .client import TargetMismatchError, VoiceUnavailableError, WeChatdClient, WeChatdError
 from .commands import (
     GROUP_BOT_COMMANDS,
     PRIVATE_BOT_COMMANDS,
     CommandRouter,
 )
+from .emojis import convert_wechat_emojis
 from .formatting import (
     build_location_venue,
     build_wechat_quote_prefix,
@@ -63,6 +73,14 @@ from .media import (
     tg_voice_to_audio_file,
     tg_voice_to_wav_segments,
 )
+from .reader import ReaderServer
+from .social import (
+    SocialLinkFetcher,
+    clean_tracking_url,
+    is_bili_video_url,
+    is_douyin_video_url,
+    is_xhs_note_url,
+)
 from .sticker_packs import (
     StickerPackError,
     StickerPackManager,
@@ -82,6 +100,7 @@ PAY_CALLBACK_PREFIX = "wxpay:"
 _TRANSIENT_ERRORS = (FloodWaitError, ConnectionError, TimeoutError, OSError)
 _MENTION_RE = re.compile(r"@([^\s@]+)")
 _ALL_MENTION_TOKENS = frozenset({"notify@all", "@all", "all"})
+_GENERIC_LINK_TITLES = frozenset({"小红书笔记", "抖音视频", "哔哩哔哩视频", "快手作品", "分享链接"})
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:
@@ -181,6 +200,11 @@ class BridgeConfig:
     sticker_pack_auto: str = "off"
     sticker_pack_title_prefix: str = "微信表情"
     sticker_pack_emoji: str = "😊"
+    render_image_cards: bool = False
+    article_proxy: str = ""
+    web_app_url: str = ""
+    web_app_name: str = ""
+    web_app_listen: str = "127.0.0.1:8780"
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -338,6 +362,23 @@ def load_config(
         sticker_pack_title_prefix=_get("STICKER_PACK_TITLE_PREFIX", br_sec.get("sticker_pack_title_prefix"), "微信表情")
         or "微信表情",
         sticker_pack_emoji=_get("STICKER_PACK_EMOJI", br_sec.get("sticker_pack_emoji"), "😊") or "😊",
+        render_image_cards=_get("RENDER_IMAGE_CARDS", br_sec.get("render_image_cards"), "1").lower()
+        in ("1", "true", "yes", "on"),
+        article_proxy=_get("ARTICLE_PROXY", br_sec.get("article_proxy"), "").strip(),
+        web_app_url=_get(
+            "WEB_APP_URL",
+            _first_val(merged_env.get("READER_URL"), br_sec.get("web_app_url"), br_sec.get("reader_url")),
+            "",
+        ).strip(),
+        web_app_name=_get("WEB_APP_NAME", br_sec.get("web_app_name"), "").strip(),
+        web_app_listen=(
+            _get(
+                "WEB_APP_LISTEN",
+                _first_val(merged_env.get("READER_LISTEN"), br_sec.get("web_app_listen"), br_sec.get("reader_listen")),
+                "127.0.0.1:8780",
+            ).strip()
+            or "127.0.0.1:8780"
+        ),
     )
 
 
@@ -388,6 +429,18 @@ class BridgeCore:
             bot_token=config.tg_bot_token,
             proxy=config.tg_proxy,
             ffmpeg_bin=ffmpeg_bin,
+        )
+        self.social = SocialLinkFetcher(
+            store,
+            article_proxy=config.article_proxy,
+            http_client=link_http_client,
+        )
+        self.reader = ReaderServer(
+            store,
+            self.social,
+            listen=config.web_app_listen,
+            public_url=config.web_app_url,
+            web_app_name=config.web_app_name,
         )
 
         # In-memory caches & concurrency guards
@@ -1086,6 +1139,209 @@ class BridgeCore:
             if len(self._msg_snippets) > 5000:
                 self._msg_snippets.pop(next(iter(self._msg_snippets)))
 
+    async def _get_bot_username(self) -> str:
+        with contextlib.suppress(Exception):
+            me = await self._ensure_bot_identity()
+            return str(getattr(me, "username", "") or "")
+        return ""
+
+    @staticmethod
+    def _build_card_caption(
+        *,
+        sender_name: str = "",
+        is_group: bool = False,
+        is_sender: bool = False,
+        mentioned_me: bool = False,
+        quote: dict[str, Any] | None = None,
+        quote_mapped: bool = False,
+        extra_text: str = "",
+    ) -> str | None:
+        parts: list[str] = []
+        hdr = format_sender_header(
+            sender_name,
+            is_group=is_group,
+            is_sender=is_sender,
+            mentioned_me=mentioned_me,
+        ).rstrip("\n")
+        if hdr:
+            parts.append(hdr)
+        if quote and not quote_mapped:
+            parts.append(format_quote_blockquote(quote).rstrip("\n"))
+        clean_note = (extra_text or "").strip()
+        if clean_note:
+            parts.append(escape_html(convert_wechat_emojis(clean_note)))
+        joined = "\n".join(p for p in parts if p).strip()
+        return joined or None
+
+    @staticmethod
+    def _pick_link_title(link_title: str, cached_title: str) -> str:
+        lt = (link_title or "").strip()
+        ct = (cached_title or "").strip()
+        if (
+            ct
+            and ct not in _GENERIC_LINK_TITLES
+            and (not lt or lt in _GENERIC_LINK_TITLES or lt.endswith("的小红书笔记"))
+        ):
+            return ct
+        return lt or ct
+
+    async def _deliver_link(
+        self,
+        *,
+        link: dict[str, Any],
+        data: dict[str, Any],
+        thread_id: str,
+        tg_chat: int,
+        send_kw: dict[str, Any],
+        quote: dict[str, Any] | None = None,
+        quote_mapped: bool = False,
+        mentioned_me: bool = False,
+        user_note: str = "",
+    ) -> None:
+        msg_uid = str(data.get("msg_uid") or "")
+        svr_id = str(data.get("svr_id") or "")
+        is_sender = bool(data.get("is_sender"))
+        is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
+        sender_name = str(data.get("sender_name") or "")
+
+        raw_url = str(link.get("url") or "").strip()
+        url = clean_tracking_url(raw_url) or raw_url
+        cached = self.store.get_cached_article(url) if url else None
+        if cached is None and raw_url and raw_url != url:
+            cached = self.store.get_cached_article(raw_url)
+
+        allow_social_fetch = bool(
+            self.config.render_image_cards
+            or self.config.enrich_links
+            or self.reader.enabled
+            or self.link_http_client is not None
+        )
+        is_social = bool(url and (is_xhs_note_url(url) or is_douyin_video_url(url) or is_bili_video_url(url)))
+        if cached is None and is_social and allow_social_fetch:
+            cached = await self.social.enrich_link(url)
+        elif cached is None and self.config.enrich_links and url:
+            cached = await enrich_link_metadata(url, self.store, self.link_http_client)
+
+        effective_url = str((cached or {}).get("url") or url).strip()
+        merged_title = self._pick_link_title(
+            str(link.get("title") or ""),
+            str((cached or {}).get("title") or ""),
+        )
+        merged_desc = str(link.get("description") or (cached or {}).get("description") or "").strip()
+        source_name = str(
+            link.get("source_name")
+            or (cached or {}).get("account")
+            or link.get("app_name")
+            or ""
+        ).strip()
+        raw_app_type = link.get("app_type")
+        app_type = int(raw_app_type) if str(raw_app_type or "").isdigit() else None
+
+        effective_link: dict[str, Any] = {
+            **link,
+            "url": effective_url,
+            "title": merged_title or effective_url or "分享链接",
+            "description": merged_desc,
+            "source_name": source_name,
+        }
+        src_info = identify_link_source(effective_link, app_type)
+        rendered, btn_label, btn_url = format_link_card(
+            effective_link,
+            sender_name=sender_name,
+            is_group=is_group,
+            is_sender=is_sender,
+            mentioned_me=mentioned_me,
+            cached_article=cached,
+        )
+        if user_note.strip():
+            rendered = f"{rendered}\n💬 {escape_html(convert_wechat_emojis(user_note.strip()))}"
+
+        if effective_url:
+            if self.reader.enabled:
+                bot_uname = await self._get_bot_username()
+                reader_url = self.reader.build_article_url(effective_url, bot_username=bot_uname)
+                if reader_url:
+                    send_kw["buttons"] = [
+                        [
+                            Button.url(src_info.button_label, reader_url),
+                            Button.url("🔗 原链接", effective_url),
+                        ]
+                    ]
+                else:
+                    send_kw["buttons"] = [[Button.url(src_info.button_label, effective_url)]]
+            elif btn_label and btn_url:
+                send_kw["buttons"] = [[Button.url(btn_label, btn_url)]]
+
+        cover_url = str(
+            link.get("thumb_url")
+            or link.get("cover")
+            or (cached or {}).get("cover")
+            or ""
+        ).strip()
+        is_wx_oa_url = "mp.weixin.qq.com" in (urlparse(effective_url).netloc or "").lower()
+        cover_client = self.link_http_client or (self.social._ensure_http() if self.config.article_proxy else None)
+
+        sent = None
+        cover_hit: tuple[bytes, str] | None = None
+        # 1. WeChat Official Account article with oa_cover_photo=True -> keep full-bleed cover photo + caption
+        if is_wx_oa_url and self.config.oa_cover_photo and cover_url:
+            cover_hit = await fetch_link_cover_photo(cover_url, http_client=cover_client)
+            if cover_hit is not None:
+                cover_bytes, cover_name = cover_hit
+                buf = io.BytesIO(cover_bytes)
+                buf.name = cover_name
+                sent = await self.bot.send_file(tg_chat, buf, caption=rendered, **send_kw)
+
+        # 2. WeChat-style horizontal Pillow PNG link card (with rounded thumbnail & vector brand badge)
+        if sent is None and self.config.render_image_cards:
+            if cover_hit is None and cover_url:
+                cover_hit = await fetch_link_cover_photo(cover_url, http_client=cover_client)
+            thumb_bytes = cover_hit[0] if cover_hit is not None else None
+            card_png = await asyncio.to_thread(
+                render_link_card,
+                title=convert_wechat_emojis(effective_link["title"]),
+                description=convert_wechat_emojis(merged_desc),
+                url=effective_url,
+                source_name=source_name or None,
+                app_type=app_type,
+                thumbnail_bytes=thumb_bytes,
+            )
+            if card_png is not None:
+                card_caption = self._build_card_caption(
+                    sender_name=sender_name,
+                    is_group=is_group,
+                    is_sender=is_sender,
+                    mentioned_me=mentioned_me,
+                    quote=quote,
+                    quote_mapped=quote_mapped,
+                    extra_text=user_note,
+                )
+                buf = io.BytesIO(card_png)
+                buf.name = "link_card.png"
+                sent = await self.bot.send_file(tg_chat, buf, caption=card_caption, **send_kw)
+
+        # 3. Non-card cover photo mode (when render_image_cards=False and oa_cover_photo=True)
+        if sent is None and not is_wx_oa_url and self.config.oa_cover_photo and cover_url:
+            if cover_hit is None:
+                cover_hit = await fetch_link_cover_photo(cover_url, http_client=cover_client)
+            if cover_hit is not None:
+                cover_bytes, cover_name = cover_hit
+                buf = io.BytesIO(cover_bytes)
+                buf.name = cover_name
+                sent = await self.bot.send_file(tg_chat, buf, caption=rendered, **send_kw)
+
+        if sent is None:
+            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+        self._record_tg_msg(
+            sent,
+            tg_chat=tg_chat,
+            thread_id=thread_id,
+            msg_uid=msg_uid,
+            svr_id=svr_id,
+            sender_name=sender_name,
+            snippet_text=str(effective_link.get("title") or effective_url),
+        )
+
     async def _deliver_single_message(
         self,
         *,
@@ -1116,6 +1372,21 @@ class BridgeCore:
             send_kw["silent"] = True
 
         if msg_type == "text":
+            extracted_link = extract_text_link(text)
+            if extracted_link is not None:
+                await self._deliver_link(
+                    link=extracted_link,
+                    data=data,
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    send_kw=send_kw,
+                    quote=quote,
+                    quote_mapped=quote_mapped,
+                    mentioned_me=mentioned_me,
+                    user_note=str(extracted_link.get("note") or ""),
+                )
+                return
+
             rendered = format_text_message(
                 text,
                 sender_name=sender_name,
@@ -1163,41 +1434,15 @@ class BridgeCore:
 
         if msg_type == "link":
             link = data.get("link") if isinstance(data.get("link"), dict) else {"url": text, "title": text}
-            url = str(link.get("url") or "")
-            cached = self.store.get_cached_article(url) if url else None
-            if cached is None and self.config.enrich_links and url:
-                cached = await enrich_link_metadata(url, self.store, self.link_http_client)
-            rendered, btn_label, btn_url = format_link_card(
-                link,
-                sender_name=sender_name,
-                is_group=is_group,
-                is_sender=is_sender,
+            await self._deliver_link(
+                link=link,
+                data=data,
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                send_kw=send_kw,
+                quote=quote,
+                quote_mapped=quote_mapped,
                 mentioned_me=mentioned_me,
-                cached_article=cached,
-            )
-            if btn_label and btn_url:
-                send_kw["buttons"] = [[Button.url(btn_label, btn_url)]]
-
-            cover_url = str(
-                link.get("thumb_url")
-                or link.get("cover")
-                or (cached or {}).get("cover")
-                or ""
-            ).strip()
-            sent = None
-            if self.config.oa_cover_photo and cover_url:
-                cover_hit = await fetch_link_cover_photo(cover_url, http_client=self.link_http_client)
-                if cover_hit is not None:
-                    cover_bytes, cover_name = cover_hit
-                    buf = io.BytesIO(cover_bytes)
-                    buf.name = cover_name
-                    sent = await self.bot.send_file(tg_chat, buf, caption=rendered, **send_kw)
-
-            if sent is None:
-                sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
-            self._record_tg_msg(
-                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
-                sender_name=sender_name, snippet_text=str(link.get("title") or url),
             )
             return
 
@@ -1205,20 +1450,83 @@ class BridgeCore:
             ch = data.get("chat_history") if isinstance(data.get("chat_history"), dict) else {
                 "title": "聊天记录", "desc": text, "items": [],
             }
-            summary = format_chat_history_summary(
-                ch,
-                sender_name=sender_name,
-                is_group=is_group,
-                is_sender=is_sender,
-                mentioned_me=mentioned_me,
+            hist_key = msg_uid or (f"{thread_id}:{svr_id}" if svr_id else "")
+            hid = (
+                self.store.history_id(
+                    hist_key,
+                    thread_id,
+                    svr_id,
+                    source_json=json.dumps(ch, ensure_ascii=False),
+                )
+                if hist_key
+                else ""
             )
-            html_bytes = render_chat_history_html(ch)
-            fname = chat_history_filename(ch)
-            buf = io.BytesIO(html_bytes)
-            buf.name = fname
-            sent = await self.bot.send_file(tg_chat, buf, caption=summary, force_document=True, **send_kw)
-            if msg_uid:
-                self.store.history_id(msg_uid, thread_id, svr_id)
+            if self.reader.enabled and hid:
+                bot_uname = await self._get_bot_username()
+                hist_url = self.reader.build_history_url(hid, bot_username=bot_uname)
+                if hist_url:
+                    send_kw["buttons"] = [[Button.url("📜 查看聊天记录", hist_url)]]
+
+            sent = None
+            if self.config.render_image_cards:
+                items = ch.get("items") if isinstance(ch.get("items"), list) else []
+                preview_lines: list[str] = []
+                if items:
+                    for it in items[:6]:
+                        if isinstance(it, dict):
+                            who = str(it.get("sender") or "").strip()
+                            body = convert_wechat_emojis(str(it.get("content") or "").strip())
+                            line = f"{who}: {body}" if (who and body) else (body or who)
+                            if line:
+                                preview_lines.append(line)
+                else:
+                    for ln in str(ch.get("desc") or "").splitlines():
+                        clean_ln = convert_wechat_emojis(ln.strip())
+                        if clean_ln:
+                            preview_lines.append(clean_ln)
+
+                card_png = await asyncio.to_thread(
+                    render_chat_history_card,
+                    title=convert_wechat_emojis(str(ch.get("title") or "聊天记录")),
+                    preview_lines=preview_lines[:6],
+                    item_count=len(items),
+                )
+                if card_png is not None:
+                    card_caption = self._build_card_caption(
+                        sender_name=sender_name,
+                        is_group=is_group,
+                        is_sender=is_sender,
+                        mentioned_me=mentioned_me,
+                        quote=quote,
+                        quote_mapped=quote_mapped,
+                    )
+                    img_buf = io.BytesIO(card_png)
+                    img_buf.name = "chat_history_card.png"
+                    sent = await self.bot.send_file(tg_chat, img_buf, caption=card_caption, **send_kw)
+                    if not self.reader.enabled:
+                        html_bytes = render_chat_history_html(ch)
+                        doc_buf = io.BytesIO(html_bytes)
+                        doc_buf.name = chat_history_filename(ch)
+                        doc_kw: dict[str, Any] = {"silent": True, "force_document": True}
+                        reply_id = getattr(sent, "id", None) or reply_to
+                        if reply_id:
+                            doc_kw["reply_to"] = reply_id
+                        await self.bot.send_file(tg_chat, doc_buf, **doc_kw)
+
+            if sent is None:
+                summary = format_chat_history_summary(
+                    ch,
+                    sender_name=sender_name,
+                    is_group=is_group,
+                    is_sender=is_sender,
+                    mentioned_me=mentioned_me,
+                )
+                html_bytes = render_chat_history_html(ch)
+                fname = chat_history_filename(ch)
+                buf = io.BytesIO(html_bytes)
+                buf.name = fname
+                sent = await self.bot.send_file(tg_chat, buf, caption=summary, force_document=True, **send_kw)
+
             self._record_tg_msg(
                 sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
                 sender_name=sender_name, snippet_text=str(ch.get("title") or "[聊天记录]"),
@@ -1227,14 +1535,48 @@ class BridgeCore:
 
         if msg_type == "card":
             card = data.get("card") if isinstance(data.get("card"), dict) else {}
-            rendered = format_contact_card(
-                card,
-                sender_name=sender_name,
-                is_group=is_group,
-                is_sender=is_sender,
-                mentioned_me=mentioned_me,
-            )
-            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+            sent = None
+            if self.config.render_image_cards:
+                card_wxid = str(card.get("wxid") or card.get("username") or "").strip()
+                is_oa_card = bool(card.get("is_official")) or card_wxid.startswith("gh_")
+                avatar_bytes: bytes | None = None
+                if card_wxid:
+                    with contextlib.suppress(Exception):
+                        av = await self.wechat.avatar(card_wxid)
+                        if av:
+                            avatar_bytes = av
+                card_png = await asyncio.to_thread(
+                    render_contact_card,
+                    nickname=convert_wechat_emojis(str(card.get("nickname") or "")),
+                    wxid=card_wxid or None,
+                    alias=str(card.get("alias") or "") or None,
+                    is_official=is_oa_card,
+                    signature=convert_wechat_emojis(str(card.get("signature") or card.get("desc") or "")) or None,
+                    region=str(card.get("region") or "") or None,
+                    avatar_bytes=avatar_bytes,
+                )
+                if card_png is not None:
+                    card_caption = self._build_card_caption(
+                        sender_name=sender_name,
+                        is_group=is_group,
+                        is_sender=is_sender,
+                        mentioned_me=mentioned_me,
+                        quote=quote,
+                        quote_mapped=quote_mapped,
+                    )
+                    buf = io.BytesIO(card_png)
+                    buf.name = "contact_card.png"
+                    sent = await self.bot.send_file(tg_chat, buf, caption=card_caption, **send_kw)
+
+            if sent is None:
+                rendered = format_contact_card(
+                    card,
+                    sender_name=sender_name,
+                    is_group=is_group,
+                    is_sender=is_sender,
+                    mentioned_me=mentioned_me,
+                )
+                sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(
                 sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
                 sender_name=sender_name, snippet_text=str(card.get("nickname") or "[名片]"),
@@ -1304,22 +1646,67 @@ class BridgeCore:
                 if "claimable" in payment
                 else bool(not is_group and not is_sender)
             )
-            if claimable:
-                hints = [
-                    str(x)
-                    for x in (payment.get("feedesc"), payment.get("memo"), payment.get("title"), text)
-                    if str(x or "").strip()
-                ]
-                tok = self._register_pay_claim_token(
-                    thread_id=thread_id,
-                    kind="transfer",
-                    svr_id=svr_id,
-                    msg_uid=msg_uid,
-                    hint_texts=hints,
-                    base_html=rendered,
+            hints = [
+                str(x)
+                for x in (payment.get("feedesc"), payment.get("memo"), payment.get("title"), text)
+                if str(x or "").strip()
+            ]
+            amount_text = str(payment.get("feedesc") or payment.get("amount") or "").strip()
+            raw_memo = convert_wechat_emojis(str(payment.get("memo") or payment.get("pay_memo") or text or "").strip())
+            memo_text = "" if raw_memo in ("[转账]", "[微信转账]", amount_text) else raw_memo
+            pay_status = str(payment.get("status") or "pending").strip()
+
+            sent = None
+            if self.config.render_image_cards:
+                card_png = await asyncio.to_thread(
+                    render_transfer_card,
+                    amount_text=amount_text or None,
+                    status=pay_status,
+                    outgoing=is_sender,
+                    memo=memo_text or None,
                 )
-                send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{PAY_CALLBACK_PREFIX}{tok}")]]
-            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+                if card_png is not None:
+                    hdr_caption = self._build_card_caption(
+                        sender_name=sender_name,
+                        is_group=is_group,
+                        is_sender=is_sender,
+                        mentioned_me=mentioned_me,
+                        quote=quote,
+                        quote_mapped=quote_mapped,
+                    )
+                    if claimable:
+                        tok = self._register_pay_claim_token(
+                            thread_id=thread_id,
+                            kind="transfer",
+                            svr_id=svr_id,
+                            msg_uid=msg_uid,
+                            hint_texts=hints,
+                            base_html=rendered,
+                            card_meta={
+                                "is_image_card": True,
+                                "amount_text": amount_text,
+                                "memo": memo_text,
+                                "outgoing": is_sender,
+                                "header_html": hdr_caption or "",
+                            },
+                        )
+                        send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{PAY_CALLBACK_PREFIX}{tok}")]]
+                    buf = io.BytesIO(card_png)
+                    buf.name = "transfer_card.png"
+                    sent = await self.bot.send_file(tg_chat, buf, caption=hdr_caption, **send_kw)
+
+            if sent is None:
+                if claimable:
+                    tok = self._register_pay_claim_token(
+                        thread_id=thread_id,
+                        kind="transfer",
+                        svr_id=svr_id,
+                        msg_uid=msg_uid,
+                        hint_texts=hints,
+                        base_html=rendered,
+                    )
+                    send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{PAY_CALLBACK_PREFIX}{tok}")]]
+                sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
 
@@ -1337,18 +1724,60 @@ class BridgeCore:
                 if "claimable" in payment
                 else bool(not is_group and not is_sender)
             )
-            if claimable:
-                hints = [str(x) for x in (payment.get("title"), text) if str(x or "").strip()]
-                tok = self._register_pay_claim_token(
-                    thread_id=thread_id,
-                    kind="red_packet",
-                    svr_id=svr_id,
-                    msg_uid=msg_uid,
-                    hint_texts=hints,
-                    base_html=rendered,
+            hints = [str(x) for x in (payment.get("title"), text) if str(x or "").strip()]
+            raw_rp_title = convert_wechat_emojis(str(payment.get("title") or payment.get("wishing") or text or "").strip())
+            rp_title = "" if raw_rp_title in ("[红包]", "[微信红包]") else raw_rp_title
+            rp_status = str(payment.get("status") or "unopened").strip()
+
+            sent = None
+            if self.config.render_image_cards:
+                card_png = await asyncio.to_thread(
+                    render_red_packet_card,
+                    title=rp_title or None,
+                    status=rp_status,
+                    is_group=is_group,
                 )
-                send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{PAY_CALLBACK_PREFIX}{tok}")]]
-            sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
+                if card_png is not None:
+                    hdr_caption = self._build_card_caption(
+                        sender_name=sender_name,
+                        is_group=is_group,
+                        is_sender=is_sender,
+                        mentioned_me=mentioned_me,
+                        quote=quote,
+                        quote_mapped=quote_mapped,
+                    )
+                    if claimable:
+                        tok = self._register_pay_claim_token(
+                            thread_id=thread_id,
+                            kind="red_packet",
+                            svr_id=svr_id,
+                            msg_uid=msg_uid,
+                            hint_texts=hints,
+                            base_html=rendered,
+                            card_meta={
+                                "is_image_card": True,
+                                "title": rp_title,
+                                "is_group": is_group,
+                                "header_html": hdr_caption or "",
+                            },
+                        )
+                        send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{PAY_CALLBACK_PREFIX}{tok}")]]
+                    buf = io.BytesIO(card_png)
+                    buf.name = "red_packet_card.png"
+                    sent = await self.bot.send_file(tg_chat, buf, caption=hdr_caption, **send_kw)
+
+            if sent is None:
+                if claimable:
+                    tok = self._register_pay_claim_token(
+                        thread_id=thread_id,
+                        kind="red_packet",
+                        svr_id=svr_id,
+                        msg_uid=msg_uid,
+                        hint_texts=hints,
+                        base_html=rendered,
+                    )
+                    send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{PAY_CALLBACK_PREFIX}{tok}")]]
+                sent = await self.bot.send_message(tg_chat, rendered, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
 
@@ -2102,9 +2531,10 @@ class BridgeCore:
         msg_uid: str,
         hint_texts: list[str],
         base_html: str,
+        card_meta: dict[str, Any] | None = None,
     ) -> str:
         tok = secrets.token_urlsafe(9)[:12]
-        record = {
+        record: dict[str, Any] = {
             "thread_id": thread_id,
             "kind": kind,
             "svr_id": svr_id,
@@ -2113,8 +2543,34 @@ class BridgeCore:
             "base_html": base_html,
             "claimed": False,
         }
+        if card_meta:
+            record["card_meta"] = card_meta
         self.store.set(f"pay:{tok}", json.dumps(record, ensure_ascii=False, separators=(",", ":")))
         return tok
+
+    async def _render_settled_pay_card(self, kind: str, card_meta: dict[str, Any]) -> io.BytesIO | None:
+        if kind == "transfer":
+            png = await asyncio.to_thread(
+                render_transfer_card,
+                amount_text=str(card_meta.get("amount_text") or "") or None,
+                status="accepted",
+                outgoing=bool(card_meta.get("outgoing")),
+                memo=str(card_meta.get("memo") or "") or None,
+            )
+            fname = "transfer_settled.png"
+        else:
+            png = await asyncio.to_thread(
+                render_red_packet_card,
+                title=str(card_meta.get("title") or "") or None,
+                status="opened",
+                is_group=bool(card_meta.get("is_group")),
+            )
+            fname = "red_packet_settled.png"
+        if png is None:
+            return None
+        buf = io.BytesIO(png)
+        buf.name = fname
+        return buf
 
     async def handle_pay_callback(
         self,
@@ -2151,14 +2607,18 @@ class BridgeCore:
 
         self._pay_inflight.add(tok)
         try:
+            kind = str(rec["kind"])
             res = await self.wechat.claim_payment(
                 str(rec["thread_id"]),
-                str(rec["kind"]),
+                kind,
                 svr_id=str(rec.get("svr_id") or ""),
                 hint_texts=list(rec.get("hint_texts") or []),
             )
             status = str(res.get("status") or "unknown")
             base_html = str(rec.get("base_html") or "")
+            card_meta = rec.get("card_meta") if isinstance(rec.get("card_meta"), dict) else {}
+            is_image_card = bool(card_meta.get("is_image_card"))
+            hdr_html = str(card_meta.get("header_html") or "").strip()
 
             if status == "claimed":
                 rec["claimed"] = True
@@ -2166,14 +2626,15 @@ class BridgeCore:
                 summary = escape_html(str(res.get("summary") or res.get("message") or "已成功领取"))
                 edit_fn = getattr(self.bot, "edit_message", None)
                 if callable(edit_fn):
+                    status_line = f"✅ <b>已操作成功</b>：{summary}"
+                    edit_text = (f"{hdr_html}\n{status_line}".strip() if hdr_html else status_line) if is_image_card else f"{base_html}\n{status_line}"
+                    edit_kw: dict[str, Any] = {"buttons": None, "parse_mode": "html"}
+                    if is_image_card:
+                        settled_buf = await self._render_settled_pay_card(kind, card_meta)
+                        if settled_buf is not None:
+                            edit_kw["file"] = settled_buf
                     with contextlib.suppress(Exception):
-                        await edit_fn(
-                            chat_id,
-                            msg_id,
-                            f"{base_html}\n✅ <b>已操作成功</b>：{summary}",
-                            buttons=None,
-                            parse_mode="html",
-                        )
+                        await edit_fn(chat_id, msg_id, edit_text, **edit_kw)
                 return {"status": "claimed", "toast": "✅ 领取/收款成功"}
 
             if status == "already_processed":
@@ -2182,24 +2643,27 @@ class BridgeCore:
                 note = escape_html(str(res.get("message") or "该笔款项已被处理"))
                 edit_fn = getattr(self.bot, "edit_message", None)
                 if callable(edit_fn):
+                    status_line = f"ℹ️ <b>状态</b>：{note}"
+                    edit_text = (f"{hdr_html}\n{status_line}".strip() if hdr_html else status_line) if is_image_card else f"{base_html}\n{status_line}"
+                    edit_kw = {"buttons": None, "parse_mode": "html"}
+                    if is_image_card:
+                        settled_buf = await self._render_settled_pay_card(kind, card_meta)
+                        if settled_buf is not None:
+                            edit_kw["file"] = settled_buf
                     with contextlib.suppress(Exception):
-                        await edit_fn(
-                            chat_id,
-                            msg_id,
-                            f"{base_html}\nℹ️ <b>状态</b>：{note}",
-                            buttons=None,
-                            parse_mode="html",
-                        )
+                        await edit_fn(chat_id, msg_id, edit_text, **edit_kw)
                 return {"status": "already_processed", "toast": "ℹ️ 该笔款项已被处理"}
 
             edited = False
             edit_fn = getattr(self.bot, "edit_message", None)
             if callable(edit_fn):
+                mobile_line = "📱 <b>请在手机上查看</b>"
+                edit_text = (f"{hdr_html}\n{mobile_line}".strip() if hdr_html else mobile_line) if is_image_card else f"{base_html}\n{mobile_line}"
                 with contextlib.suppress(Exception):
                     await edit_fn(
                         chat_id,
                         msg_id,
-                        f"{base_html}\n📱 <b>请在手机上查看</b>",
+                        edit_text,
                         buttons=None,
                         parse_mode="html",
                     )
@@ -2746,4 +3210,6 @@ class BridgeCore:
                 await task
         self._notice_tasks.clear()
         self._bg_tasks.clear()
+        await self.reader.stop()
+        await self.social.close()
         await self.sticker_packs.close()

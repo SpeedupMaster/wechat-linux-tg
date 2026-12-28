@@ -283,6 +283,7 @@ async def fetch_link_cover_photo(
         resp = await client.get(
             raw_url,
             headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+            follow_redirects=True,
         )
         if resp.status_code >= 400:
             return None

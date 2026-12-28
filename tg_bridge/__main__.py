@@ -80,6 +80,10 @@ async def run_bridge(config: BridgeConfig) -> None:
     with contextlib.suppress(Exception):
         await core.register_bot_commands()
 
+    # Start optional localhost web reader / video embed player when WEB_APP_URL is configured
+    if core.reader.enabled:
+        await core.reader.start()
+
     # Pre-warm contacts cache (best-effort)
     with contextlib.suppress(Exception):
         await core.refresh_contacts()

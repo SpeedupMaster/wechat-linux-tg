@@ -6,10 +6,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:${PATH}"
 
-# Media transcoding toolchain: ffmpeg (Opus/WebM/MP4) + gifsicle (GIF/sticker optimization).
+# Media transcoding toolchain (ffmpeg + gifsicle) and CJK/Emoji fonts for WeChat-style Pillow cards.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     ffmpeg \
+    fonts-noto-color-emoji \
+    fonts-wqy-zenhei \
     gifsicle \
     && rm -rf /var/lib/apt/lists/*
 

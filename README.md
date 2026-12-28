@@ -18,10 +18,12 @@
   - noVNC 端口严格仅绑定 `127.0.0.1:6080`，禁止公网暴露。
 - **防发错群双重核验与高频体验全面对齐**：
   - 所有 UI 发送经单一异步锁串行执行，严禁并发争抢 X11 焦点；切换会话后强制通过 AT-SPI2 核验右侧聊天顶栏标题，不一致立即中止并返回 `target_mismatch`。
-  - 支持文本、引用回复、群聊真 `@`（收到 `@自己` / `@所有人` 自动高亮 **`🔔@我`** 并响铃；手机自发消息静音 `silent=True` 同步免打扰；`//` 开头消息仅留 TG 内部备忘不发微信）、全量微信 8.0+ 小黄脸（简/繁/英/旧版斜杠/SoftBank PUA）双向转换、图片/贴纸（TG「以文件发送」静态图自动按微信原图送达）、视频/文件、原生 **Telegram Venue 地点卡片**、**公众号/分享链接原始高清封面图直出**、基于用户态 PulseAudio 虚拟麦克风的 **Telegram → 微信原生「按住说话」语音条**（`<1.1s` 自动补静音、`>60s` 自动按 `58s` 切片，超长录音或环境不支持时无缝降级为 `.m4a` 文件）、**远程消息撤回**（支持回复 `/recall` 撤回或直接删除单条 TG 消息自动联动撤回，覆盖 TG 发出的消息与手机微信发出同步到 TG 的消息）、**微信表情收藏与自动归集 Telegram Sticker Pack**（回复 `/addsticker` 或配置 `sticker_pack_auto`），以及**单聊好友转账 `[💸 确认收款]` / 单聊红包 `[🧧 拆开红包]` 手动按钮点击领取**（群红包遵循官方桌面端限制仅做提醒，若遇 Linux 客户端支付限制直接提示在手机上查看）。
+  - **微信风格高清视觉卡片引擎（Pillow 800px，零外部重依赖）**：默认将分享链接/小程序（含矢量品牌角标与圆角缩略图）、`49/19` 合并转发聊天记录、个人/公众号名片（自动拉取微信头像）、微信转账与微信红包渲染为原生微信视觉卡片；**单聊好友转账 `[💸 确认收款]` / 单聊红包 `[🧧 拆开红包]` 点击领取后卡片原地从亮橙色 `#EB9338` 变暗为已收款暗橙色 `#AF6E2A`**（群红包遵循官方桌面端限制仅做提醒）。
+  - **社交分享口令净化、短链解析与内置轻量阅读器**：自动识别抖音、小红书、哔哩哔哩、快手纯文本分享口令并剥离乱码噪声升级为清爽链接卡片；趁 `xsec_token` 新鲜自动预取小红书 `window.__INITIAL_STATE__` 无水印原图/H.264 视频流并解析 `b23.tv` / `v.douyin.com` 短链（支持独立 `ARTICLE_PROXY`）；可选配置 `WEB_APP_URL` 启用仅绑定本机 `127.0.0.1:8780` 的轻量阅读器（支持小红书多图/视频直读、抖音/B站官方免登录内嵌播放与 `49/19` 合并转发在线浏览，兼容 Telegram Mini App）。
+  - 支持文本、引用回复、群聊真 `@`（收到 `@自己` / `@所有人` 自动高亮 **`🔔@我`** 并响铃；手机自发消息静音 `silent=True` 同步免打扰；`//` 开头消息仅留 TG 内部备忘不发微信）、全量微信 8.0+ 小黄脸（简/繁/英/旧版斜杠/SoftBank PUA）双向转换、图片/贴纸（TG「以文件发送」静态图自动按微信原图送达）、视频/文件、原生 **Telegram Venue 地点卡片**、**公众号文章原始高清封面图直出**、基于用户态 PulseAudio 虚拟麦克风的 **Telegram → 微信原生「按住说话」语音条**（`<1.1s` 自动补静音、`>60s` 自动按 `58s` 切片，超长录音或环境不支持时无缝降级为 `.m4a` 文件）、**远程消息撤回**（支持回复 `/recall` 撤回或直接删除单条 TG 消息自动联动撤回，覆盖 TG 发出的消息与手机微信发出同步到 TG 的消息）以及**微信表情收藏与自动归集 Telegram Sticker Pack**（回复 `/addsticker` 或配置 `sticker_pack_auto`）。
   - 发送完成后回查 SQLCipher 对应 `Msg_<md5>` 表新增 `is_sender=1` 记录，写入 `sent` / `msgmap` 表避免自发回推重复。
 - **原生无损兼容旧版 `wechat-telegram-bridge` 与配额治理**：
-  - 完整兼容 `bridge.db` 核心表（`kv`、`threads`、`topics`、`msgmap`、`sent`、`article_cache`、`tg_outbox`、`sticker_packs`、`sticker_pack_items`）及 Telethon `user.session` / `bot.session`，支持 `groups` / `topics` 双模式与 `/oaforum` 公众号聚合话题路由。
+  - 完整兼容 `bridge.db` 核心表（`kv`、`threads`、`topics`、`msgmap`、`sent`、`article_cache`、`chat_histories`、`tg_outbox`、`sticker_packs`、`sticker_pack_items`）及 Telethon `user.session` / `bot.session`，支持 `groups` / `topics` 双模式与 `/oaforum` 公众号聚合话题路由。
   - `groups` 模式默认新建 **Telegram 普通群（Basic Group）**（不占用账号 500 超级群配额，手动升级超级群自动无缝迁移群 ID 与消息映射），`topics` 模式子话题被删后收到新消息自动自愈重建。
 
 ---
@@ -35,10 +37,10 @@ token-init (alpine:3.20) ──▶ 生成 /run/wxbridge/token (0600) & staging/ 
         ▼                                                       ▼
 wechat-box (wx_net · 700 MiB)                          tg-bridge (tg_net · 250 MiB)
   • 官方 Linux 微信 4.x (/opt/wechat/wechat)             • Telethon MTProto (User + Bot)
-  • Xtigervnc + openbox + noVNC (127.0.0.1:6080)        • BridgeCore (groups/topics/oaforum)
-  • KeyExtractor + DBWatcher + UIController             • MediaPipeline + StickerPackManager
-  • wechatd HTTP+SSE (/run/wxbridge/wechatd.sock)       • SQLite bridge.db (/app/data)
-  • 可选 hev-socks5-tunnel (WECHAT_PROXY)
+  • Xtigervnc + openbox + noVNC (127.0.0.1:6080)        • BridgeCore + Pillow Card Engine
+  • KeyExtractor + DBWatcher + UIController             • SocialLinkFetcher + StickerPackManager
+  • wechatd HTTP+SSE (/run/wxbridge/wechatd.sock)       • 可选 ReaderServer (127.0.0.1:8780)
+  • 可选 hev-socks5-tunnel (WECHAT_PROXY)               • SQLite bridge.db (/app/data)
 ```
 
 ---

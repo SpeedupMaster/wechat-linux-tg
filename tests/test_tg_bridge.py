@@ -18,6 +18,17 @@ from PIL import Image
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl import functions, types
 
+from tg_bridge.cards import (
+    CARD_WIDTH,
+    extract_text_link,
+    identify_link_source,
+    render_chat_history_card,
+    render_contact_card,
+    render_link_card,
+    render_red_packet_card,
+    render_transfer_card,
+)
+from tg_bridge.cards import clear_caches as clear_card_caches
 from tg_bridge.client import (
     AuthRequiredError,
     NotFoundError,
@@ -53,6 +64,12 @@ from tg_bridge.media import (
     strip_silk_header,
     tg_sticker_to_png_or_gif,
     tg_voice_to_audio_file,
+)
+from tg_bridge.reader import ReaderServer
+from tg_bridge.social import (
+    SocialLinkFetcher,
+    clean_tracking_url,
+    parse_xhs_note_html,
 )
 from tg_bridge.store import WECHATD_CURSOR_KEY, Store
 from tg_bridge.tgtransfer import download_file_fast, upload_file_fast
@@ -2466,4 +2483,529 @@ async def test_sticker_pack_manual_addsticker_volume_rollover_and_auto_collect(t
         await core.stop()
         await wechat.close()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 14. Category A Visual Enhancements: Pillow Cards, Social Prefetch & Reader
+# ---------------------------------------------------------------------------
+def test_pillow_wechat_cards_and_fontless_cjk_fallback() -> None:
+    thumb = _make_png_bytes((240, 80, 100))
+
+    # 1. Link cards across vector brand badges (XHS, Douyin, Bilibili, Zhihu, WeChat Mini Program, Music)
+    for url, app_type, expected_brand in (
+        ("https://www.xiaohongshu.com/explore/66112233445566778899aabb", None, "xhs"),
+        ("https://www.douyin.com/video/7350001112223334445", None, "douyin"),
+        ("https://www.bilibili.com/video/BV1xx411c7mD", None, "bili"),
+        ("https://zhuanlan.zhihu.com/p/123456", None, "zhihu"),
+        ("https://servicewechat.com/wxapp", 33, "wxmp"),
+        ("https://music.163.com/song?id=1", 3, "music"),
+    ):
+        src = identify_link_source({"url": url}, app_type)
+        assert src.brand == expected_brand
+        png = render_link_card(
+            title="深度架构长文与视频测试 😊",
+            description="支持圆角缩略图、矢量品牌角标与多行自动省略截断。" * 3,
+            url=url,
+            app_type=app_type,
+            thumbnail_bytes=thumb,
+        )
+        assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(io.BytesIO(png)) as im:
+            assert im.width == CARD_WIDTH
+            assert im.height > 180
+
+    # 2. Personal & Official Account contact cards
+    personal_png = render_contact_card(
+        nickname="张三",
+        wxid="wxid_zhangsan",
+        alias="zhangsan_99",
+        region="上海 浦东",
+        signature="Stay foolish",
+        avatar_bytes=thumb,
+    )
+    oa_png = render_contact_card(
+        nickname="极客公园",
+        wxid="gh_geekpark",
+        is_official=True,
+        signature="科技商业观察",
+    )
+    assert personal_png is not None and oa_png is not None
+    with Image.open(io.BytesIO(personal_png)) as im:
+        assert im.width == CARD_WIDTH
+
+    # 3. 49/19 combined chat history card
+    hist_png = render_chat_history_card(
+        title="研发群的聊天记录",
+        preview_lines=[
+            "Alice: 今天发布 Linux 桥接视觉卡片",
+            "Bob: 转账收款原地变暗也测过了！",
+            "Carol: 小红书无水印原图预取正常",
+            "Dave: B站和抖音短链免全页下载解析",
+            "Eve: 第五行触发省略号",
+        ],
+        item_count=5,
+    )
+    assert hist_png is not None
+    with Image.open(io.BytesIO(hist_png)) as im:
+        assert im.width == CARD_WIDTH
+
+    # 4. WeChat Pay transfer & red packet cards: bright orange (#EB9338) -> dimmed settled ochre (#AF6E2A)
+    pending_tr = render_transfer_card(amount_text="¥88.00", status="pending", memo="午饭AA")
+    settled_tr = render_transfer_card(amount_text="¥88.00", status="accepted", memo="午饭AA")
+    rejected_tr = render_transfer_card(amount_text="¥88.00", status="rejected")
+    unopened_rp = render_red_packet_card(title="恭喜发财，大吉大利", status="unopened")
+    opened_rp = render_red_packet_card(title="恭喜发财，大吉大利", status="opened")
+    assert all(x is not None for x in (pending_tr, settled_tr, rejected_tr, unopened_rp, opened_rp))
+
+    with Image.open(io.BytesIO(pending_tr)) as im_p, Image.open(io.BytesIO(settled_tr)) as im_s:
+        assert im_p.getpixel((6, 6)) == (235, 147, 56)
+        assert im_s.getpixel((6, 6)) == (175, 110, 42)
+    with Image.open(io.BytesIO(unopened_rp)) as im_u, Image.open(io.BytesIO(opened_rp)) as im_o:
+        assert im_u.getpixel((6, 6)) == (235, 147, 56)
+        assert im_o.getpixel((6, 6)) == (175, 110, 42)
+
+    # 5. Fontless CJK fallback returns None cleanly (never renders tofu boxes), while ASCII still works
+    clear_card_caches()
+    try:
+        with patch("tg_bridge.cards._font_paths", return_value=(None, None, None, False)):
+            assert render_link_card(title="中文无字体自动回退", description="测试", url="https://example.com") is None
+            assert render_transfer_card(amount_text="¥10.00", memo="中文备注") is None
+            ascii_card = render_link_card(
+                title="Pure ASCII Card",
+                description="Works even on minimal fontless containers",
+                url="https://github.com/python/cpython",
+            )
+            assert ascii_card is not None
+    finally:
+        clear_card_caches()
+
+
+def test_extract_text_link_social_shares_without_false_positives() -> None:
+    # 1. Douyin command share with leading user note + obfuscation noise tokens
+    dy = extract_text_link(
+        "笑死我了 7.41 m@D.uf 03/24 eGi:/ 复制打开抖音，看看【阿呆的作品】猫咪后空翻太绝了 "
+        "https://v.douyin.com/iY8aBcDe/ 复制此链接，打开Dou音搜索，直接观看视频！"
+    )
+    assert dy is not None
+    assert dy["url"] == "https://v.douyin.com/iY8aBcDe/"
+    assert dy["note"] == "笑死我了"
+    assert dy["title"] == "猫咪后空翻太绝了"
+    assert dy["description"] == "阿呆的作品"
+    assert dy["source_name"] == "抖音"
+
+    # 2. Xiaohongshu share snippet with trailing emoji token & CTA
+    xhs = extract_text_link(
+        "川西自驾五天四晚攻略 🔗🌟Ab91CdEf🌟 https://xhslink.com/a/9Xyz1234Ab ，"
+        "复制本条信息，打开【小红书】App查看精彩内容！"
+    )
+    assert xhs is not None
+    assert xhs["url"] == "https://xhslink.com/a/9Xyz1234Ab"
+    assert xhs["title"] == "川西自驾五天四晚攻略"
+    assert xhs["source_name"] == "小红书"
+
+    # 3. Bilibili bracket share snippet
+    bili = extract_text_link("【Linux 内核网络栈全景剖析-哔哩哔哩】 https://b23.tv/AbCdEf1")
+    assert bili is not None
+    assert bili["url"] == "https://b23.tv/AbCdEf1"
+    assert bili["title"] == "Linux 内核网络栈全景剖析"
+    assert bili["source_name"] == "哔哩哔哩"
+
+    # 4. Kuaishou share snippet
+    ks = extract_text_link(
+        "复制此消息，打开【快手】看看【老味面馆的作品】手工拉面 https://v.kuaishou.com/abcDEF"
+    )
+    assert ks is not None
+    assert ks["url"] == "https://v.kuaishou.com/abcDEF"
+    assert ks["title"] == "手工拉面"
+    assert ks["source_name"] == "快手"
+
+    # 5. Ordinary chat messages with URLs must NEVER be misclassified as app-share noise
+    assert extract_text_link("看看这个视频 https://www.bilibili.com/video/BV1xx411c7mD 讲得不错") is None
+    assert extract_text_link("https://github.com/SpeedupMaster/wechat-linux-tg") is None
+    assert extract_text_link("纯文本普通聊天消息") is None
+
+
+async def test_social_link_cleaner_shortlink_resolver_xhs_prefetch_and_ssrf_guard(tmp_path: Path) -> None:
+    # 1. Tracking parameter cleaner preserves functional tokens (`xsec_token`, Bilibili `p=2`)
+    cleaned_xhs = clean_tracking_url(
+        "https://www.xiaohongshu.com/explore/66112233445566778899aabb"
+        "?xsec_token=SEC_OK&xhsshare=WeixinSession&utm_source=wechat&apptime=1700000000"
+    )
+    assert cleaned_xhs == "https://www.xiaohongshu.com/explore/66112233445566778899aabb?xsec_token=SEC_OK"
+
+    cleaned_bili = clean_tracking_url(
+        "https://www.bilibili.com/video/BV1xx411c7mD/?p=2&spm_id_from=333.999&vd_source=abcdef"
+    )
+    assert cleaned_bili == "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+
+    # 2. Direct parser check on XHS `__INITIAL_STATE__` containing JS `undefined`
+    sample_xhs_html = """<!doctype html><html><head><title>小红书</title></head><body>
+    <script>window.__INITIAL_STATE__={"note":{"noteDetailMap":{"66112233445566778899aabb":{"note":{
+      "noteId":"66112233445566778899aabb",
+      "title":"富士山日出机位分享",
+      "desc":"早上五点出发 #富士山[话题]# [笑哭R]",
+      "time":1710000000000,
+      "extra":undefined,
+      "user":{"nickname":"旅行家小王"},
+      "imageList":[
+        {"traceId":"1040g00831abcde001"},
+        {"fileId":"1040g00831abcde002"}
+      ],
+      "video":{"media":{"stream":{"h264":[{"masterUrl":"http://sns-video-bd.xhscdn.com/stream/1.mp4","backupUrls":["https://sns-video-hw.xhscdn.com/stream/1.mp4"]}]}}}
+    }}}}};</script></body></html>"""
+    parsed_note = parse_xhs_note_html(
+        sample_xhs_html,
+        "https://www.xiaohongshu.com/explore/66112233445566778899aabb?xsec_token=SEC_OK&xhsshare=WeixinSession",
+    )
+    assert parsed_note is not None
+    assert parsed_note["title"] == "富士山日出机位分享"
+    assert parsed_note["author"] == "旅行家小王"
+    assert "#富士山" in parsed_note["description"] and "[话题]" not in parsed_note["description"]
+    assert "[笑哭R]" not in parsed_note["description"]
+    assert parsed_note["cover"] == "https://sns-na-i2.xhscdn.com/1040g00831abcde001?imageView2/2/w/1080/format/jpg"
+    structured = json.loads(parsed_note["content"])
+    assert len(structured["images"]) == 2
+    assert structured["videos"][0] == "https://sns-video-hw.xhscdn.com/stream/1.mp4"
+
+    # 3. SocialLinkFetcher redirect resolution + SSRF host allowlist guard
+    fetched_urls: list[str] = []
+
+    def social_transport(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        fetched_urls.append(u)
+        if u == "https://b23.tv/AbCdEf1":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.bilibili.com/video/BV1xx411c7mD?p=3&spm_id_from=333"},
+            )
+        if u == "https://v.douyin.com/iY8aBcDe/":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.iesdouyin.com/share/video/7350001112223334445/?utm_source=copy"},
+            )
+        if u == "https://xhslink.com/a/9Xyz1234Ab":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.xiaohongshu.com/explore/66112233445566778899aabb?xsec_token=SEC"},
+            )
+        if u.startswith("https://www.xiaohongshu.com/explore/66112233445566778899aabb"):
+            return httpx.Response(200, text=sample_xhs_html)
+        if u == "https://b23.tv/EvilSsrf":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1:8080/admin"})
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "social.db")
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(social_transport), follow_redirects=False)
+    fetcher = SocialLinkFetcher(store, http_client=mock_http)
+    try:
+        bili_data = await fetcher.enrich_link("https://b23.tv/AbCdEf1")
+        assert bili_data is not None
+        assert bili_data["url"] == "https://www.bilibili.com/video/BV1xx411c7mD?p=3"
+        # Short-link resolution stops right after Location header without fetching bilibili.com HTML!
+        assert not any("www.bilibili.com/video/" in u for u in fetched_urls)
+
+        dy_data = await fetcher.enrich_link("https://v.douyin.com/iY8aBcDe/")
+        assert dy_data is not None
+        assert dy_data["url"] == "https://www.douyin.com/video/7350001112223334445"
+        assert "open.douyin.com/player/video?vid=7350001112223334445" in dy_data["content"]
+
+        xhs_data = await fetcher.enrich_link("https://xhslink.com/a/9Xyz1234Ab")
+        assert xhs_data is not None
+        assert xhs_data["title"] == "富士山日出机位分享"
+        assert store.get_cached_article("https://xhslink.com/a/9Xyz1234Ab") is not None
+
+        # Disallowed redirect host (127.0.0.1) is blocked before issuing request!
+        assert await fetcher.enrich_link("https://b23.tv/EvilSsrf") is None
+        assert not any("127.0.0.1" in u for u in fetched_urls)
+    finally:
+        await fetcher.close()
+        await mock_http.aclose()
+        store.close()
+
+
+async def test_reader_server_live_routes_and_mini_app_dispatch(tmp_path: Path) -> None:
+    store = Store(tmp_path / "reader.db")
+    social = SocialLinkFetcher(store)
+    reader = ReaderServer(
+        store,
+        social,
+        listen="127.0.0.1:0",
+        public_url="https://reader.example.com",
+    )
+
+    # Seed XHS, Douyin, Bilibili, WeChat MP articles & 49/19 chat history
+    xhs_url = "https://www.xiaohongshu.com/explore/66112233445566778899aabb"
+    store.save_cached_article(
+        xhs_url,
+        {
+            "url": xhs_url,
+            "title": "小红书多图直读测试",
+            "account": "小红书",
+            "author": "阿狸",
+            "cover": "https://sns-na-i2.xhscdn.com/img1.jpg",
+            "description": "第一段正文",
+            "content": json.dumps(
+                {
+                    "kind": "xhs",
+                    "images": [
+                        "https://sns-na-i2.xhscdn.com/img1.jpg",
+                        "https://sns-na-i2.xhscdn.com/img2.jpg",
+                    ],
+                    "videos": [],
+                    "body": "第一段正文\n第二段正文",
+                    "author": "阿狸",
+                },
+                ensure_ascii=False,
+            ),
+        },
+    )
+    xhs_read_url = reader.build_article_url(xhs_url)
+    assert xhs_read_url is not None and xhs_read_url.startswith("https://reader.example.com/read/")
+    xhs_aid = xhs_read_url.rsplit("/", 1)[-1]
+
+    dy_url = "https://www.douyin.com/video/7350001112223334445"
+    dy_aid = reader.build_article_url(dy_url).rsplit("/", 1)[-1]  # type: ignore[union-attr]
+
+    bili_url = "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+    bili_aid = reader.build_article_url(bili_url).rsplit("/", 1)[-1]  # type: ignore[union-attr]
+
+    mp_url = "https://mp.weixin.qq.com/s/official_post"
+    mp_aid = reader.build_article_url(mp_url).rsplit("/", 1)[-1]  # type: ignore[union-attr]
+
+    hid = store.history_id(
+        "ch_reader_1",
+        "123@chatroom",
+        "svr_ch_1",
+        source_json=json.dumps(
+            {
+                "title": "项目复盘聊天记录",
+                "items": [{"sender": "Alice", "time": "10:00", "content": "全员通过 [微笑]"}],
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    # Verify Telegram Mini App `t.me/<bot>/<app>?startapp=...` link generation when `web_app_name` is set
+    mini_reader = ReaderServer(
+        store,
+        social,
+        listen="127.0.0.1:0",
+        public_url="https://reader.example.com",
+        web_app_name="wxreader",
+    )
+    assert mini_reader.build_article_url(xhs_url, bot_username="@my_wx_bot") == (
+        f"https://t.me/my_wx_bot/wxreader?startapp=r_{xhs_aid}"
+    )
+    assert mini_reader.build_history_url(hid, bot_username="my_wx_bot") == (
+        f"https://t.me/my_wx_bot/wxreader?startapp=h_{hid}"
+    )
+
+    await reader.start()
+    assert reader.bound_port is not None and reader.bound_port > 0
+    base = f"http://127.0.0.1:{reader.bound_port}"
+    try:
+        async with httpx.AsyncClient(follow_redirects=False) as cli:
+            hz = await cli.get(f"{base}/healthz")
+            assert hz.status_code == 200 and hz.json() == {"ok": True}
+
+            # Mini App root startapp redirect
+            redir_r = await cli.get(f"{base}/?tgWebAppStartParam=r_{xhs_aid}")
+            assert redir_r.status_code == 302 and redir_r.headers["Location"] == f"/read/{xhs_aid}"
+            redir_h = await cli.get(f"{base}/?tgWebAppStartParam=h_{hid}")
+            assert redir_h.status_code == 302 and redir_h.headers["Location"] == f"/history/{hid}"
+
+            # XHS gallery reader
+            r_xhs = await cli.get(f"{base}/read/{xhs_aid}")
+            assert r_xhs.status_code == 200
+            assert r_xhs.headers.get("Referrer-Policy") == "no-referrer"
+            assert "小红书多图直读测试" in r_xhs.text
+            assert "共 2 张原图" in r_xhs.text
+            assert "https://sns-na-i2.xhscdn.com/img2.jpg" in r_xhs.text
+
+            # Douyin & Bilibili official embed players
+            r_dy = await cli.get(f"{base}/read/{dy_aid}")
+            assert r_dy.status_code == 200
+            assert "https://open.douyin.com/player/video?vid=7350001112223334445" in r_dy.text
+
+            r_bili = await cli.get(f"{base}/read/{bili_aid}")
+            assert r_bili.status_code == 200
+            assert "https://player.bilibili.com/player.html?bvid=BV1xx411c7mD&amp;p=2" in r_bili.text
+
+            # General article safe handoff
+            r_mp = await cli.get(f"{base}/read/{mp_aid}")
+            assert r_mp.status_code == 200
+            assert "https://mp.weixin.qq.com/s/official_post" in r_mp.text
+
+            # 49/19 combined chat history web viewer
+            r_hist = await cli.get(f"{base}/history/{hid}")
+            assert r_hist.status_code == 200
+            assert "项目复盘聊天记录" in r_hist.text
+            assert "全员通过" in r_hist.text
+    finally:
+        await reader.stop()
+        await social.close()
+        store.close()
+
+
+async def test_core_visual_cards_text_share_upgrade_and_inplace_payment_dimming(tmp_path: Path) -> None:
+    cover_png = _make_png_bytes((220, 40, 70))
+    avatar_png = _make_png_bytes((40, 130, 220))
+
+    xhs_page_html = """<!doctype html><html><body><script>
+    window.__INITIAL_STATE__={"note":{"noteDetailMap":{"66112233445566778899aabb":{"note":{
+      "noteId":"66112233445566778899aabb",
+      "title":"周末咖啡探店笔记",
+      "desc":"手冲瑰夏风味绝佳",
+      "user":{"nickname":"咖啡控"},
+      "imageList":[{"traceId":"1040g00831coffee01"}]
+    }}}}};
+    </script></body></html>"""
+
+    def ext_http_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == "https://xhslink.com/a/Coffee123":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.xiaohongshu.com/explore/66112233445566778899aabb?xsec_token=T"},
+            )
+        if u.startswith("https://www.xiaohongshu.com/explore/66112233445566778899aabb"):
+            return httpx.Response(200, text=xhs_page_html)
+        if "sns-na-i2.xhscdn.com/1040g00831coffee01" in u:
+            return httpx.Response(200, content=cover_png, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    def wechatd_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/avatar/wxid_bob":
+            return httpx.Response(200, content=avatar_png, headers={"Content-Type": "image/png"})
+        if req.url.path == "/v1/pay/claim":
+            return httpx.Response(200, json={"ok": True, "status": "claimed", "summary": "已收款 ¥88.00"})
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "visual_e2e.db")
+    store.owner = 42
+    store.link("wxid_alice", -1008801, "Alice")
+
+    cfg = _make_config(tmp_path)
+    cfg.render_image_cards = True
+    cfg.web_app_url = "https://reader.example.com"
+
+    bot = FakeBot()
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(ext_http_handler), follow_redirects=False)
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(wechatd_handler))
+    core = BridgeCore(cfg, store, wechat, bot, FakeUser(), link_http_client=ext_http)
+
+    try:
+        # 1. Plain-text Xiaohongshu app share -> pre-fetched, rendered as 800px PNG card + dual Reader/Original buttons!
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_xhs_txt",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_xhs_1",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "text",
+                    "text": "探店推荐 🔗 https://xhslink.com/a/Coffee123 ，复制本条信息，打开【小红书】App查看精彩内容！",
+                },
+            }
+        )
+        assert len(bot.sent_files) == 1
+        xhs_sent = bot.sent_files[-1]
+        assert xhs_sent["file"].name == "link_card.png"
+        assert len(xhs_sent["buttons"][0]) == 2
+        b0, b1 = xhs_sent["buttons"][0]
+        b0_url = getattr(b0, "url", None) or getattr(getattr(b0, "type", None), "url", "")
+        b1_url = getattr(b1, "url", None) or getattr(getattr(b1, "type", None), "url", "")
+        assert "https://reader.example.com/read/" in b0_url
+        assert b1_url.startswith("https://www.xiaohongshu.com/explore/66112233445566778899aabb")
+
+        # 2. Contact card -> fetches `/v1/avatar/wxid_bob` & renders `contact_card.png`
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_card_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_card_1",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "card",
+                    "card": {"nickname": "Bob", "wxid": "wxid_bob", "alias": "bob_wx", "region": "北京"},
+                },
+            }
+        )
+        assert bot.sent_files[-1]["file"].name == "contact_card.png"
+
+        # 3. 49/19 combined chat history -> renders `chat_history_card.png` + `[📜 查看聊天记录]` reader button!
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_hist_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_hist_1",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "chat_history",
+                    "chat_history": {
+                        "title": "架构讨论记录",
+                        "items": [{"sender": "Alice", "time": "12:00", "content": "卡片渲染已上线"}],
+                    },
+                },
+            }
+        )
+        hist_sent = bot.sent_files[-1]
+        assert hist_sent["file"].name == "chat_history_card.png"
+        hb0 = hist_sent["buttons"][0][0]
+        hb0_url = getattr(hb0, "url", None) or getattr(getattr(hb0, "type", None), "url", "")
+        assert "https://reader.example.com/history/" in hb0_url
+
+        # 4. 1v1 WeChat Pay Transfer -> bright orange `transfer_card.png` -> click `[💸 确认收款]` -> dims in-place!
+        await core.handle_event(
+            {
+                "id": 4,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_tr_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_tr_1",
+                    "is_sender": False,
+                    "sender_name": "Alice",
+                    "msg_type": "transfer",
+                    "text": "聚餐转账",
+                    "payment": {"feedesc": "¥88.00", "memo": "聚餐转账"},
+                },
+            }
+        )
+        tr_sent = bot.sent_files[-1]
+        assert tr_sent["file"].name == "transfer_card.png"
+        with Image.open(io.BytesIO(tr_sent["file"].getvalue())) as im_before:
+            assert im_before.getpixel((6, 6)) == (235, 147, 56)
+
+        tb0 = tr_sent["buttons"][0][0]
+        cb_data = getattr(tb0, "data", None) or getattr(getattr(tb0, "type", None), "data", b"")
+        cb_res = await core.handle_pay_callback(
+            cb_data,
+            sender_id=42,
+            chat_id=-1008801,
+            msg_id=tr_sent["id"],
+        )
+        assert cb_res["status"] == "claimed"
+        assert len(bot.edited_messages) == 1
+        edited = bot.edited_messages[-1]
+        assert edited["buttons"] is None
+        assert "已操作成功" in edited["text"]
+        assert "file" in edited
+        with Image.open(io.BytesIO(edited["file"].getvalue())) as im_after:
+            assert im_after.getpixel((6, 6)) == (175, 110, 42)
+    finally:
+        await ext_http.aclose()
+        await core.stop()
+        await wechat.close()
+        store.close()
+
 

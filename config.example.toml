@@ -71,6 +71,15 @@ album_debounce_s = 1.2
 oa_forum_enabled = true
 # 公众号文章与带封面的分享链接优先拉取原始高清封面图直出图文卡片（失败自动无损回退 HTML 链接卡）
 oa_cover_photo = true
+# 微信风格 Pillow 高清图片卡片（横版分享链接/小程序、49/19 合并转发记录、个人/公众号名片、转账与红包领完原地变暗）
+render_image_cards = true
+# 可选：小红书笔记预取与抖音/B站短链解析的独立代理（支持 http://、https://、socks5://，留空则直连）
+article_proxy = ""
+# 可选：内置轻量阅读器与视频播放器公网 HTTPS 地址（例如通过 Cloudflare Tunnel 转发本机 127.0.0.1:8780；留空则不启动 HTTP 监听）
+web_app_url = ""
+# 可选：在 @BotFather 创建的 Telegram Mini App 短名（配置后优先生成 t.me/<bot>/<short_name>?startapp=... 内嵌打开）
+web_app_name = ""
+web_app_listen = "127.0.0.1:8780"
 # 忽略不桥接的系统微信会话 ID 列表
 skip_threads = ["weixin"]
 # 是否将 Telegram 发出的常见 Unicode Emoji 反向转为微信自带小黄脸代码（如 🙂 -> [微笑]）
