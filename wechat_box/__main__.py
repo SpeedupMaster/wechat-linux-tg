@@ -16,6 +16,7 @@ from wechat_box.atspi_tree import LinuxAtspiBackend, detect_login_state
 from wechat_box.process import DEFAULT_BYPASS_CIDRS, ProcessSupervisor, SupervisorConfig
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
+from wechat_box.voip import VoipManager
 from wechat_box.x11_input import JitterConfig, LinuxX11Backend, PulseAudioPlayer
 
 logger = logging.getLogger("wechat_box")
@@ -51,6 +52,10 @@ class DaemonConfig:
     event_ring_capacity: int = 20000
     auth_poll_interval: float = 2.0
     key_poll_interval: float = 3.0
+    voip_poll_interval: float = 0.4
+    voip_video_quality: str = "360p"
+    voip_auto_orientation: bool = True
+    v4l2_device: str = ""
     log_level: str = "INFO"
 
 
@@ -72,7 +77,11 @@ def _resolve_toml_path(source: dict[str, str], config_path: Path | str | None = 
     cfg_path_raw = source.get("WXBRIDGE_CONFIG", "").strip()
     if cfg_path_raw:
         return Path(cfg_path_raw)
-    for candidate in (Path("/etc/wxbridge/config.toml"), Path("config.toml")):
+    for candidate in (
+        Path("/etc/wxbridge/config.toml"),
+        Path("config.toml"),
+        Path("/etc/wxbridge/config.example.toml"),
+    ):
         if candidate.is_file():
             return candidate
     return None
@@ -83,6 +92,15 @@ def _pick_first(mapping: dict[str, Any], keys: tuple[str, ...], default: Any) ->
         if key in mapping and mapping[key] is not None:
             return mapping[key]
     return default
+
+
+def _parse_bool(val: Any, *, default: bool = True) -> bool:
+    if isinstance(val, bool):
+        return val
+    raw = str(val if val is not None else "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
 
 
 def load_daemon_config(
@@ -98,6 +116,7 @@ def load_daemon_config(
     ui_cfg = toml_data.get("ui", {}) if isinstance(toml_data.get("ui"), dict) else {}
     watcher_cfg = toml_data.get("watcher", {}) if isinstance(toml_data.get("watcher"), dict) else {}
     media_cfg = toml_data.get("media", {}) if isinstance(toml_data.get("media"), dict) else {}
+    bridge_cfg = toml_data.get("bridge", {}) if isinstance(toml_data.get("bridge"), dict) else {}
     log_cfg = toml_data.get("logging", {}) if isinstance(toml_data.get("logging"), dict) else {}
 
     bypass_raw = source.get("WECHAT_PROXY_BYPASS_CIDRS", "").strip()
@@ -139,6 +158,32 @@ def load_daemon_config(
     )
     wal_poll_interval = float(_pick_first(watcher_cfg, ("wal_poll_interval_s",), 0.25))
     event_ring_capacity = int(_pick_first(watcher_cfg, ("event_ring_capacity",), 20000))
+    voip_poll_interval = float(
+        source.get("VOIP_POLL_INTERVAL_S", _pick_first(box_cfg, ("voip_poll_interval_s",), 0.4))
+    )
+    voip_video_quality = str(
+        source.get(
+            "VOIP_VIDEO_QUALITY",
+            _pick_first(
+                media_cfg,
+                ("voip_video_quality",),
+                _pick_first(box_cfg, ("voip_video_quality",), bridge_cfg.get("voip_video_quality", "360p")),
+            ),
+        )
+        or "360p"
+    ).strip()
+    voip_auto_orientation = _parse_bool(
+        source.get(
+            "VOIP_VIDEO_AUTO_ORIENTATION",
+            _pick_first(
+                media_cfg,
+                ("voip_video_auto_orientation",),
+                _pick_first(box_cfg, ("voip_video_auto_orientation",), bridge_cfg.get("voip_video_auto_orientation")),
+            ),
+        ),
+        default=True,
+    )
+    v4l2_device = str(source.get("WECHAT_V4L2_DEVICE", box_cfg.get("v4l2_device", "")) or "").strip()
     log_level = str(source.get("LOG_LEVEL") or log_cfg.get("level") or "INFO").upper()
 
     return DaemonConfig(
@@ -168,6 +213,10 @@ def load_daemon_config(
         media_wait_timeout=media_wait_timeout,
         wal_poll_interval=wal_poll_interval,
         event_ring_capacity=event_ring_capacity,
+        voip_poll_interval=voip_poll_interval,
+        voip_video_quality=voip_video_quality,
+        voip_auto_orientation=voip_auto_orientation,
+        v4l2_device=v4l2_device,
         log_level=log_level,
     )
 
@@ -221,6 +270,7 @@ class WeChatBoxDaemon:
                 wechat_home=config.wechat_home,
                 wechat_proxy=config.wechat_proxy,
                 bypass_cidrs=config.bypass_cidrs,
+                v4l2_device=config.v4l2_device,
             )
         )
         self.atspi = LinuxAtspiBackend()
@@ -247,6 +297,16 @@ class WeChatBoxDaemon:
             mention_settle_sec=config.mention_settle_sec,
             wechat_running_fn=lambda: self.supervisor.is_wechat_running,
         )
+        self.voip = VoipManager(
+            atspi=self.atspi,
+            ui_queue=self.ui_queue,
+            watcher=self._watcher,
+            supervisor=self.supervisor,
+            poll_interval=config.voip_poll_interval,
+            video_quality=config.voip_video_quality,
+            auto_orientation=config.voip_auto_orientation,
+        )
+        self.ui_queue.set_voip_active_fn(lambda: self.voip.has_active_call)
 
         token = resolve_bearer_token(config)
         self.server = WeChatdServer(
@@ -255,6 +315,7 @@ class WeChatBoxDaemon:
             ui_queue=self.ui_queue,
             atspi=self.atspi,
             supervisor=self.supervisor,
+            voip=self.voip,
             sock_path=config.sock_path,
             host=config.tcp_host,
             port=config.tcp_port,
@@ -357,6 +418,7 @@ class WeChatBoxDaemon:
     async def start(self) -> None:
         await self.supervisor.start()
         await self.server.start()
+        await self.voip.start()
         self._bg_tasks = [
             asyncio.create_task(self._key_extraction_loop(), name="key-extractor"),
             asyncio.create_task(self._auth_poll_loop(), name="auth-poller"),
@@ -371,6 +433,7 @@ class WeChatBoxDaemon:
                 await task
         self._bg_tasks.clear()
 
+        await self.voip.stop()
         await self.server.stop()
         if self._watcher_started:
             with contextlib.suppress(Exception):

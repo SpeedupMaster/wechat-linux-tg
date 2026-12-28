@@ -21,6 +21,7 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 NUMPAD_PREFIX = "tglogin:"
+RELAY_NUMPAD_PREFIX = "tgrelay:"
 MAX_PAIRING_FAILURES = 10
 
 
@@ -102,55 +103,60 @@ class PairingGuard:
         return True, "✅ 配对验证通过！"
 
 
-def build_numpad_buttons(*, allow_plus: bool = True, allow_qr_switch: bool = False) -> list[list[Any]]:
+def build_numpad_buttons(
+    *,
+    allow_plus: bool = True,
+    allow_qr_switch: bool = False,
+    prefix: str = NUMPAD_PREFIX,
+) -> list[list[Any]]:
     """Build Telethon inline keyboard rows for zero-plaintext phone / OTP entry."""
-    bottom_left = Button.inline("+", f"{NUMPAD_PREFIX}d:+") if allow_plus else Button.inline("🗑", f"{NUMPAD_PREFIX}clr")
+    bottom_left = Button.inline("+", f"{prefix}d:+") if allow_plus else Button.inline("🗑", f"{prefix}clr")
     rows: list[list[Any]] = [
         [
-            Button.inline("1", f"{NUMPAD_PREFIX}d:1"),
-            Button.inline("2", f"{NUMPAD_PREFIX}d:2"),
-            Button.inline("3", f"{NUMPAD_PREFIX}d:3"),
+            Button.inline("1", f"{prefix}d:1"),
+            Button.inline("2", f"{prefix}d:2"),
+            Button.inline("3", f"{prefix}d:3"),
         ],
         [
-            Button.inline("4", f"{NUMPAD_PREFIX}d:4"),
-            Button.inline("5", f"{NUMPAD_PREFIX}d:5"),
-            Button.inline("6", f"{NUMPAD_PREFIX}d:6"),
+            Button.inline("4", f"{prefix}d:4"),
+            Button.inline("5", f"{prefix}d:5"),
+            Button.inline("6", f"{prefix}d:6"),
         ],
         [
-            Button.inline("7", f"{NUMPAD_PREFIX}d:7"),
-            Button.inline("8", f"{NUMPAD_PREFIX}d:8"),
-            Button.inline("9", f"{NUMPAD_PREFIX}d:9"),
+            Button.inline("7", f"{prefix}d:7"),
+            Button.inline("8", f"{prefix}d:8"),
+            Button.inline("9", f"{prefix}d:9"),
         ],
         [
             bottom_left,
-            Button.inline("0", f"{NUMPAD_PREFIX}d:0"),
-            Button.inline("⌫", f"{NUMPAD_PREFIX}bs"),
+            Button.inline("0", f"{prefix}d:0"),
+            Button.inline("⌫", f"{prefix}bs"),
         ],
         [
-            Button.inline("✅ 确认", f"{NUMPAD_PREFIX}ok"),
-            Button.inline("❌ 取消", f"{NUMPAD_PREFIX}cancel"),
+            Button.inline("✅ 确认", f"{prefix}ok"),
+            Button.inline("❌ 取消", f"{prefix}cancel"),
         ],
     ]
     if allow_qr_switch:
-        rows.append([Button.inline("📷 切换扫码登录", f"{NUMPAD_PREFIX}qr")])
+        rows.append([Button.inline("📷 切换扫码登录", f"{prefix}qr")])
     return rows
 
 
-def build_method_buttons() -> list[list[Any]]:
+def build_method_buttons(*, prefix: str = NUMPAD_PREFIX) -> list[list[Any]]:
     return [
-        [Button.inline("🔢 数字键盘验证码登录（推荐）", f"{NUMPAD_PREFIX}phone")],
-        [Button.inline("📷 手机 Telegram 扫码登录", f"{NUMPAD_PREFIX}qr")],
-        [Button.inline("❌ 取消", f"{NUMPAD_PREFIX}cancel")],
+        [Button.inline("🔢 数字键盘验证码登录（推荐）", f"{prefix}phone")],
+        [Button.inline("📷 手机 Telegram 扫码登录", f"{prefix}qr")],
+        [Button.inline("❌ 取消", f"{prefix}cancel")],
     ]
 
 
-def build_qr_buttons() -> list[list[Any]]:
+def build_qr_buttons(*, prefix: str = NUMPAD_PREFIX) -> list[list[Any]]:
     return [
         [
-            Button.inline("🔄 刷新二维码", f"{NUMPAD_PREFIX}qr"),
-            Button.inline("🔢 改用数字键盘", f"{NUMPAD_PREFIX}phone"),
+            Button.inline("🔄 刷新二维码", f"{prefix}qr"),
+            Button.inline("🔢 改用数字键盘", f"{prefix}phone"),
         ],
-        [Button.inline("❌ 取消", f"{NUMPAD_PREFIX}cancel")],
+        [Button.inline("❌ 取消", f"{prefix}cancel")],
     ]
 
 
@@ -167,21 +173,31 @@ class NumpadSession:
 
 
 class TelegramLoginFlow:
-    """Inline numpad + QR state machine for signing in the Telethon `user` client."""
+    """Inline numpad + QR state machine for signing in a Telethon MTProto user client."""
 
     def __init__(
         self,
         user_client: Any,
         bot_client: Any,
         *,
+        prefix: str = NUMPAD_PREFIX,
+        account_title: str = "Telegram 个人号",
+        account_purpose: str = "用于开启静默自动建群与多连接大文件传输",
+        qr_retry_cmd: str = "/login tg qr",
         on_authorized: Callable[[], None] | None = None,
+        validate_authorized: Callable[[], Awaitable[str | None]] | None = None,
         qr_wait_timeout: float = 30.0,
         qr_max_refreshes: int = 4,
     ) -> None:
         self.user = user_client
         self.bot = bot_client
+        self.prefix = prefix
+        self.account_title = account_title
+        self.account_purpose = account_purpose
+        self.qr_retry_cmd = qr_retry_cmd
         self.session = NumpadSession()
         self.on_authorized = on_authorized
+        self.validate_authorized = validate_authorized
         self.qr_wait_timeout = qr_wait_timeout
         self.qr_max_refreshes = qr_max_refreshes
         self._qr_task: asyncio.Task[Any] | None = None
@@ -210,53 +226,64 @@ class TelegramLoginFlow:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
-    def _notify_authorized(self) -> None:
+    async def _finalize_authorized(self) -> bool:
+        if callable(self.validate_authorized):
+            err_msg = await self.validate_authorized()
+            if err_msg:
+                self.session.stage = "phone"
+                self.session.phone = ""
+                self.session.code = ""
+                self.session.last_error = err_msg
+                return False
+        self.session.stage = "done"
+        self.session.code = ""
         if callable(self.on_authorized):
             with contextlib.suppress(Exception):
                 self.on_authorized()
+        return True
 
     def render_prompt(self) -> tuple[str, list[list[Any]] | None]:
         s = self.session
         err = f"\n⚠️ {s.last_error}" if s.last_error else ""
         if s.stage == "method":
             text = (
-                "🔐 <b>Telegram 个人号登录</b>\n"
-                "请选择登录方式（用于开启静默自动建群与多连接大文件传输）："
+                f"🔐 <b>{self.account_title}登录</b>\n"
+                f"请选择登录方式（{self.account_purpose}）："
                 f"{err}"
             )
-            return text, build_method_buttons()
+            return text, build_method_buttons(prefix=self.prefix)
         if s.stage == "phone":
             shown = s.phone or "（请点击下方数字键盘输入，含国家码如 +86...）"
             can_qr = callable(getattr(self.user, "qr_login", None))
             text = (
-                "🔐 <b>Telegram 个人号登录（零明文键盘）</b>\n"
+                f"🔐 <b>{self.account_title}登录（零明文键盘）</b>\n"
                 f"手机号：<code>{shown}</code>{err}"
             )
-            return text, build_numpad_buttons(allow_plus=True, allow_qr_switch=can_qr)
+            return text, build_numpad_buttons(allow_plus=True, allow_qr_switch=can_qr, prefix=self.prefix)
         if s.stage == "code":
             spaced = " ".join(s.code) if s.code else "（请点击下方数字键盘输入验证码）"
             text = (
-                "🔑 <b>请输入 Telegram 登录验证码</b>\n"
+                f"🔑 <b>请输入 {self.account_title} 登录验证码</b>\n"
                 "为防止 Telegram 将聊天下发验证码判为泄露，请<b>仅使用下方按钮</b>输入：\n"
                 f"验证码：<code>{spaced}</code>{err}"
             )
-            return text, build_numpad_buttons(allow_plus=False)
+            return text, build_numpad_buttons(allow_plus=False, prefix=self.prefix)
         if s.stage == "qr":
             text = (
-                "📷 <b>Telegram 扫码登录</b>\n"
-                "请在电脑/平板打开本对话，使用手机 Telegram：\n"
-                "<b>设置 → 设备 → 关联桌面设备</b> 扫描二维码。{err}".replace("{err}", err)
+                f"📷 <b>{self.account_title}扫码登录</b>\n"
+                "请在电脑/平板打开本对话，使用该账号对应的手机 Telegram：\n"
+                f"<b>设置 → 设备 → 关联桌面设备</b> 扫描二维码。{err}"
             )
-            return text, build_qr_buttons()
+            return text, build_qr_buttons(prefix=self.prefix)
         if s.stage == "password":
             text = (
-                "🛡️ <b>两步验证 (2FA)</b>\n"
+                f"🛡️ <b>{self.account_title} 两步验证 (2FA)</b>\n"
                 f"请直接发送两步验证密码（收到后将<b>立即删除</b>你的密码消息）：{err}"
             )
             return text, None
         if s.stage == "done":
-            return "✅ <b>Telegram 个人号登录成功！</b>", None
-        return "已取消 Telegram 登录。", None
+            return f"✅ <b>{self.account_title}登录成功！</b>", None
+        return f"已取消 {self.account_title} 登录。", None
 
     async def start(self, owner_id: int, *, method: str = "phone") -> tuple[str, list[list[Any]] | None]:
         """Start Telegram user login flow (`method`: `'phone'` | `'qr'` | `'choose'`)."""
@@ -314,12 +341,16 @@ class TelegramLoginFlow:
         while self.session.stage == "qr" and self.session.owner_id == owner_id:
             try:
                 await qr_login.wait(timeout=self.qr_wait_timeout)
-                self.session.stage = "done"
-                self._notify_authorized()
+                ok = await self._finalize_authorized()
                 await self._cleanup_qr_message()
                 if self.bot is not None:
-                    done_text, _ = self.render_prompt()
-                    await self.bot.send_message(owner_id, done_text, parse_mode="html")
+                    out_text, out_btns = self.render_prompt()
+                    await self.bot.send_message(
+                        owner_id,
+                        out_text,
+                        buttons=None if ok else out_btns,
+                        parse_mode="html",
+                    )
                 return
             except SessionPasswordNeededError:
                 self.session.stage = "password"
@@ -337,7 +368,7 @@ class TelegramLoginFlow:
                     if self.bot is not None:
                         await self.bot.send_message(
                             owner_id,
-                            "⌛ Telegram 登录二维码已过期，发送 <code>/login tg qr</code> 可重新获取。",
+                            f"⌛ {self.account_title} 登录二维码已过期，发送 <code>{self.qr_retry_cmd}</code> 可重新获取。",
                             parse_mode="html",
                         )
                     return
@@ -371,12 +402,12 @@ class TelegramLoginFlow:
         self, callback_data: str | bytes, *, sender_id: int | None = None
     ) -> tuple[str, list[list[Any]] | None]:
         raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
-        if not raw.startswith(NUMPAD_PREFIX):
+        if not raw.startswith(self.prefix):
             return self.render_prompt()
         if sender_id is not None and self.session.owner_id and sender_id != self.session.owner_id:
             return "无权操作此登录会话。", None
 
-        action = raw[len(NUMPAD_PREFIX) :]
+        action = raw[len(self.prefix) :]
         s = self.session
         s.last_error = ""
 
@@ -452,9 +483,7 @@ class TelegramLoginFlow:
                         code=s.code,
                         phone_code_hash=s.phone_code_hash,
                     )
-                    s.stage = "done"
-                    s.code = ""
-                    self._notify_authorized()
+                    await self._finalize_authorized()
                 except SessionPasswordNeededError:
                     s.stage = "password"
                     s.code = ""
@@ -487,8 +516,7 @@ class TelegramLoginFlow:
         self.session.last_error = ""
         try:
             await self.user.sign_in(password=password)
-            self.session.stage = "done"
-            self._notify_authorized()
+            await self._finalize_authorized()
         except Exception as exc:
             self.session.last_error = f"2FA 密码错误：{exc}"
         return self.render_prompt()

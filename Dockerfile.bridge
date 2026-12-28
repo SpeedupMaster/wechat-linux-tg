@@ -33,6 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        "Pillow>=11.0" \
        "segno>=1.6" \
        "pilk>=0.2.4" \
+       "py-tgcalls>=3.0.1,<4" \
     && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -40,6 +41,6 @@ COPY tg_bridge /app/tg_bridge
 COPY config.example.toml /etc/wxbridge/config.example.toml
 
 RUN mkdir -p /app/data /run/wxbridge \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, telethon, tg_bridge; from tg_bridge.cards import render_link_card; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None"
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, telethon, pytgcalls, ntgcalls, tg_bridge; from tg_bridge.cards import render_link_card; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None"
 
 CMD ["python", "-m", "tg_bridge"]

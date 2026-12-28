@@ -56,25 +56,30 @@ DEFAULT_BYPASS_CIDRS: tuple[str, ...] = (
 
 DEFAULT_PULSE_SINK = "wx_spk"
 DEFAULT_PULSE_SOURCE = "wx_mic"
+DEFAULT_PULSE_VOIP_OUT_SINK = "wx_voip_out"
 
 
 def build_pulseaudio_setup_commands(
     *,
     sink_name: str = DEFAULT_PULSE_SINK,
     source_name: str = DEFAULT_PULSE_SOURCE,
+    output_sink_name: str = DEFAULT_PULSE_VOIP_OUT_SINK,
 ) -> list[list[str]]:
-    """Build user-space pactl commands to provision a virtual mic backed by a null-sink.
+    """Build user-space pactl commands for isolated full-duplex virtual mic and speaker.
 
-    Wraps `<sink_name>.monitor` with `module-remap-source` so Qt/WeChat 4.1.13+ sees a real
-    non-monitor microphone source (`device.class != monitor`) without requiring `snd-aloop`.
+    - `<sink_name>` (`wx_spk`) feeds `<source_name>` (`wx_mic`) via `module-remap-source`
+      so Qt/WeChat 4.1.13+ sees a real non-monitor microphone (`device.class != monitor`)
+      for both hold-to-talk voice notes and live VoIP uplink.
+    - `<output_sink_name>` (`wx_voip_out`) receives WeChat's `PULSE_SINK` playback so live
+      VoIP downlink capture (`<output_sink_name>.monitor`) never loops back into `<source_name>`.
     """
-    return [
+    cmds: list[list[str]] = [
         [
             "pactl",
             "load-module",
             "module-null-sink",
             f"sink_name={sink_name}",
-            "sink_properties=device.description=WeChatVirtualSpeaker",
+            "sink_properties=device.description=WeChatVirtualMicFeed",
         ],
         [
             "pactl",
@@ -84,9 +89,21 @@ def build_pulseaudio_setup_commands(
             f"source_name={source_name}",
             "source_properties=device.description=WeChatVirtualMic",
         ],
-        ["pactl", "set-default-sink", sink_name],
-        ["pactl", "set-default-source", source_name],
     ]
+    effective_out_sink = (output_sink_name or "").strip() or sink_name
+    if effective_out_sink != sink_name:
+        cmds.append(
+            [
+                "pactl",
+                "load-module",
+                "module-null-sink",
+                f"sink_name={effective_out_sink}",
+                "sink_properties=device.description=WeChatVirtualSpeaker",
+            ]
+        )
+    cmds.append(["pactl", "set-default-sink", effective_out_sink])
+    cmds.append(["pactl", "set-default-source", source_name])
+    return cmds
 
 
 def _is_forbidden_wechat_env_key(key: str) -> bool:
@@ -107,6 +124,7 @@ def sanitize_wechat_env(
     wechat_home: str | Path = "/var/lib/wechat",
     dbus_address: str | None = None,
     pulse_source: str | None = None,
+    pulse_sink: str | None = None,
 ) -> dict[str, str]:
     """Return a clean environment dict for spawning unmodified /opt/wechat/wechat.
 
@@ -131,6 +149,8 @@ def sanitize_wechat_env(
         cleaned["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
     if pulse_source:
         cleaned["PULSE_SOURCE"] = pulse_source
+    if pulse_sink:
+        cleaned["PULSE_SINK"] = pulse_sink
 
     verify_clean_wechat_env(cleaned)
     return cleaned
@@ -421,6 +441,8 @@ class SupervisorConfig:
     enable_virtual_mic: bool = True
     pulse_sink_name: str = DEFAULT_PULSE_SINK
     pulse_source_name: str = DEFAULT_PULSE_SOURCE
+    pulse_output_sink_name: str = DEFAULT_PULSE_VOIP_OUT_SINK
+    v4l2_device: str = ""
 
 
 def build_xvnc_cmd(config: SupervisorConfig) -> list[str]:
@@ -484,6 +506,27 @@ class ProcessSupervisor:
         return self._virtual_mic_ready
 
     @property
+    def virtual_spk_ready(self) -> bool:
+        return self._virtual_mic_ready
+
+    @property
+    def resolved_v4l2_device(self) -> str:
+        explicit = (self.config.v4l2_device or "").strip()
+        candidates = (explicit,) if explicit else ("/dev/video0",)
+        for cand in candidates:
+            if not cand:
+                continue
+            p = Path(cand)
+            with contextlib.suppress(OSError):
+                if p.exists() and p.is_char_device() and os.access(p, os.W_OK):
+                    return cand
+        return ""
+
+    @property
+    def virtual_cam_ready(self) -> bool:
+        return bool(self.resolved_v4l2_device)
+
+    @property
     def wechat_pid(self) -> int | None:
         if self._wechat_proc is not None and self._wechat_proc.returncode is None:
             return self._wechat_proc.pid
@@ -511,12 +554,14 @@ class ProcessSupervisor:
 
     def build_wechat_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Build and verify the sanitized environment for /opt/wechat/wechat."""
+        effective_out_sink = (self.config.pulse_output_sink_name or "").strip() or self.config.pulse_sink_name
         return sanitize_wechat_env(
             base_env,
             display=self.config.display,
             wechat_home=self.config.wechat_home,
             dbus_address=self._dbus_address,
             pulse_source=self.config.pulse_source_name if self._virtual_mic_ready else None,
+            pulse_sink=effective_out_sink if self._virtual_mic_ready else None,
         )
 
     async def _start_pulseaudio_virtual_mic(self, env: dict[str, str]) -> None:
@@ -559,6 +604,7 @@ class ProcessSupervisor:
         for cmd in build_pulseaudio_setup_commands(
             sink_name=self.config.pulse_sink_name,
             source_name=self.config.pulse_source_name,
+            output_sink_name=self.config.pulse_output_sink_name,
         ):
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -578,9 +624,10 @@ class ProcessSupervisor:
 
         self._virtual_mic_ready = True
         logger.info(
-            "PulseAudio virtual mic ready (sink=%s -> source=%s)",
+            "PulseAudio virtual audio ready (mic_feed=%s -> source=%s, out_sink=%s)",
             self.config.pulse_sink_name,
             self.config.pulse_source_name,
+            self.config.pulse_output_sink_name,
         )
 
     async def _start_dbus_session(self) -> None:

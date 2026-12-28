@@ -37,6 +37,7 @@ services:
     volumes:
       - wechat_home:/var/lib/wechat
       - wxbridge_run:/run/wxbridge
+      - ./config.toml:/etc/wxbridge/config.toml:ro
     mem_limit: 700m
     shm_size: 512m
     deploy:
@@ -50,29 +51,20 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     environment:
-      DISPLAY: ":1"
-      VNC_GEOMETRY: ${VNC_GEOMETRY:-1280x800}
-      VNC_DEPTH: "24"
-      NOVNC_PORT: "6080"
-      WECHAT_HOME: /var/lib/wechat
-      WECHATD_SOCK: ${WECHATD_SOCK:-/run/wxbridge/wechatd.sock}
-      WECHATD_TOKEN_FILE: ${WECHATD_TOKEN_FILE:-/run/wxbridge/token}
-      WECHATD_STAGING_DIR: ${WECHATD_STAGING_DIR:-/run/wxbridge/staging}
       WECHAT_PROXY: ${WECHAT_PROXY:-}
-      WECHAT_PROXY_BYPASS_CIDRS: ${WECHAT_PROXY_BYPASS_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8}
+      WECHAT_V4L2_DEVICE: ${WECHAT_V4L2_DEVICE:-}
+      TZ: ${TZ:-Asia/Shanghai}
       NO_AT_BRIDGE: "0"
       GTK_MODULES: "gail:atk-bridge"
       QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1"
       QT_ACCESSIBILITY: "1"
       ACCESSIBILITY_ENABLED: "1"
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      TZ: ${TZ:-Asia/Shanghai}
     healthcheck:
       test:
         - CMD-SHELL
         - |
-          TOKEN="$$(cat "$${WECHATD_TOKEN_FILE:-/run/wxbridge/token}")"
-          curl -fsS --unix-socket "$${WECHATD_SOCK:-/run/wxbridge/wechatd.sock}" \
+          TOKEN="$$(cat /run/wxbridge/token)"
+          curl -fsS --unix-socket /run/wxbridge/wechatd.sock \
             -H "Authorization: Bearer $$TOKEN" http://localhost/v1/status >/dev/null
       interval: 30s
       timeout: 5s
@@ -92,6 +84,7 @@ services:
     volumes:
       - bridge_data:/app/data
       - wxbridge_run:/run/wxbridge
+      - ./config.toml:/etc/wxbridge/config.toml:ro
     mem_limit: 250m
     deploy:
       resources:
@@ -102,15 +95,9 @@ services:
       TG_API_ID: ${TG_API_ID:?TG_API_ID is required}
       TG_API_HASH: ${TG_API_HASH:?TG_API_HASH is required}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
-      BRIDGE_MODE: ${BRIDGE_MODE:-groups}
       TG_PROXY: ${TG_PROXY:-}
-      WECHATD_SOCK: ${WECHATD_SOCK:-/run/wxbridge/wechatd.sock}
-      WECHATD_TOKEN_FILE: ${WECHATD_TOKEN_FILE:-/run/wxbridge/token}
-      WECHATD_STAGING_DIR: ${WECHATD_STAGING_DIR:-/run/wxbridge/staging}
-      DATA_DIR: /app/data
-      BRIDGE_DATA_DIR: /app/data
-      BRIDGE_DB_PATH: /app/data/bridge.db
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ARTICLE_PROXY: ${ARTICLE_PROXY:-}
+      NOVNC_PORT: ${NOVNC_PORT:-6080}
       TZ: ${TZ:-Asia/Shanghai}
 
 networks:

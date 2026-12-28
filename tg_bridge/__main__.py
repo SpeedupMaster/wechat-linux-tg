@@ -11,10 +11,11 @@ from typing import Any
 from telethon import TelegramClient, events
 from telethon.tl import types
 
+from .calls import CALL_CALLBACK_PREFIX
 from .client import WeChatdClient
 from .commands import UI_CALLBACK_PREFIX
 from .core import PAY_CALLBACK_PREFIX, BridgeConfig, BridgeCore, load_config, parse_proxy_url
-from .login import NUMPAD_PREFIX
+from .login import NUMPAD_PREFIX, RELAY_NUMPAD_PREFIX
 from .store import Store
 from .tgtransfer import download_file_fast
 
@@ -45,6 +46,12 @@ async def run_bridge(config: BridgeConfig) -> None:
         config.tg_api_hash,
         proxy=proxy,
     )
+    relay = TelegramClient(
+        str(config.relay_session_path),
+        config.tg_api_id,
+        config.tg_api_hash,
+        proxy=proxy,
+    )
 
     wechat = WeChatdClient(
         uds_path=config.wechatd_sock if not config.wechatd_url else None,
@@ -58,6 +65,8 @@ async def run_bridge(config: BridgeConfig) -> None:
     bot_me = await bot.get_me()
     await user.connect()
     user_authorized = bool(await user.is_user_authorized())
+    await relay.connect()
+    relay_authorized = bool(await relay.is_user_authorized())
 
     core = BridgeCore(
         config=config,
@@ -65,7 +74,9 @@ async def run_bridge(config: BridgeConfig) -> None:
         wechat=wechat,
         bot=bot,
         user=user,
+        relay=relay,
         user_authorized=user_authorized,
+        relay_authorized=relay_authorized,
     )
 
     # Arm one-time security pairing code when no owner is bound yet
@@ -75,6 +86,10 @@ async def run_bridge(config: BridgeConfig) -> None:
         log.warning(
             "Telegram user session is not authorized yet. Send `/login tg` or `/login tg qr` to your bot in private chat."
         )
+
+    if relay_authorized:
+        with contextlib.suppress(Exception):
+            await core.calls.ensure_driver_ready()
 
     # Register scoped `/` command menus for private chat & groups/forums (best-effort)
     with contextlib.suppress(Exception):
@@ -99,6 +114,28 @@ async def run_bridge(config: BridgeConfig) -> None:
         if core.tg_login.session.stage != "qr":
             with contextlib.suppress(Exception):
                 await event.edit(text, buttons=buttons, parse_mode="html")
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{RELAY_NUMPAD_PREFIX}"))
+    async def _on_relay_login_numpad(event: events.CallbackQuery.Event) -> None:
+        text, buttons = await core.relay_login.handle_callback(event.data, sender_id=event.sender_id)
+        if core.relay_login.session.stage == "done":
+            core.relay_authorized = True
+        with contextlib.suppress(Exception):
+            await event.answer()
+        if core.relay_login.session.stage != "qr":
+            with contextlib.suppress(Exception):
+                await event.edit(text, buttons=buttons, parse_mode="html")
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{CALL_CALLBACK_PREFIX}"))
+    async def _on_call_control(event: events.CallbackQuery.Event) -> None:
+        res = await core.calls.handle_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
 
     @bot.on(events.CallbackQuery(pattern=rf"^{PAY_CALLBACK_PREFIX}"))
     async def _on_pay_claim(event: events.CallbackQuery.Event) -> None:
@@ -183,6 +220,17 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             if core.tg_login.session.stage == "done":
                 core.user_authorized = True
+            await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
+            return
+
+        if event.is_private and core.relay_login.session.stage == "password" and raw_text and not raw_text.startswith("/"):
+            reply_text, buttons = await core.relay_login.handle_password_message(
+                raw_text,
+                sender_id=event.sender_id,
+                delete_message=event.delete,
+            )
+            if core.relay_login.session.stage == "done":
+                core.relay_authorized = True
             await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
             return
 
@@ -287,6 +335,8 @@ async def run_bridge(config: BridgeConfig) -> None:
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         await wechat.close()
+        with contextlib.suppress(Exception):
+            await relay.disconnect()
         with contextlib.suppress(Exception):
             await user.disconnect()
         with contextlib.suppress(Exception):

@@ -88,6 +88,9 @@ init_config_files() {
     log_info "检测到已有 .env，跳过覆盖。"
   fi
 
+  if [[ -d config.toml ]] && [[ -z "$(ls -A config.toml)" ]]; then
+    rmdir config.toml
+  fi
   if [[ ! -f config.toml ]]; then
     cp config.example.toml config.toml
     log_info "已从 config.example.toml 生成 config.toml。"

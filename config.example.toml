@@ -54,6 +54,10 @@ silk_opus_bitrate = "32k"
 native_voice_out = true
 # 原生语音条最大总时长（秒）：<= 120s 自动按 58s 切片发原生语音条；超长录音或旧版微信自动回退为 .m4a 音频文件秒发
 native_voice_max_s = 120.0
+# 单聊实时视频通话画质档位："360p"（默认 640×360@15fps，适合 1~2 核低配 VPS）、"480p"（854×480@20fps）、"720p"（1280×720@24fps，适合 2~4 核高性能 CPU）
+voip_video_quality = "360p"
+# 视频通话横竖屏自动适配：true 时自动跟随微信通话窗口切换 9:16 竖屏（如 360×640 / 480×854 / 720×1280）与 16:9 横屏，消除手机接看两侧黑边
+voip_video_auto_orientation = true
 
 [bridge]
 # 路由模式：groups（独立普通群，不占 500 超级群配额，支持升级超级群自动迁移）或 topics（单超级群多话题）
@@ -73,8 +77,6 @@ oa_forum_enabled = true
 oa_cover_photo = true
 # 微信风格 Pillow 高清图片卡片（横版分享链接/小程序、49/19 合并转发记录、个人/公众号名片、转账与红包领完原地变暗）
 render_image_cards = true
-# 可选：小红书笔记预取与抖音/B站短链解析的独立代理（支持 http://、https://、socks5://，留空则直连）
-article_proxy = ""
 # 可选：内置轻量阅读器与视频播放器公网 HTTPS 地址（例如通过 Cloudflare Tunnel 转发本机 127.0.0.1:8780；留空则不启动 HTTP 监听）
 web_app_url = ""
 # 可选：在 @BotFather 创建的 Telegram Mini App 短名（配置后优先生成 t.me/<bot>/<short_name>?startapp=... 内嵌打开）
@@ -92,6 +94,8 @@ sticker_pack_emoji = "😊"
 auto_revoke_on_delete = true
 # 撤回成功「↩️ 已从微信撤回」静默提示自动清理秒数
 recall_notice_ttl_s = 5.0
+# 单聊实时音视频通话：辅助 TG 小号呼叫主人 Telegram 原生电话的响铃等待超时（秒）
+call_ring_timeout_s = 55
 
 [outbox]
 # Telegram 出站持久队列（tg_outbox）重试退避参数

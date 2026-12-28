@@ -24,8 +24,11 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
     ("chats", "查看已绑定的微信会话列表与跳转链接"),
-    ("login", "微信扫码重登 / Telegram 个人号登录（/login tg [qr]）"),
-    ("status", "查看微信守护进程、桥接模式、贴纸包与队列状态"),
+    ("call", "向指定单聊微信好友发起实时语音通话（支持拼音检索）"),
+    ("vcall", "向指定单聊微信好友发起实时视频通话（支持拼音检索）"),
+    ("hangup", "挂断当前正在进行的微信单聊音视频通话"),
+    ("login", "微信扫码 / TG个人号 (/login tg) / 辅助通话号 (/login relay)"),
+    ("status", "查看微信守护进程、辅助通话号、虚拟声卡与队列状态"),
     ("screen", "实时截取 Linux 微信虚拟桌面 PNG 排障"),
     ("vnc", "查看 noVNC 本地 SSH 隧道安全访问命令"),
     ("mode", "查看或切换 groups / topics 路由模式"),
@@ -35,6 +38,9 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
 )
 
 GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("call", "向当前绑定的单聊微信好友发起实时语音通话"),
+    ("vcall", "向当前绑定的单聊微信好友发起实时视频通话"),
+    ("hangup", "挂断当前正在进行的单聊音视频通话"),
     ("wx", "查看当前群/话题绑定的微信会话详情"),
     ("members", "列出微信群成员（点击即可复制 @昵称）"),
     ("recall", "回复自己发出的消息撤回对应微信消息"),
@@ -57,6 +63,12 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • /wx — 在已绑定群/话题内查看对应的微信资料与原始 ID
 • /members [关键词] — 在微信群内列出群成员，点击复制 <code>@昵称</code>（别名 /at）
 
+<b>📞 单聊实时音视频通话（原生 Telegram 电话）</b>
+• /login relay [qr] — 使用数字键盘或扫码登录<b>辅助通话 Telegram 小号</b>（来电直接触发手机原生响铃）
+• /call [关键词|wxid] — 向当前单聊好友（或私聊检索好友）发起<b>实时语音通话</b>（别名 /voip）
+• /vcall [关键词|wxid] — 向当前单聊好友（或私聊检索好友）发起<b>实时视频通话</b>
+• /hangup — 立即挂断当前单聊通话（别名 /endcall）
+
 <b>🔗 绑定、外观与特色</b>
 • /link [关键词|wxid] — 在群/话题内交互式点选或直接绑定微信会话
 • /unlink — 解除当前群组或话题绑定
@@ -68,11 +80,11 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • <i>提示：群/话题内以 <code>//</code> 开头的消息仅作内部备忘，不会发往微信</i>
 
 <b>⚙️ 登录与运维</b>
-• /login [tg | tg qr] — 获取微信二维码/重登；加 <code>tg</code> 使用数字键盘或 <code>tg qr</code> 扫码登录 TG 个人号
+• /login [tg | relay] [qr] — 获取微信二维码/重登；<code>tg</code> 登录个人号；<code>relay</code> 登录辅助通话号
 • /mode [groups|topics] — 查看或切换独立群 / 话题模式
 • /forum — 在话题超级群内设为默认 Topics 总群
 • /oaforum [off] — 在话题超级群内设为公众号 (<code>gh_*</code>) 聚合群
-• /status — 查看 wechatd 状态、绑定统计与贴纸包归集状态
+• /status — 查看 wechatd 状态、辅助通话号、虚拟声卡与绑定统计
 • /screen — 实时截取 Linux 微信虚拟桌面 PNG 排障
 • /vnc — 获取 noVNC 本地 SSH 端口转发访问命令
 • /help — 显示此帮助"""
@@ -197,6 +209,11 @@ class CommandRouter:
             "/recall": self._cmd_recall_private_hint,
             "/revoke": self._cmd_recall_private_hint,
             "/sync": self._cmd_sync,
+            "/call": self._cmd_call,
+            "/voip": self._cmd_call,
+            "/vcall": self._cmd_vcall,
+            "/hangup": self._cmd_hangup,
+            "/endcall": self._cmd_hangup,
         }
         handler = handlers.get(cmd_token)
         if handler is None:
@@ -253,6 +270,28 @@ class CommandRouter:
             bound_text = self._bind_chat_or_topic(wxid=wxid, chat_id=target_chat, topic_id=target_topic)
             await self._edit_or_send(chat_id, msg_id, bound_text)
             return {"status": "linked", "toast": "✅ 绑定成功", "wxid": wxid}
+
+        if action == "call":
+            wxid = str(payload.get("wxid") or "").strip()
+            media = str(payload.get("media") or "voice").strip()
+            peer_name = str(payload.get("peer_name") or wxid).strip()
+            self._ui_tokens.pop(tok, None)
+            res = await self.core.calls.start_outbound_call(
+                thread_id=wxid,
+                peer_name=peer_name,
+                media=media,
+                notify_chat_id=chat_id,
+                notify_topic_id=int(payload.get("topic_id") or 0),
+            )
+            if not res.get("ok"):
+                await self._edit_or_send(chat_id, msg_id, str(res.get("message") or "发起通话失败"))
+                return {"status": "call_failed", "toast": "⚠️ 无法发起通话", "wxid": wxid}
+            await self._edit_or_send(
+                chat_id,
+                msg_id,
+                f"📲 已选择单聊好友 <b>{escape_html(peer_name)}</b>，请接听辅助号打来的 Telegram 电话。",
+            )
+            return {"status": "calling", "toast": "📲 正在呼叫你的 Telegram", "wxid": wxid}
 
         return {"status": "unknown", "toast": ""}
 
@@ -338,11 +377,27 @@ class CommandRouter:
     async def _cmd_login(self, *, arg: str, chat_id: int, sender_id: int, **_kw: Any) -> str:
         tokens = [t.lower() for t in arg.split() if t.strip()]
         if tokens and tokens[0] in ("tg", "telegram", "user"):
+            await self.core.relay_login.stop()
+            self.core.relay_login.session.stage = "idle"
             sub = tokens[1] if len(tokens) > 1 else "phone"
             method = "qr" if sub == "qr" else ("choose" if sub in ("choose", "method") else "phone")
             text, _buttons = await self.core.tg_login.start(sender_id, method=method)
             return text
+        if tokens and tokens[0] in ("relay", "call", "voip", "helper"):
+            if self.core.relay is None:
+                return await self._reply(
+                    chat_id,
+                    "⚠️ 当前运行实例未初始化辅助通话客户端（请通过标准入口 <code>python -m tg_bridge</code> 启动）。",
+                )
+            await self.core.tg_login.stop()
+            self.core.tg_login.session.stage = "idle"
+            sub = tokens[1] if len(tokens) > 1 else "phone"
+            method = "qr" if sub == "qr" else ("choose" if sub in ("choose", "method") else "phone")
+            text, _buttons = await self.core.relay_login.start(sender_id, method=method)
+            return text
         if tokens == ["qr"]:
+            await self.core.relay_login.stop()
+            self.core.relay_login.session.stage = "idle"
             text, _buttons = await self.core.tg_login.start(sender_id, method="qr")
             return text
         res = await self.core.wx_login.trigger_login(chat_id)
@@ -381,6 +436,7 @@ class CommandRouter:
         return await self._reply(chat_id, text, topic_id=topic_id)
 
     async def _cmd_status(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        active_call_line = ""
         try:
             st = await self.core.wechat.status()
             wx_state = str(st.get("login_state") or "unknown")
@@ -388,13 +444,26 @@ class CommandRouter:
             nick = str(st.get("nickname") or "-")
             db_ready = "✅" if st.get("db_ready") else "⏳"
             ui_depth = int(st.get("ui_queue_depth") or 0)
+            vmic_ok = "✅" if st.get("virtual_mic_ready") else "⚠️"
+            vcam_ok = "✅ 双向" if st.get("virtual_cam_ready") else "单向下行"
+            vq = escape_html(str(st.get("voip_video_quality") or self.core.calls.video_profile.name))
+            vfps = int(st.get("voip_video_fps") or self.core.calls.video_profile.fps)
+            vorient = "横竖自适应" if st.get("voip_auto_orientation", self.core.calls.auto_orientation) else "固定横屏"
             proxy_mode = str(st.get("proxy_mode") or "direct")
             uptime = int(float(st.get("uptime_sec") or 0))
+            active_call = st.get("active_call")
+            if isinstance(active_call, dict):
+                c_peer = escape_html(str(active_call.get("peer_name") or active_call.get("thread_id") or "-"))
+                c_state = escape_html(str(active_call.get("state") or "-"))
+                c_media = "视频" if active_call.get("media") == "video" else "语音"
+                active_call_line = f"\n• 当前单聊通话：<code>{c_state}</code>（{c_peer} · {c_media}）"
             wx_block = (
                 f"• 微信状态：<code>{escape_html(wx_state)}</code>\n"
                 f"• 账号：{escape_html(nick)} (<code>{escape_html(wxid)}</code>)\n"
                 f"• SQLCipher DB：{db_ready} | UI 队列：<code>{ui_depth}</code>\n"
+                f"• 虚拟声卡：{vmic_ok} 全双工 | 视频通话：<code>{vcam_ok}</code> (<code>{vq}@{vfps}fps</code> · {vorient})\n"
                 f"• 代理模式：<code>{escape_html(proxy_mode)}</code> | 运行时长：<code>{uptime}s</code>"
+                f"{active_call_line}"
             )
         except Exception as exc:
             wx_block = f"• 微信守护进程连接失败：<code>{escape_html(str(exc))}</code>"
@@ -405,11 +474,13 @@ class CommandRouter:
         outbox_n = store.outbox_count()
         packs_n = len(store.list_sticker_packs())
         tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
+        relay_summary = await self.core.calls.get_relay_summary()
         text = (
             "📊 <b>wechat-linux-tg 状态</b>\n"
             f"{wx_block}\n"
             f"• 路由模式：<code>{self.core.mode}</code>\n"
             f"• TG 个人号：{tg_user_ok}\n"
+            f"• 辅助通话号 (Relay)：{relay_summary}\n"
             f"• Forum 群：<code>{store.forum_chat or '-'}</code> | OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
             f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
@@ -880,3 +951,185 @@ class CommandRouter:
             f"• 失败项：<code>{stats['errors']}</code>"
         )
         return await self._reply(chat_id, text, topic_id=topic_id)
+
+    async def _cmd_call(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        cleaned = arg.strip()
+        media = "voice"
+        parts = cleaned.split(maxsplit=1)
+        if parts and parts[0].lower() in ("video", "视频"):
+            media = "video"
+            cleaned = parts[1].strip() if len(parts) > 1 else ""
+        return await self._run_call_command(
+            kw=cleaned,
+            media=media,
+            chat_id=chat_id,
+            topic_id=topic_id,
+            is_private=is_private,
+        )
+
+    async def _cmd_vcall(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        return await self._run_call_command(
+            kw=arg.strip(),
+            media="video",
+            chat_id=chat_id,
+            topic_id=topic_id,
+            is_private=is_private,
+        )
+
+    async def _run_call_command(
+        self,
+        *,
+        kw: str,
+        media: str,
+        chat_id: int,
+        topic_id: int,
+        is_private: bool,
+    ) -> str:
+        cmd_name = "/vcall" if media == "video" else "/call"
+        if not kw:
+            if is_private or chat_id > 0:
+                return await self._reply(
+                    chat_id,
+                    f"用法：在已绑定单聊好友的群/话题内直接发送 <code>{cmd_name}</code>，或在私聊发送 <code>{cmd_name} 好友名/拼音</code>。",
+                    topic_id=topic_id,
+                )
+            thread_id = self.core.resolve_thread_for_tg(chat_id, topic_id)
+            if not thread_id:
+                return await self._reply(
+                    chat_id,
+                    "当前群组/话题尚未绑定微信单聊好友，请先发送 <code>/link</code> 绑定。",
+                    topic_id=topic_id,
+                )
+            res = await self.core.calls.start_outbound_call(
+                thread_id=thread_id,
+                peer_name=self.core.contact_display_name(thread_id),
+                media=media,
+                notify_chat_id=chat_id,
+                notify_topic_id=topic_id,
+            )
+            if not res.get("ok"):
+                return await self._reply(chat_id, str(res.get("message") or "发起通话失败"), topic_id=topic_id)
+            return "calling"
+
+        if kw.endswith(("@chatroom", "@im.chatroom")):
+            return await self._reply(
+                chat_id,
+                "⚠️ 仅支持单聊好友音视频通话（不支持微信群通话）。",
+                topic_id=topic_id,
+            )
+        if kw.startswith("gh_") or kw in {"weixin", "filehelper"}:
+            return await self._reply(
+                chat_id,
+                "⚠️ 公众号或系统账号不支持发起音视频通话。",
+                topic_id=topic_id,
+            )
+
+        contacts = await self._load_searchable_contacts()
+        if _looks_like_raw_wxid(kw):
+            c = next((item for item in contacts if str(item.get("wxid") or "") == kw), None)
+            if c and bool(c.get("is_group")):
+                return await self._reply(
+                    chat_id,
+                    "⚠️ 仅支持单聊好友音视频通话（不支持微信群通话）。",
+                    topic_id=topic_id,
+                )
+            res = await self.core.calls.start_outbound_call(
+                thread_id=kw,
+                peer_name=self.core.contact_display_name(kw),
+                media=media,
+                notify_chat_id=chat_id,
+                notify_topic_id=topic_id,
+            )
+            if not res.get("ok"):
+                return await self._reply(chat_id, str(res.get("message") or "发起通话失败"), topic_id=topic_id)
+            return "calling"
+
+        direct_contacts = [
+            c
+            for c in contacts
+            if not bool(c.get("is_group"))
+            and not str(c.get("wxid") or "").endswith(("@chatroom", "@im.chatroom"))
+            and not bool(c.get("is_official_account"))
+            and not str(c.get("wxid") or "").startswith("gh_")
+            and str(c.get("wxid") or "") not in {"weixin", "filehelper"}
+        ]
+        matches = search_contacts_ranked(direct_contacts, kw, limit=8)
+        if not matches:
+            all_matches = search_contacts_ranked(contacts, kw, limit=3)
+            if all_matches and any(
+                bool(c.get("is_group")) or str(c.get("wxid") or "").endswith(("@chatroom", "@im.chatroom"))
+                for c in all_matches
+            ):
+                return await self._reply(
+                    chat_id,
+                    "⚠️ 仅支持单聊好友音视频通话（不支持微信群通话）。",
+                    topic_id=topic_id,
+                )
+            return await self._reply(
+                chat_id,
+                f"未找到匹配 <code>{escape_html(kw)}</code> 的单聊微信好友。",
+                topic_id=topic_id,
+            )
+
+        top = matches[0]
+        exact_single = len(matches) == 1 or (
+            match_contact_score(top, kw) >= 95
+            and (len(matches) < 2 or match_contact_score(matches[1], kw) < 95)
+        )
+        if exact_single:
+            wxid = str(top.get("wxid") or "")
+            name = str(top.get("remark") or top.get("nickname") or wxid)
+            res = await self.core.calls.start_outbound_call(
+                thread_id=wxid,
+                peer_name=name,
+                media=media,
+                notify_chat_id=chat_id,
+                notify_topic_id=topic_id,
+            )
+            if not res.get("ok"):
+                return await self._reply(chat_id, str(res.get("message") or "发起通话失败"), topic_id=topic_id)
+            return "calling"
+
+        icon = "📹 视频呼叫" if media == "video" else "📞 语音呼叫"
+        rows: list[list[Any]] = []
+        for c in matches:
+            wxid = str(c.get("wxid") or "")
+            name = str(c.get("remark") or c.get("nickname") or wxid)
+            cb = self._register_ui_token(
+                {
+                    "action": "call",
+                    "wxid": wxid,
+                    "peer_name": name,
+                    "media": media,
+                    "topic_id": topic_id,
+                }
+            )
+            rows.append([Button.inline(f"{icon} {name[:28]}", cb)])
+        rows.append([Button.inline("❌ 取消", self._register_ui_token({"action": "cancel"}))])
+        return await self._reply(
+            chat_id,
+            f"🔍 找到多个匹配 <code>{escape_html(kw)}</code> 的单聊好友，请选择要呼叫的对象：",
+            topic_id=topic_id,
+            buttons=rows,
+        )
+
+    async def _cmd_hangup(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        _ok, msg = await self.core.calls.hangup_active_call()
+        return await self._reply(chat_id, msg, topic_id=topic_id)
+

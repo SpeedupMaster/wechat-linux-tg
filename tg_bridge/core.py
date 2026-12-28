@@ -23,6 +23,7 @@ from telethon import Button
 from telethon.errors import FloodWaitError, RPCError
 from telethon.tl import functions, types
 
+from .calls import CallBridgeManager, TgP2PCallDriver
 from .cards import (
     extract_text_link,
     identify_link_source,
@@ -71,7 +72,7 @@ from .formatting import (
     format_transfer,
     render_chat_history_html,
 )
-from .login import PairingGuard, TelegramLoginFlow, WeChatLoginFlow
+from .login import RELAY_NUMPAD_PREFIX, PairingGuard, TelegramLoginFlow, WeChatLoginFlow
 from .media import (
     MediaConversionError,
     VoiceSendHook,
@@ -216,6 +217,9 @@ class BridgeConfig:
     web_app_url: str = ""
     web_app_name: str = ""
     web_app_listen: str = "127.0.0.1:8780"
+    call_ring_timeout_sec: int = 55
+    voip_video_quality: str = "360p"
+    voip_auto_orientation: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -229,6 +233,10 @@ class BridgeConfig:
     @property
     def user_session_path(self) -> Path:
         return self.data_dir / "user"
+
+    @property
+    def relay_session_path(self) -> Path:
+        return self.data_dir / "relay"
 
 
 def load_config(
@@ -249,8 +257,11 @@ def load_config(
         cand = Path(toml_path)
         if cand.is_file():
             resolved_toml = cand
-        elif str(toml_path) == "config.toml" and Path("/etc/wxbridge/config.toml").is_file():
-            resolved_toml = Path("/etc/wxbridge/config.toml")
+        elif str(toml_path) == "config.toml":
+            for sys_cand in (Path("/etc/wxbridge/config.toml"), Path("/etc/wxbridge/config.example.toml")):
+                if sys_cand.is_file():
+                    resolved_toml = sys_cand
+                    break
     if resolved_toml and resolved_toml.is_file():
         with resolved_toml.open("rb") as fh:
             toml_data = tomllib.load(fh)
@@ -390,6 +401,35 @@ def load_config(
             ).strip()
             or "127.0.0.1:8780"
         ),
+        call_ring_timeout_sec=int(
+            _get(
+                "CALL_RING_TIMEOUT_SEC",
+                _first_val(br_sec.get("call_ring_timeout_s"), br_sec.get("call_ring_timeout_sec")),
+                "55",
+            )
+        ),
+        voip_video_quality=(
+            _get(
+                "VOIP_VIDEO_QUALITY",
+                _first_val(
+                    media_sec.get("voip_video_quality"),
+                    br_sec.get("voip_video_quality"),
+                    wxb_sec.get("voip_video_quality"),
+                ),
+                "360p",
+            ).strip()
+            or "360p"
+        ),
+        voip_auto_orientation=_get(
+            "VOIP_VIDEO_AUTO_ORIENTATION",
+            _first_val(
+                media_sec.get("voip_video_auto_orientation"),
+                br_sec.get("voip_video_auto_orientation"),
+                wxb_sec.get("voip_video_auto_orientation"),
+            ),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
     )
 
 
@@ -413,7 +453,10 @@ class BridgeCore:
         bot: Any,
         user: Any | None = None,
         *,
+        relay: Any | None = None,
         user_authorized: bool | None = None,
+        relay_authorized: bool | None = None,
+        call_driver: TgP2PCallDriver | None = None,
         voice_send_hook: VoiceSendHook | None = None,
         pilk_module: Any = None,
         ffmpeg_bin: str = "ffmpeg",
@@ -425,7 +468,9 @@ class BridgeCore:
         self.wechat = wechat
         self.bot = bot
         self.user = user
+        self.relay = relay
         self.user_authorized: bool | None = user_authorized
+        self.relay_authorized: bool | None = relay_authorized
         self.voice_send_hook = voice_send_hook
         self.pilk_module = pilk_module
         self.ffmpeg_bin = ffmpeg_bin
@@ -433,6 +478,23 @@ class BridgeCore:
 
         self.pairing = PairingGuard()
         self.tg_login = TelegramLoginFlow(user, bot, on_authorized=self._mark_user_authorized)
+        self.calls = CallBridgeManager(
+            self,
+            driver=call_driver,
+            ring_timeout_sec=config.call_ring_timeout_sec,
+            video_quality=config.voip_video_quality,
+            auto_orientation=config.voip_auto_orientation,
+        )
+        self.relay_login = TelegramLoginFlow(
+            relay,
+            bot,
+            prefix=RELAY_NUMPAD_PREFIX,
+            account_title="辅助通话 Telegram 小号",
+            account_purpose="用于向你的主人账号拨打或接听原生单聊音视频电话",
+            qr_retry_cmd="/login relay qr",
+            on_authorized=self._mark_relay_authorized,
+            validate_authorized=self.calls.validate_relay_not_owner,
+        )
         self.wx_login = WeChatLoginFlow(wechat, bot, store)
         self.commands = CommandRouter(self)
         self.sticker_packs = sticker_pack_manager or StickerPackManager(
@@ -498,6 +560,12 @@ class BridgeCore:
     def _mark_user_authorized(self) -> None:
         self.user_authorized = True
 
+    def _mark_relay_authorized(self) -> None:
+        self.relay_authorized = True
+        task = asyncio.create_task(self.calls.ensure_driver_ready())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     def start_pairing(self, *, bot_username: str = "") -> str:
         """Arm the one-time pairing guard when no owner is bound yet."""
         return self.pairing.start(
@@ -542,6 +610,17 @@ class BridgeCore:
         if self.user_authorized is not None:
             return bool(self.user_authorized)
         fn = getattr(self.user, "is_connected", None)
+        return bool(fn()) if callable(fn) else True
+
+    @property
+    def relay_ready(self) -> bool:
+        if self.relay is None:
+            return False
+        if self.relay_login.session.stage == "done":
+            return True
+        if self.relay_authorized is not None:
+            return bool(self.relay_authorized)
+        fn = getattr(self.relay, "is_connected", None)
         return bool(fn()) if callable(fn) else True
 
     def is_skipped_thread(self, thread_id: str) -> bool:
@@ -1010,6 +1089,13 @@ class BridgeCore:
                     self._contacts[wxid] = data
             elif ev_type == "auth.changed":
                 await self.wx_login.on_auth_changed(data)
+            elif ev_type == "call.offered":
+                ev_ts = int(event.get("timestamp") or 0)
+                await self.calls.on_call_offered(data, event_timestamp=ev_ts)
+            elif ev_type == "call.updated":
+                await self.calls.on_call_updated(data)
+            elif ev_type == "call.ended":
+                await self.calls.on_call_ended(data)
         except _TRANSIENT_ERRORS as exc:
             if from_outbox:
                 raise
@@ -3479,6 +3565,8 @@ class BridgeCore:
     async def stop(self) -> None:
         self._stop_event.set()
         await self.tg_login.stop()
+        await self.relay_login.stop()
+        await self.calls.stop()
         for tid in list(self._album_buffers):
             with contextlib.suppress(Exception):
                 await self.flush_album(tid)

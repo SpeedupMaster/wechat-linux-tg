@@ -19,6 +19,7 @@ dependencies = [
     "Pillow>=11.0",
     "segno>=1.6",
     "pilk>=0.2.4; sys_platform == 'linux'",
+    "py-tgcalls>=3.0.1,<4",
 ]
 
 [project.optional-dependencies]

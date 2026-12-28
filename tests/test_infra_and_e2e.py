@@ -50,26 +50,53 @@ def test_pyproject_metadata_and_tooling() -> None:
 
 def test_env_and_config_examples() -> None:
     env_text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
-    for key in (
-        "TG_API_ID=",
-        "TG_API_HASH=",
-        "TG_BOT_TOKEN=",
-        "BRIDGE_MODE=",
-        "TG_PROXY=",
-        "WECHAT_PROXY=",
-        "WECHATD_SOCK=",
-        "WECHATD_TOKEN_FILE=",
-    ):
-        assert key in env_text, f"Missing {key} in .env.example"
+    env_keys = {
+        line.split("=", 1)[0].strip()
+        for line in env_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line
+    }
+    expected_env_keys = {
+        "TG_API_ID",
+        "TG_API_HASH",
+        "TG_BOT_TOKEN",
+        "TG_PROXY",
+        "WECHAT_PROXY",
+        "ARTICLE_PROXY",
+        "NOVNC_PORT",
+        "WECHAT_V4L2_DEVICE",
+        "TZ",
+        "WECHAT_DEB_URL",
+        "WECHAT_DEB_SHA256",
+    }
+    assert env_keys == expected_env_keys, (
+        f".env.example keys mismatch (must contain only secrets, proxies & host/build params): "
+        f"extra={env_keys - expected_env_keys}, missing={expected_env_keys - env_keys}"
+    )
 
     cfg = tomllib.loads((REPO_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     for section in ("wechat_box", "ui", "watcher", "media", "bridge", "outbox", "transfer", "logging"):
         assert section in cfg, f"Missing [{section}] in config.example.toml"
 
+    # Zero overlap: secrets/proxies/host vars in .env.example must not be duplicated in config.example.toml
+    flat_toml_keys = {f"{sec}.{k}" for sec, vals in cfg.items() if isinstance(vals, dict) for k in vals}
+    for forbidden_dup in (
+        "bridge.article_proxy",
+        "bridge.novnc_port",
+        "wechat_box.v4l2_device",
+        "wechat_box.wechat_proxy",
+        "telegram.api_id",
+        "telegram.api_hash",
+        "telegram.bot_token",
+    ):
+        assert forbidden_dup not in flat_toml_keys, f"Duplicate setting {forbidden_dup} found in config.example.toml"
+
     assert cfg["ui"]["strict_title_verify"] is True
     assert cfg["ui"]["min_jitter_ms"] < cfg["ui"]["max_jitter_ms"]
     assert cfg["watcher"]["start_from_high_watermark"] is True
     assert len(cfg["media"]["wait_backoff_s"]) >= 3
+    assert cfg["media"]["voip_video_quality"] == "360p"
+    assert cfg["media"]["voip_video_auto_orientation"] is True
+    assert cfg["bridge"]["call_ring_timeout_s"] == 55
 
 
 # ---------------------------------------------------------------------------
@@ -107,11 +134,24 @@ def test_compose_topology_security_and_memory_budget() -> None:
     assert "LD_PRELOAD=" not in compose_text
     assert "proxychains" not in compose_text.lower()
 
-    # Volume mounts & tg-bridge entrypoint
+    # Volume mounts (including single-source config.toml mount on both services) & tg-bridge entrypoint
     assert "wechat_home:/var/lib/wechat" in compose_text
     assert "bridge_data:/app/data" in compose_text
     assert "wxbridge_run:/run/wxbridge" in compose_text
+    assert compose_text.count("./config.toml:/etc/wxbridge/config.toml:ro") == 2
     assert '["python", "-m", "tg_bridge"]' in compose_text
+
+    # Compose must not inject env defaults that shadow config.toml settings
+    for shadowed in (
+        "BRIDGE_MODE:",
+        "VNC_GEOMETRY:",
+        "VOIP_VIDEO_QUALITY:",
+        "VOIP_VIDEO_AUTO_ORIENTATION:",
+        "CALL_RING_TIMEOUT_SEC:",
+        "LOG_LEVEL:",
+        "WECHATD_SOCK:",
+    ):
+        assert shadowed not in compose_text, f"compose.yaml should not shadow config.toml via {shadowed}"
 
 
 def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:

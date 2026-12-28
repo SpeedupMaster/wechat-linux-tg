@@ -1,0 +1,1330 @@
+"""1-on-1 WeChat <-> Native Telegram P2P VoIP audio/video call bridge (`py-tgcalls` + Relay User).
+
+Design invariants:
+- Strictly 1-on-1 direct friend calls ONLY (group/conference calls are rejected/ignored).
+- Uses an auxiliary Telegram user session (`relay.session`) to ring/answer the owner's main
+  Telegram account with native 1-on-1 P2P VoIP calls (`phone.requestCall` / `phone.acceptCall`).
+- Lazily loads `pytgcalls` / `ntgcalls` only when the auxiliary relay account is active so
+  memory usage stays zero-overhead when unused.
+- Bridges full-duplex 48 kHz mono 10 ms PCM16LE (`960 B`) audio and `640x360` 15 fps `I420`
+  video frames over `wechatd`'s `/v1/calls/{call_id}/media` binary WebSocket.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import struct
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+import aiohttp
+from telethon import Button
+from telethon.tl import types
+from telethon.tl.functions.contacts import AddContactRequest, ImportContactsRequest
+
+from .client import WeChatdError
+from .formatting import escape_html
+
+if TYPE_CHECKING:
+    from .core import BridgeCore
+
+log = logging.getLogger(__name__)
+
+CALL_CALLBACK_PREFIX = "wxcall:"
+
+# Binary WebSocket media framing matching `wechat_box.voip`
+VOIP_FRAME_MAGIC = 0x57
+VOIP_KIND_AUDIO = 1
+VOIP_KIND_VIDEO = 2
+_FRAME_HDR = struct.Struct("!BBHHH")
+VOIP_HEADER_SIZE = _FRAME_HDR.size
+
+VOIP_AUDIO_SAMPLE_RATE = 48000
+VOIP_AUDIO_CHANNELS = 1
+VOIP_AUDIO_FRAME_BYTES = (VOIP_AUDIO_SAMPLE_RATE // 100) * VOIP_AUDIO_CHANNELS * 2  # 960 bytes (10 ms)
+
+VOIP_VIDEO_WIDTH = 640
+VOIP_VIDEO_HEIGHT = 360
+VOIP_VIDEO_FPS = 15
+
+
+@dataclass(frozen=True)
+class VoipVideoProfile:
+    """Self-contained VoIP video quality tier (`360p`, `480p`, `720p`) for `tg-bridge`."""
+
+    name: str
+    long_side: int
+    short_side: int
+    fps: int
+
+
+VOIP_VIDEO_PRESETS: dict[str, VoipVideoProfile] = {
+    "360p": VoipVideoProfile(name="360p", long_side=640, short_side=360, fps=15),
+    "480p": VoipVideoProfile(name="480p", long_side=854, short_side=480, fps=20),
+    "720p": VoipVideoProfile(name="720p", long_side=1280, short_side=720, fps=24),
+}
+
+_QUALITY_ALIASES: dict[str, str] = {
+    "360": "360p",
+    "360p": "360p",
+    "low": "360p",
+    "480": "480p",
+    "480p": "480p",
+    "sd": "480p",
+    "medium": "480p",
+    "720": "720p",
+    "720p": "720p",
+    "hd": "720p",
+    "high": "720p",
+}
+
+
+def resolve_voip_video_profile(quality: str | VoipVideoProfile | None = "360p") -> VoipVideoProfile:
+    if isinstance(quality, VoipVideoProfile):
+        return quality
+    key = _QUALITY_ALIASES.get(str(quality or "").strip().lower(), "360p")
+    return VOIP_VIDEO_PRESETS[key]
+
+
+def resolve_voip_video_dimensions(
+    grab_width: int,
+    grab_height: int,
+    *,
+    quality: str | VoipVideoProfile | None = "360p",
+    auto_orientation: bool = True,
+) -> tuple[int, int]:
+    profile = resolve_voip_video_profile(quality)
+    if auto_orientation and int(grab_height) > int(grab_width):
+        w, h = profile.short_side, profile.long_side
+    else:
+        w, h = profile.long_side, profile.short_side
+    return (w - (w % 2), h - (h % 2))
+
+
+def pack_voip_frame(
+    kind: int,
+    param1: int,
+    param2: int,
+    payload: bytes | bytearray | memoryview,
+    *,
+    rotation: int = 0,
+) -> bytes:
+    hdr = _FRAME_HDR.pack(
+        VOIP_FRAME_MAGIC,
+        int(kind) & 0xFF,
+        int(param1) & 0xFFFF,
+        int(param2) & 0xFFFF,
+        int(rotation) & 0xFFFF,
+    )
+    return hdr + bytes(payload)
+
+
+def unpack_voip_frame(data: bytes | bytearray | memoryview) -> tuple[int, int, int, int, bytes]:
+    mv = memoryview(data)
+    if len(mv) < VOIP_HEADER_SIZE:
+        raise ValueError(f"Truncated VoIP frame ({len(mv)} bytes)")
+    magic, kind, p1, p2, rot = _FRAME_HDR.unpack_from(mv, 0)
+    if magic != VOIP_FRAME_MAGIC:
+        raise ValueError(f"Bad VoIP frame magic 0x{magic:02x}")
+    payload = bytes(mv[VOIP_HEADER_SIZE:])
+    if kind == VOIP_KIND_VIDEO:
+        expected = (p1 * p2 * 3) // 2
+        if p1 <= 0 or p2 <= 0 or len(payload) != expected:
+            raise ValueError(f"Invalid I420 frame length {len(payload)} for {p1}x{p2}")
+    return kind, p1, p2, rot, payload
+
+
+def _format_mmss(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    mins, rem = divmod(sec, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{rem:02d}"
+    return f"{mins:02d}:{rem:02d}"
+
+
+@runtime_checkable
+class TgP2PCallDriver(Protocol):
+    """Injectable native Telegram 1-on-1 P2P VoIP driver interface."""
+
+    def bind_callbacks(
+        self,
+        *,
+        on_audio_frame: Callable[[int, bytes], Awaitable[None]],
+        on_video_frame: Callable[[int, int, int, int, bytes], Awaitable[None]],
+        on_remote_hangup: Callable[[int, str], Awaitable[None]],
+        on_incoming_call: Callable[[int], Awaitable[None]],
+    ) -> None: ...
+
+    async def connect_p2p(
+        self,
+        user_id: int,
+        *,
+        video: bool = False,
+        record_camera: bool = False,
+        timeout: int = 55,
+        video_width: int = 0,
+        video_height: int = 0,
+        video_fps: int = 0,
+    ) -> str: ...
+
+    async def send_audio(self, user_id: int, pcm_bytes: bytes) -> None: ...
+
+    async def send_video(self, user_id: int, width: int, height: int, i420_bytes: bytes) -> None: ...
+
+    async def leave(self, user_id: int) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+class PyTgCallsP2PDriver:
+    """Production `py-tgcalls` / `ntgcalls` driver bound to the auxiliary Relay Telethon client."""
+
+    def __init__(self, relay_client: Any, *, video_quality: str | VoipVideoProfile = "360p") -> None:
+        self._relay = relay_client
+        self._default_profile = resolve_voip_video_profile(video_quality)
+        self._pytg: Any = None
+        self._started = False
+        self._start_lock = asyncio.Lock()
+
+        self._tx_audio_buf = bytearray()
+        self._rx_audio_buf = bytearray()
+
+        self._on_audio_frame: Callable[[int, bytes], Awaitable[None]] | None = None
+        self._on_video_frame: Callable[[int, int, int, int, bytes], Awaitable[None]] | None = None
+        self._on_remote_hangup: Callable[[int, str], Awaitable[None]] | None = None
+        self._on_incoming_call: Callable[[int], Awaitable[None]] | None = None
+
+    def bind_callbacks(
+        self,
+        *,
+        on_audio_frame: Callable[[int, bytes], Awaitable[None]],
+        on_video_frame: Callable[[int, int, int, int, bytes], Awaitable[None]],
+        on_remote_hangup: Callable[[int, str], Awaitable[None]],
+        on_incoming_call: Callable[[int], Awaitable[None]],
+    ) -> None:
+        self._on_audio_frame = on_audio_frame
+        self._on_video_frame = on_video_frame
+        self._on_remote_hangup = on_remote_hangup
+        self._on_incoming_call = on_incoming_call
+
+    async def ensure_started(self) -> Any:
+        if self._started and self._pytg is not None:
+            return self._pytg
+        async with self._start_lock:
+            if self._started and self._pytg is not None:
+                return self._pytg
+
+            from ntgcalls import VideoRotation
+            from pytgcalls import PyTgCalls, filters
+            from pytgcalls.types import ChatUpdate, Device, Direction, StreamFrames
+
+            call_py = PyTgCalls(self._relay)
+
+            rot_map = {
+                VideoRotation.VIDEO_ROTATION_0: 0,
+                VideoRotation.VIDEO_ROTATION_90: 90,
+                VideoRotation.VIDEO_ROTATION_180: 180,
+                VideoRotation.VIDEO_ROTATION_270: 270,
+            }
+
+            @call_py.on_update(filters.stream_frame(Direction.INCOMING, Device.MICROPHONE))
+            async def _on_mic_frames(_: Any, update: StreamFrames) -> None:
+                cb = self._on_audio_frame
+                if cb is None or not update.frames:
+                    return
+                # P2P call has a single remote peer; slice into exact 10 ms (960 B) frames
+                self._rx_audio_buf.extend(update.frames[0].frame)
+                while len(self._rx_audio_buf) >= VOIP_AUDIO_FRAME_BYTES:
+                    chunk = bytes(self._rx_audio_buf[:VOIP_AUDIO_FRAME_BYTES])
+                    del self._rx_audio_buf[:VOIP_AUDIO_FRAME_BYTES]
+                    await cb(int(update.chat_id), chunk)
+
+            @call_py.on_update(filters.stream_frame(Direction.INCOMING, Device.CAMERA))
+            async def _on_cam_frames(_: Any, update: StreamFrames) -> None:
+                cb = self._on_video_frame
+                if cb is None or not update.frames:
+                    return
+                fr = update.frames[0]
+                w = int(fr.info.width or 0)
+                h = int(fr.info.height or 0)
+                if w <= 0 or h <= 0 or not fr.frame:
+                    return
+                deg = int(rot_map.get(fr.info.rotation, 0))
+                await cb(int(update.chat_id), w, h, deg, fr.frame)
+
+            @call_py.on_update(filters.chat_update(ChatUpdate.Status.LEFT_CALL))
+            async def _on_left(_: Any, update: ChatUpdate) -> None:
+                cb = self._on_remote_hangup
+                if cb is not None:
+                    await cb(int(update.chat_id), str(update.status))
+
+            @call_py.on_update(filters.chat_update(ChatUpdate.Status.INCOMING_CALL))
+            async def _on_incoming(_: Any, update: ChatUpdate) -> None:
+                cb = self._on_incoming_call
+                if cb is not None:
+                    await cb(int(update.chat_id))
+
+            await call_py.start()
+            self._pytg = call_py
+            self._started = True
+            log.info("PyTgCalls P2P VoIP engine initialized on auxiliary relay account")
+            return call_py
+
+    async def connect_p2p(
+        self,
+        user_id: int,
+        *,
+        video: bool = False,
+        record_camera: bool = False,
+        timeout: int = 55,
+        video_width: int = 0,
+        video_height: int = 0,
+        video_fps: int = 0,
+    ) -> str:
+        from pytgcalls.exceptions import CallBusy, CallDeclined, CallDiscarded, TimedOutAnswer
+        from pytgcalls.types import CallConfig, ExternalMedia, MediaStream, RecordStream
+        from pytgcalls.types.raw import AudioParameters, VideoParameters
+
+        call_py = await self.ensure_started()
+        self._tx_audio_buf.clear()
+        self._rx_audio_buf.clear()
+
+        vw = int(video_width) if int(video_width) > 0 else self._default_profile.long_side
+        vh = int(video_height) if int(video_height) > 0 else self._default_profile.short_side
+        vfps = int(video_fps) if int(video_fps) > 0 else self._default_profile.fps
+        vw -= vw % 2
+        vh -= vh % 2
+
+        audio_params = AudioParameters(bitrate=VOIP_AUDIO_SAMPLE_RATE, channels=VOIP_AUDIO_CHANNELS)
+        video_params = VideoParameters(
+            width=max(64, vw),
+            height=max(64, vh),
+            frame_rate=max(5, vfps),
+        )
+        ext_media = (ExternalMedia.AUDIO | ExternalMedia.VIDEO) if video else ExternalMedia.AUDIO
+
+        try:
+            await call_py.play(
+                int(user_id),
+                MediaStream(
+                    ext_media,
+                    audio_parameters=audio_params,
+                    video_parameters=video_params,
+                ),
+                config=CallConfig(timeout=max(10, int(timeout))),
+            )
+            await call_py.record(
+                int(user_id),
+                RecordStream(
+                    audio=True,
+                    audio_parameters=audio_params,
+                    camera=bool(video and record_camera),
+                ),
+            )
+            return "connected"
+        except CallBusy:
+            return "busy"
+        except CallDeclined:
+            return "declined"
+        except CallDiscarded:
+            return "discarded"
+        except TimedOutAnswer:
+            return "timeout"
+
+    async def send_audio(self, user_id: int, pcm_bytes: bytes) -> None:
+        if not self._started or self._pytg is None or not pcm_bytes:
+            return
+        from pytgcalls.exceptions import NotInCallError
+        from pytgcalls.types import Device
+
+        self._tx_audio_buf.extend(pcm_bytes)
+        while len(self._tx_audio_buf) >= VOIP_AUDIO_FRAME_BYTES:
+            chunk = bytes(self._tx_audio_buf[:VOIP_AUDIO_FRAME_BYTES])
+            del self._tx_audio_buf[:VOIP_AUDIO_FRAME_BYTES]
+            try:
+                await self._pytg.send_frame(int(user_id), Device.MICROPHONE, chunk)
+            except NotInCallError:
+                self._tx_audio_buf.clear()
+                return
+
+    async def send_video(self, user_id: int, width: int, height: int, i420_bytes: bytes) -> None:
+        if not self._started or self._pytg is None or not i420_bytes:
+            return
+        from pytgcalls.exceptions import NotInCallError
+        from pytgcalls.types import Device, Frame
+
+        try:
+            await self._pytg.send_frame(
+                int(user_id),
+                Device.CAMERA,
+                i420_bytes,
+                Frame.Info(width=int(width), height=int(height)),
+            )
+        except NotInCallError:
+            return
+
+    async def leave(self, user_id: int) -> None:
+        if not self._started or self._pytg is None:
+            return
+        self._tx_audio_buf.clear()
+        self._rx_audio_buf.clear()
+        with contextlib.suppress(Exception):
+            await self._pytg.leave_call(int(user_id))
+
+    async def close(self) -> None:
+        self._tx_audio_buf.clear()
+        self._rx_audio_buf.clear()
+
+
+@dataclass
+class BridgedCallSession:
+    """Tracks the paired state of a 1-on-1 WeChat call and its native Telegram P2P leg."""
+
+    call_id: str
+    thread_id: str
+    peer_name: str
+    media: str  # "voice" | "video"
+    direction: str  # "inbound" | "outbound"
+    wx_state: str  # "ringing_in" | "dialing_out" | "connected" | "ended"
+    tg_state: str = "idle"  # "idle" | "ringing" | "connected" | "ended"
+    muted: bool = False
+    virtual_cam_ready: bool = False
+    video_quality: str = "360p"
+    video_width: int = 0
+    video_height: int = 0
+    video_fps: int = 0
+    owner_id: int = 0
+    card_chat_id: int = 0
+    card_topic_id: int = 0
+    card_msg_id: int | None = None
+    started_at: float = field(default_factory=time.monotonic)
+    connected_at: float | None = None
+    worker_task: asyncio.Task[None] | None = None
+    media_ws: aiohttp.ClientWebSocketResponse | None = None
+    closing: bool = False
+
+
+class CallBridgeManager:
+    """Orchestrates 1-on-1 WeChat <-> Native Telegram P2P calls via the auxiliary Relay account."""
+
+    def __init__(
+        self,
+        core: BridgeCore,
+        *,
+        driver: TgP2PCallDriver | None = None,
+        ring_timeout_sec: int = 55,
+        video_quality: str | VoipVideoProfile = "360p",
+        auto_orientation: bool = True,
+    ) -> None:
+        self.core = core
+        self._driver: TgP2PCallDriver | None = driver
+        self.ring_timeout_sec = max(10, int(ring_timeout_sec))
+        self.video_profile = resolve_voip_video_profile(video_quality)
+        self.auto_orientation = bool(auto_orientation)
+        self._session: BridgedCallSession | None = None
+        self._lock = asyncio.Lock()
+        self._relay_me_cache: Any = None
+        if self._driver is not None:
+            self._bind_driver(self._driver)
+
+    def _bind_driver(self, drv: TgP2PCallDriver) -> None:
+        drv.bind_callbacks(
+            on_audio_frame=self._on_tg_audio_frame,
+            on_video_frame=self._on_tg_video_frame,
+            on_remote_hangup=self._on_tg_remote_hangup,
+            on_incoming_call=self._on_tg_incoming_call,
+        )
+
+    def _get_or_create_driver(self) -> TgP2PCallDriver | None:
+        if self._driver is not None:
+            return self._driver
+        if self.core.relay is None or not self.core.relay_ready:
+            return None
+        self._driver = PyTgCallsP2PDriver(self.core.relay, video_quality=self.video_profile)
+        self._bind_driver(self._driver)
+        return self._driver
+
+    @property
+    def active_session(self) -> BridgedCallSession | None:
+        return self._session
+
+    async def ensure_driver_ready(self) -> None:
+        """Start PyTgCalls listener on the relay account if authorized and sync mutual contacts."""
+        if not self.core.relay_ready or self.core.relay is None:
+            return
+        drv = self._get_or_create_driver()
+        if isinstance(drv, PyTgCallsP2PDriver):
+            with contextlib.suppress(Exception):
+                await drv.ensure_started()
+        await self.sync_mutual_call_contacts()
+
+    async def get_relay_summary(self) -> str:
+        """Human-readable auxiliary relay account status line for `/status`."""
+        if self.core.relay is None or not self.core.relay_ready:
+            return "未授权（发送 <code>/login relay</code> 配置后启用原生单聊电话）"
+        try:
+            me = self._relay_me_cache or await self.core.relay.get_me()
+            self._relay_me_cache = me
+            uname = getattr(me, "username", None)
+            uid = getattr(me, "id", "")
+            fname = getattr(me, "first_name", "") or ""
+            tag = f"@{uname}" if uname else (fname or str(uid))
+            return f"✅ 已就绪 ({escape_html(tag)}, ID <code>{uid}</code>)"
+        except Exception:
+            return "✅ 已授权"
+
+    async def validate_relay_not_owner(self) -> str | None:
+        """Reject `/login relay` if the user accidentally signed into their own main owner account."""
+        if self.core.relay is None:
+            return "未配置辅助通话客户端。"
+        try:
+            me = await self.core.relay.get_me()
+        except Exception as exc:
+            return f"无法读取辅助号信息：{exc}"
+        if me is None:
+            return "辅助号登录未完成。"
+
+        relay_id = int(getattr(me, "id", 0) or 0)
+        owner_id = int(self.core.store.owner or 0)
+        if not owner_id and self.core.user is not None and self.core.user_ready:
+            with contextlib.suppress(Exception):
+                u_me = await self.core.user.get_me()
+                owner_id = int(getattr(u_me, "id", 0) or 0)
+
+        if owner_id and relay_id == owner_id:
+            with contextlib.suppress(Exception):
+                await self.core.relay.log_out()
+            self._relay_me_cache = None
+            return (
+                "检测到你登录的是主人自己的 Telegram 账号！自己无法给自己拨打原生 TG 电话，"
+                "请换用另一个独立的辅助 Telegram 小号。"
+            )
+
+        self._relay_me_cache = me
+        return None
+
+    async def sync_mutual_call_contacts(self, *, caller_label: str = "") -> None:
+        """Establish mutual contact trust & entity cache between `user` (owner) and `relay`."""
+        relay = self.core.relay
+        user = self.core.user
+        if relay is None or not self.core.relay_ready or not callable(relay):
+            return
+
+        with contextlib.suppress(Exception):
+            relay_me = self._relay_me_cache or await asyncio.wait_for(relay.get_me(), timeout=3.0)
+            self._relay_me_cache = relay_me
+            owner_me = None
+            if user is not None and self.core.user_ready and callable(user):
+                owner_me = await asyncio.wait_for(user.get_me(), timeout=3.0)
+
+            # 1. Help `relay` resolve & cache `owner` so `relay` can always place P2P calls to `owner_id`
+            if owner_me is not None:
+                o_phone = str(getattr(owner_me, "phone", "") or "").strip()
+                o_uname = str(getattr(owner_me, "username", "") or "").strip()
+                if o_phone:
+                    await asyncio.wait_for(
+                        relay(
+                            ImportContactsRequest(
+                                contacts=[
+                                    types.InputPhoneContact(
+                                        client_id=1,
+                                        phone=f"+{o_phone.lstrip('+')}",
+                                        first_name="Owner",
+                                        last_name="",
+                                    )
+                                ]
+                            )
+                        ),
+                        timeout=3.0,
+                    )
+                elif o_uname:
+                    await asyncio.wait_for(relay.get_entity(o_uname), timeout=3.0)
+
+            # 2. Help `owner` trust `relay` (bypassing "Calls: My Contacts") & show dynamic WeChat caller ID!
+            if user is not None and self.core.user_ready and callable(user) and relay_me is not None:
+                r_phone = str(getattr(relay_me, "phone", "") or "").strip()
+                r_uname = str(getattr(relay_me, "username", "") or "").strip()
+                first_name = (caller_label or "📞 微信通话助手").strip()[:40]
+                if r_phone:
+                    await asyncio.wait_for(
+                        user(
+                            ImportContactsRequest(
+                                contacts=[
+                                    types.InputPhoneContact(
+                                        client_id=2,
+                                        phone=f"+{r_phone.lstrip('+')}",
+                                        first_name=first_name,
+                                        last_name="",
+                                    )
+                                ]
+                            )
+                        ),
+                        timeout=2.0,
+                    )
+                elif r_uname:
+                    r_ent = await asyncio.wait_for(user.get_input_entity(r_uname), timeout=2.0)
+                    await asyncio.wait_for(
+                        user(
+                            AddContactRequest(
+                                id=r_ent,
+                                first_name=first_name,
+                                last_name="",
+                                phone="",
+                            )
+                        ),
+                        timeout=2.0,
+                    )
+
+    def _render_call_card(
+        self,
+        sess: BridgedCallSession,
+        *,
+        headline: str,
+        detail: str = "",
+        ended: bool = False,
+    ) -> tuple[str, list[list[Any]] | None]:
+        icon = "📹" if sess.media == "video" else "📞"
+        kind_label = "视频通话" if sess.media == "video" else "语音通话"
+        peer = escape_html(sess.peer_name or sess.thread_id or "微信好友")
+        lines = [f"{icon} <b>{headline}</b>", f"好友：<b>{peer}</b>（单聊{kind_label}）"]
+        if sess.media == "video" and not ended and sess.video_width > 0 and sess.video_height > 0:
+            orient = "竖屏" if sess.video_height > sess.video_width else "横屏"
+            qname = escape_html(sess.video_quality or self.video_profile.name)
+            fps = sess.video_fps or self.video_profile.fps
+            lines.append(f"画质：<code>{sess.video_width}×{sess.video_height} @ {fps}fps</code>（{qname} · {orient}）")
+        if sess.muted and not ended:
+            lines.append("麦克风：🔇 已静音")
+        if detail:
+            lines.append(detail)
+        text = "\n".join(lines)
+
+        if ended:
+            return text, None
+
+        rows: list[list[Any]] = []
+        cid = sess.call_id
+        if sess.wx_state == "ringing_in" and sess.tg_state != "connected":
+            if self.core.relay_ready:
+                rows.append(
+                    [
+                        Button.inline("📲 呼叫我的 TG 接听", f"{CALL_CALLBACK_PREFIX}ring:{cid}"),
+                        Button.inline("❌ 拒接", f"{CALL_CALLBACK_PREFIX}reject:{cid}"),
+                    ]
+                )
+            else:
+                rows.append([Button.inline("❌ 拒接微信来电", f"{CALL_CALLBACK_PREFIX}reject:{cid}")])
+        else:
+            mute_btn = (
+                Button.inline("🔊 取消静音", f"{CALL_CALLBACK_PREFIX}unmute:{cid}")
+                if sess.muted
+                else Button.inline("🔇 静音麦克风", f"{CALL_CALLBACK_PREFIX}mute:{cid}")
+            )
+            rows.append(
+                [
+                    mute_btn,
+                    Button.inline("📴 挂断通话", f"{CALL_CALLBACK_PREFIX}hangup:{cid}"),
+                ]
+            )
+        return text, rows
+
+    async def _send_or_update_card(
+        self,
+        sess: BridgedCallSession,
+        *,
+        headline: str,
+        detail: str = "",
+        ended: bool = False,
+    ) -> None:
+        if not sess.card_chat_id or self.core.bot is None:
+            return
+        text, buttons = self._render_call_card(sess, headline=headline, detail=detail, ended=ended)
+        if sess.card_msg_id is not None:
+            try:
+                await self.core.bot.edit_message(
+                    sess.card_chat_id,
+                    sess.card_msg_id,
+                    text,
+                    buttons=buttons,
+                    parse_mode="html",
+                )
+                return
+            except Exception:
+                if ended:
+                    return
+        send_kw: dict[str, Any] = {"parse_mode": "html"}
+        if buttons:
+            send_kw["buttons"] = buttons
+        if sess.card_topic_id:
+            send_kw["reply_to"] = sess.card_topic_id
+        with contextlib.suppress(Exception):
+            sent = await self.core.bot.send_message(sess.card_chat_id, text, **send_kw)
+            sess.card_msg_id = getattr(sent, "id", None)
+
+    async def _resolve_notify_target(self, thread_id: str, peer_name: str) -> tuple[int, int]:
+        owner = int(self.core.store.owner or 0)
+        if thread_id and not thread_id.endswith(("@chatroom", "@im.chatroom")) and not thread_id.startswith("gh_"):
+            try:
+                chat_id, topic_id = await self.core.resolve_target(
+                    thread_id,
+                    is_group=False,
+                    is_official_account=False,
+                    fallback_name=peer_name or thread_id,
+                )
+                if chat_id:
+                    return int(chat_id), int(topic_id or 0)
+            except Exception:
+                log.debug("Falling back to owner private chat for call card (%s)", thread_id, exc_info=True)
+        return owner, 0
+
+    async def _on_tg_audio_frame(self, chat_id: int, pcm_bytes: bytes) -> None:
+        sess = self._session
+        if sess is None or sess.closing or sess.muted or int(chat_id) != sess.owner_id:
+            return
+        ws = sess.media_ws
+        if ws is not None and not ws.closed:
+            frame = pack_voip_frame(
+                VOIP_KIND_AUDIO,
+                VOIP_AUDIO_SAMPLE_RATE,
+                VOIP_AUDIO_CHANNELS,
+                pcm_bytes,
+            )
+            with contextlib.suppress(Exception):
+                await ws.send_bytes(frame)
+
+    async def _on_tg_video_frame(
+        self,
+        chat_id: int,
+        width: int,
+        height: int,
+        rotation: int,
+        i420_bytes: bytes,
+    ) -> None:
+        sess = self._session
+        if (
+            sess is None
+            or sess.closing
+            or sess.media != "video"
+            or not sess.virtual_cam_ready
+            or int(chat_id) != sess.owner_id
+        ):
+            return
+        ws = sess.media_ws
+        if ws is not None and not ws.closed:
+            frame = pack_voip_frame(VOIP_KIND_VIDEO, width, height, i420_bytes, rotation=rotation)
+            with contextlib.suppress(Exception):
+                await ws.send_bytes(frame)
+
+    async def _on_tg_remote_hangup(self, chat_id: int, _status_name: str) -> None:
+        sess = self._session
+        if sess is None or sess.closing or int(chat_id) != sess.owner_id:
+            return
+        await self._terminate_both_legs(sess, reason="tg_hangup", hangup_wx=True, hangup_tg=False)
+
+    async def _on_tg_incoming_call(self, chat_id: int) -> None:
+        """If the owner calls the Relay account directly while a WeChat 1v1 call is ringing, answer & bridge it!"""
+        owner = int(self.core.store.owner or 0)
+        if not owner or int(chat_id) != owner:
+            drv = self._get_or_create_driver()
+            if drv is not None:
+                await drv.leave(int(chat_id))
+            return
+
+        sess = self._session
+        if sess is not None and sess.wx_state == "ringing_in" and sess.tg_state != "connected":
+            if sess.worker_task is None or sess.worker_task.done():
+                sess.worker_task = asyncio.create_task(
+                    self._bridge_inbound_worker(sess),
+                    name=f"call-inbound-{sess.call_id}",
+                )
+            return
+
+        # No ringing WeChat call: decline cleanly and hint `/call` or `/vcall`
+        drv = self._get_or_create_driver()
+        if drv is not None:
+            await drv.leave(owner)
+        if self.core.bot is not None:
+            with contextlib.suppress(Exception):
+                await self.core.bot.send_message(
+                    owner,
+                    "💡 当前没有待接听的微信来电。\n如需主动呼叫微信好友，请在好友会话中发送 <code>/call</code>（语音）或 <code>/vcall</code>（视频）。",
+                    parse_mode="html",
+                )
+
+    def _extract_video_spec(self, data: dict[str, Any]) -> tuple[str, int, int, int]:
+        qname = resolve_voip_video_profile(data.get("video_quality") or self.video_profile).name
+        prof = resolve_voip_video_profile(qname)
+        vw = int(data.get("video_width") or 0)
+        vh = int(data.get("video_height") or 0)
+        vfps = int(data.get("video_fps") or prof.fps)
+        if vw <= 0 or vh <= 0:
+            raw_b = data.get("window_bounds")
+            if isinstance(raw_b, (list, tuple)) and len(raw_b) >= 4:
+                vw, vh = resolve_voip_video_dimensions(
+                    int(raw_b[2]),
+                    int(raw_b[3]),
+                    quality=prof,
+                    auto_orientation=self.auto_orientation,
+                )
+            elif self.auto_orientation:
+                vw, vh = prof.short_side, prof.long_side
+            else:
+                vw, vh = prof.long_side, prof.short_side
+        return qname, vw, vh, vfps
+
+    async def _pump_wechat_media_ws(self, sess: BridgedCallSession, drv: TgP2PCallDriver) -> None:
+        """Pump downlink audio & video from `wechatd` WebSocket into Telegram P2P WebRTC stream."""
+        if not sess.call_id or sess.closing:
+            return
+        try:
+            async with self.core.wechat.connect_call_media(sess.call_id) as ws:
+                sess.media_ws = ws
+                async for msg in ws:
+                    if sess.closing or self._session is not sess:
+                        break
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        with contextlib.suppress(Exception):
+                            meta = msg.json()
+                            if isinstance(meta, dict) and meta.get("type") == "media.ready":
+                                vmeta = meta.get("video") if isinstance(meta.get("video"), dict) else {}
+                                sess.virtual_cam_ready = bool(vmeta.get("uplink_enabled", sess.virtual_cam_ready))
+                                if vmeta.get("quality"):
+                                    sess.video_quality = resolve_voip_video_profile(str(vmeta["quality"])).name
+                                if int(vmeta.get("width") or 0) > 0:
+                                    sess.video_width = int(vmeta["width"])
+                                if int(vmeta.get("height") or 0) > 0:
+                                    sess.video_height = int(vmeta["height"])
+                                if int(vmeta.get("fps") or 0) > 0:
+                                    sess.video_fps = int(vmeta["fps"])
+                    elif msg.type == aiohttp.WSMsgType.BINARY:
+                        try:
+                            kind, p1, p2, _rot, payload = unpack_voip_frame(msg.data)
+                        except ValueError:
+                            continue
+                        if kind == VOIP_KIND_AUDIO:
+                            await drv.send_audio(sess.owner_id, payload)
+                        elif kind == VOIP_KIND_VIDEO and sess.media == "video":
+                            if (p1, p2) != (sess.video_width, sess.video_height):
+                                sess.video_width, sess.video_height = p1, p2
+                            await drv.send_video(sess.owner_id, p1, p2, payload)
+                    elif msg.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING,
+                        aiohttp.WSMsgType.CLOSED,
+                        aiohttp.WSMsgType.ERROR,
+                    ):
+                        break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not sess.closing:
+                log.warning("WeChat VoIP media WebSocket ended (%s): %s", sess.call_id, exc)
+        finally:
+            if sess.media_ws is not None:
+                sess.media_ws = None
+
+    async def _bridge_inbound_worker(self, sess: BridgedCallSession) -> None:
+        drv = self._get_or_create_driver()
+        if drv is None or not sess.owner_id:
+            return
+
+        sess.tg_state = "ringing"
+        media_badge = "📹" if sess.media == "video" else "📞"
+        await self.sync_mutual_call_contacts(caller_label=f"微信·{sess.peer_name} {media_badge}")
+
+        outcome = await drv.connect_p2p(
+            sess.owner_id,
+            video=(sess.media == "video"),
+            record_camera=sess.virtual_cam_ready,
+            timeout=self.ring_timeout_sec,
+            video_width=sess.video_width,
+            video_height=sess.video_height,
+            video_fps=sess.video_fps,
+        )
+        if sess.closing or self._session is not sess:
+            await drv.leave(sess.owner_id)
+            return
+
+        if outcome == "connected":
+            sess.tg_state = "connected"
+            try:
+                await self.core.wechat.answer_call(sess.call_id)
+            except Exception as exc:
+                log.warning("Failed answering WeChat call %s: %s", sess.call_id, exc)
+                await self._terminate_both_legs(
+                    sess,
+                    reason="wx_answer_failed",
+                    hangup_wx=True,
+                    hangup_tg=True,
+                    custom_detail=f"⚠️ 接听微信通话窗口失败：{escape_html(str(exc))}",
+                )
+                return
+
+            sess.wx_state = "connected"
+            sess.connected_at = time.monotonic()
+            cam_note = ""
+            if sess.media == "video" and not sess.virtual_cam_ready:
+                cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
+            await self._send_or_update_card(sess, headline="微信单聊通话中", detail=cam_note)
+            await self._pump_wechat_media_ws(sess, drv)
+            return
+
+        sess.tg_state = "idle"
+        if outcome == "declined":
+            await self._terminate_both_legs(
+                sess,
+                reason="rejected",
+                hangup_wx=True,
+                hangup_tg=False,
+                reject_wx=True,
+            )
+        elif outcome in {"busy", "timeout", "discarded"} and not sess.closing and self._session is sess:
+            await self._send_or_update_card(
+                sess,
+                headline="微信单聊来电未接起",
+                detail="提示：若微信仍在响铃，可点击下方按钮重新呼叫你的 Telegram 接听。",
+            )
+
+    async def _bridge_outbound_worker(self, sess: BridgedCallSession) -> None:
+        drv = self._get_or_create_driver()
+        if drv is None or not sess.owner_id:
+            return
+
+        sess.tg_state = "ringing"
+        media_badge = "📹" if sess.media == "video" else "📞"
+        await self.sync_mutual_call_contacts(caller_label=f"微信·{sess.peer_name} {media_badge}")
+
+        outcome = await drv.connect_p2p(
+            sess.owner_id,
+            video=(sess.media == "video"),
+            record_camera=sess.virtual_cam_ready,
+            timeout=self.ring_timeout_sec,
+            video_width=sess.video_width,
+            video_height=sess.video_height,
+            video_fps=sess.video_fps,
+        )
+        if sess.closing or self._session is not sess:
+            await drv.leave(sess.owner_id)
+            return
+
+        if outcome != "connected":
+            self._session = None
+            sess.closing = True
+            reason_map = {
+                "declined": "你已取消接听 Telegram 回拨，未向微信好友发起呼叫。",
+                "busy": "你的 Telegram 当前正忙，未能建立通话。",
+                "timeout": "Telegram 回拨超时未接听，已取消外呼。",
+            }
+            await self._send_or_update_card(
+                sess,
+                headline="单聊外呼已取消",
+                detail=reason_map.get(outcome, "Telegram 通话未建立，已取消外呼。"),
+                ended=True,
+            )
+            return
+
+        sess.tg_state = "connected"
+        await self._send_or_update_card(
+            sess,
+            headline="正在拨打微信好友...",
+            detail="已在微信端发起呼叫，请在电话中等待对方接听。",
+        )
+
+        try:
+            res = await self.core.wechat.dial_call(sess.thread_id, media=sess.media)
+        except Exception as exc:
+            await drv.leave(sess.owner_id)
+            self._session = None
+            sess.closing = True
+            await self._send_or_update_card(
+                sess,
+                headline="发起微信单聊通话失败",
+                detail=f"⚠️ {escape_html(str(exc))}",
+                ended=True,
+            )
+            return
+
+        call_obj = res.get("call") if isinstance(res.get("call"), dict) else {}
+        sess.call_id = str(call_obj.get("call_id") or sess.call_id)
+        sess.wx_state = str(call_obj.get("state") or "dialing_out")
+        sess.virtual_cam_ready = bool(call_obj.get("virtual_cam_ready", sess.virtual_cam_ready))
+        qname, vw, vh, vfps = self._extract_video_spec(call_obj)
+        sess.video_quality, sess.video_width, sess.video_height, sess.video_fps = qname, vw, vh, vfps
+        if call_obj.get("peer_name"):
+            sess.peer_name = str(call_obj["peer_name"])
+        if sess.wx_state == "connected" and sess.connected_at is None:
+            sess.connected_at = time.monotonic()
+
+        await self._send_or_update_card(
+            sess,
+            headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+        )
+        await self._pump_wechat_media_ws(sess, drv)
+
+    async def _terminate_both_legs(
+        self,
+        sess: BridgedCallSession,
+        *,
+        reason: str,
+        hangup_wx: bool,
+        hangup_tg: bool,
+        reject_wx: bool = False,
+        duration_sec: int | None = None,
+        custom_detail: str = "",
+    ) -> None:
+        if sess.closing:
+            return
+        sess.closing = True
+        if self._session is sess:
+            self._session = None
+
+        ws = sess.media_ws
+        sess.media_ws = None
+        if ws is not None and not ws.closed:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+        task = sess.worker_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+        if hangup_tg and self._driver is not None and sess.owner_id:
+            with contextlib.suppress(Exception):
+                await self._driver.leave(sess.owner_id)
+
+        if hangup_wx and sess.call_id and not sess.call_id.startswith("pending_"):
+            with contextlib.suppress(Exception):
+                if reject_wx or sess.wx_state == "ringing_in":
+                    await self.core.wechat.reject_call(sess.call_id)
+                else:
+                    await self.core.wechat.hangup_call(sess.call_id)
+
+        elapsed = duration_sec
+        if elapsed is None and sess.connected_at is not None:
+            elapsed = max(0, int(round(time.monotonic() - sess.connected_at)))
+
+        headline_map = {
+            "rejected": "已拒接微信来电",
+            "cancelled": "对方已取消来电" if sess.direction == "inbound" else "已取消呼叫",
+            "tg_hangup": "已挂断微信单聊通话",
+            "hangup": "已挂断微信单聊通话",
+            "remote_ended": "微信单聊通话已结束",
+            "wx_answer_failed": "接听微信来电失败",
+        }
+        headline = headline_map.get(reason, "微信单聊通话已结束")
+        detail = custom_detail
+        if not detail and elapsed and elapsed > 0:
+            detail = f"通话时长：<code>{_format_mmss(elapsed)}</code>"
+        await self._send_or_update_card(sess, headline=headline, detail=detail, ended=True)
+
+    # --- SSE event handlers from wechatd -----------------------------------
+
+    async def on_call_offered(self, data: dict[str, Any], *, event_timestamp: int = 0) -> None:
+        """Handle `call.offered` SSE event for an incoming 1-on-1 WeChat call."""
+        if event_timestamp > 0 and (time.time() - event_timestamp) > 65:
+            log.info("Ignoring stale replayed call.offered event (%ss old)", int(time.time() - event_timestamp))
+            return
+
+        thread_id = str(data.get("thread_id") or "").strip()
+        if thread_id.endswith(("@chatroom", "@im.chatroom")) or thread_id.startswith("gh_"):
+            return
+
+        owner = int(self.core.store.owner or 0)
+        if not owner:
+            return
+
+        call_id = str(data.get("call_id") or "").strip()
+        if not call_id:
+            return
+        peer_name = str(data.get("peer_name") or thread_id or "微信好友").strip()
+        media = "video" if str(data.get("media") or "") == "video" else "voice"
+        vcam_ready = bool(data.get("virtual_cam_ready", False))
+        qname, vw, vh, vfps = self._extract_video_spec(data)
+
+        async with self._lock:
+            if self._session is not None:
+                if self._session.call_id == call_id:
+                    return
+                # Busy with another call -> ignore duplicate offer
+                return
+
+            chat_id, topic_id = await self._resolve_notify_target(thread_id, peer_name)
+            sess = BridgedCallSession(
+                call_id=call_id,
+                thread_id=thread_id,
+                peer_name=peer_name,
+                media=media,
+                direction="inbound",
+                wx_state="ringing_in",
+                virtual_cam_ready=vcam_ready,
+                video_quality=qname,
+                video_width=vw,
+                video_height=vh,
+                video_fps=vfps,
+                owner_id=owner,
+                card_chat_id=chat_id,
+                card_topic_id=topic_id,
+            )
+            self._session = sess
+
+            if self.core.relay_ready:
+                detail = "📲 正在通过辅助号呼叫你的 Telegram，直接接听原生电话即可通话！"
+            else:
+                detail = (
+                    "⚠️ 尚未授权辅助通话 TG 小号（私聊 Bot 发送 <code>/login relay</code> 配置后，"
+                    "微信来电将直接触发手机原生电话响铃）。"
+                )
+            await self._send_or_update_card(sess, headline="收到微信单聊来电", detail=detail)
+
+            if self.core.relay_ready:
+                sess.worker_task = asyncio.create_task(
+                    self._bridge_inbound_worker(sess),
+                    name=f"call-inbound-{call_id}",
+                )
+
+    async def on_call_updated(self, data: dict[str, Any]) -> None:
+        """Handle `call.updated` SSE event from `wechatd`."""
+        call_id = str(data.get("call_id") or "").strip()
+        sess = self._session
+        if sess is None or sess.closing:
+            return
+        if call_id and not sess.call_id.startswith("pending_") and call_id != sess.call_id:
+            return
+
+        new_state = str(data.get("state") or sess.wx_state)
+        sess.wx_state = new_state
+        sess.muted = bool(data.get("muted", sess.muted))
+        if data.get("peer_name"):
+            sess.peer_name = str(data["peer_name"])
+        if data.get("media") in ("voice", "video"):
+            sess.media = str(data["media"])
+        if data.get("video_width") and data.get("video_height"):
+            qname, vw, vh, vfps = self._extract_video_spec(data)
+            sess.video_quality, sess.video_width, sess.video_height, sess.video_fps = qname, vw, vh, vfps
+        if new_state == "connected" and sess.connected_at is None:
+            sess.connected_at = time.monotonic()
+
+        if new_state == "connected":
+            cam_note = ""
+            if sess.media == "video" and not sess.virtual_cam_ready:
+                cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
+            await self._send_or_update_card(sess, headline="微信单聊通话中", detail=cam_note)
+
+    async def on_call_ended(self, data: dict[str, Any]) -> None:
+        """Handle `call.ended` SSE event from `wechatd`."""
+        call_id = str(data.get("call_id") or "").strip()
+        sess = self._session
+        if sess is None or sess.closing:
+            return
+        if call_id and not sess.call_id.startswith("pending_") and call_id != sess.call_id:
+            return
+
+        reason = str(data.get("reason") or "remote_ended")
+        dur_raw = data.get("duration_sec")
+        dur_sec = int(dur_raw) if isinstance(dur_raw, (int, float)) else None
+        await self._terminate_both_legs(
+            sess,
+            reason=reason,
+            hangup_wx=False,
+            hangup_tg=True,
+            duration_sec=dur_sec,
+        )
+
+    # --- Outbound call initiation & slash/button controls ------------------
+
+    async def start_outbound_call(
+        self,
+        *,
+        thread_id: str,
+        peer_name: str = "",
+        media: str = "voice",
+        notify_chat_id: int,
+        notify_topic_id: int = 0,
+    ) -> dict[str, Any]:
+        """Initiate a 1-on-1 outbound WeChat voice or video call from Telegram."""
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            return {"ok": False, "message": "⚠️ 未指定要呼叫的微信单聊好友。"}
+        if clean_tid.endswith(("@chatroom", "@im.chatroom")):
+            return {"ok": False, "message": "⚠️ 仅支持单聊好友音视频通话（不支持微信群通话）。"}
+        if clean_tid.startswith("gh_") or clean_tid in {"weixin", "filehelper"}:
+            return {"ok": False, "message": "⚠️ 公众号或系统账号不支持发起音视频通话。"}
+
+        owner = int(self.core.store.owner or 0)
+        if not owner:
+            return {"ok": False, "message": "⚠️ 桥接尚未绑定主人账号。"}
+        if not self.core.relay_ready or self._get_or_create_driver() is None:
+            return {
+                "ok": False,
+                "message": (
+                    "⚠️ <b>尚未登录辅助通话 Telegram 小号</b>\n"
+                    "请私聊机器人发送 <code>/login relay</code>（数字键盘）或 <code>/login relay qr</code>（扫码）"
+                    "授权一个独立的辅助 TG 小号，即可接打原生单聊语音/视频电话。"
+                ),
+            }
+
+        norm_media = "video" if (media or "").strip().lower() == "video" else "voice"
+        virtual_cam = False
+        remote_quality = self.video_profile.name
+        remote_auto_orient = self.auto_orientation
+        with contextlib.suppress(Exception):
+            snap = await self.core.wechat.calls_current()
+            if snap.get("active_call"):
+                return {"ok": False, "message": "⚠️ 微信端当前已有正在进行的通话，请先发送 <code>/hangup</code> 挂断。"}
+            virtual_cam = bool(snap.get("virtual_cam_ready", False))
+            if snap.get("video_quality"):
+                remote_quality = resolve_voip_video_profile(str(snap["video_quality"])).name
+            if "auto_orientation" in snap:
+                remote_auto_orient = bool(snap["auto_orientation"])
+
+        prof = resolve_voip_video_profile(remote_quality)
+        init_vw, init_vh = (
+            (prof.short_side, prof.long_side)
+            if remote_auto_orient
+            else (prof.long_side, prof.short_side)
+        )
+
+        async with self._lock:
+            if self._session is not None:
+                return {"ok": False, "message": "⚠️ 当前已有正在进行的单聊通话，请先挂断。"}
+
+            resolved_name = peer_name or self.core.contact_display_name(clean_tid) or clean_tid
+            sess = BridgedCallSession(
+                call_id=f"pending_{int(time.time() * 1000)}",
+                thread_id=clean_tid,
+                peer_name=resolved_name,
+                media=norm_media,
+                direction="outbound",
+                wx_state="dialing_out",
+                virtual_cam_ready=virtual_cam,
+                video_quality=prof.name,
+                video_width=init_vw,
+                video_height=init_vh,
+                video_fps=prof.fps,
+                owner_id=owner,
+                card_chat_id=int(notify_chat_id),
+                card_topic_id=int(notify_topic_id or 0),
+            )
+            self._session = sess
+            await self._send_or_update_card(
+                sess,
+                headline="正在呼叫你的 Telegram...",
+                detail="📲 请先接听辅助号打来的 Telegram 原生电话，接通后将立即为你拨打微信好友。",
+            )
+            sess.worker_task = asyncio.create_task(
+                self._bridge_outbound_worker(sess),
+                name=f"call-outbound-{clean_tid}",
+            )
+            return {"ok": True, "call_id": sess.call_id}
+
+    async def hangup_active_call(self) -> tuple[bool, str]:
+        """Hang up any active or ringing 1-on-1 call (from `/hangup`)."""
+        sess = self._session
+        if sess is None:
+            # Best-effort cleanup on wechatd in case state was out of sync
+            with contextlib.suppress(Exception):
+                snap = await self.core.wechat.calls_current()
+                if snap.get("active_call"):
+                    await self.core.wechat.hangup_call()
+                    return True, "📴 已挂断微信端单聊通话。"
+            return False, "当前没有正在进行的单聊通话。"
+
+        await self._terminate_both_legs(
+            sess,
+            reason="hangup",
+            hangup_wx=True,
+            hangup_tg=True,
+        )
+        return True, f"📴 已挂断与 <b>{escape_html(sess.peer_name)}</b> 的单聊通话。"
+
+    async def handle_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle `wxcall:<action>:<call_id>` inline button presses."""
+        _ = (chat_id, msg_id)
+        raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw.startswith(CALL_CALLBACK_PREFIX):
+            return {"toast": "", "alert": False}
+
+        owner = self.core.store.owner
+        if owner is None or sender_id is None or int(sender_id) != int(owner):
+            return {"toast": "⛔ 仅主人可控制通话", "alert": True}
+
+        rest = raw[len(CALL_CALLBACK_PREFIX) :]
+        action, _, call_id = rest.partition(":")
+        action = action.strip().lower()
+        call_id = call_id.strip()
+
+        sess = self._session
+        if sess is None or (call_id and sess.call_id != call_id):
+            if action in {"reject", "hangup"} and call_id and not call_id.startswith("pending_"):
+                with contextlib.suppress(WeChatdError, Exception):
+                    await self.core.wechat.hangup_call(call_id)
+            return {"toast": "该通话已结束", "alert": False}
+
+        if action == "reject":
+            await self._terminate_both_legs(
+                sess,
+                reason="rejected",
+                hangup_wx=True,
+                hangup_tg=True,
+                reject_wx=True,
+            )
+            return {"toast": "❌ 已拒接微信来电", "alert": False}
+
+        if action == "hangup":
+            await self._terminate_both_legs(
+                sess,
+                reason="hangup",
+                hangup_wx=True,
+                hangup_tg=True,
+            )
+            return {"toast": "📴 已挂断通话", "alert": False}
+
+        if action in {"mute", "unmute"}:
+            target_mute = action == "mute"
+            sess.muted = target_mute
+            if not sess.call_id.startswith("pending_"):
+                with contextlib.suppress(Exception):
+                    await self.core.wechat.mute_call(target_mute, call_id=sess.call_id)
+            await self._send_or_update_card(
+                sess,
+                headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+            )
+            return {"toast": "🔇 已静音麦克风" if target_mute else "🔊 已取消静音", "alert": False}
+
+        if action == "ring":
+            if not self.core.relay_ready:
+                return {"toast": "请先私聊 Bot 发送 /login relay 登录辅助号", "alert": True}
+            if sess.worker_task is None or sess.worker_task.done():
+                sess.worker_task = asyncio.create_task(
+                    self._bridge_inbound_worker(sess),
+                    name=f"call-inbound-retry-{sess.call_id}",
+                )
+                return {"toast": "📲 正在重新呼叫你的 Telegram...", "alert": False}
+            return {"toast": "正在呼叫中，请在 Telegram 接听", "alert": False}
+
+        return {"toast": "", "alert": False}
+
+    async def stop(self) -> None:
+        sess = self._session
+        if sess is not None:
+            await self._terminate_both_legs(
+                sess,
+                reason="hangup",
+                hangup_wx=False,
+                hangup_tg=True,
+            )
+        if self._driver is not None:
+            await self._driver.close()

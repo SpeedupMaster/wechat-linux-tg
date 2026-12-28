@@ -40,7 +40,10 @@ from wechat_box.atspi_tree import (
     find_search_input,
     find_send_button,
     find_voice_button,
+    find_voip_action_buttons_pillow,
+    find_voip_dial_button,
     inspect_payment_modal,
+    inspect_voip_window,
     match_template_pillow,
     read_active_chat_title,
     titles_match,
@@ -52,14 +55,18 @@ logger = logging.getLogger(__name__)
 ERROR_STATUS_MAP: dict[str, int] = {
     "bad_request": 400,
     "group_payment_unsupported": 400,
+    "group_call_unsupported": 400,
     "recall_window_expired": 400,
     "not_eligible": 400,
     "unauthorized": 401,
     "not_found": 404,
+    "call_not_found": 404,
     "target_not_found": 404,
     "media_not_found": 404,
     "target_mismatch": 409,
+    "call_busy": 409,
     "revoke_ui_failed": 422,
+    "voip_ui_failed": 422,
     "voice_unavailable": 501,
     "wechat_offline": 503,
     "db_not_ready": 503,
@@ -141,6 +148,7 @@ class UIQueue:
         voice_post_roll_sec: float = 0.15,
         voice_hold_mode: str = "button",
         wechat_running_fn: Callable[[], bool] | None = None,
+        voip_active_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._atspi = atspi
         self._x11 = x11
@@ -154,6 +162,7 @@ class UIQueue:
         self._voice_post_roll_sec = max(0.0, float(voice_post_roll_sec))
         self._voice_hold_mode = voice_hold_mode
         self._wechat_running_fn = wechat_running_fn or (lambda: True)
+        self._voip_active_fn = voip_active_fn or (lambda: False)
 
         self._lock = asyncio.Lock()
         self._queued_count = 0
@@ -582,6 +591,12 @@ class UIQueue:
         self._queued_count += 1
         try:
             async with self._lock:
+                if self._voip_active_fn():
+                    raise UIQueueError(
+                        "voice_unavailable",
+                        "1-on-1 VoIP call is currently active; falling back to audio file",
+                    )
+
                 target = self._watcher.resolve_contact_target(thread_id)
                 if target is None:
                     raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
@@ -917,3 +932,103 @@ class UIQueue:
                 }
         finally:
             self._queued_count -= 1
+
+    def set_voip_active_fn(self, fn: Callable[[], bool]) -> None:
+        """Bind VoipManager active-call predicate so hold-to-talk avoids mic contention."""
+        self._voip_active_fn = fn
+
+    async def dial_voip_call(self, thread_id: str, *, media: str = "voice") -> dict[str, Any]:
+        """Switch to a 1-on-1 direct chat (with strict title verification) and trigger VoIP call."""
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        if clean_tid.endswith(("@chatroom", "@im.chatroom")):
+            raise UIQueueError("group_call_unsupported", "仅支持单聊好友音视频通话（不支持微信群通话）")
+        if clean_tid.startswith("gh_") or clean_tid in {"weixin", "filehelper"}:
+            raise UIQueueError("not_eligible", "公众号或系统账号不支持发起音视频通话")
+
+        norm_media = "video" if (media or "").strip().lower() == "video" else "voice"
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                target = self._watcher.resolve_contact_target(clean_tid)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact: {clean_tid}")
+                if bool(target.get("is_group")):
+                    raise UIQueueError("group_call_unsupported", "仅支持单聊好友音视频通话（不支持微信群通话）")
+
+                root = await self._ensure_active_chat(target)
+                dial_btn = find_voip_dial_button(root, media=norm_media)
+                if dial_btn is None:
+                    label = "视频聊天" if norm_media == "video" else "语音聊天"
+                    raise UIQueueError(
+                        "voip_ui_failed",
+                        f"未在当前单聊窗口找到「{label}」按钮",
+                    )
+
+                clicked = await self._click_node_or_coords(dial_btn)
+                if not clicked:
+                    raise UIQueueError("voip_ui_failed", "未能点击单聊通话发起按钮")
+
+                await self._settle(self._switch_settle_sec)
+                after_root = self._atspi.get_wechat_root()
+                snap = inspect_voip_window(after_root)
+                expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
+                peer_name = snap.peer_name or (expected_titles[0] if expected_titles else clean_tid)
+                return {
+                    "ok": True,
+                    "thread_id": clean_tid,
+                    "media": norm_media,
+                    "peer_name": peer_name,
+                    "window_state": snap.state,
+                    "window_bounds": list(snap.window_bounds),
+                }
+        finally:
+            self._queued_count -= 1
+
+    async def click_voip_control(self, action: str) -> dict[str, Any]:
+        """Click an active/ringing WeChat VoIP window button under the global UI lock."""
+        norm_action = (action or "").strip().lower()
+        if norm_action not in {"answer", "reject", "hangup", "mute", "camera"}:
+            raise UIQueueError("bad_request", f"Unsupported VoIP action: {action!r}")
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                root = self._require_root()
+                snap = inspect_voip_window(root)
+                node_map = {
+                    "answer": snap.answer_button,
+                    "reject": snap.reject_button or snap.hangup_button,
+                    "hangup": snap.hangup_button or snap.reject_button,
+                    "mute": snap.mute_button,
+                    "camera": snap.camera_button,
+                }
+                btn_node = node_map.get(norm_action)
+                clicked_via = ""
+                if btn_node is not None and await self._click_node_or_coords(btn_node):
+                    clicked_via = "atspi"
+                elif norm_action in {"answer", "reject", "hangup"}:
+                    screen_png = await self._x11.capture_screen_png()
+                    bounds = snap.window_bounds if snap.state != "idle" else None
+                    pts = find_voip_action_buttons_pillow(screen_png, bounds=bounds)
+                    pt = pts["accept"] if norm_action == "answer" else pts["hangup"]
+                    if pt is not None:
+                        await self._x11.click(pt[0], pt[1])
+                        await self._jitter_sleep()
+                        clicked_via = "pillow"
+
+                if not clicked_via:
+                    if norm_action in {"hangup", "reject"} and snap.state == "idle":
+                        return {"ok": True, "action": norm_action, "via": "already_idle"}
+                    raise UIQueueError(
+                        "voip_ui_failed",
+                        f"未在微信通话窗口找到可执行「{norm_action}」操作的按钮",
+                    )
+
+                await self._settle(min(self._switch_settle_sec, 0.15))
+                return {"ok": True, "action": norm_action, "via": clicked_via}
+        finally:
+            self._queued_count -= 1
+

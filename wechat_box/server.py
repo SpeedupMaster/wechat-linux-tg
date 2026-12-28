@@ -112,6 +112,7 @@ class WeChatdServer:
         ui_queue: UIQueue,
         atspi: AtspiBackend,
         supervisor: Any | None = None,
+        voip: Any | None = None,
         sock_path: Path | str | None = None,
         host: str | None = None,
         port: int | None = None,
@@ -126,6 +127,11 @@ class WeChatdServer:
         self._ui_queue = ui_queue
         self._atspi = atspi
         self._supervisor = supervisor
+        if voip is None:
+            from wechat_box.voip import VoipManager
+
+            voip = VoipManager(atspi=atspi, ui_queue=ui_queue, watcher=watcher, supervisor=supervisor)
+        self._voip = voip
         self.sock_path = Path(sock_path) if sock_path is not None else None
         self.host = host
         self.port = port
@@ -158,6 +164,13 @@ class WeChatdServer:
         app.router.add_post("/v1/send/voice", self._handle_send_voice)
         app.router.add_post("/v1/pay/claim", self._handle_pay_claim)
         app.router.add_post("/v1/revoke", self._handle_revoke)
+        app.router.add_get("/v1/calls/current", self._handle_calls_current)
+        app.router.add_post("/v1/calls/dial", self._handle_calls_dial)
+        app.router.add_post("/v1/calls/answer", self._handle_calls_answer)
+        app.router.add_post("/v1/calls/reject", self._handle_calls_reject)
+        app.router.add_post("/v1/calls/hangup", self._handle_calls_hangup)
+        app.router.add_post("/v1/calls/mute", self._handle_calls_mute)
+        app.router.add_get("/v1/calls/{call_id}/media", self._handle_calls_media_ws)
         return app
 
     @web.middleware
@@ -192,6 +205,7 @@ class WeChatdServer:
         wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
         root = self._atspi.get_wechat_root() if wechat_running else None
         login_state = detect_login_state(root, wechat_running)
+        voip_snap = self._voip.get_snapshot() if self._voip is not None else {}
 
         return {
             "ok": True,
@@ -202,6 +216,12 @@ class WeChatdServer:
             "db_ready": bool(getattr(self._watcher, "is_ready", False)),
             "ui_queue_depth": self._ui_queue.queue_depth,
             "virtual_mic_ready": bool(getattr(sup, "virtual_mic_ready", False)) if sup is not None else False,
+            "virtual_spk_ready": bool(getattr(sup, "virtual_spk_ready", False)) if sup is not None else False,
+            "virtual_cam_ready": bool(getattr(sup, "virtual_cam_ready", False)) if sup is not None else False,
+            "voip_video_quality": str(voip_snap.get("video_quality") or "360p"),
+            "voip_video_fps": int(voip_snap.get("video_fps") or 15),
+            "voip_auto_orientation": bool(voip_snap.get("auto_orientation", True)),
+            "active_call": voip_snap.get("active_call"),
             "vnc_listen": str(getattr(sup, "vnc_listen", "127.0.0.1:6080")) if sup is not None else "127.0.0.1:6080",
             "proxy_mode": str(getattr(sup, "proxy_mode", "direct")) if sup is not None else "direct",
             "uptime_sec": (
@@ -665,6 +685,59 @@ class WeChatdServer:
             svr_id=svr_id,
         )
         return web.json_response(result)
+
+    async def _read_optional_json_dict(self, request: web.Request) -> dict[str, Any]:
+        if not request.can_read_body:
+            return {}
+        raw = await request.read()
+        if not raw or not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise UIQueueError("bad_request", "Request body must be valid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise UIQueueError("bad_request", "JSON body must be an object")
+        return parsed
+
+    async def _handle_calls_current(self, _request: web.Request) -> web.Response:
+        return web.json_response(self._voip.get_snapshot())
+
+    async def _handle_calls_dial(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        thread_id = str(body.get("thread_id") or "").strip()
+        media = str(body.get("media") or "voice").strip().lower()
+        result = await self._voip.dial(thread_id, media=media)
+        return web.json_response(result)
+
+    async def _handle_calls_answer(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        call_id = str(body.get("call_id") or "").strip() or None
+        result = await self._voip.answer(call_id=call_id)
+        return web.json_response(result)
+
+    async def _handle_calls_reject(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        call_id = str(body.get("call_id") or "").strip() or None
+        result = await self._voip.reject(call_id=call_id)
+        return web.json_response(result)
+
+    async def _handle_calls_hangup(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        call_id = str(body.get("call_id") or "").strip() or None
+        result = await self._voip.hangup(call_id=call_id)
+        return web.json_response(result)
+
+    async def _handle_calls_mute(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        call_id = str(body.get("call_id") or "").strip() or None
+        muted = bool(body.get("muted", True))
+        result = await self._voip.set_mute(muted, call_id=call_id)
+        return web.json_response(result)
+
+    async def _handle_calls_media_ws(self, request: web.Request) -> web.StreamResponse:
+        call_id = request.match_info["call_id"].strip()
+        return await self._voip.handle_media_ws(request, call_id)
 
     async def start(self) -> None:
         """Bind and start serving on Unix Domain Socket (if configured) or TCP host:port."""
