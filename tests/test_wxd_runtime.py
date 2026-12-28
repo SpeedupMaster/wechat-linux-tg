@@ -2126,6 +2126,91 @@ async def test_server_get_message_item_endpoint(tmp_path: Path) -> None:
         await server.stop()
 
 
+@pytest.mark.asyncio
+async def test_server_history_item_media_streaming_and_range(tmp_path: Path) -> None:
+    watcher = FakeDBWatcher()
+    xor_key = 0x33
+    png_plain = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-history-image"
+    dat_file = tmp_path / "img001.dat"
+    dat_file.write_bytes(bytes(b ^ xor_key for b in png_plain))
+
+    mp4_plain = b"\x00\x00\x00\x18ftypmp420123456789ABCDEF"
+    mp4_file = tmp_path / "vid002.mp4"
+    mp4_file.write_bytes(mp4_plain)
+
+    media_map: dict[tuple[str, str, str], dict[str, Any]] = {
+        ("555@chatroom:20", "0", "full"): {
+            "msg_uid": "555@chatroom:20",
+            "item_id": "0",
+            "msg_type": "image",
+            "path": dat_file,
+            "filename": "img001.png",
+            "mime": "",
+            "size": dat_file.stat().st_size,
+            "is_dat": True,
+            "xor_key": xor_key,
+            "aes_key": None,
+        },
+        ("555@chatroom:20", "1", "full"): {
+            "msg_uid": "555@chatroom:20",
+            "item_id": "1",
+            "msg_type": "video",
+            "path": mp4_file,
+            "filename": "vid002.mp4",
+            "mime": "video/mp4",
+            "size": len(mp4_plain),
+            "is_dat": False,
+            "xor_key": None,
+            "aes_key": None,
+        },
+    }
+    watcher.resolve_history_item_media = lambda uid, iid, tier="full": media_map.get((uid, iid, tier))  # type: ignore[attr-defined]
+
+    atspi = FakeAtspiBackend(_make_main_chat_tree("老张"))
+    x11 = FakeX11Backend()
+    queue = UIQueue(atspi=atspi, x11=x11, watcher=watcher, jitter=JitterConfig(enabled=False))
+    server = WeChatdServer(
+        token="tok-hist-media",
+        watcher=watcher,
+        ui_queue=queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        base = f"http://127.0.0.1:{server.bound_port}"
+        headers = {"Authorization": "Bearer tok-hist-media"}
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{base}/v1/history/555%40chatroom%3A20/items/0/media",
+                headers=headers,
+                params={"tier": "full"},
+            ) as r:
+                assert r.status == 200
+                assert r.headers["Content-Type"].startswith("image/png")
+                assert await r.read() == png_plain
+
+            async with session.get(
+                f"{base}/v1/history/555%40chatroom%3A20/items/1/media",
+                headers={**headers, "Range": "bytes=4-11"},
+                params={"tier": "full"},
+            ) as r:
+                assert r.status == 206
+                assert r.headers["Content-Range"] == f"bytes 4-11/{len(mp4_plain)}"
+                assert await r.read() == mp4_plain[4:12]
+
+            async with session.get(
+                f"{base}/v1/history/555%40chatroom%3A20/items/99/media",
+                headers=headers,
+            ) as r:
+                assert r.status == 404
+    finally:
+        await server.stop()
+
+
+
 
 
 

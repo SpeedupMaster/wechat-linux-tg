@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 import io
 import re
-from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -367,112 +367,290 @@ def chat_history_filename(chat_history: dict[str, Any]) -> str:
     return f"{cleaned}.html"
 
 
-def _render_history_items_html(items: list[dict[str, Any]], *, depth: int = 0) -> str:
-    rows_html: list[str] = []
-    for idx, item in enumerate(items, start=1):
-        sender = html.escape(str(item.get("sender") or "未知"))
-        ts = html.escape(str(item.get("time") or ""))
-        mtype = html.escape(str(item.get("type") or "text"))
-        raw_content = convert_wechat_emojis(str(item.get("content") or ""))
-        content = html.escape(raw_content).replace("\n", "<br>")
-        url = str(item.get("url") or "").strip()
-        if url.startswith(("http://", "https://")) and content:
-            content = f'<a href="{html.escape(url, quote=True)}" rel="noopener noreferrer">{content}</a>'
-        if not content:
-            content = f'<span class="tag">[{mtype}]</span>'
-        type_badge = f'<span class="badge">{mtype}</span>' if mtype and mtype != "text" else ""
+_AVATAR_PALETTE: tuple[str, ...] = (
+    "#4c8bf5",
+    "#34b37e",
+    "#e08b2c",
+    "#d96459",
+    "#3aa0c8",
+    "#8367c7",
+    "#d87a3b",
+    "#2b938f",
+)
 
-        nested_block = ""
+
+def _offline_avatar_color(sender: str) -> str:
+    h = 0
+    for ch in sender or "?":
+        h = ((h << 5) - h + ord(ch)) & 0xFFFFFFFF
+    if h & 0x80000000:
+        h = -((~h + 1) & 0xFFFFFFFF)
+    return _AVATAR_PALETTE[abs(h) % len(_AVATAR_PALETTE)]
+
+
+def _offline_avatar_glyph(sender: str) -> str:
+    clean = (sender or "").strip()
+    return clean[0] if clean else "微"
+
+
+def _format_offline_bytes(size: Any) -> str:
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        return ""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        kb = size / 1024
+        return f"{kb:.0f} KB" if kb >= 100 else f"{kb:.1f} KB"
+    if size < 1024 * 1024 * 1024:
+        mb = size / (1024 * 1024)
+        return f"{mb:.0f} MB" if mb >= 100 else f"{mb:.1f} MB"
+    return f"{size / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _render_history_items_html(items: list[dict[str, Any]], *, depth: int = 0) -> str:
+    from .history_web import compute_history_dates, format_history_item_time, normalize_history_item_kind
+
+    dict_items = [it for it in items if isinstance(it, dict)]
+    _, multi_day, cross_year, ts_list = compute_history_dates(dict_items)
+    rows_html: list[str] = []
+    prev_sender_key = ""
+
+    for idx, item in enumerate(dict_items, start=1):
+        raw_sender = convert_wechat_emojis(str(item.get("sender") or "未知").strip()) or "未知"
+        sender_key = str(item.get("sender_id") or raw_sender).strip()
+        show_avatar = not prev_sender_key or not sender_key or prev_sender_key != sender_key
+        prev_sender_key = sender_key
+
+        sender_esc = html.escape(raw_sender)
+        time_txt = format_history_item_time(
+            ts_list[idx - 1] if (idx - 1) < len(ts_list) else 0,
+            str(item.get("time") or ""),
+            multi_day=multi_day,
+            cross_year=cross_year,
+        )
+        ts_esc = html.escape(time_txt)
+        kind = normalize_history_item_kind(str(item.get("type") or "text"))
+        raw_title = convert_wechat_emojis(str(item.get("title") or "").strip())
+        raw_content = convert_wechat_emojis(str(item.get("content") or ""))
+        url = str(item.get("url") or "").strip()
+
+        avatar_html = ""
+        if show_avatar:
+            bg_col = _offline_avatar_color(raw_sender)
+            glyph = html.escape(_offline_avatar_glyph(raw_sender))
+            avatar_html = f'<div class="avatar-badge" style="background:{bg_col}">{glyph}</div>'
+
         nested_items = item.get("nested_items")
-        if isinstance(nested_items, list) and nested_items and depth < 4:
-            ntitle = html.escape(convert_wechat_emojis(str(item.get("nested_title") or "聊天记录")))
+        has_nested = isinstance(nested_items, list) and bool(nested_items) and depth < 4
+        if has_nested:
+            ntitle_raw = convert_wechat_emojis(str(item.get("nested_title") or raw_title or "聊天记录"))
+            ntitle = html.escape(ntitle_raw)
+            preview_lines: list[str] = []
+            for child in nested_items[:3]:
+                if isinstance(child, dict):
+                    cs = convert_wechat_emojis(str(child.get("sender") or "").strip())
+                    cc = convert_wechat_emojis(str(child.get("content") or child.get("title") or "[消息]").strip())
+                    first_ln = cc.splitlines()[0] if cc else "[消息]"
+                    preview_lines.append(html.escape(f"{cs}: {first_ln}" if cs else first_ln))
+            preview_html = "<br>".join(preview_lines)
             inner_html = _render_history_items_html(nested_items, depth=depth + 1)
-            nested_block = (
-                f'<details class="nested"><summary>🗂 {ntitle}（共 {len(nested_items)} 条）</summary>'
-                f'<div class="nested-list">{inner_html}</div></details>'
+            body_html = (
+                f'<div class="nested-card">'
+                f'<details class="nested">'
+                f"<summary>"
+                f'<span class="nested-title">{ntitle}</span>'
+                f'<span class="nested-lines">{preview_html}</span>'
+                f'<span class="nested-foot"><span>聊天记录 · {len(nested_items)} 条</span><span>展开 ›</span></span>'
+                f"</summary>"
+                f'<div class="nested-list">{inner_html}</div>'
+                f"</details>"
+                f"</div>"
             )
+        elif kind == "link" and url.startswith(("http://", "https://")):
+            ltitle = html.escape(raw_title or raw_content or url)
+            ldesc = (
+                f'<div class="msg-link-desc">{html.escape(raw_content)}</div>'
+                if (raw_content and raw_content != raw_title)
+                else ""
+            )
+            body_html = (
+                f'<a class="msg-link" href="{html.escape(url, quote=True)}" rel="noopener noreferrer">'
+                f'<div class="msg-link-title">{ltitle}</div>'
+                f"{ldesc}"
+                f'<div class="msg-link-host">🔗 {html.escape(url)}</div>'
+                f"</a>"
+            )
+        elif kind == "file":
+            fname_raw = raw_title or raw_content or "文件"
+            ext_tag = html.escape(
+                (str(item.get("ext") or "").lstrip(".") or Path(fname_raw).suffix.lstrip(".") or "FILE")
+                .upper()[:4]
+            )
+            sz_txt = _format_offline_bytes(item.get("size"))
+            meta_html = f'<div class="msg-file-meta">{html.escape(sz_txt)}</div>' if sz_txt else ""
+            body_html = (
+                f'<div class="msg-file">'
+                f'<div class="msg-file-info"><div class="msg-file-name">{html.escape(fname_raw)}</div>{meta_html}</div>'
+                f'<div class="msg-file-badge">{ext_tag}</div>'
+                f"</div>"
+            )
+        else:
+            content_esc = html.escape(raw_content).replace("\n", "<br>")
+            if url.startswith(("http://", "https://")) and content_esc:
+                content_esc = f'<a href="{html.escape(url, quote=True)}" rel="noopener noreferrer">{content_esc}</a>'
+            if not content_esc:
+                label_zh = {
+                    "image": "图片",
+                    "video": "视频",
+                    "voice": "语音",
+                    "sticker": "动画表情",
+                    "location": "位置",
+                    "channels": "视频号",
+                }.get(kind, kind)
+                content_esc = f'<span class="tag-chip">[{html.escape(label_zh)}]</span>'
+            body_html = f'<div class="msg-text">{content_esc}</div>'
 
         rows_html.append(
-            f'<article class="msg" data-idx="{idx}">'
-            f'<header class="meta"><span class="sender">{sender}</span>{type_badge}'
-            f'<time class="time">{ts}</time></header>'
-            f'<div class="body">{content}</div>'
-            f"{nested_block}"
+            f'<article class="msg-row" data-idx="{idx}">'
+            f'<div class="avatar-col">{avatar_html}</div>'
+            f'<div class="msg-main">'
+            f'<header class="meta-row"><span class="sender-name">{sender_esc}</span>'
+            f'<time class="msg-time">{ts_esc}</time></header>'
+            f'<div class="msg-content">{body_html}</div>'
+            f"</div>"
             f"</article>"
         )
     return "\n".join(rows_html)
 
 
 def render_chat_history_html(chat_history: dict[str, Any]) -> bytes:
-    """Render a self-contained, offline single-file `.html` viewer for a `49/19` record (with nested forwards)."""
-    title = html.escape(str(chat_history.get("title") or "合并转发的聊天记录"))
-    desc = html.escape(str(chat_history.get("desc") or ""))
-    items = chat_history.get("items") or []
-    generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    """Render a self-contained, WeChat-authentic single-file `.html` viewer for a `49/19` record."""
+    from .history_web import compute_history_dates
 
-    items_block = _render_history_items_html(items) if items else '<p class="empty">（无消息条目）</p>'
-    desc_block = f'<p class="desc">{desc}</p>' if desc else ""
+    title = html.escape(convert_wechat_emojis(str(chat_history.get("title") or "聊天记录")))
+    desc = html.escape(convert_wechat_emojis(str(chat_history.get("desc") or "")))
+    items = chat_history.get("items") if isinstance(chat_history.get("items"), list) else []
+    dict_items = [it for it in items if isinstance(it, dict)]
+    date_text, _, _, _ = compute_history_dates(dict_items)
+
+    date_html = f'<div class="top-date">{html.escape(date_text)}</div>' if date_text else ""
+    if dict_items:
+        items_block = (
+            f'<div class="msg-list">{_render_history_items_html(dict_items)}</div>'
+            f'<div class="foot-dot"><span class="foot-dot-core"></span></div>'
+        )
+    elif desc:
+        items_block = f'<div class="state-box">{desc}</div>'
+    else:
+        items_block = '<div class="state-box">暂无可展示的聊天记录条目</div>'
 
     doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
 <title>{title}</title>
 <style>
 :root {{
-  --bg: #f6f7f9; --card: #ffffff; --fg: #1c1f24; --muted: #6b7280;
-  --border: #e5e7eb; --accent: #07c160; --badge-bg: #eef2ff; --badge-fg: #3730a3;
+  color-scheme: light dark;
+  --bg: #ffffff; --fg: #18191c; --sender: #7f7f7f; --time: #a6a6a6;
+  --divider: rgba(0, 0, 0, 0.08); --header-bg: rgba(247, 247, 247, 0.92);
+  --header-border: rgba(0, 0, 0, 0.07); --card-bg: rgba(0, 0, 0, 0.035);
+  --card-border: rgba(0, 0, 0, 0.07); --link: #576b95; --accent: #07c160;
+  --nested-bar: rgba(7, 193, 96, 0.55);
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: #111318; --card: #1b1f27; --fg: #edf0f5; --muted: #9ca3af;
-    --border: #2c3240; --accent: #25d366; --badge-bg: #262e45; --badge-fg: #a5b4fc;
+    --bg: #111111; --fg: rgba(255, 255, 255, 0.88);
+    --sender: rgba(255, 255, 255, 0.46); --time: rgba(255, 255, 255, 0.36);
+    --divider: rgba(255, 255, 255, 0.08); --header-bg: rgba(17, 17, 17, 0.92);
+    --header-border: rgba(255, 255, 255, 0.07); --card-bg: rgba(255, 255, 255, 0.055);
+    --card-border: rgba(255, 255, 255, 0.08); --link: #7d90a9;
+    --nested-bar: rgba(7, 193, 96, 0.65);
   }}
 }}
 * {{ box-sizing: border-box; }}
+html, body {{ margin: 0; padding: 0; background: var(--bg); color: var(--fg); }}
 body {{
-  margin: 0; padding: 20px 14px 40px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  background: var(--bg); color: var(--fg); line-height: 1.55;
+  font: 15.5px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+        "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
 }}
-main {{ max-width: 760px; margin: 0 auto; }}
-.top {{
-  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-  padding: 16px 18px; margin-bottom: 14px; border-left: 4px solid var(--accent);
+.topbar {{
+  position: sticky; top: 0; z-index: 20; background: var(--header-bg);
+  border-bottom: 0.5px solid var(--header-border);
+  -webkit-backdrop-filter: saturate(180%) blur(18px); backdrop-filter: saturate(180%) blur(18px);
+  padding: 8px 24px; min-height: 50px; display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
 }}
-.top h1 {{ margin: 0 0 6px; font-size: 18px; }}
-.top .sub {{ margin: 0; color: var(--muted); font-size: 13px; }}
-.top .desc {{ margin: 8px 0 0; color: var(--muted); font-size: 13px; white-space: pre-wrap; }}
-.msg {{
-  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-  padding: 12px 15px; margin-bottom: 10px;
+.top-title {{ font-size: 16px; font-weight: 500; line-height: 1.28; text-align: center; }}
+.top-date {{ margin-top: 2px; font-size: 11.5px; color: var(--time); font-variant-numeric: tabular-nums; }}
+main {{ max-width: 660px; margin: 0 auto; padding: 2px 16px 36px; }}
+.state-box {{ padding: 52px 18px; text-align: center; color: var(--sender); font-size: 14.5px; white-space: pre-wrap; }}
+.msg-list {{ display: flex; flex-direction: column; }}
+.msg-row {{ display: flex; align-items: flex-start; gap: 12px; }}
+.avatar-col {{ flex: 0 0 36px; width: 36px; padding-top: 13px; }}
+.avatar-badge {{
+  width: 36px; height: 36px; border-radius: 4px; display: flex; align-items: center;
+  justify-content: center; color: #ffffff; font-size: 15px; font-weight: 600; user-select: none;
 }}
-.meta {{ display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }}
-.sender {{ font-weight: 600; font-size: 14px; }}
-.time {{ margin-left: auto; font-size: 12px; color: var(--muted); }}
-.badge {{
-  font-size: 11px; padding: 1px 6px; border-radius: 999px;
-  background: var(--badge-bg); color: var(--badge-fg);
+.msg-main {{ flex: 1; min-width: 0; padding: 12px 0 13px; border-bottom: 0.5px solid var(--divider); }}
+.msg-row:last-child .msg-main {{ border-bottom: 0; }}
+.meta-row {{ display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 5px; }}
+.sender-name {{ font-size: 13px; color: var(--sender); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.msg-time {{ flex: 0 0 auto; font-size: 12px; color: var(--time); font-variant-numeric: tabular-nums; }}
+.msg-text {{ font-size: 16px; line-height: 1.5; word-break: break-word; }}
+.msg-text a {{ color: var(--link); text-decoration: none; border-bottom: 1px solid currentColor; }}
+.tag-chip {{
+  display: inline-block; padding: 5px 10px; border-radius: 8px;
+  background: var(--card-bg); border: 1px solid var(--card-border); font-size: 13.5px; color: var(--sender);
 }}
-.body {{ font-size: 14px; word-break: break-word; }}
-.body a {{ color: var(--accent); text-decoration: none; }}
-.nested {{ margin-top: 8px; border-left: 3px solid var(--border); padding-left: 10px; }}
-.nested summary {{ cursor: pointer; font-size: 13px; color: var(--accent); font-weight: 500; }}
-.nested-list {{ margin-top: 8px; }}
-.empty {{ text-align: center; color: var(--muted); padding: 28px 0; }}
+.msg-file {{
+  margin-top: 2px; padding: 10px 12px; border-radius: 8px; background: var(--card-bg);
+  border: 1px solid var(--card-border); display: flex; align-items: center;
+  justify-content: space-between; gap: 12px; max-width: 340px;
+}}
+.msg-file-info {{ min-width: 0; flex: 1; }}
+.msg-file-name {{ font-size: 14px; font-weight: 500; word-break: break-all; }}
+.msg-file-meta {{ margin-top: 3px; font-size: 11.5px; color: var(--sender); }}
+.msg-file-badge {{
+  flex: 0 0 40px; width: 40px; height: 44px; border-radius: 6px; background: #4c8bf5;
+  color: #fff; font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+}}
+.msg-link {{
+  margin-top: 2px; padding: 10px 12px; border-radius: 8px; background: var(--card-bg);
+  border: 1px solid var(--card-border); display: block; max-width: 356px; text-decoration: none; color: inherit;
+}}
+.msg-link-title {{ font-size: 14.5px; font-weight: 500; }}
+.msg-link-desc {{ margin-top: 4px; font-size: 12.5px; color: var(--sender); }}
+.msg-link-host {{ margin-top: 6px; font-size: 11.5px; color: var(--link); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.nested-card {{
+  margin-top: 3px; padding: 10px 12px 8px 13px; border-radius: 8px;
+  background: var(--card-bg); border: 1px solid var(--card-border);
+  border-left: 3px solid var(--nested-bar); max-width: 420px;
+}}
+.nested summary {{ list-style: none; cursor: pointer; display: flex; flex-direction: column; }}
+.nested summary::-webkit-details-marker {{ display: none; }}
+.nested-title {{ font-size: 14.5px; font-weight: 600; margin-bottom: 4px; }}
+.nested-lines {{ font-size: 12.5px; line-height: 1.48; color: var(--sender); }}
+.nested-foot {{
+  margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--divider);
+  font-size: 11.5px; color: var(--time); display: flex; justify-content: space-between;
+}}
+.nested-list {{ margin-top: 10px; padding-top: 6px; border-top: 0.5px solid var(--divider); }}
+.foot-dot {{ display: flex; align-items: center; gap: 14px; margin: 4px 0 8px; }}
+.foot-dot::before, .foot-dot::after {{ content: ""; flex: 1; height: 0.5px; background: var(--divider); }}
+.foot-dot-core {{ width: 3px; height: 3px; border-radius: 50%; background: var(--time); opacity: 0.72; }}
 </style>
 </head>
 <body>
+<header class="topbar">
+  <div class="top-title">{title}</div>
+  {date_html}
+</header>
 <main>
-  <section class="top">
-    <h1>{title}</h1>
-    <p class="sub">共 {len(items)} 条消息 · 离线归档 ({generated})</p>
-    {desc_block}
-  </section>
-  <section class="timeline">
-    {items_block}
-  </section>
+  {items_block}
 </main>
 </body>
 </html>

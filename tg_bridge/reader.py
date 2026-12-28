@@ -25,6 +25,7 @@ from aiohttp import web
 
 from .emojis import convert_wechat_emojis
 from .formatting import render_chat_history_html
+from .history_web import HistoryWebController
 from .moments import MOMENTS_PREFIX, MomentsWebController
 from .social import (
     SocialLinkFetcher,
@@ -256,6 +257,11 @@ class ReaderServer:
             if core is not None
             else None
         )
+        self.history: HistoryWebController | None = (
+            HistoryWebController(core, public_url=self.public_url, web_app_name=self.web_app_name)
+            if core is not None
+            else None
+        )
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -270,7 +276,10 @@ class ReaderServer:
         app.router.add_get("/", self._handle_root_dispatch)
         app.router.add_get("/healthz", self._handle_healthz)
         app.router.add_get("/read/{aid}", self._handle_read)
-        app.router.add_get("/history/{hid}", self._handle_history)
+        if self.history is not None:
+            self.history.register_routes(app)
+        else:
+            app.router.add_get("/history/{hid}", self._handle_history)
         if self.moments is not None:
             self.moments.register_routes(app)
         return app
@@ -289,6 +298,8 @@ class ReaderServer:
     def build_history_url(self, hid: str, *, bot_username: str = "") -> str | None:
         if not self.public_url or not hid:
             return None
+        if self.history is not None:
+            return self.history.history_link(hid, bot_username=bot_username)
         bot_clean = (bot_username or "").strip().lstrip("@")
         if self.web_app_name and bot_clean:
             return f"https://t.me/{bot_clean}/{quote(self.web_app_name)}?startapp=h_{hid}"
@@ -327,6 +338,8 @@ class ReaderServer:
         log.info("ReaderServer listening on http://%s:%s", self.host, self.bound_port)
 
     async def stop(self) -> None:
+        if self.history is not None:
+            await self.history.close()
         if self.moments is not None:
             await self.moments.close()
         if self._runner is not None:

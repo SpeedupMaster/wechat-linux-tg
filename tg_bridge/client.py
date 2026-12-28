@@ -358,6 +358,55 @@ class WeChatdClient:
                 if chunk:
                     yield chunk
 
+    async def history_item_media(
+        self,
+        msg_uid: str,
+        item_id: str,
+        *,
+        tier: str = "full",
+    ) -> tuple[bytes, str]:
+        enc_uid = quote(str(msg_uid).strip(), safe="")
+        enc_iid = quote(str(item_id).strip(), safe="")
+        resp = await self._client.get(
+            f"/v1/history/{enc_uid}/items/{enc_iid}/media",
+            params={"tier": tier},
+            headers=self._auth_headers(),
+            timeout=90.0,
+        )
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        mime = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
+        return resp.content, mime
+
+    def open_history_item_media_stream(
+        self,
+        msg_uid: str,
+        item_id: str,
+        *,
+        tier: str = "full",
+        range_header: str | None = None,
+        if_range: str | None = None,
+        if_none_match: str | None = None,
+        method: str = "GET",
+    ) -> Any:
+        """Open a raw `httpx.Response` stream context manager for HTTP Range/HEAD history sub-media proxying."""
+        enc_uid = quote(str(msg_uid).strip(), safe="")
+        enc_iid = quote(str(item_id).strip(), safe="")
+        extra: dict[str, str] = {}
+        if range_header:
+            extra["Range"] = range_header
+        if if_range:
+            extra["If-Range"] = if_range
+        if if_none_match:
+            extra["If-None-Match"] = if_none_match
+        return self._client.stream(
+            method.upper(),
+            f"/v1/history/{enc_uid}/items/{enc_iid}/media",
+            params={"tier": tier},
+            headers=self._auth_headers(extra),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        )
+
     # --- sending ----------------------------------------------------------
     async def send_text(
         self,

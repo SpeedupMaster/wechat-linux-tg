@@ -384,6 +384,34 @@ def _infer_link_app_name(url: str, source_name: str, app_name: str, source_wxid:
     return app_name or source_name or ""
 
 
+def _clean_record_non_text_xml(item_type: str, raw: str) -> str:
+    """Prevent embedded XML payloads (such as datatype=16 contact-card `<msg .../>`) from leaking as raw text."""
+    s = (raw or "").strip()
+    if not s or item_type == "text":
+        return raw or ""
+    unesc = html.unescape(s).strip()
+    for candidate in (s, unesc):
+        if candidate.startswith("<") and candidate.endswith(">"):
+            if item_type == "card":
+                card_node = safe_parse_xml(candidate)
+                if card_node is not None:
+                    nick = (
+                        card_node.attrib.get("nickname")
+                        or card_node.attrib.get("nick_name")
+                        or card_node.attrib.get("alias")
+                        or card_node.attrib.get("username")
+                        or ""
+                    ).strip()
+                    if nick:
+                        return f"[名片] {nick}"
+            return ""
+    return raw or ""
+
+
+def _is_clean_token(val: str, *, max_len: int = 256) -> bool:
+    return bool(val) and len(val) <= max_len and not any(ch.isspace() or ord(ch) < 32 for ch in val)
+
+
 def _parse_chat_history_record(record_root: ET.Element | None, *, depth: int = 0, max_depth: int = 4) -> dict[str, Any]:
     title = _xml_text(record_root, "title") if record_root is not None else ""
     desc = _xml_text(record_root, "desc") if record_root is not None else ""
@@ -395,28 +423,59 @@ def _parse_chat_history_record(record_root: ET.Element | None, *, depth: int = 0
     data_nodes = datalist.findall("dataitem") if datalist is not None else record_root.findall(".//datalist/dataitem")
     for item in data_nodes:
         datatype = item.attrib.get("datatype", "1")
-        item_type = _RECORD_DATATYPE_NAMES.get(datatype, "text")
-        sender = _xml_text(item, "sourcename")
+        has_nested_xml = item.find("recordxml") is not None or item.find("recordinfo") is not None
+        item_type = "chat_history" if has_nested_xml else _RECORD_DATATYPE_NAMES.get(datatype, "text")
+        sender = (
+            _xml_text(item, "sourcename")
+            or _xml_text(item, "displayname")
+            or _xml_text(item, "dataitemsource/sourcename")
+            or _xml_text(item, "dataitemsource/displayname")
+        )
         time_str = _xml_text(item, "sourcetime")
-        datatitle = _xml_text(item, "datatitle")
-        datadesc = _xml_text(item, "datadesc")
+        raw_datatitle = _xml_text(item, "datatitle")
+        raw_datadesc = _xml_text(item, "datadesc")
+        datatitle = _clean_record_non_text_xml(item_type, raw_datatitle)
+        datadesc = _clean_record_non_text_xml(item_type, raw_datadesc)
         content = datadesc or datatitle
 
         nested_data: dict[str, Any] | None = None
-        if item_type == "chat_history" and depth < max_depth:
-            nested_xml = _xml_text(item, "recordxml")
-            nested_root: ET.Element | None = None
-            if nested_xml:
-                parsed_n = safe_parse_xml(html.unescape(nested_xml))
-                if parsed_n is not None:
-                    nested_root = parsed_n.find("recordinfo") if parsed_n.tag != "recordinfo" else parsed_n
-            if nested_root is None:
-                rxml_child = item.find("recordxml/recordinfo")
-                nested_root = rxml_child if rxml_child is not None else item.find("recordinfo")
-            if nested_root is not None:
-                nested_data = _parse_chat_history_record(nested_root, depth=depth + 1, max_depth=max_depth)
-                if not content:
-                    content = f"[聊天记录] {nested_data['title']}".strip()
+        nested_note = ""
+        if item_type == "chat_history":
+            if depth >= max_depth:
+                nested_note = "嵌套聊天记录超出层级上限"
+            else:
+                nested_xml = _xml_text(item, "recordxml")
+                nested_root: ET.Element | None = None
+                if nested_xml:
+                    parsed_n = safe_parse_xml(nested_xml)
+                    if parsed_n is None:
+                        parsed_n = safe_parse_xml(html.unescape(nested_xml))
+                    if parsed_n is not None:
+                        nested_root = parsed_n.find("recordinfo") if parsed_n.tag != "recordinfo" else parsed_n
+                if nested_root is None:
+                    rxml_child = item.find("recordxml/recordinfo")
+                    nested_root = rxml_child if rxml_child is not None else item.find("recordinfo")
+                if nested_root is not None:
+                    nested_data = _parse_chat_history_record(nested_root, depth=depth + 1, max_depth=max_depth)
+                    if not content:
+                        content = f"[聊天记录] {nested_data['title']}".strip()
+                elif has_nested_xml:
+                    nested_note = "嵌套聊天记录暂不可用"
+
+        if item_type == "card" and not content:
+            for cpath in ("datadesc/msg", "datatitle/msg", "msg"):
+                cnode = item.find(cpath)
+                if cnode is not None:
+                    cnick = (
+                        cnode.attrib.get("nickname")
+                        or cnode.attrib.get("nick_name")
+                        or cnode.attrib.get("alias")
+                        or cnode.attrib.get("username")
+                        or ""
+                    ).strip()
+                    if cnick:
+                        content = f"[名片] {cnick}"
+                        break
 
         if item_type == "location" and not content:
             loc_node = item.find("location")
@@ -424,6 +483,20 @@ def _parse_chat_history_record(record_root: ET.Element | None, *, depth: int = 0
                 poi = (loc_node.attrib.get("poiname") or loc_node.attrib.get("poi") or "").strip()
                 lbl = (loc_node.attrib.get("label") or "").strip()
                 content = " ".join(p for p in (poi, lbl) if p)
+
+        ch_author = ""
+        ch_desc = ""
+        ch_cover = ""
+        if item_type in ("video_channel", "channels_live"):
+            ch_author = _xml_text(item, "finderFeed/nickname") or _xml_text(item, "finderLive/nickname")
+            ch_desc = _xml_text(item, "finderFeed/desc") or _xml_text(item, "finderLive/desc")
+            ch_cover = (
+                _xml_text(item, "finderFeed/mediaList/media/thumbUrl")
+                or _xml_text(item, "finderFeed/mediaList/media/coverUrl")
+                or _xml_text(item, "finderLive/media/coverUrl")
+            ).strip()
+            if not content and (ch_desc or ch_author):
+                content = f"[视频号] {ch_desc or ch_author}"
 
         if not content and item_type != "text":
             content = _RECORD_TYPE_LABELS_ZH.get(item_type, f"[{item_type}]")
@@ -434,18 +507,86 @@ def _parse_chat_history_record(record_root: ET.Element | None, *, depth: int = 0
             "type": item_type,
             "content": content,
         }
-        link_url = _xml_text(item, "link") or _xml_text(item, "streamweburl") or _xml_text(item, "weburlitem/link")
-        if link_url:
+        data_id = (item.attrib.get("dataid") or "").strip()
+        if _is_clean_token(data_id, max_len=128):
+            entry["data_id"] = data_id
+        sender_id = (_xml_text(item, "dataitemsource/fromusr") or _xml_text(item, "fromusr")).strip()
+        if _is_clean_token(sender_id, max_len=128):
+            entry["sender_id"] = sender_id
+        src_ts = _safe_int(
+            _xml_text(item, "srcMsgCreateTime") or _xml_text(item, "dataitemsource/createtime"),
+            0,
+        )
+        if 946_684_800 <= src_ts < 4_102_444_800:
+            entry["timestamp"] = src_ts
+        avatar_url = (_xml_text(item, "sourceheadurl") or _xml_text(item, "dataitemsource/headurl")).strip()
+        if avatar_url.startswith(("http://", "https://")) and _is_clean_token(avatar_url, max_len=2048):
+            entry["avatar_url"] = avatar_url
+        from_svr_id = (_xml_text(item, "fromnewmsgid") or _xml_text(item, "dataitemsource/msgid")).strip()
+        if _is_clean_token(from_svr_id, max_len=64):
+            entry["from_svr_id"] = from_svr_id
+
+        clean_title = datatitle or _xml_text(item, "weburlitem/title")
+        if clean_title and item_type not in ("text", "chat_history"):
+            entry["title"] = clean_title
+        file_ext = (_xml_text(item, "datafmt") or _xml_text(item, "filetype")).strip().lstrip(".")
+        if _is_clean_token(file_ext, max_len=32):
+            entry["ext"] = file_ext
+        full_md5 = (
+            _xml_text(item, "fullmd5")
+            or _xml_text(item, "md5")
+            or _xml_text(item, "emoticonmd5")
+            or _xml_text(item, "head256md5")
+        ).strip().lower()
+        if _is_clean_token(full_md5, max_len=64):
+            entry["md5"] = full_md5
+        thumb_md5 = (
+            _xml_text(item, "thumbfullmd5") or _xml_text(item, "thumbhead256md5")
+        ).strip().lower()
+        if _is_clean_token(thumb_md5, max_len=64):
+            entry["thumb_md5"] = thumb_md5
+        src_path = _xml_text(item, "datasrcpath").strip()
+        if src_path:
+            entry["source_path"] = src_path
+        t_path = _xml_text(item, "thumbsourcepath").strip()
+        if t_path:
+            entry["thumb_path"] = t_path
+
+        link_url = (
+            _xml_text(item, "link")
+            or _xml_text(item, "streamweburl")
+            or _xml_text(item, "weburlitem/link")
+            or _xml_text(item, "weburlitem/clean_url")
+        ).strip()
+        if link_url.startswith(("http://", "https://")):
             entry["url"] = link_url
+        if ch_author:
+            entry["channels_author"] = ch_author
+        if ch_desc:
+            entry["channels_desc"] = ch_desc
+        if ch_cover.startswith(("http://", "https://")) and _is_clean_token(ch_cover, max_len=2048):
+            entry["cover_url"] = ch_cover
+        if item_type == "sticker":
+            st_url = (_xml_text(item, "cdnurl") or _xml_text(item, "externurl") or _xml_text(item, "thumburl")).strip()
+            if st_url.startswith(("http://", "https://")) and _is_clean_token(st_url, max_len=2048):
+                entry["sticker_url"] = st_url
+
         data_size = _safe_int(_xml_text(item, "datasize") or _xml_text(item, "fullsize"), 0)
         if data_size > 0:
             entry["size"] = data_size
-        dur = _safe_int(_xml_text(item, "duration"), 0)
+        dur = _safe_int(
+            _xml_text(item, "duration") or _xml_text(item, "finderFeed/mediaList/media/videoPlayLen"),
+            0,
+        )
         if dur > 0:
             entry["duration_sec"] = dur
         if nested_data and nested_data.get("items"):
             entry["nested_title"] = nested_data.get("title") or datatitle or "聊天记录"
             entry["nested_items"] = nested_data["items"]
+        elif item_type == "chat_history":
+            entry["nested_title"] = (nested_data or {}).get("title") or datatitle or "聊天记录"
+            if nested_note:
+                entry["nested_note"] = nested_note
         items.append(entry)
 
     return {"title": title, "desc": desc, "items": items}
@@ -458,8 +599,9 @@ def _parse_chat_history(appmsg: ET.Element) -> dict[str, Any]:
     recorditem_raw = _xml_text(appmsg, "recorditem")
     record_root: ET.Element | None = None
     if recorditem_raw:
-        unescaped = html.unescape(recorditem_raw)
-        parsed = safe_parse_xml(unescaped)
+        parsed = safe_parse_xml(recorditem_raw)
+        if parsed is None:
+            parsed = safe_parse_xml(html.unescape(recorditem_raw))
         if parsed is not None:
             record_root = parsed.find("recordinfo") if parsed.tag != "recordinfo" else parsed
     else:

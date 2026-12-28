@@ -1632,6 +1632,244 @@ class DBWatcher:
             "meta": json.loads(meta_json) if meta_json else {},
         }
 
+    def resolve_history_item_media(
+        self,
+        msg_uid: str,
+        item_id: str,
+        tier: str = "full",
+    ) -> dict[str, Any] | None:
+        """Resolve local disk attachment (`Rec/` or MD5 cache) for a `49/19` chat-history sub-item."""
+        uid_s = (msg_uid or "").strip()
+        iid_s = (item_id or "").strip()
+        if not uid_s or not re.fullmatch(r"\d+(?:_\d+){0,4}", iid_s):
+            return None
+        thread_id, sep, local_s = uid_s.rpartition(":")
+        if not sep or not thread_id or not local_s.isdigit():
+            return None
+
+        msg_item = self.get_message_item(thread_id, msg_uid=uid_s)
+        if not isinstance(msg_item, dict):
+            return None
+        ch = msg_item.get("chat_history")
+        if not isinstance(ch, dict) or not isinstance(ch.get("items"), list):
+            return None
+
+        indices = [int(seg) for seg in iid_s.split("_")]
+        cur_list: list[Any] = ch["items"]
+        target: dict[str, Any] | None = None
+        for depth_idx, pos in enumerate(indices):
+            if pos < 0 or pos >= len(cur_list) or not isinstance(cur_list[pos], dict):
+                return None
+            node = cur_list[pos]
+            if depth_idx == len(indices) - 1:
+                target = node
+            else:
+                nested = node.get("nested_items")
+                if not isinstance(nested, list):
+                    return None
+                cur_list = nested
+        if target is None:
+            return None
+
+        item_type = str(target.get("type") or "").strip()
+        if item_type not in {"image", "video", "file", "sticker", "video_channel"}:
+            return None
+
+        account_root = self.pool.db_storage_dir.parent
+        allowed_roots: list[Path] = []
+        for root_cand in (self.media_root, account_root):
+            try:
+                allowed_roots.append(root_cand.resolve())
+            except OSError:
+                continue
+
+        def _confined_nonempty(p: Path) -> Path | None:
+            try:
+                rp = p.resolve()
+                if not rp.is_file() or rp.stat().st_size <= 0:
+                    return None
+                if not any(rp.is_relative_to(ar) for ar in allowed_roots):
+                    return None
+                return rp
+            except OSError:
+                return None
+
+        full_path: Path | None = None
+        thumb_path: Path | None = None
+
+        # 1. Confined explicit XML path hints (`datasrcpath` / `thumbsourcepath`)
+        for hint_key, is_thumb_hint in (("source_path", False), ("thumb_path", True)):
+            raw_hint = str(target.get(hint_key) or "").strip()
+            if not raw_hint:
+                continue
+            hp = Path(raw_hint)
+            cands = [hp] if hp.is_absolute() else [self.media_root / hp, account_root / hp]
+            for c in cands:
+                valid = _confined_nonempty(c)
+                if valid is not None:
+                    if is_thumb_hint:
+                        thumb_path = thumb_path or valid
+                    else:
+                        full_path = full_path or valid
+                    break
+
+        data_id = str(target.get("data_id") or "").strip().lower()
+        md5 = str(target.get("md5") or "").strip().lower()
+        thumb_md5 = str(target.get("thumb_md5") or "").strip().lower()
+        svr_id = str(msg_item.get("svr_id") or "").strip().lower()
+        from_svr_id = str(target.get("from_svr_id") or "").strip()
+        raw_title = str(target.get("title") or "").strip()
+        clean_title_name = Path(raw_title).name.strip() if raw_title else ""
+
+        def _classify_candidate(cand: Path, *, in_msg_rec: bool = False) -> None:
+            nonlocal full_path, thumb_path
+            if cand.suffix.lower() in (".db", ".db-wal", ".db-shm", ".sqlite", ".json"):
+                return
+            valid = _confined_nonempty(cand)
+            if valid is None:
+                return
+            name_low = valid.name.lower()
+            stem_low = valid.stem.lower()
+            parts_low = [seg.lower() for seg in valid.parts]
+
+            is_thumb = bool(
+                (thumb_md5 and thumb_md5 in name_low)
+                or stem_low.endswith("_t")
+                or "_t." in name_low
+                or "thumb" in name_low
+                or "t" in parts_low
+            )
+            matched = False
+            if data_id and (
+                stem_low in (data_id, f"{data_id}_t")
+                or name_low.startswith((f"{data_id}.", f"{data_id}_t."))
+                or data_id in parts_low
+            ):
+                matched = True
+            elif md5 and md5 in name_low:
+                matched = True
+            elif thumb_md5 and thumb_md5 in name_low:
+                matched = True
+            elif in_msg_rec and clean_title_name and name_low == clean_title_name.lower():
+                matched = True
+
+            if not matched:
+                return
+            if is_thumb:
+                thumb_path = thumb_path or valid
+            else:
+                full_path = full_path or valid
+
+        # 2. Scan official WeChat 4.x `msg/attach/<md5(thread_id)>/**/Rec/**` directories first
+        if (full_path is None or thumb_path is None) and (data_id or md5 or thumb_md5 or clean_title_name):
+            thread_md5 = hashlib.md5(thread_id.encode("utf-8")).hexdigest().lower()
+            attach_bases: list[Path] = []
+            for base_cand in (
+                self.media_root / "attach" / thread_md5,
+                account_root / "msg" / "attach" / thread_md5,
+                self.media_root / thread_md5,
+            ):
+                if base_cand.is_dir() and base_cand not in attach_bases:
+                    attach_bases.append(base_cand)
+
+            for abase in attach_bases:
+                for rec_dir in abase.rglob("Rec"):
+                    if not rec_dir.is_dir():
+                        continue
+                    # Prioritize `<Rec>/<local_id>` and `<Rec>/<svr_id>` subfolders first
+                    prioritized_dirs: list[tuple[Path, bool]] = []
+                    for tok in (local_s, svr_id):
+                        if tok and (rec_dir / tok).is_dir():
+                            prioritized_dirs.append((rec_dir / tok, True))
+                    prioritized_dirs.append((rec_dir, False))
+                    for sub_root, is_exact_msg in prioritized_dirs:
+                        for cand in sub_root.rglob("*"):
+                            _classify_candidate(cand, in_msg_rec=is_exact_msg)
+                            if full_path is not None and thumb_path is not None:
+                                break
+                        if full_path is not None and thumb_path is not None:
+                            break
+                if full_path is not None and thumb_path is not None:
+                    break
+
+        # 3. Cross-match `media_index` by `from_svr_id` / `md5`, then account media/emoticon caches by MD5
+        if (full_path is None or thumb_path is None) and (md5 or thumb_md5 or from_svr_id):
+            if md5:
+                with self._db_lock:
+                    idx_rows = self._event_conn.execute(
+                        "SELECT full_path, thumb_path FROM media_index WHERE lower(meta_json) LIKE ? LIMIT 5",
+                        (f"%{md5}%",),
+                    ).fetchall()
+                for f_s, t_s in idx_rows:
+                    if full_path is None and f_s:
+                        full_path = _confined_nonempty(Path(f_s))
+                    if thumb_path is None and t_s:
+                        thumb_path = _confined_nonempty(Path(t_s))
+            if (full_path is None or thumb_path is None) and (md5 or thumb_md5):
+                search_roots: list[Path] = []
+                if self.media_root.is_dir():
+                    search_roots.append(self.media_root)
+                for extra_name in ("emoticon", "CustomEmoticon", "FileStorage", "cache"):
+                    cdir = account_root / extra_name
+                    if cdir.is_dir() and cdir not in search_roots:
+                        search_roots.append(cdir)
+                for sroot in search_roots:
+                    for cand in sroot.rglob("*"):
+                        cname = cand.name.lower()
+                        if (md5 and md5 in cname) or (thumb_md5 and thumb_md5 in cname):
+                            _classify_candidate(cand, in_msg_rec=False)
+                            if full_path is not None and thumb_path is not None:
+                                break
+                    if full_path is not None and thumb_path is not None:
+                        break
+
+        if tier == "thumb":
+            chosen = thumb_path or (full_path if item_type in {"image", "sticker"} else None)
+        else:
+            chosen = full_path
+        if chosen is None:
+            return None
+
+        actual_is_dat = self._is_dat_file(chosen)
+        ext = str(target.get("ext") or "").strip().lstrip(".")
+        if clean_title_name:
+            filename = clean_title_name
+        elif ext and not chosen.name.lower().endswith(f".{ext.lower()}") and not actual_is_dat:
+            filename = f"{chosen.stem}.{ext}"
+        else:
+            filename = chosen.name
+
+        resolved_mime = ""
+        if not actual_is_dat:
+            try:
+                with chosen.open("rb") as fh:
+                    magic_mime = detect_media_mime(fh.read(16))
+                if magic_mime != "application/octet-stream":
+                    resolved_mime = magic_mime
+            except OSError:
+                pass
+            if not resolved_mime:
+                resolved_mime = (
+                    mimetypes.guess_type(filename)[0]
+                    or mimetypes.guess_type(chosen.name)[0]
+                    or "application/octet-stream"
+                )
+
+        return {
+            "msg_uid": uid_s,
+            "item_id": iid_s,
+            "thread_id": thread_id,
+            "local_id": int(local_s),
+            "msg_type": item_type,
+            "path": chosen,
+            "filename": filename,
+            "mime": resolved_mime,
+            "size": chosen.stat().st_size,
+            "is_dat": actual_is_dat,
+            "xor_key": self.dat_xor_key,
+            "aes_key": self.dat_aes_key,
+        }
+
     def _find_thread_table(self, thread_id: str) -> tuple[str, str] | None:
         expected_table = f"msg_{hashlib.md5(thread_id.encode('utf-8')).hexdigest().lower()}"
         for db_rel in self._list_message_dbs():

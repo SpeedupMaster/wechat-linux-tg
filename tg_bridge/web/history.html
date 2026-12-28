@@ -1,0 +1,1672 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>聊天记录</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #18191c;
+    --sender: #7f7f7f;
+    --time: #a6a6a6;
+    --divider: rgba(0, 0, 0, 0.08);
+    --header-bg: rgba(247, 247, 247, 0.92);
+    --header-border: rgba(0, 0, 0, 0.07);
+    --card-bg: rgba(0, 0, 0, 0.035);
+    --card-active: rgba(0, 0, 0, 0.065);
+    --card-border: rgba(0, 0, 0, 0.07);
+    --avatar-ring: rgba(0, 0, 0, 0.06);
+    --link: #576b95;
+    --err: #d9383a;
+    --btn-bg: #07c160;
+    --btn-fg: #ffffff;
+    --sec-bg: rgba(0, 0, 0, 0.055);
+    --accent: #07c160;
+    --nested-bar: rgba(7, 193, 96, 0.55);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #111111;
+      --fg: rgba(255, 255, 255, 0.88);
+      --sender: rgba(255, 255, 255, 0.46);
+      --time: rgba(255, 255, 255, 0.36);
+      --divider: rgba(255, 255, 255, 0.08);
+      --header-bg: rgba(17, 17, 17, 0.92);
+      --header-border: rgba(255, 255, 255, 0.07);
+      --card-bg: rgba(255, 255, 255, 0.055);
+      --card-active: rgba(255, 255, 255, 0.09);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --avatar-ring: rgba(255, 255, 255, 0.08);
+      --link: #7d90a9;
+      --err: #f07167;
+      --sec-bg: rgba(255, 255, 255, 0.08);
+      --nested-bar: rgba(7, 193, 96, 0.65);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #111111;
+    --fg: rgba(255, 255, 255, 0.88);
+    --sender: rgba(255, 255, 255, 0.46);
+    --time: rgba(255, 255, 255, 0.36);
+    --divider: rgba(255, 255, 255, 0.08);
+    --header-bg: rgba(17, 17, 17, 0.92);
+    --header-border: rgba(255, 255, 255, 0.07);
+    --card-bg: rgba(255, 255, 255, 0.055);
+    --card-active: rgba(255, 255, 255, 0.09);
+    --card-border: rgba(255, 255, 255, 0.08);
+    --avatar-ring: rgba(255, 255, 255, 0.08);
+    --link: #7d90a9;
+    --err: #f07167;
+    --sec-bg: rgba(255, 255, 255, 0.08);
+    --nested-bar: rgba(7, 193, 96, 0.65);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+  body {
+    font: 15.5px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+          "Microsoft YaHei UI", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+    overflow-wrap: break-word;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--header-bg);
+    border-bottom: 0.5px solid var(--header-border);
+    -webkit-backdrop-filter: saturate(180%) blur(18px);
+    backdrop-filter: saturate(180%) blur(18px);
+    padding: 8px 44px;
+    min-height: 50px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .back-btn {
+    position: absolute;
+    left: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 36px;
+    height: 36px;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font-size: 25px;
+    line-height: 1;
+    cursor: pointer;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.14s ease;
+  }
+  .back-btn:active { background: var(--sec-bg); }
+  .back-btn[hidden] { display: none; }
+  .top-title {
+    max-width: 100%;
+    font-size: 16px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    line-height: 1.28;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+  }
+  .top-date {
+    margin-top: 2px;
+    font-size: 11.5px;
+    line-height: 1.2;
+    color: var(--time);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+  .top-date[hidden] { display: none; }
+  main {
+    max-width: 660px;
+    margin: 0 auto;
+    padding: 2px 16px calc(32px + env(safe-area-inset-bottom));
+  }
+  .state-box {
+    padding: 56px 18px;
+    text-align: center;
+    color: var(--sender);
+    font-size: 14.5px;
+    line-height: 1.6;
+  }
+  .state-box.err { color: var(--err); }
+  .retry-btn {
+    margin-top: 16px;
+    display: inline-block;
+    border: 0;
+    border-radius: 8px;
+    padding: 9px 22px;
+    font-size: 14px;
+    font-weight: 600;
+    background: var(--btn-bg);
+    color: var(--btn-fg);
+    cursor: pointer;
+  }
+  .msg-list {
+    display: flex;
+    flex-direction: column;
+  }
+  .msg-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .avatar-col {
+    flex: 0 0 36px;
+    width: 36px;
+    padding-top: 13px;
+  }
+  .avatar-box {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    overflow: hidden;
+    box-shadow: inset 0 0 0 0.5px var(--avatar-ring);
+    background: var(--card-bg);
+  }
+  .avatar-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    opacity: 0;
+    transition: opacity 0.16s ease;
+  }
+  .avatar-img.loaded { opacity: 1; }
+  .avatar-badge {
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
+    user-select: none;
+    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+  }
+  .msg-main {
+    flex: 1;
+    min-width: 0;
+    padding: 12px 0 13px;
+    border-bottom: 0.5px solid var(--divider);
+  }
+  .msg-row:last-child .msg-main { border-bottom: 0; }
+  .meta-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 5px;
+  }
+  .sender-name {
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.3;
+    color: var(--sender);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .msg-time {
+    flex: 0 0 auto;
+    font-size: 12px;
+    line-height: 1.2;
+    color: var(--time);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .msg-content { min-width: 0; }
+  .msg-text {
+    font-size: 16px;
+    line-height: 1.5;
+    color: var(--fg);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .foot-dot {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin: 4px 0 8px;
+    user-select: none;
+  }
+  .foot-dot::before,
+  .foot-dot::after {
+    content: "";
+    flex: 1;
+    height: 0.5px;
+    background: var(--divider);
+  }
+  .foot-dot-core {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: var(--time);
+    opacity: 0.72;
+    flex: 0 0 auto;
+  }
+  .msg-text a {
+    color: var(--link);
+    text-decoration: none;
+    border-bottom: 1px solid currentColor;
+  }
+  .msg-pic {
+    margin-top: 2px;
+    display: inline-block;
+    max-width: min(248px, 100%);
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--card-border);
+    background: var(--card-bg);
+    cursor: zoom-in;
+  }
+  .msg-pic img {
+    display: block;
+    max-width: 100%;
+    max-height: 268px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+  }
+  .msg-sticker {
+    margin-top: 2px;
+    display: inline-block;
+    max-width: min(140px, 100%);
+    border-radius: 6px;
+    overflow: hidden;
+    cursor: zoom-in;
+  }
+  .msg-sticker img {
+    display: block;
+    max-width: 140px;
+    max-height: 140px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+  }
+  .msg-channels {
+    margin-top: 2px;
+    display: inline-flex;
+    flex-direction: column;
+    width: min(220px, 100%);
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--card-border);
+    background: var(--card-bg);
+    cursor: pointer;
+  }
+  .msg-channels-stage {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 148px;
+    background: #1c1d21;
+    color: #ffffff;
+    overflow: hidden;
+  }
+  .msg-channels-stage img {
+    display: block;
+    width: 100%;
+    max-height: 290px;
+    object-fit: cover;
+  }
+  .msg-channels-overlay {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 20px 9px 7px;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    color: #ffffff;
+    font-size: 12px;
+    line-height: 1.25;
+    pointer-events: none;
+  }
+  .msg-channels-author {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .msg-channels-dur {
+    flex: 0 0 auto;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.48);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .msg-channels-caption {
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--fg);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .msg-channels-info {
+    margin-top: 2px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    max-width: 340px;
+  }
+  .msg-channels-info-head {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--sender);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .msg-channels-info-desc {
+    margin-top: 4px;
+    font-size: 14px;
+    line-height: 1.42;
+    color: var(--fg);
+    word-break: break-word;
+  }
+  .msg-video {
+    margin-top: 2px;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 168px;
+    min-height: 112px;
+    max-width: min(260px, 100%);
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--card-border);
+    background: #1c1d21;
+    cursor: pointer;
+    color: #ffffff;
+  }
+  .msg-video img {
+    display: block;
+    max-width: 100%;
+    max-height: 240px;
+    width: auto;
+    height: auto;
+    object-fit: cover;
+  }
+  .msg-video-play {
+    position: absolute;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.56);
+    border: 1.5px solid rgba(255, 255, 255, 0.85);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    padding-left: 3px;
+    color: #ffffff;
+    pointer-events: none;
+  }
+  .msg-video-dur {
+    position: absolute;
+    right: 7px;
+    bottom: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.58);
+    color: #ffffff;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+  .msg-file {
+    margin-top: 2px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    max-width: 340px;
+    cursor: pointer;
+    text-decoration: none;
+    color: inherit;
+    transition: background 0.14s ease;
+  }
+  .msg-file:active { background: var(--card-active); }
+  .msg-file-info { min-width: 0; flex: 1; }
+  .msg-file-name {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--fg);
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-all;
+  }
+  .msg-file-meta {
+    margin-top: 4px;
+    font-size: 11.5px;
+    color: var(--sender);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .msg-file-action {
+    color: var(--link);
+    font-weight: 500;
+  }
+  .msg-file-badge {
+    flex: 0 0 40px;
+    width: 40px;
+    height: 44px;
+    border-radius: 6px;
+    background: #4c8bf5;
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+  }
+  .msg-link {
+    margin-top: 2px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    display: block;
+    max-width: 356px;
+    text-decoration: none;
+    color: inherit;
+    cursor: pointer;
+    transition: background 0.14s ease;
+  }
+  .msg-link:active { background: var(--card-active); }
+  .msg-link-title {
+    font-size: 14.5px;
+    font-weight: 500;
+    color: var(--fg);
+    line-height: 1.38;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .msg-link-desc {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--sender);
+    line-height: 1.42;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .msg-link-host {
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--link);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .wx-video-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(0, 0, 0, 0.94);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .wx-video-modal[hidden] { display: none; }
+  .wx-video-close {
+    position: absolute;
+    top: max(12px, env(safe-area-inset-top));
+    right: 14px;
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-size: 22px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .wx-video-modal video {
+    max-width: 100%;
+    max-height: 82vh;
+    border-radius: 6px;
+    background: #000000;
+  }
+  .wx-video-err {
+    margin-top: 12px;
+    color: #f3b3ad;
+    font-size: 13.5px;
+    text-align: center;
+  }
+  .wx-video-loading {
+    margin-top: 10px;
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 13px;
+    text-align: center;
+  }
+  .media-placeholder {
+    margin-top: 2px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    max-width: 100%;
+  }
+  .media-icon {
+    flex: 0 0 30px;
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: var(--sec-bg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+  }
+  .media-texts { min-width: 0; }
+  .media-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--fg);
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .media-sub {
+    font-size: 11.5px;
+    color: var(--sender);
+    line-height: 1.3;
+    margin-top: 2px;
+  }
+  .tag-chip {
+    margin-top: 2px;
+    padding: 7px 11px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    font-size: 14px;
+    line-height: 1.4;
+    color: var(--fg);
+  }
+  .tag-chip-icon { flex: 0 0 auto; font-size: 15px; }
+  .tag-chip-label { color: var(--sender); font-size: 12.5px; flex: 0 0 auto; }
+  .tag-chip-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nested-card {
+    margin-top: 3px;
+    padding: 10px 12px 8px 13px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-left: 3px solid var(--nested-bar);
+    cursor: pointer;
+    max-width: 356px;
+    transition: background 0.14s ease;
+  }
+  .nested-card:active { background: var(--card-active); }
+  .nested-card.disabled { cursor: default; opacity: 0.85; }
+  .nested-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--fg);
+    line-height: 1.35;
+    margin-bottom: 4px;
+  }
+  .nested-lines {
+    font-size: 12.5px;
+    line-height: 1.48;
+    color: var(--sender);
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .nested-foot {
+    margin-top: 7px;
+    padding-top: 6px;
+    border-top: 1px solid var(--divider);
+    font-size: 11.5px;
+    color: var(--time);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .foot-note {
+    margin-top: 14px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--time);
+  }
+  .wx-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(0, 0, 0, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    cursor: zoom-out;
+  }
+  .wx-lightbox[hidden] { display: none; }
+  .wx-lightbox img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <button type="button" class="back-btn" id="backBtn" aria-label="返回" hidden>‹</button>
+  <div class="top-title" id="topTitle">聊天记录</div>
+  <div class="top-date" id="topDate" hidden></div>
+</header>
+<main id="main">
+  <div class="state-box" id="statusBox">正在加载聊天记录…</div>
+</main>
+<div class="wx-lightbox" id="lightbox" hidden><img alt=""></div>
+<div class="wx-video-modal" id="videoModal" hidden>
+  <button type="button" class="wx-video-close" id="videoClose" aria-label="关闭">×</button>
+  <video id="videoPlayer" controls playsinline></video>
+  <div class="wx-video-loading" id="videoLoading" hidden>正在加载视频…</div>
+  <div class="wx-video-err" id="videoErr" hidden></div>
+</div>
+<script nonce="__NONCE__">
+(function () {
+  var CFG = __CFG__;
+  var PALETTE = ['#4c8bf5', '#34b37e', '#e08b2c', '#d96459', '#3aa0c8', '#8367c7', '#d87a3b', '#2b938f'];
+  var TAG_ICONS = {
+    '图片': '🖼️',
+    '图片/媒体': '🖼️',
+    '表情': '😊',
+    '动画表情': '😊',
+    '视频': '🎬',
+    '视频号': '🎬',
+    '视频号直播': '📺',
+    '语音': '🎤',
+    '文件': '📎',
+    '位置': '📍',
+    '实时位置共享': '📍',
+    '个人名片': '🪪',
+    '公众号名片': '📰',
+    '企业微信名片': '🏢',
+    '名片': '🪪',
+    '链接': '🔗',
+    '音乐': '🎵',
+    '小程序': '🧩',
+    '收藏笔记': '📝',
+    '应用消息': '📎',
+    '聊天记录': '📜',
+    '红包': '🧧',
+    '专属红包': '🧧',
+    '转账': '💸'
+  };
+
+  var hp = {};
+  try {
+    location.hash.slice(1).split('&').forEach(function (kv) {
+      var i = kv.indexOf('=');
+      if (i > 0) hp[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1));
+    });
+  } catch (e) {}
+
+  var initData = hp.tgWebAppData || '';
+  try {
+    if (initData) sessionStorage.setItem('tgWebAppData', initData);
+    else initData = sessionStorage.getItem('tgWebAppData') || '';
+  } catch (e) {}
+
+  var tgVer = hp.tgWebAppVersion || '';
+  try {
+    if (tgVer) sessionStorage.setItem('tgWebAppVersion', tgVer);
+    else tgVer = sessionStorage.getItem('tgWebAppVersion') || '';
+  } catch (e) {}
+
+  var inTg = !!(initData || tgVer);
+  var theme = null;
+  try {
+    var rawTheme = hp.tgWebAppThemeParams || sessionStorage.getItem('tgWebAppThemeParams');
+    if (rawTheme) {
+      sessionStorage.setItem('tgWebAppThemeParams', rawTheme);
+      theme = JSON.parse(rawTheme);
+    }
+  } catch (e) {}
+
+  var root = document.documentElement;
+  function okColor(c) { return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c); }
+  function hexRgb(c) {
+    return [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)];
+  }
+  function isDarkHex(c) {
+    if (!okColor(c)) return false;
+    var rgb = hexRgb(c);
+    return (rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114) < 138;
+  }
+
+  var sysDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  var bg = (theme && okColor(theme.bg_color)) ? theme.bg_color : (sysDark ? '#111111' : '#ffffff');
+  var dark = (theme && okColor(theme.bg_color)) ? isDarkHex(theme.bg_color) : sysDark;
+  root.setAttribute('data-theme', dark ? 'dark' : 'light');
+
+  if (theme) {
+    if (okColor(theme.bg_color)) root.style.setProperty('--bg', theme.bg_color);
+    if (okColor(theme.text_color)) root.style.setProperty('--fg', theme.text_color);
+    if (okColor(theme.hint_color)) {
+      root.style.setProperty('--sender', theme.hint_color);
+      root.style.setProperty('--time', theme.hint_color);
+    }
+    if (okColor(theme.link_color)) root.style.setProperty('--link', theme.link_color);
+    var hdrHex = okColor(theme.header_bg_color)
+      ? theme.header_bg_color
+      : (okColor(theme.secondary_bg_color) ? theme.secondary_bg_color : theme.bg_color);
+    if (okColor(hdrHex)) {
+      var hrgb = hexRgb(hdrHex);
+      root.style.setProperty('--header-bg', 'rgba(' + hrgb[0] + ',' + hrgb[1] + ',' + hrgb[2] + ',0.92)');
+    }
+  }
+
+  function post(type, data) {
+    try {
+      if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
+        window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || ''));
+      } else if (window.external && 'notify' in window.external) {
+        window.external.notify(JSON.stringify({eventType: type, eventData: data || ''}));
+      } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+        window.chrome.webview.postMessage(JSON.stringify({eventType: type, eventData: data || ''}));
+      } else if (window.parent !== window) {
+        window.parent.postMessage(JSON.stringify({eventType: type, eventData: data || ''}), '*');
+      } else { return false; }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  if (inTg) {
+    post('web_app_set_header_color', {color: bg});
+    post('web_app_set_background_color', {color: bg});
+    post('web_app_expand');
+    post('web_app_ready');
+  }
+
+  var topTitle = document.getElementById('topTitle');
+  var topDate = document.getElementById('topDate');
+  var backBtn = document.getElementById('backBtn');
+  var mainEl = document.getElementById('main');
+  var lb = document.getElementById('lightbox');
+  var lbImg = lb ? lb.querySelector('img') : null;
+  var videoModal = document.getElementById('videoModal');
+  var videoPlayer = document.getElementById('videoPlayer');
+  var videoClose = document.getElementById('videoClose');
+  var videoLoading = document.getElementById('videoLoading');
+  var videoErr = document.getElementById('videoErr');
+
+  function closeVideoModal() {
+    if (!videoModal) return;
+    videoModal.hidden = true;
+    if (videoPlayer) {
+      try { videoPlayer.pause(); } catch (e) {}
+      videoPlayer.removeAttribute('src');
+      try { videoPlayer.load(); } catch (e) {}
+    }
+    if (videoLoading) videoLoading.hidden = true;
+    if (videoErr) { videoErr.hidden = true; videoErr.textContent = ''; }
+  }
+
+  function openVideoModal(url) {
+    if (!videoModal || !videoPlayer || !url) return;
+    if (videoErr) { videoErr.hidden = true; videoErr.textContent = ''; }
+    if (videoLoading) videoLoading.hidden = false;
+    videoPlayer.src = url;
+    videoModal.hidden = false;
+    try { videoPlayer.play().catch(function () {}); } catch (e) {}
+  }
+
+  if (videoClose) videoClose.addEventListener('click', closeVideoModal);
+  if (videoModal) {
+    videoModal.addEventListener('click', function (ev) {
+      if (ev.target === videoModal) closeVideoModal();
+    });
+  }
+  if (videoPlayer) {
+    ['loadeddata', 'canplay', 'playing'].forEach(function (evName) {
+      videoPlayer.addEventListener(evName, function () {
+        if (videoLoading) videoLoading.hidden = true;
+      });
+    });
+  }
+  if (videoPlayer && videoErr) {
+    videoPlayer.addEventListener('error', function () {
+      if (!videoModal || videoModal.hidden) return;
+      if (videoLoading) videoLoading.hidden = true;
+      videoErr.textContent = '视频尚未在桌面端微信缓存或无法播放，可在微信中点开后刷新查看';
+      videoErr.hidden = false;
+    });
+  }
+
+  if (lb && lbImg) {
+    lb.addEventListener('click', function () { lb.hidden = true; lbImg.removeAttribute('src'); });
+  }
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    if (lb && !lb.hidden) { lb.hidden = true; if (lbImg) lbImg.removeAttribute('src'); }
+    if (videoModal && !videoModal.hidden) closeVideoModal();
+  });
+
+  var navStack = [];
+  var readerLinks = {};
+
+  function syncBackUi() {
+    var deep = navStack.length > 1;
+    backBtn.hidden = inTg || !deep;
+    if (inTg) post('web_app_setup_back_button', {is_visible: deep});
+  }
+
+  function popView() {
+    if (navStack.length > 1) {
+      navStack.pop();
+      renderCurrent();
+    }
+  }
+
+  backBtn.addEventListener('click', popView);
+  (function bindTgBackButton(handler) {
+    var lastAt = 0;
+    function fire() {
+      var now = Date.now();
+      if (now - lastAt < 160) return;
+      lastAt = now;
+      handler();
+    }
+    window.Telegram = window.Telegram || {};
+    window.Telegram.WebView = window.Telegram.WebView || {};
+    var prevWv = window.Telegram.WebView.receiveEvent;
+    window.Telegram.WebView.receiveEvent = function (eventType, eventData) {
+      if (eventType === 'back_button_pressed') fire();
+      if (typeof prevWv === 'function') prevWv(eventType, eventData);
+    };
+    window.TelegramGameProxy = window.TelegramGameProxy || {};
+    var prevProxy = window.TelegramGameProxy.receiveEvent;
+    window.TelegramGameProxy.receiveEvent = function (eventType, eventData) {
+      if (eventType === 'back_button_pressed') fire();
+      if (typeof prevProxy === 'function') prevProxy(eventType, eventData);
+    };
+    var prevGlobal = window.TelegramGameProxy_receiveEvent;
+    window.TelegramGameProxy_receiveEvent = function (eventType, eventData) {
+      if (eventType === 'back_button_pressed') fire();
+      if (typeof prevGlobal === 'function') prevGlobal(eventType, eventData);
+    };
+    window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
+      try {
+        var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        if (d && d.eventType === 'back_button_pressed') fire();
+      } catch (e) {}
+    });
+    if (window.Telegram.WebApp && window.Telegram.WebApp.onEvent) {
+      try { window.Telegram.WebApp.onEvent('backButtonClicked', fire); } catch (e) {}
+    }
+  })(popView);
+
+  function hashColor(name) {
+    var h = 0;
+    var s = name || '?';
+    for (var i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    return PALETTE[Math.abs(h) % PALETTE.length];
+  }
+
+  function firstGlyph(name) {
+    var clean = (name || '').trim();
+    if (!clean) return '微';
+    var arr = Array.from(clean);
+    return arr[0] || '微';
+  }
+
+  function makeAvatarBadge(sender) {
+    var b = document.createElement('div');
+    b.className = 'avatar-badge';
+    b.style.background = hashColor(sender);
+    b.textContent = firstGlyph(sender);
+    return b;
+  }
+
+  function makeAvatarNode(sender, avatarUrl) {
+    if (!avatarUrl) return makeAvatarBadge(sender);
+    var box = document.createElement('div');
+    box.className = 'avatar-box';
+    var img = document.createElement('img');
+    img.className = 'avatar-img';
+    img.alt = '';
+    img.decoding = 'async';
+    img.addEventListener('load', function () {
+      img.classList.add('loaded');
+    });
+    img.addEventListener('error', function () {
+      if (box.parentNode) box.parentNode.replaceChild(makeAvatarBadge(sender), box);
+    });
+    img.src = avatarUrl;
+    if (img.complete && img.naturalWidth > 0) img.classList.add('loaded');
+    box.appendChild(img);
+    return box;
+  }
+
+  function appendLinkedText(container, text) {
+    var re = /https?:\/\/[^\s<>"'，。！？、；：（）【】《》“”‘’]+/g;
+    var last = 0;
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      var rawUrl = m[0];
+      var trail = '';
+      while (rawUrl.length > 8 && '.,;!?)]}'.indexOf(rawUrl.charAt(rawUrl.length - 1)) >= 0) {
+        trail = rawUrl.charAt(rawUrl.length - 1) + trail;
+        rawUrl = rawUrl.slice(0, -1);
+      }
+      if (m.index > last) container.appendChild(document.createTextNode(text.slice(last, m.index)));
+      var a = document.createElement('a');
+      a.href = rawUrl;
+      a.textContent = rawUrl;
+      a.rel = 'noopener noreferrer';
+      (function (u) {
+        a.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          openShareUrl(u, readerLinks[u] || '');
+        });
+      })(rawUrl);
+      container.appendChild(a);
+      if (trail) container.appendChild(document.createTextNode(trail));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function parseTagChip(body) {
+    if (!body || body.indexOf('\n') >= 0) return null;
+    var m = /^\[([^\[\]]{1,20})\](?:\s*(.*))?$/.exec(body.trim());
+    if (!m) return null;
+    var rawTag = m[1].trim();
+    var baseTag = rawTag.split('·')[0].trim();
+    var icon = TAG_ICONS[rawTag] || TAG_ICONS[baseTag];
+    if (!icon) return null;
+    return {icon: icon, tag: rawTag, detail: (m[2] || '').trim()};
+  }
+
+  function makeTagChip(parsed) {
+    var chip = document.createElement('div');
+    chip.className = 'tag-chip';
+    var ic = document.createElement('span');
+    ic.className = 'tag-chip-icon';
+    ic.textContent = parsed.icon;
+    chip.appendChild(ic);
+    if (parsed.detail) {
+      var lbSpan = document.createElement('span');
+      lbSpan.className = 'tag-chip-label';
+      lbSpan.textContent = parsed.tag;
+      var dtSpan = document.createElement('span');
+      dtSpan.className = 'tag-chip-detail';
+      dtSpan.textContent = parsed.detail;
+      chip.appendChild(lbSpan);
+      chip.appendChild(dtSpan);
+    } else {
+      var only = document.createElement('span');
+      only.textContent = parsed.tag;
+      chip.appendChild(only);
+    }
+    return chip;
+  }
+
+  function formatBytes(n) {
+    if (typeof n !== 'number' || !isFinite(n) || n <= 0) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) {
+      var kb = n / 1024;
+      return (kb >= 100 ? kb.toFixed(0) : kb.toFixed(1)) + ' KB';
+    }
+    if (n < 1073741824) {
+      var mb = n / 1048576;
+      return (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)) + ' MB';
+    }
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+
+  function formatDur(sec) {
+    if (typeof sec !== 'number' || !isFinite(sec) || sec <= 0) return '';
+    var s = Math.floor(sec);
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function fileBadgeInfo(name, ext) {
+    var raw = (ext || '').replace(/^\./, '').trim();
+    if (!raw && name && name.indexOf('.') > 0) {
+      raw = name.slice(name.lastIndexOf('.') + 1).trim();
+    }
+    var tag = (raw || 'FILE').toUpperCase().slice(0, 4);
+    var colors = {
+      PDF: '#d94848', DOC: '#2b7de9', DOCX: '#2b7de9',
+      XLS: '#1d9a5b', XLSX: '#1d9a5b', CSV: '#1d9a5b',
+      PPT: '#e06b2c', PPTX: '#e06b2c',
+      ZIP: '#8b68c8', RAR: '#8b68c8', '7Z': '#8b68c8', TAR: '#8b68c8', GZ: '#8b68c8',
+      MP4: '#3b82f6', MOV: '#3b82f6', MP3: '#e6556f', WAV: '#e6556f'
+    };
+    return {tag: tag, color: colors[tag] || '#576b95'};
+  }
+
+  function pushCrossPageBack() {
+    try {
+      var arr = JSON.parse(sessionStorage.getItem('wxMiniAppBackStack') || '[]');
+      if (!Array.isArray(arr)) arr = [];
+      arr.push(location.href);
+      if (arr.length > 10) arr = arr.slice(-10);
+      sessionStorage.setItem('wxMiniAppBackStack', JSON.stringify(arr));
+    } catch (e) {}
+  }
+
+  function openExternalUrl(u) {
+    if (!u) return;
+    if (/^http:\/\/mp\.weixin\.qq\.com\//i.test(u)) u = 'https://' + u.slice(7);
+    if (!(inTg && post('web_app_open_link', {url: u}))) window.open(u, '_blank', 'noopener');
+  }
+
+  function openShareUrl(u, readerUrl) {
+    if (!u || !/^https?:\/\//i.test(u)) return;
+    if (inTg && readerUrl) {
+      if (/^https:\/\/t\.me(\/|$)/i.test(readerUrl)) {
+        var rp = readerUrl.slice('https://t.me'.length) || '/';
+        if (post('web_app_open_tg_link', {path_full: rp})) return;
+      } else if (readerUrl.charAt(0) === '/' && readerUrl.charAt(1) !== '/') {
+        pushCrossPageBack();
+        window.location.href = readerUrl + location.hash;
+        return;
+      }
+    }
+    if (inTg && /^https:\/\/t\.me(\/|$)/i.test(u)) {
+      var p = u.slice('https://t.me'.length) || '/';
+      if (post('web_app_open_tg_link', {path_full: p})) return;
+    }
+    openExternalUrl(u);
+  }
+
+  function previewNestedItem(it) {
+    var pfx = it.sender ? (it.sender + ': ') : '';
+    if (it.nestedTitle) return pfx + '[聊天记录] ' + it.nestedTitle;
+    var first = (it.body || '').split('\n')[0].trim();
+    return pfx + (first || (it.isMedia ? '[图片/媒体]' : '[消息]'));
+  }
+
+  function makeMediaPlaceholder(label, subText, iconText) {
+    var box = document.createElement('div');
+    box.className = 'media-placeholder';
+    var ic = document.createElement('div');
+    ic.className = 'media-icon';
+    ic.textContent = iconText || '🖼️';
+    var tx = document.createElement('div');
+    tx.className = 'media-texts';
+    var t1 = document.createElement('div');
+    t1.className = 'media-title';
+    t1.textContent = label || '图片 / 媒体附件';
+    var t2 = document.createElement('div');
+    t2.className = 'media-sub';
+    t2.textContent = subText || '未在桌面微信缓存原附件，可在微信点开后刷新';
+    tx.appendChild(t1);
+    tx.appendChild(t2);
+    box.appendChild(ic);
+    box.appendChild(tx);
+    return box;
+  }
+
+  function buildItemContent(item) {
+    if (item.nestedTitle) {
+      var nItems = item.nestedItems || [];
+      var canOpen = nItems.length > 0 || !!item.nestedNote;
+      var card = document.createElement('div');
+      card.className = 'nested-card' + (canOpen ? '' : ' disabled');
+      var nt = document.createElement('div');
+      nt.className = 'nested-title';
+      nt.textContent = item.nestedTitle;
+      card.appendChild(nt);
+
+      var nl = document.createElement('div');
+      nl.className = 'nested-lines';
+      if (nItems.length) {
+        nl.textContent = nItems.slice(0, 3).map(previewNestedItem).join('\n');
+        nl.style.whiteSpace = 'pre-line';
+      } else if (item.nestedNote) {
+        nl.textContent = item.nestedNote;
+      }
+      card.appendChild(nl);
+
+      var nf = document.createElement('div');
+      nf.className = 'nested-foot';
+      var nfLeft = document.createElement('span');
+      nfLeft.textContent = nItems.length ? ('聊天记录 · ' + nItems.length + ' 条') : '聊天记录';
+      var nfRight = document.createElement('span');
+      nfRight.textContent = canOpen ? '查看 ›' : '';
+      nf.appendChild(nfLeft);
+      nf.appendChild(nfRight);
+      card.appendChild(nf);
+
+      if (canOpen) {
+        card.addEventListener('click', function () {
+          navStack.push({
+            title: item.nestedTitle,
+            dateText: item.nestedDateText || '',
+            items: nItems,
+            note: item.nestedNote || '',
+            unavailable: false,
+            truncated: false
+          });
+          window.scrollTo(0, 0);
+          renderCurrent();
+        });
+      }
+      return card;
+    }
+
+    if (item.kind === 'image' && (item.thumbUrl || item.mediaUrl)) {
+      var picWrap = document.createElement('div');
+      picWrap.className = 'msg-pic';
+      var pic = document.createElement('img');
+      pic.loading = 'lazy';
+      pic.alt = '图片';
+      var primarySrc = item.thumbUrl || item.mediaUrl;
+      var triedFullFallback = !item.thumbUrl || item.thumbUrl === item.mediaUrl;
+      pic.src = primarySrc;
+      picWrap.addEventListener('click', function () {
+        if (!lb || !lbImg) return;
+        var fullUrl = item.mediaUrl || pic.currentSrc || pic.src;
+        lbImg.onerror = function () {
+          if (fullUrl !== primarySrc) {
+            lbImg.onerror = null;
+            lbImg.src = primarySrc;
+          }
+        };
+        lbImg.src = fullUrl;
+        lb.hidden = false;
+      });
+      pic.addEventListener('error', function () {
+        if (!triedFullFallback && item.mediaUrl) {
+          triedFullFallback = true;
+          pic.src = item.mediaUrl;
+          return;
+        }
+        if (picWrap.parentNode) {
+          picWrap.parentNode.replaceChild(
+            makeMediaPlaceholder('图片', '未在桌面微信缓存该图片，可在微信中查看', '🖼️'),
+            picWrap
+          );
+        }
+      });
+      picWrap.appendChild(pic);
+      return picWrap;
+    }
+
+    if (item.kind === 'sticker' && item.mediaUrl) {
+      var stWrap = document.createElement('div');
+      stWrap.className = 'msg-sticker';
+      var stImg = document.createElement('img');
+      stImg.loading = 'lazy';
+      stImg.alt = '动画表情';
+      stImg.src = item.mediaUrl;
+      stWrap.addEventListener('click', function () {
+        if (lb && lbImg) {
+          lbImg.src = stImg.currentSrc || stImg.src;
+          lb.hidden = false;
+        }
+      });
+      stImg.addEventListener('error', function () {
+        if (stWrap.parentNode) {
+          stWrap.parentNode.replaceChild(makeTagChip({icon: '😊', tag: '动画表情', detail: ''}), stWrap);
+        }
+      });
+      stWrap.appendChild(stImg);
+      return stWrap;
+    }
+
+    if (item.kind === 'channels' && (item.thumbUrl || item.mediaUrl || item.channelsAuthor || item.channelsDesc)) {
+      var chAuthor = (item.channelsAuthor || '').trim();
+      var chDesc = (item.channelsDesc || '').trim();
+      var chDur = formatDur(item.durationSeconds);
+      if (item.thumbUrl || item.mediaUrl) {
+        var chCard = document.createElement('div');
+        chCard.className = 'msg-channels';
+        var chStage = document.createElement('div');
+        chStage.className = 'msg-channels-stage';
+        if (item.thumbUrl) {
+          var chCover = document.createElement('img');
+          chCover.loading = 'lazy';
+          chCover.alt = chAuthor ? ('视频号 · ' + chAuthor) : '视频号封面';
+          chCover.src = item.thumbUrl;
+          chCover.addEventListener('error', function () {
+            if (chCover.parentNode) chCover.parentNode.removeChild(chCover);
+          });
+          chStage.appendChild(chCover);
+        }
+        if (item.mediaUrl) {
+          var chPlay = document.createElement('div');
+          chPlay.className = 'msg-video-play';
+          chPlay.textContent = '▶';
+          chStage.appendChild(chPlay);
+        }
+        var chOverlay = document.createElement('div');
+        chOverlay.className = 'msg-channels-overlay';
+        var chAuthEl = document.createElement('span');
+        chAuthEl.className = 'msg-channels-author';
+        chAuthEl.textContent = chAuthor ? ('🎬 ' + chAuthor) : '🎬 视频号';
+        chOverlay.appendChild(chAuthEl);
+        if (chDur) {
+          var chDurEl = document.createElement('span');
+          chDurEl.className = 'msg-channels-dur';
+          chDurEl.textContent = chDur;
+          chOverlay.appendChild(chDurEl);
+        }
+        chStage.appendChild(chOverlay);
+        chCard.appendChild(chStage);
+        if (chDesc) {
+          var chCap = document.createElement('div');
+          chCap.className = 'msg-channels-caption';
+          chCap.textContent = chDesc;
+          chCard.appendChild(chCap);
+        }
+        chCard.addEventListener('click', function () {
+          if (item.mediaUrl) {
+            openVideoModal(item.mediaUrl);
+          } else if (item.thumbUrl && lb && lbImg) {
+            lbImg.src = item.thumbUrl;
+            lb.hidden = false;
+          }
+        });
+        return chCard;
+      }
+      var chInfo = document.createElement('div');
+      chInfo.className = 'msg-channels-info';
+      var chHead = document.createElement('div');
+      chHead.className = 'msg-channels-info-head';
+      var chHeadLabel = chAuthor ? ('🎬 视频号 · ' + chAuthor) : '🎬 视频号';
+      if (chDur) chHeadLabel += ' (' + chDur + ')';
+      chHead.textContent = chHeadLabel;
+      chInfo.appendChild(chHead);
+      if (chDesc) {
+        var chBody = document.createElement('div');
+        chBody.className = 'msg-channels-info-desc';
+        chBody.textContent = chDesc;
+        chInfo.appendChild(chBody);
+      }
+      return chInfo;
+    }
+
+    if (item.kind === 'video' && (item.mediaUrl || item.thumbUrl)) {
+      var vidWrap = document.createElement('div');
+      vidWrap.className = 'msg-video';
+      if (item.thumbUrl) {
+        var poster = document.createElement('img');
+        poster.loading = 'lazy';
+        poster.alt = '视频缩略图';
+        poster.src = item.thumbUrl;
+        poster.addEventListener('error', function () {
+          if (poster.parentNode) poster.parentNode.removeChild(poster);
+        });
+        vidWrap.appendChild(poster);
+      }
+      var playBtn = document.createElement('div');
+      playBtn.className = 'msg-video-play';
+      playBtn.textContent = '▶';
+      vidWrap.appendChild(playBtn);
+      var durTxt = formatDur(item.durationSeconds);
+      if (durTxt) {
+        var durBadge = document.createElement('div');
+        durBadge.className = 'msg-video-dur';
+        durBadge.textContent = durTxt;
+        vidWrap.appendChild(durBadge);
+      }
+      vidWrap.addEventListener('click', function () {
+        if (item.mediaUrl) openVideoModal(item.mediaUrl);
+      });
+      return vidWrap;
+    }
+
+    if (item.kind === 'file' && (item.fileUrl || item.title)) {
+      var fname = item.title || item.mediaLabel || '文件';
+      var fcard = document.createElement(item.fileUrl ? 'a' : 'div');
+      fcard.className = 'msg-file';
+      if (item.fileUrl) {
+        fcard.href = item.fileUrl;
+        fcard.setAttribute('download', fname);
+        fcard.rel = 'noopener noreferrer';
+      }
+
+      var finfo = document.createElement('div');
+      finfo.className = 'msg-file-info';
+      var fnEl = document.createElement('div');
+      fnEl.className = 'msg-file-name';
+      fnEl.textContent = fname;
+      finfo.appendChild(fnEl);
+
+      var fmeta = document.createElement('div');
+      fmeta.className = 'msg-file-meta';
+      var szTxt = formatBytes(item.fileSize);
+      if (szTxt) {
+        var szSpan = document.createElement('span');
+        szSpan.textContent = szTxt;
+        fmeta.appendChild(szSpan);
+      }
+      var actSpan = document.createElement('span');
+      actSpan.className = 'msg-file-action';
+      actSpan.textContent = item.fileUrl ? '下载' : '未在桌面端缓存';
+      fmeta.appendChild(actSpan);
+      finfo.appendChild(fmeta);
+      fcard.appendChild(finfo);
+
+      var bi = fileBadgeInfo(fname, item.fileExt);
+      var fbadge = document.createElement('div');
+      fbadge.className = 'msg-file-badge';
+      fbadge.style.background = bi.color;
+      fbadge.textContent = bi.tag;
+      fcard.appendChild(fbadge);
+
+      if (item.fileUrl) {
+        fcard.addEventListener('click', function (ev) {
+          if (inTg) {
+            ev.preventDefault();
+            try {
+              var absUrl = new URL(item.fileUrl, location.href).href;
+              openExternalUrl(absUrl);
+            } catch (e) {
+              openExternalUrl(item.fileUrl);
+            }
+          }
+        });
+      }
+      return fcard;
+    }
+
+    if (item.kind === 'link' && item.url) {
+      var lcard = document.createElement('a');
+      lcard.className = 'msg-link';
+      lcard.href = item.url;
+      lcard.rel = 'noopener noreferrer';
+      var lt = document.createElement('div');
+      lt.className = 'msg-link-title';
+      lt.textContent = item.title || item.url;
+      lcard.appendChild(lt);
+      if (item.text && item.text !== item.title) {
+        var ld = document.createElement('div');
+        ld.className = 'msg-link-desc';
+        ld.textContent = item.text;
+        lcard.appendChild(ld);
+      }
+      var lh = document.createElement('div');
+      lh.className = 'msg-link-host';
+      try { lh.textContent = '🔗 ' + new URL(item.url).hostname; } catch (e) { lh.textContent = '🔗 ' + item.url; }
+      lcard.appendChild(lh);
+      lcard.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        openShareUrl(item.url, item.readerUrl || '');
+      });
+      return lcard;
+    }
+
+    var chipData = parseTagChip(item.body || '');
+    if (chipData) {
+      return makeTagChip(chipData);
+    }
+
+    if (item.isMedia) {
+      var mIcon = item.kind === 'video' ? '🎬' : (item.kind === 'file' ? '📎' : '🖼️');
+      return makeMediaPlaceholder(item.mediaLabel, '', mIcon);
+    }
+
+    var txt = document.createElement('div');
+    txt.className = 'msg-text';
+    appendLinkedText(txt, item.body || '');
+    return txt;
+  }
+
+  function renderCurrent() {
+    syncBackUi();
+    var view = navStack[navStack.length - 1];
+    if (!view) return;
+    var items = view.items || [];
+    document.title = view.title || '聊天记录';
+    topTitle.textContent = view.title || '聊天记录';
+
+    if (view.dateText) {
+      topDate.textContent = view.dateText;
+      topDate.hidden = false;
+    } else {
+      topDate.textContent = '';
+      topDate.hidden = true;
+    }
+
+    mainEl.textContent = '';
+    if (view.unavailable) {
+      var box = document.createElement('div');
+      box.className = 'state-box';
+      box.textContent = view.description
+        ? (view.description + '\n\n（合并转发聊天记录正在同步或暂不可用，可点击下方按钮刷新）')
+        : '合并转发聊天记录正在同步或暂不可用，请稍后刷新或在微信查看。';
+      box.style.whiteSpace = 'pre-wrap';
+      var rbtn = document.createElement('button');
+      rbtn.type = 'button';
+      rbtn.className = 'retry-btn';
+      rbtn.textContent = '重新加载';
+      rbtn.addEventListener('click', function () { loadData(true); });
+      var wrap = document.createElement('div');
+      wrap.appendChild(rbtn);
+      box.appendChild(wrap);
+      mainEl.appendChild(box);
+      return;
+    }
+
+    if (!items.length) {
+      var empty = document.createElement('div');
+      empty.className = 'state-box';
+      empty.textContent = view.note || view.description || '暂无可展示的聊天记录条目';
+      mainEl.appendChild(empty);
+      return;
+    }
+
+    var list = document.createElement('div');
+    list.className = 'msg-list';
+    var prevSenderKey = '';
+
+    items.forEach(function (item) {
+      var sender = item.sender || '';
+      var senderKey = (item.senderId || sender || '').trim();
+      var showAvatar = !prevSenderKey || !senderKey || prevSenderKey !== senderKey;
+      prevSenderKey = senderKey;
+
+      var row = document.createElement('div');
+      row.className = 'msg-row';
+
+      var avCol = document.createElement('div');
+      avCol.className = 'avatar-col';
+      if (showAvatar) {
+        avCol.appendChild(makeAvatarNode(sender, item.avatarUrl || ''));
+      }
+      row.appendChild(avCol);
+
+      var bodyCol = document.createElement('div');
+      bodyCol.className = 'msg-main';
+
+      if (sender || item.timeText) {
+        var meta = document.createElement('div');
+        meta.className = 'meta-row';
+        var sEl = document.createElement('div');
+        sEl.className = 'sender-name';
+        sEl.textContent = sender;
+        meta.appendChild(sEl);
+        if (item.timeText) {
+          var tEl = document.createElement('div');
+          tEl.className = 'msg-time';
+          tEl.textContent = item.timeText;
+          meta.appendChild(tEl);
+        }
+        bodyCol.appendChild(meta);
+      }
+
+      var contentWrap = document.createElement('div');
+      contentWrap.className = 'msg-content';
+      contentWrap.appendChild(buildItemContent(item));
+      bodyCol.appendChild(contentWrap);
+
+      row.appendChild(bodyCol);
+      list.appendChild(row);
+    });
+
+    mainEl.appendChild(list);
+
+    if (view.truncated) {
+      var fn = document.createElement('div');
+      fn.className = 'foot-note';
+      fn.textContent = '聊天记录较长，部分内容已省略，完整记录可在微信查看';
+      mainEl.appendChild(fn);
+    } else {
+      var fd = document.createElement('div');
+      fd.className = 'foot-dot';
+      var dot = document.createElement('span');
+      dot.className = 'foot-dot-core';
+      fd.appendChild(dot);
+      mainEl.appendChild(fd);
+    }
+  }
+
+  function showError(msg) {
+    mainEl.textContent = '';
+    var box = document.createElement('div');
+    box.className = 'state-box err';
+    box.textContent = msg || '加载聊天记录失败';
+    var wrap = document.createElement('div');
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'retry-btn';
+    btn.textContent = '重试';
+    btn.addEventListener('click', function () { loadData(true); });
+    wrap.appendChild(btn);
+    box.appendChild(wrap);
+    mainEl.appendChild(box);
+  }
+
+  var ticketKey = 'wxHistTicket:' + CFG.hid;
+  function loadData(isRetry) {
+    if (CFG.inlineData) {
+      var idata = CFG.inlineData;
+      readerLinks = (idata.readerLinks && typeof idata.readerLinks === 'object') ? idata.readerLinks : {};
+      navStack = [{
+        title: idata.title || '聊天记录',
+        dateText: idata.dateText || '',
+        items: idata.items || [],
+        description: idata.description || '',
+        unavailable: !!idata.unavailable,
+        truncated: !!idata.truncated
+      }];
+      renderCurrent();
+      return;
+    }
+    if (isRetry) {
+      mainEl.textContent = '';
+      var loading = document.createElement('div');
+      loading.className = 'state-box';
+      loading.textContent = '正在重新加载…';
+      mainEl.appendChild(loading);
+    }
+    var savedTicket = '';
+    try { savedTicket = sessionStorage.getItem(ticketKey) || ''; } catch (e) {}
+    fetch((CFG.base || '') + '/history/' + encodeURIComponent(CFG.hid) + '/data', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        initData: initData,
+        ticket: savedTicket,
+        sig: CFG.sig || ''
+      })
+    }).then(function (r) {
+      return r.json().then(function (d) { return {ok: r.ok, data: d}; });
+    }).then(function (res) {
+      if (!res.ok || !res.data || res.data.error) {
+        showError((res.data && res.data.error) || '无法查看该聊天记录');
+        return;
+      }
+      var d = res.data;
+      if (d.ticket) {
+        try { sessionStorage.setItem(ticketKey, d.ticket); } catch (e) {}
+      }
+      readerLinks = (d.readerLinks && typeof d.readerLinks === 'object') ? d.readerLinks : {};
+      navStack = [{
+        title: d.title || '聊天记录',
+        dateText: d.dateText || '',
+        items: d.items || [],
+        description: d.description || '',
+        unavailable: !!d.unavailable,
+        truncated: !!d.truncated
+      }];
+      renderCurrent();
+    }).catch(function () {
+      showError('网络请求失败，请稍后重试');
+    });
+  }
+
+  window.addEventListener('pageshow', function (ev) {
+    if (ev.persisted && inTg) {
+      post('web_app_set_header_color', {color: bg});
+      post('web_app_set_background_color', {color: bg});
+      syncBackUi();
+    }
+  });
+
+  loadData(false);
+})();
+</script>
+</body>
+</html>

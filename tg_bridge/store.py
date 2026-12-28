@@ -994,6 +994,30 @@ class Store:
         except ValueError:
             return None
 
+    def get_history_record(self, hid: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT id, wx_msg, wx_thread, wx_server, source_json, created_at FROM chat_histories WHERE id=?",
+            (str(hid),),
+        ).fetchone()
+        if not row:
+            return None
+        ch: dict[str, Any] = {}
+        if row[4]:
+            try:
+                parsed = json.loads(str(row[4]))
+                if isinstance(parsed, dict):
+                    ch = parsed
+            except ValueError:
+                ch = {}
+        return {
+            "id": str(row[0]),
+            "wx_msg": str(row[1] or ""),
+            "wx_thread": str(row[2] or ""),
+            "wx_server": str(row[3] or ""),
+            "chat_history": ch,
+            "created_at": int(row[5] or 0),
+        }
+
     # --- tg_outbox (durable retry queue) ----------------------------------
     @staticmethod
     def _outbox_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:

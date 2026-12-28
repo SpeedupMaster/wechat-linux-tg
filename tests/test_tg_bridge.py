@@ -4224,6 +4224,297 @@ async def test_tg_native_forward_restore_pillow_cards_and_multi_merge_batch(tmp_
         store.close()
 
 
+async def test_history_webapp_controller_avatars_remarks_dates_and_submedia_proxy(tmp_path: Path) -> None:
+    import hashlib
+    import hmac
+    import json
+    import time
+    from urllib.parse import urlencode
+
+    bot_token = "123456:ABCDEF_history_secret_token"
+    owner_id = 777001
+    bob_avatar = _make_png_bytes((36, 130, 220))
+    zhen_avatar = _make_png_bytes((220, 110, 40))
+    stranger_avatar = _make_png_bytes((80, 180, 95))
+    sub_img_png = _make_png_bytes((240, 90, 90))
+    sub_vid_mp4 = b"\x00\x00\x00\x18ftypmp42_history_video_stream_payload_0123456789"
+    sub_pdf_raw = b"%PDF-1.7-nested-attachment-bytes"
+
+    def _make_tg_init_data(uid: int, token: str) -> str:
+        now_s = str(int(time.time()))
+        user_s = json.dumps({"id": uid, "first_name": "Owner"}, separators=(",", ":"))
+        pairs = [("auth_date", now_s), ("query_id", "AAHdF6IQAAAAAN0XohDhrOrc"), ("user", user_s)]
+        check = "\n".join(f"{k}={v}" for k, v in sorted(pairs))
+        secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+        sig = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        return urlencode([*pairs, ("hash", sig)])
+
+    def _wechatd_handler(req: httpx.Request) -> httpx.Response:
+        p = req.url.path
+        if p == "/v1/status":
+            return httpx.Response(
+                200,
+                json={"ok": True, "wechat_state": "online", "self_wxid": "wxid_me", "self_nickname": "我自己"},
+            )
+        if p == "/v1/contacts":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "contacts": [
+                        {
+                            "wxid": "wxid_bob",
+                            "alias": "bob_wx",
+                            "nickname": "Bob",
+                            "remark": "老鲍",
+                            "is_group": False,
+                            "is_official_account": False,
+                            "avatar_url": "",
+                        },
+                        {
+                            "wxid": "wxid_zhen@openim",
+                            "alias": "",
+                            "nickname": "阿珍",
+                            "remark": "产品阿珍",
+                            "is_group": False,
+                            "is_official_account": False,
+                            "is_wecom": True,
+                            "organization": "企微科技",
+                            "avatar_url": "",
+                        },
+                        {
+                            "wxid": "room88@chatroom",
+                            "alias": "",
+                            "nickname": "核心研发群",
+                            "remark": "",
+                            "is_group": True,
+                            "is_official_account": False,
+                        },
+                    ],
+                },
+            )
+        if p in ("/v1/groups/room88@chatroom/members", "/v1/groups/room88%40chatroom/members"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "room_id": "room88@chatroom",
+                    "title": "核心研发群",
+                    "members": [
+                        {"wxid": "wxid_bob", "nickname": "Bob", "display_name": "群主Bob"},
+                    ],
+                },
+            )
+        if p == "/v1/avatars/wxid_bob":
+            return httpx.Response(200, content=bob_avatar, headers={"Content-Type": "image/png"})
+        if p in ("/v1/avatars/wxid_zhen@openim", "/v1/avatars/wxid_zhen%40openim"):
+            return httpx.Response(200, content=zhen_avatar, headers={"Content-Type": "image/png"})
+        if p in (
+            "/v1/history/room88@chatroom:55/items/0/media",
+            "/v1/history/room88%40chatroom%3A55/items/0/media",
+        ):
+            return httpx.Response(200, content=sub_img_png, headers={"Content-Type": "image/png"})
+        if p in (
+            "/v1/history/room88@chatroom:55/items/1/media",
+            "/v1/history/room88%40chatroom%3A55/items/1/media",
+        ):
+            rng = req.headers.get("Range", "")
+            if rng == "bytes=0-15":
+                return httpx.Response(
+                    206,
+                    content=sub_vid_mp4[:16],
+                    headers={
+                        "Content-Type": "video/mp4",
+                        "Content-Range": f"bytes 0-15/{len(sub_vid_mp4)}",
+                        "Content-Length": "16",
+                    },
+                )
+            return httpx.Response(200, content=sub_vid_mp4, headers={"Content-Type": "video/mp4"})
+        if p in (
+            "/v1/history/room88@chatroom:55/items/2_0/media",
+            "/v1/history/room88%40chatroom%3A55/items/2_0/media",
+        ):
+            return httpx.Response(200, content=sub_pdf_raw, headers={"Content-Type": "application/pdf"})
+        return httpx.Response(404, json={"ok": False, "error": "not_found"})
+
+    store = Store(str(tmp_path / "bridge_hist_web.db"))
+    store.owner = owner_id
+    wechat = WeChatdClient(transport=httpx.MockTransport(_wechatd_handler), token="tok")
+    bot = FakeBot()
+    user = FakeUser()
+    cfg = _make_config(tmp_path)
+    cfg.tg_bot_token = bot_token
+    cfg.owner_chat_id = owner_id
+    cfg.web_app_url = "https://reader.example.com"
+    cfg.web_app_listen = "127.0.0.1:0"
+
+    def _link_handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url) == "https://wx.qlogo.cn/mmhead/stranger_ext_132":
+            return httpx.Response(200, content=stranger_avatar, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    link_http = httpx.AsyncClient(transport=httpx.MockTransport(_link_handler))
+    core = BridgeCore(
+        config=cfg,
+        store=store,
+        wechat=wechat,
+        bot=bot,
+        user=user,
+        link_http_client=link_http,
+    )
+    reader = core.reader
+
+    ch_payload = {
+        "title": "跨天项目聊天记录",
+        "desc": "",
+        "items": [
+            {
+                "data_id": "img_1",
+                "sender": "Bob",
+                "time": "2026-12-27 23:45",
+                "timestamp": 1798386300,
+                "type": "image",
+                "content": "[图片]",
+            },
+            {
+                "data_id": "vid_2",
+                "sender": "阿珍@企微科技",
+                "time": "2026-12-28 09:15",
+                "timestamp": 1798420500,
+                "type": "video",
+                "content": "[视频]",
+                "duration_sec": 37,
+            },
+            {
+                "data_id": "rec_3",
+                "sender": "路人甲",
+                "avatar_url": "https://wx.qlogo.cn/mmhead/stranger_ext_132",
+                "time": "2026-12-28 09:20",
+                "timestamp": 1798420800,
+                "type": "chat_history",
+                "content": "[聊天记录] 附件子记录",
+                "nested_title": "附件子记录",
+                "nested_items": [
+                    {
+                        "data_id": "pdf_3_0",
+                        "sender": "Bob",
+                        "sender_id": "wxid_bob",
+                        "time": "2026-12-28 09:00",
+                        "timestamp": 1798419600,
+                        "type": "file",
+                        "title": "技术方案.pdf",
+                        "ext": "pdf",
+                        "size": 32,
+                        "content": "技术方案.pdf",
+                    }
+                ],
+            },
+        ],
+    }
+    hid = store.history_id(
+        "room88@chatroom:55",
+        "room88@chatroom",
+        "99555",
+        source_json=json.dumps(ch_payload, ensure_ascii=False),
+    )
+
+    await reader.start()
+    assert reader.bound_port is not None
+    base = f"http://127.0.0.1:{reader.bound_port}"
+    try:
+        signed_url = reader.build_history_url(hid)
+        assert signed_url is not None and f"/history/{hid}?sig=" in signed_url
+        sig = signed_url.split("?sig=", 1)[1]
+
+        async with httpx.AsyncClient(follow_redirects=False) as cli:
+            # 1. Shell page returns CSP-hardened Mini App HTML
+            r_shell = await cli.get(f"{base}/history/{hid}?sig={sig}")
+            assert r_shell.status_code == 200
+            assert "Content-Security-Policy" in r_shell.headers
+            assert "topTitle" in r_shell.text and "avatar-box" in r_shell.text
+
+            # 2. Unauthenticated & non-owner initData rejected with 403
+            r_noauth = await cli.post(f"{base}/history/{hid}/data", json={})
+            assert r_noauth.status_code == 403
+            r_intruder = await cli.post(
+                f"{base}/history/{hid}/data",
+                json={"initData": _make_tg_init_data(999999, bot_token)},
+            )
+            assert r_intruder.status_code == 403
+
+            # 3. Valid owner initData (and signed URL sig) returns enriched history payload
+            r_data = await cli.post(
+                f"{base}/history/{hid}/data",
+                json={"initData": _make_tg_init_data(owner_id, bot_token)},
+            )
+            assert r_data.status_code == 200
+            data = r_data.json()
+            assert data["title"] == "跨天项目聊天记录"
+            assert data["dateText"] == "2026年12月27日 至 2026年12月28日"
+            assert data["multiDay"] is True
+            assert len(data["items"]) == 3
+
+            it0, it1, it2 = data["items"]
+            assert it0["sender"] == "Bob (老鲍)"
+            assert it0["senderId"] == "wxid_bob"
+            assert it0["timeText"] == "12月27日 23:45"
+            assert it0["kind"] == "image"
+            assert it0["mediaUrl"] and it0["thumbUrl"]
+
+            assert it1["sender"] == "阿珍@企微科技 (产品阿珍)"
+            assert it1["senderId"] == "wxid_zhen@openim"
+            assert it1["timeText"] == "12月28日 09:15"
+            assert it1["kind"] == "video"
+            assert it1["durationSeconds"] == 37
+
+            assert it2["sender"] == "路人甲"
+            assert it2["avatarUrl"]  # Opaque proxy URL backed by XML <sourceheadurl>
+            assert it2["nestedTitle"] == "附件子记录"
+            assert it2["nestedDateText"] == "2026年12月28日"
+            nested0 = it2["nestedItems"][0]
+            assert nested0["sender"] == "Bob (老鲍)"
+            assert nested0["timeText"] == "09:00"
+            assert nested0["kind"] == "file"
+            assert nested0["fileExt"] == "pdf"
+            assert "dl=1" in nested0["fileUrl"]
+
+            # 4. Avatar proxy enforces ticket & serves contact, WeCom, and XML <sourceheadurl> avatars
+            r_av_forbid = await cli.get(f"{base}/history/{hid}/avatar/wxid_bob?ticket=bad")
+            assert r_av_forbid.status_code == 403
+            r_av_bob = await cli.get(f"{base}{it0['avatarUrl']}")
+            assert r_av_bob.status_code == 200 and r_av_bob.content == bob_avatar
+            r_av_zhen = await cli.get(f"{base}{it1['avatarUrl']}")
+            assert r_av_zhen.status_code == 200 and r_av_zhen.content == zhen_avatar
+            r_av_ext = await cli.get(f"{base}{it2['avatarUrl']}")
+            assert r_av_ext.status_code == 200 and r_av_ext.content == stranger_avatar
+
+            # 5. Sub-media proxy streams image, HTTP 206 Range video, and downloadable nested PDF
+            r_img = await cli.get(f"{base}{it0['mediaUrl']}")
+            assert r_img.status_code == 200 and r_img.content == sub_img_png
+
+            r_vid = await cli.get(f"{base}{it1['mediaUrl']}", headers={"Range": "bytes=0-15"})
+            assert r_vid.status_code == 206
+            assert r_vid.headers["Content-Range"] == f"bytes 0-15/{len(sub_vid_mp4)}"
+            assert r_vid.content == sub_vid_mp4[:16]
+
+            r_pdf = await cli.get(f"{base}{nested0['fileUrl']}")
+            assert r_pdf.status_code == 200
+            assert "attachment" in r_pdf.headers.get("Content-Disposition", "")
+            assert r_pdf.content == sub_pdf_raw
+
+        # 6. Offline fallback HTML also uses the upgraded WeChat-authentic avatar + date + nested-card UI
+        offline_html = render_chat_history_html(ch_payload).decode("utf-8")
+        assert "avatar-badge" in offline_html
+        assert "2026年12月27日 至 2026年12月28日" in offline_html
+        assert "nested-card" in offline_html
+    finally:
+        await core.stop()
+        await link_http.aclose()
+        await wechat.close()
+        store.close()
+
+
+
 
 
 

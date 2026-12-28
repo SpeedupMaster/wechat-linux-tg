@@ -2418,5 +2418,147 @@ async def test_db_watcher_get_message_item_by_uid_and_svr_id(tmp_path: Path) -> 
         pool.close()
 
 
+@pytest.mark.asyncio
+async def test_chat_history_rich_metadata_and_rec_submedia_resolution(tmp_path: Path) -> None:
+    import html
+
+    account_root = tmp_path / "wxid_me_1234"
+    db_storage = account_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True, exist_ok=True)
+    msg_db = db_storage / "message" / "message_0.db"
+
+    room_id = "555@chatroom"
+    room_md5 = hashlib.md5(room_id.encode("utf-8")).hexdigest()
+    t_room = f"Msg_{room_md5}"
+
+    nested_inner = html.escape(
+        '<recordinfo><title>财务子记录</title><datalist>'
+        '<dataitem datatype="8" dataid="doc_nested_1">'
+        '<sourcename>Carol</sourcename><sourcetime>2026-12-28 09:05</sourcetime>'
+        '<srcMsgCreateTime>1766883900</srcMsgCreateTime>'
+        '<datatitle>季度财报.pdf</datatitle><datafmt>pdf</datafmt><datasize>24</datasize>'
+        '<datasrcpath>../../../../etc/passwd</datasrcpath>'
+        "</dataitem>"
+        "</datalist></recordinfo>"
+    )
+    card_xml_escaped = html.escape('<msg username="wxid_card99" nickname="架构师阿凯" alias="kai_arch" />')
+    outer_record = html.escape(
+        "<recordinfo><title>项目群的聊天记录</title><datalist>"
+        '<dataitem datatype="2" dataid="img001">'
+        "<sourcename>Bob</sourcename><sourcetime>2026-12-27 23:45</sourcetime>"
+        "<srcMsgCreateTime>1766850300</srcMsgCreateTime>"
+        "<sourceheadurl>https://wx.qlogo.cn/mmhead/bob_132</sourceheadurl>"
+        "<dataitemsource><fromusr>wxid_bob</fromusr></dataitemsource>"
+        "<fullmd5>aabbccddeeff00112233445566778899</fullmd5>"
+        "<thumbfullmd5>11223344556677889900aabbccddeeff</thumbfullmd5>"
+        "<datasize>128</datasize>"
+        "</dataitem>"
+        '<dataitem datatype="16" dataid="card002">'
+        "<sourcename>Bob</sourcename><sourcetime>2026-12-27 23:46</sourcetime>"
+        f"<datadesc>{card_xml_escaped}</datadesc>"
+        "</dataitem>"
+        f'<dataitem datatype="17" dataid="rec003"><sourcename>Alice</sourcename>'
+        f"<sourcetime>2026-12-28 09:10</sourcetime><datatitle>财务子记录</datatitle>"
+        f"<recordxml>{nested_inner}</recordxml></dataitem>"
+        "</datalist></recordinfo>"
+    )
+    msg_xml = (
+        f"wxid_bob:\n<msg><appmsg><title>项目群的聊天记录</title><type>19</type>"
+        f"<recorditem>{outer_record}</recorditem></appmsg></msg>"
+    )
+
+    mconn = sqlite3.connect(msg_db)
+    mconn.executescript(
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id VALUES (1, 'wxid_me'), (2, '{room_id}'), (3, 'wxid_bob');
+        CREATE TABLE "{t_room}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id TEXT,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT,
+            packed_info_data BLOB
+        );
+        """
+    )
+    mconn.execute(
+        f'INSERT INTO "{t_room}" VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (20, "96020", (19 << 32) | 49, 1766884200, 0, msg_xml, None),
+    )
+    mconn.commit()
+    mconn.close()
+
+    # Write simulated WeChat 4.x Rec attachments on disk (including an outside file to verify traversal block)
+    outside_secret = tmp_path / "passwd"
+    outside_secret.write_bytes(b"root:x:0:0")
+    rec_dir = account_root / "msg" / "attach" / room_md5 / "2026-12" / "Rec" / "20"
+    (rec_dir / "F" / "doc_nested_1").mkdir(parents=True, exist_ok=True)
+    xor_key = 0x5A
+    png_raw = b"\x89PNG\r\n\x1a\nfull-image-payload"
+    jpg_thumb = b"\xff\xd8\xff\xe0thumb-jpeg"
+    (rec_dir / "img001.dat").write_bytes(bytes(b ^ xor_key for b in png_raw))
+    (rec_dir / "img001_t.dat").write_bytes(bytes(b ^ xor_key for b in jpg_thumb))
+    (rec_dir / "F" / "doc_nested_1" / "季度财报.pdf").write_bytes(b"%PDF-1.7-quarterly-report")
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=account_root / "msg",
+        self_wxid="wxid_me",
+        dat_xor_key=xor_key,
+    )
+    try:
+        msg_item = watcher.get_message_item(room_id, msg_uid=f"{room_id}:20")
+        assert msg_item is not None
+        items = msg_item["chat_history"]["items"]
+        assert len(items) == 3
+
+        img_it = items[0]
+        assert img_it["data_id"] == "img001"
+        assert img_it["sender_id"] == "wxid_bob"
+        assert img_it["timestamp"] == 1766850300
+        assert img_it["avatar_url"] == "https://wx.qlogo.cn/mmhead/bob_132"
+        assert img_it["md5"] == "aabbccddeeff00112233445566778899"
+        assert img_it["thumb_md5"] == "11223344556677889900aabbccddeeff"
+
+        card_it = items[1]
+        assert card_it["type"] == "card"
+        assert "<msg" not in card_it["content"]
+        assert "架构师阿凯" in card_it["content"]
+
+        nested_file_it = items[2]["nested_items"][0]
+        assert nested_file_it["data_id"] == "doc_nested_1"
+        assert nested_file_it["title"] == "季度财报.pdf"
+        assert nested_file_it["ext"] == "pdf"
+        assert nested_file_it["timestamp"] == 1766883900
+
+        # Resolve Rec sub-media (thumbnail, full .dat, and nested 2_0 file; block ../ traversal)
+        res_thumb = watcher.resolve_history_item_media(f"{room_id}:20", "0", tier="thumb")
+        assert res_thumb is not None
+        assert Path(res_thumb["path"]).name == "img001_t.dat"
+        assert res_thumb["is_dat"] is True
+
+        res_full = watcher.resolve_history_item_media(f"{room_id}:20", "0", tier="full")
+        assert res_full is not None
+        assert Path(res_full["path"]).name == "img001.dat"
+        assert res_full["is_dat"] is True
+
+        res_pdf = watcher.resolve_history_item_media(f"{room_id}:20", "2_0", tier="full")
+        assert res_pdf is not None
+        assert Path(res_pdf["path"]).resolve() != outside_secret.resolve()
+        assert Path(res_pdf["path"]).name == "季度财报.pdf"
+        assert res_pdf["filename"] == "季度财报.pdf"
+
+        assert watcher.resolve_history_item_media(f"{room_id}:20", "1", tier="full") is None
+        assert watcher.resolve_history_item_media(f"{room_id}:20", "99", tier="full") is None
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+
 
 

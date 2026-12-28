@@ -161,6 +161,7 @@ class WeChatdServer:
         app.router.add_get("/v1/groups/{room_id}/members", self._handle_group_members)
         app.router.add_get("/v1/avatars/{wx_id}", self._handle_avatar)
         app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
+        app.router.add_get("/v1/history/{msg_uid}/items/{item_id}/media", self._handle_history_item_media)
         app.router.add_get("/v1/messages/item", self._handle_get_message_item)
         app.router.add_post("/v1/send/text", self._handle_send_text)
         app.router.add_post("/v1/send/media", self._handle_send_media)
@@ -386,10 +387,36 @@ class WeChatdServer:
         info = self._watcher.resolve_media(msg_uid, tier=tier)
         if info is None:
             return _error_response("media_not_found", f"Media not found for {msg_uid!r} (tier={tier})", 404)
+        return await self._serve_resolved_media(request, info, label=msg_uid)
 
+    async def _handle_history_item_media(self, request: web.Request) -> web.StreamResponse:
+        msg_uid = request.match_info["msg_uid"]
+        item_id = request.match_info["item_id"]
+        tier = request.query.get("tier", "full").strip().lower()
+        if tier not in {"thumb", "full"}:
+            return _error_response("bad_request", f"Invalid tier {tier!r}; expected 'thumb' or 'full'", 400)
+        fn = getattr(self._watcher, "resolve_history_item_media", None)
+        if not callable(fn):
+            return _error_response("media_not_found", "History item media resolver unavailable", 404)
+        info = fn(msg_uid, item_id, tier=tier)
+        if info is None:
+            return _error_response(
+                "media_not_found",
+                f"History item media not found for {msg_uid!r}/{item_id!r} (tier={tier})",
+                404,
+            )
+        return await self._serve_resolved_media(request, info, label=f"{msg_uid}/{item_id}")
+
+    async def _serve_resolved_media(
+        self,
+        request: web.Request,
+        info: dict[str, Any],
+        *,
+        label: str,
+    ) -> web.StreamResponse:
         raw_path = info.get("path")
         if not raw_path:
-            return _error_response("media_not_found", f"No media file path for {msg_uid!r}", 404)
+            return _error_response("media_not_found", f"No media file path for {label!r}", 404)
         file_path = Path(raw_path)
         if not file_path.is_file():
             return _error_response("media_not_found", f"Media file missing on disk: {file_path.name}", 404)
@@ -401,6 +428,11 @@ class WeChatdServer:
 
         if is_dat:
             from wechat_box.dat_decrypt import stream_decrypted_dat
+
+            def _pick_dat_mime(info_mime: str | None, detected: str | None) -> str:
+                if detected and detected != "application/octet-stream":
+                    return detected
+                return info_mime or detected or "application/octet-stream"
 
             # Determine total decrypted size & MIME first when handling suffix or validating Range.
             if range_header:
@@ -423,7 +455,7 @@ class WeChatdServer:
                 chunk_iter, total_size, detected_mime = stream_decrypted_dat(
                     file_path, start=start, end=end, xor_key=xor_key, aes_key=aes_key
                 )
-                mime = info.get("mime") or detected_mime or "application/octet-stream"
+                mime = _pick_dat_mime(info.get("mime"), detected_mime)
                 return await self._stream_chunks(
                     request,
                     chunk_iter,
@@ -436,7 +468,7 @@ class WeChatdServer:
             chunk_iter, total_size, detected_mime = stream_decrypted_dat(
                 file_path, start=0, end=None, xor_key=xor_key, aes_key=aes_key
             )
-            mime = info.get("mime") or detected_mime or "application/octet-stream"
+            mime = _pick_dat_mime(info.get("mime"), detected_mime)
             return await self._stream_chunks(
                 request,
                 chunk_iter,

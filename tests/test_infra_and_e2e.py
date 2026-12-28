@@ -2268,5 +2268,194 @@ async def test_e2e_tg_native_forward_auto_index_card_restore_and_multi_merge_clo
         pool.close()
 
 
+async def test_e2e_chat_history_49_19_miniapp_avatars_remarks_and_rec_submedia_closed_loop(tmp_path: Path) -> None:
+    """Real cross-service E2E over SQLite WCDB + head_image.db + Rec/.dat + WeChatdServer + BridgeCore + ReaderServer:
+    1. An incoming `49/19` combined chat history arrives in `wxid_alice` with multi-day sub-messages, contact
+       remarks, nested `49/19` record, XOR-encrypted `.dat` image under `attach/<md5>/2026-12/Rec/<local_id>/`,
+       and MP4 video sub-item.
+    2. `BridgeCore` delivers the Pillow summary card to Telegram with a signed `📜 查看聊天记录` button URL.
+    3. Opening the signed `/history/{hid}?sig=...` URL on live `ReaderServer` authenticates `POST /history/{hid}/data`,
+       resolves `head_image.db` avatar bytes, formats `昵称 (备注)` & multi-day date span, decrypts `.dat` sub-image
+       on the fly, and streams HTTP `206 Partial Content` Range bytes for the sub-video!
+    """
+    import asyncio
+    import contextlib
+    import hashlib
+    import html
+    import sqlite3
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0010"
+    xor_key = 0x42
+
+    # Populate contact remark ("Alice Nick" -> remark "Alice") + head_image.db avatar for `wxid_alice`
+    cconn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    cconn.execute("UPDATE contact SET nick_name='AliceChen', remark='阿丽' WHERE username='wxid_alice'")
+    cconn.commit()
+    cconn.close()
+
+    (db_storage / "head_image").mkdir(parents=True, exist_ok=True)
+    alice_avatar_png = _make_e2e_png(24, 24, (52, 179, 126))
+    hconn = sqlite3.connect(db_storage / "head_image" / "head_image.db")
+    hconn.execute("CREATE TABLE head_image (username TEXT PRIMARY KEY, image_buffer BLOB)")
+    hconn.execute("INSERT INTO head_image VALUES ('wxid_alice', ?)", (alice_avatar_png,))
+    hconn.commit()
+    hconn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        dat_xor_key=xor_key,
+        poll_interval=0.03,
+        media_wait_timeout=0.2,
+        bootstrap_from_zero=False,
+    )
+    await watcher.poll_once()
+
+    atspi = _E2EFakeAtspi("阿丽")
+    x11 = _E2EFakeX11()
+    ui_queue = UIQueue(atspi, x11, watcher, jitter=JitterConfig(enabled=False))
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    wxd_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge_hist_e2e.db")
+    store.owner = 42
+    alice_tg_chat = -1007770011
+    store.link("wxid_alice", alice_tg_chat, "阿丽")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=wxd_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="987654:ZYX_e2e_history_bot_token",
+        wechatd_url=wxd_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        web_app_url="https://reader.e2e.example.com",
+        web_app_listen="127.0.0.1:0",
+    )
+    core = BridgeCore(cfg, store, client, bot)
+    await core.reader.start()
+    assert core.reader.bound_port is not None
+    reader_base = f"http://127.0.0.1:{core.reader.bound_port}"
+    sse_task = asyncio.create_task(core.run_sse_loop())
+
+    try:
+        alice_md5 = hashlib.md5(b"wxid_alice").hexdigest()
+        rec_dir = media_root / "attach" / alice_md5 / "2026-12" / "Rec" / "88"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        raw_pic = _make_e2e_png(32, 20, (230, 85, 65))
+        raw_mp4 = b"\x00\x00\x00\x18ftypmp42_e2e_history_video_bytes_stream_ok"
+        (rec_dir / "e2e_img_01.dat").write_bytes(bytes(b ^ xor_key for b in raw_pic))
+        (rec_dir / "e2e_vid_02.mp4").write_bytes(raw_mp4)
+
+        inner_rec = html.escape(
+            "<recordinfo><title>复盘聊天记录</title><datalist>"
+            '<dataitem datatype="2" dataid="e2e_img_01">'
+            "<sourcename>AliceChen</sourcename><sourcetime>2026-12-27 22:10</sourcetime>"
+            "<srcMsgCreateTime>1798380600</srcMsgCreateTime>"
+            "</dataitem>"
+            '<dataitem datatype="4" dataid="e2e_vid_02">'
+            "<sourcename>AliceChen</sourcename><sourcetime>2026-12-28 10:30</sourcetime>"
+            "<srcMsgCreateTime>1798425000</srcMsgCreateTime><duration>19</duration>"
+            "</dataitem>"
+            "</datalist></recordinfo>"
+        )
+        hist_xml = (
+            f"<msg><appmsg><title>复盘聊天记录</title><type>19</type>"
+            f"<recorditem>{inner_rec}</recorditem></appmsg></msg>"
+        )
+
+        t_alice = _e2e_msg_table("wxid_alice")
+        mconn = sqlite3.connect(msg_db)
+        mconn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (?, ?, ?, ?, 0, ?, NULL, NULL)',
+            (88, "98088", (19 << 32) | 49, 1798425100, hist_xml),
+        )
+        mconn.commit()
+        mconn.close()
+
+        await watcher.poll_once()
+        for _ in range(30):
+            if bot.sent_files:
+                break
+            await asyncio.sleep(0.04)
+
+        assert len(bot.sent_files) == 1
+        sent_card = bot.sent_files[0]
+        btn = sent_card["buttons"][0][0]
+        btn_url = getattr(btn, "url", None) or getattr(getattr(btn, "type", None), "url", "")
+        assert "https://reader.e2e.example.com/history/" in btn_url and "?sig=" in btn_url
+
+        parsed_u = urlsplit(btn_url)
+        hid = parsed_u.path.rsplit("/", 1)[-1]
+        sig = parsed_u.query.split("sig=", 1)[1]
+
+        async with httpx.AsyncClient() as http_cli:
+            shell_r = await http_cli.get(f"{reader_base}/history/{hid}?sig={sig}")
+            assert shell_r.status_code == 200 and "topTitle" in shell_r.text
+
+            data_r = await http_cli.post(f"{reader_base}/history/{hid}/data", json={"sig": sig})
+            assert data_r.status_code == 200
+            payload = data_r.json()
+            assert payload["title"] == "复盘聊天记录"
+            assert payload["dateText"] == "2026年12月27日 至 2026年12月28日"
+            assert len(payload["items"]) == 2
+            assert payload["items"][0]["sender"] == "AliceChen (阿丽)"
+            assert payload["items"][0]["senderId"] == "wxid_alice"
+
+            av_r = await http_cli.get(f"{reader_base}{payload['items'][0]['avatarUrl']}")
+            assert av_r.status_code == 200 and av_r.content == alice_avatar_png
+
+            img_r = await http_cli.get(f"{reader_base}{payload['items'][0]['mediaUrl']}")
+            assert img_r.status_code == 200 and img_r.content == raw_pic
+
+            vid_r = await http_cli.get(
+                f"{reader_base}{payload['items'][1]['mediaUrl']}",
+                headers={"Range": "bytes=8-23"},
+            )
+            assert vid_r.status_code == 206
+            assert vid_r.content == raw_mp4[8:24]
+    finally:
+        await core.stop()
+        sse_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sse_task
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+
+
 
 
