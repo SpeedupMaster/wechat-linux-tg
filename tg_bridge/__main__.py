@@ -278,7 +278,8 @@ async def run_bridge(config: BridgeConfig) -> None:
             await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
             return
 
-        if raw_text.startswith("/") and not raw_text.startswith("//"):
+        is_forwarded = getattr(event.message, "fwd_from", None) is not None
+        if not is_forwarded and raw_text.startswith("/") and not raw_text.startswith("//"):
             topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
             cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
             if not event.is_private and cmd_token in ("/recall", "/revoke"):
@@ -325,7 +326,8 @@ async def run_bridge(config: BridgeConfig) -> None:
         if event.is_private:
             return
         raw_text = (event.raw_text or "").strip()
-        if raw_text.startswith("/") and not raw_text.startswith("//"):
+        is_forwarded = getattr(event.message, "fwd_from", None) is not None
+        if not is_forwarded and raw_text.startswith("/") and not raw_text.startswith("//"):
             cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
             if cmd_token in ("/recall", "/revoke"):
                 topic_id, reply_msg_id = _extract_topic_and_reply(event.message)

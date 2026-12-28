@@ -1,0 +1,1022 @@
+"""Telegram Native Forward (`fwd_from`) recognition, bridged WCDB source restoration, and multi-forward merging.
+
+Implements Pure `tg-bridge` Option B:
+- Indexes bridged Telegram messages in `Store.tg_fwd_index` so native Telegram Forwards resolve back to
+  `(src_thread, src_msg_uid, src_svr_id)`.
+- Queries read-only `GET /v1/messages/item` on `wechatd` to restore original WeChat URLs, structured cards,
+  chat histories, and lossless local decrypted attachments — preventing 800px Pillow card PNG screenshots or
+  Bot sender headers from being mistakenly sent as raw photos/text.
+- Debounces multi-select Telegram forwards (`2..N` items, whether bridged WeChat messages or external Telegram
+  channel/group/friend forwards) into a clean WeChat-style combined chat-history text block (`📋 ...聊天记录`)
+  paired with a single `send_media_batch` call for any media attachments.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import html
+import logging
+import re
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+from telethon import types, utils
+
+from .client import TargetMismatchError, WeChatdError
+from .formatting import escape_html
+from .media import MediaConversionError, tg_sticker_to_png_or_gif, wxgf_to_sticker
+
+if TYPE_CHECKING:
+    from .core import BridgeCore
+
+log = logging.getLogger(__name__)
+
+FWD_MAX_ITEMS = 100
+FWD_MERGED_CHUNK_MAX_CHARS = 3500
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+_CARD_TEXT_ONLY_WX_TYPES = frozenset(
+    {
+        "text",
+        "link",
+        "card",
+        "chat_history",
+        "location",
+        "location_sharing",
+        "transfer",
+        "red_packet",
+        "split_bill",
+        "channels",
+        "channels_live",
+        "note",
+        "group_note",
+        "group_announcement",
+        "template_notification",
+        "call",
+        "pat",
+        "system",
+    }
+)
+
+
+def strip_html_plain(text: str | None) -> str:
+    return html.unescape(_HTML_TAG_RE.sub("", text or "")).strip()
+
+
+def extract_tg_msg_date(obj: Any) -> int:
+    d = getattr(obj, "date", None)
+    if isinstance(d, datetime):
+        return int(d.timestamp())
+    if isinstance(d, (int, float)) and not isinstance(d, bool):
+        return int(d)
+    return 0
+
+
+def extract_tg_media_uid(msg: Any) -> str:
+    """Return a stable Telegram media identifier (`photo:<id>`, `doc:<id>`, `geo:<lat>,<lng>`) for `tg_fwd_index`."""
+    uid = getattr(msg, "_media_uid", "")
+    if uid:
+        return str(uid)
+    media = getattr(msg, "media", None)
+    if isinstance(media, types.MessageMediaPhoto):
+        pid = getattr(getattr(media, "photo", None), "id", None)
+        return f"photo:{pid}" if pid is not None else "photo:unknown"
+    if isinstance(media, types.MessageMediaDocument):
+        did = getattr(getattr(media, "document", None), "id", None)
+        return f"doc:{did}" if did is not None else "doc:unknown"
+    if isinstance(media, (types.MessageMediaGeo, types.MessageMediaVenue)):
+        geo = getattr(media, "geo", None)
+        lat = getattr(geo, "lat", None)
+        lng = getattr(geo, "long", None)
+        if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+            return f"geo:{lat:.5f},{lng:.5f}"
+
+    photo = getattr(msg, "photo", None)
+    if photo is not None and getattr(photo, "id", None) is not None:
+        return f"photo:{photo.id}"
+    doc = getattr(msg, "document", None)
+    if doc is not None and getattr(doc, "id", None) is not None:
+        return f"doc:{doc.id}"
+    geo = getattr(msg, "geo", None)
+    if geo is not None:
+        lat = getattr(geo, "lat", None)
+        lng = getattr(geo, "long", None)
+        if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+            return f"geo:{lat:.5f},{lng:.5f}"
+    return ""
+
+
+def _entity_display_name(ent: Any) -> str:
+    if ent is None:
+        return ""
+    first = str(getattr(ent, "first_name", "") or "").strip()
+    last = str(getattr(ent, "last_name", "") or "").strip()
+    full = " ".join(p for p in (first, last) if p).strip()
+    if full:
+        return full
+    return str(getattr(ent, "title", "") or getattr(ent, "username", "") or "").strip()
+
+
+def extract_tg_fwd_info(msg: Any) -> dict[str, Any] | None:
+    """Extract normalized forward metadata from Telethon `msg.fwd_from`, or `None` if not a native forward."""
+    fwd = getattr(msg, "fwd_from", None)
+    if fwd is None:
+        return None
+
+    fwd_date = extract_tg_msg_date(fwd)
+    from_user_id = getattr(fwd, "from_user_id", None)
+    from_chat_id = getattr(fwd, "from_chat_id", None)
+    direct_msg_id = getattr(fwd, "saved_from_msg_id", None) or getattr(fwd, "channel_post", None)
+    from_name = str(getattr(fwd, "from_name", "") or getattr(fwd, "post_author", "") or "").strip()
+
+    if from_user_id is None and from_chat_id is None:
+        from_id = getattr(fwd, "from_id", None)
+        if isinstance(from_id, types.PeerUser):
+            from_user_id = int(from_id.user_id)
+        elif isinstance(from_id, (types.PeerChannel, types.PeerChat)):
+            with contextlib.suppress(Exception):
+                from_chat_id = int(utils.get_peer_id(from_id))
+        elif isinstance(from_id, int):
+            from_user_id = from_id
+
+    if from_chat_id is None:
+        saved_peer = getattr(fwd, "saved_from_peer", None)
+        if saved_peer is not None:
+            with contextlib.suppress(Exception):
+                from_chat_id = int(utils.get_peer_id(saved_peer))
+
+    author_name = from_name
+    if not author_name:
+        fwd_helper = getattr(msg, "forward", None)
+        if fwd_helper is not None:
+            author_name = _entity_display_name(getattr(fwd_helper, "sender", None)) or _entity_display_name(
+                getattr(fwd_helper, "chat", None)
+            )
+
+    origin_type = str(getattr(fwd, "origin_type", "") or "").strip()
+    if not origin_type:
+        if from_user_id is not None:
+            origin_type = "user"
+        elif from_name and from_chat_id is None:
+            origin_type = "hidden_user"
+        elif from_chat_id is not None:
+            origin_type = "channel" if direct_msg_id else "chat"
+        else:
+            origin_type = "unknown"
+
+    return {
+        "date": fwd_date,
+        "origin_type": origin_type,
+        "from_user_id": int(from_user_id) if from_user_id is not None else None,
+        "from_chat_id": int(from_chat_id) if from_chat_id is not None else None,
+        "direct_msg_id": int(direct_msg_id) if direct_msg_id is not None else None,
+        "from_name": from_name or None,
+        "author_name": author_name,
+    }
+
+
+def strip_bot_sender_header(raw_text: str, *, is_group_source: bool = False) -> tuple[str, str]:
+    """Strip bridge Bot's sender header (`📱 我 (手机端)`, `🔔@我 · 张三`, or group `张三`) from forwarded plain text."""
+    norm = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.strip():
+        return "", ""
+    first, sep, rest = norm.partition("\n")
+    f = first.strip()
+    if f.startswith("📱 "):
+        who = "我" if "手机端" in f else (f[2:].strip() or "我")
+        return who, (rest if sep else "")
+    if f.startswith("🔔@我"):
+        who = f.split("·", 1)[1].strip() if "·" in f else ""
+        return who, (rest if sep else "")
+    if is_group_source and sep and 0 < len(f) <= 64:
+        return f, rest
+    return "", norm
+
+
+def render_wcdb_item_text(item: dict[str, Any]) -> str:
+    """Render a parsed WCDB message dict into clean WeChat-ready plain text (never a static card screenshot)."""
+    msg_type = str(item.get("msg_type") or "text")
+    text = str(item.get("text") or "").strip()
+
+    if msg_type == "text":
+        quote = item.get("quote") if isinstance(item.get("quote"), dict) else None
+        if quote and quote.get("text"):
+            q_who = str(quote.get("sender_name") or "").strip()
+            q_txt = " ".join(str(quote.get("text") or "").split())[:80]
+            q_hdr = f"「{q_who}: {q_txt}」" if q_who else f"「{q_txt}」"
+            return f"{q_hdr}\n- - - - - - - - - - - - - - -\n{text}".strip()
+        return text
+
+    if msg_type == "link":
+        link = item.get("link") if isinstance(item.get("link"), dict) else {}
+        title = str(link.get("title") or text or "").strip()
+        desc = str(link.get("description") or "").strip()
+        url = str(link.get("url") or "").strip()
+        mp = link.get("mini_program") if isinstance(link.get("mini_program"), dict) else None
+        if mp and not url:
+            app_name = str(mp.get("display_name") or link.get("source_name") or "小程序").strip()
+            lines = [f"🧩 [{app_name}] {title}".strip()]
+            if desc and desc != title:
+                lines.append(desc[:240])
+            return "\n".join(lines)
+        lines = []
+        if title:
+            lines.append(f"🔗 {title}")
+        if desc and desc != title:
+            lines.append(desc[:240])
+        if url:
+            lines.append(url)
+        return "\n".join(lines).strip() or text or "[链接]"
+
+    if msg_type == "card":
+        card = item.get("card") if isinstance(item.get("card"), dict) else {}
+        nick = str(card.get("nickname") or text or "").strip()
+        ident = str(card.get("alias") or card.get("wxid") or "").strip()
+        org = str(card.get("organization") or card.get("cert_info") or "").strip()
+        lines = [f"🪪 [名片] {nick}".strip()]
+        if org:
+            lines.append(org)
+        if ident:
+            lines.append(f"微信号：{ident}")
+        return "\n".join(lines)
+
+    if msg_type == "chat_history":
+        ch = item.get("chat_history") if isinstance(item.get("chat_history"), dict) else {}
+        title = str(ch.get("title") or "聊天记录").strip()
+        sub_items = list(ch.get("items") or [])
+        lines = [f"📋 {title}"]
+        for sub in sub_items[:30]:
+            if not isinstance(sub, dict):
+                continue
+            who = str(sub.get("sender") or "").strip()
+            tm = str(sub.get("time") or "").strip()
+            cnt = str(sub.get("content") or "").strip()
+            hdr = f"{who} ({tm})" if (who and tm) else (who or tm)
+            lines.append(f"{hdr}: {cnt}" if hdr else cnt)
+        if len(sub_items) > 30:
+            lines.append(f"…（共 {len(sub_items)} 条）")
+        elif not sub_items and ch.get("desc"):
+            lines.append(str(ch["desc"]).strip())
+        return "\n".join(lines)
+
+    if msg_type == "location":
+        loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+        poi = str(loc.get("poi_name") or "").strip()
+        lbl = str(loc.get("label") or "").strip()
+        lat, lng = loc.get("lat"), loc.get("lng")
+        head = " - ".join(p for p in (poi, lbl) if p and p != poi) if poi else (lbl or text or "位置")
+        if poi and lbl and lbl != poi:
+            head = f"{poi} - {lbl}"
+        elif poi:
+            head = poi
+        if lat is not None and lng is not None:
+            return f"📍 {head}\n({lat}, {lng})"
+        return f"📍 {head}"
+
+    if msg_type in ("channels", "channels_live"):
+        ch_info = item.get("channels") if isinstance(item.get("channels"), dict) else {}
+        tag = "视频号直播" if msg_type == "channels_live" else "视频号"
+        author = str(ch_info.get("author") or ch_info.get("nickname") or "").strip()
+        desc = str(ch_info.get("title") or ch_info.get("desc") or text or "").strip()
+        body = f"{author}：{desc}" if (author and desc) else (desc or author)
+        return f"🎬 [{tag}] {body}".strip()
+
+    if msg_type in ("note", "group_note", "group_announcement"):
+        note = item.get("note") if isinstance(item.get("note"), dict) else {}
+        if msg_type == "group_announcement":
+            return f"📢 [群公告]\n{str(note.get('text') or text).strip()}".strip()
+        if msg_type == "group_note":
+            ntitle = str(note.get("title") or "群接龙").strip()
+            entries = [str(x).strip() for x in (note.get("entries") or []) if str(x).strip()]
+            body = "\n".join(entries) if entries else str(note.get("raw") or text).strip()
+            return f"📝 {ntitle}\n{body}".strip()
+        ntitle = str(note.get("title") or "收藏笔记").strip()
+        excerpt = str(note.get("excerpt") or text).strip()
+        return f"📒 [{ntitle}]\n{excerpt}".strip()
+
+    if msg_type == "transfer":
+        payment = item.get("payment") if isinstance(item.get("payment"), dict) else {}
+        fee = str(payment.get("feedesc") or "").strip()
+        memo = str(payment.get("memo") or "").strip()
+        return " ".join(p for p in ("[微信转账]", fee, memo) if p) or text or "[微信转账]"
+
+    if msg_type == "red_packet":
+        payment = item.get("payment") if isinstance(item.get("payment"), dict) else {}
+        rpt = str(payment.get("title") or text or "恭喜发财").strip()
+        return f"[微信红包] {rpt}"
+
+    if msg_type == "voice":
+        media = item.get("media") if isinstance(item.get("media"), dict) else {}
+        dur = int(round(float(media.get("duration_sec") or 0)))
+        tr = item.get("transcript") if isinstance(item.get("transcript"), dict) else {}
+        tr_txt = str(tr.get("text") or "").strip() if tr.get("status") == "done" else ""
+        return f"[语音 {dur}s] {tr_txt}".strip() if tr_txt else f"[语音 {dur}s]"
+
+    return text or f"[{msg_type}]"
+
+
+def format_merged_forward_chunks(
+    title: str,
+    entries: list[dict[str, Any]],
+    *,
+    max_chars: int = FWD_MERGED_CHUNK_MAX_CHARS,
+) -> list[str]:
+    """Format `2..N` forwarded entries into WeChat-style combined chat-history text block(s)."""
+    if not entries:
+        return []
+
+    valid_dates = [
+        datetime.fromtimestamp(int(e["ts"]))
+        for e in entries
+        if int(e.get("ts") or 0) > 0
+    ]
+    multi_day = len({(d.year, d.month, d.day) for d in valid_dates}) > 1
+
+    blocks: list[str] = []
+    for e in entries:
+        who = str(e.get("sender") or "转发").strip() or "转发"
+        ts = int(e.get("ts") or 0)
+        if ts > 0:
+            dt = datetime.fromtimestamp(ts)
+            t_str = dt.strftime("%m-%d %H:%M") if multi_day else dt.strftime("%H:%M")
+            hdr = f"▪ {who} ({t_str})"
+        else:
+            hdr = f"▪ {who}"
+        body = str(e.get("body") or "[消息]").strip() or "[消息]"
+        blocks.append(f"{hdr}\n{body}")
+
+    base_header = f"{title}\n────────────"
+    joined = base_header + "\n" + "\n\n".join(blocks)
+    if len(joined) <= max_chars:
+        return [joined]
+
+    raw_pages: list[list[str]] = []
+    cur_page: list[str] = []
+    cur_len = len(base_header) + 12
+    for blk in blocks:
+        blk_fit = blk[: max(200, max_chars - len(base_header) - 24)]
+        add_len = len(blk_fit) + (2 if cur_page else 0)
+        if cur_page and (cur_len + add_len) > max_chars:
+            raw_pages.append(cur_page)
+            cur_page = [blk_fit]
+            cur_len = len(base_header) + 12 + len(blk_fit)
+        else:
+            cur_page.append(blk_fit)
+            cur_len += add_len
+    if cur_page:
+        raw_pages.append(cur_page)
+
+    total_pages = len(raw_pages)
+    return [
+        f"{title} ({idx}/{total_pages})\n────────────\n" + "\n\n".join(page)
+        for idx, page in enumerate(raw_pages, start=1)
+    ]
+
+
+@dataclass
+class ForwardEntry:
+    tg_msg_id: int
+    side: str
+    msg: Any
+    fwd_info: dict[str, Any]
+    raw_text: str
+    tg_media_kind: str | None = None
+    tg_media_filename: str = ""
+    tg_media_mime: str = ""
+    tg_voice_duration: float = 0.0
+    tg_location: tuple[float, float, str] | None = None
+    download_fn: Callable[[], Awaitable[bytes]] | None = None
+
+
+@dataclass
+class _ForwardBuffer:
+    thread_id: str
+    tg_chat: int
+    tg_topic: int
+    started_at: float
+    items: list[ForwardEntry] = field(default_factory=list)
+    task: asyncio.Task[Any] | None = None
+
+
+class ForwardAggregator:
+    """Debounces native Telegram forwards per `(tg_chat, tg_topic)` and restores bridged WCDB sources."""
+
+    def __init__(self, core: BridgeCore) -> None:
+        self.core = core
+        self._buffers: dict[tuple[int, int], _ForwardBuffer] = {}
+        self._locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._inflight: dict[tuple[int, int], asyncio.Task[Any]] = {}
+
+    def has_pending(self, tg_chat: int, tg_topic: int) -> bool:
+        key = (int(tg_chat), int(tg_topic))
+        return key in self._buffers or key in self._inflight
+
+    def pending_keys(self) -> list[tuple[int, int]]:
+        return list({*self._buffers.keys(), *self._inflight.keys()})
+
+    def _lock_for(self, key: tuple[int, int]) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def enqueue(
+        self,
+        *,
+        thread_id: str,
+        tg_chat: int,
+        tg_topic: int,
+        entry: ForwardEntry,
+    ) -> dict[str, Any]:
+        key = (int(tg_chat), int(tg_topic))
+        existing = self._buffers.get(key)
+        if existing is not None and existing.thread_id != thread_id:
+            await self.flush(tg_chat, tg_topic)
+            existing = None
+
+        now = time.monotonic()
+        if existing is None:
+            buf = _ForwardBuffer(
+                thread_id=thread_id,
+                tg_chat=int(tg_chat),
+                tg_topic=int(tg_topic),
+                started_at=now,
+            )
+            self._buffers[key] = buf
+        else:
+            buf = existing
+
+        buf.items.append(entry)
+        if buf.task and not buf.task.done():
+            buf.task.cancel()
+        buf.task = None
+
+        if len(buf.items) >= FWD_MAX_ITEMS:
+            self._spawn_flush(key, buf)
+            return {"status": "buffered_forward", "count": len(buf.items)}
+
+        debounce = max(0.01, float(self.core.config.tg_forward_window_sec))
+        max_wait = max(debounce, float(self.core.config.tg_forward_max_wait_sec))
+        remaining = max(0.0, max_wait - (now - buf.started_at))
+        delay = min(debounce, remaining)
+
+        async def _delayed(target_buf: _ForwardBuffer = buf, wait_s: float = delay) -> None:
+            try:
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                if self._buffers.get(key) is target_buf:
+                    self._buffers.pop(key, None)
+                    target_buf.task = None
+                    await self._run_serialized(key, target_buf)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.exception("Failed flushing native Telegram forward batch for %s", key)
+
+        task = asyncio.create_task(_delayed(), name=f"tg-fwd-{tg_chat}-{tg_topic}")
+        buf.task = task
+        self.core._bg_tasks.add(task)
+        task.add_done_callback(self.core._bg_tasks.discard)
+        return {"status": "buffered_forward", "count": len(buf.items)}
+
+    def _spawn_flush(self, key: tuple[int, int], buf: _ForwardBuffer) -> None:
+        if self._buffers.get(key) is buf:
+            self._buffers.pop(key, None)
+        if buf.task and not buf.task.done():
+            buf.task.cancel()
+        buf.task = None
+        task = asyncio.create_task(self._run_serialized(key, buf))
+        self.core._bg_tasks.add(task)
+        task.add_done_callback(self.core._bg_tasks.discard)
+
+    async def flush(self, tg_chat: int, tg_topic: int = 0) -> dict[str, Any] | None:
+        key = (int(tg_chat), int(tg_topic))
+        buf = self._buffers.pop(key, None)
+        if buf is not None:
+            if buf.task and not buf.task.done() and buf.task is not asyncio.current_task():
+                buf.task.cancel()
+            buf.task = None
+            return await self._run_serialized(key, buf)
+
+        inflight = self._inflight.get(key)
+        if inflight is not None and not inflight.done() and inflight is not asyncio.current_task():
+            await asyncio.shield(inflight)
+        return None
+
+    async def _run_serialized(self, key: tuple[int, int], buf: _ForwardBuffer) -> dict[str, Any] | None:
+        lock = self._lock_for(key)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._inflight[key] = cur_task
+        try:
+            async with lock:
+                return await self._flush_buffer(buf)
+        finally:
+            if self._inflight.get(key) is cur_task:
+                self._inflight.pop(key, None)
+
+    def _lookup_candidates(self, entry: ForwardEntry) -> list[tuple[int, int, str, str | None, str | None]]:
+        info = entry.fwd_info
+        store = self.core.store
+
+        # Tier 0: direct source chat + message id (Saved Messages / channel / supergroup forward header)
+        if info.get("from_chat_id") is not None and info.get("direct_msg_id") is not None:
+            fc = int(info["from_chat_id"])
+            fmid = int(info["direct_msg_id"])
+            for s in ("bot", "user"):
+                hit = store.wx_entry_for_tg(fc, fmid, side=s)
+                if hit:
+                    return [(fc, fmid, hit[0], hit[1], hit[2])]
+
+        fwd_date = int(info.get("date") or 0)
+        if fwd_date <= 0:
+            return []
+
+        otype = str(info.get("origin_type") or "")
+        bot_id = self.core._bot_id
+        owner_id = store.owner
+
+        if otype == "user":
+            uid = info.get("from_user_id")
+            if uid is None:
+                return []
+            if bot_id is not None and int(uid) == int(bot_id):
+                sender_kind = "bot"
+            elif owner_id is not None and int(uid) == int(owner_id):
+                sender_kind = "user"
+            else:
+                return []
+        elif otype == "hidden_user":
+            sender_kind = "user"
+        else:
+            return []
+
+        return store.lookup_native_forward(
+            tg_date=fwd_date,
+            sender_kind=sender_kind,
+            media_uid=extract_tg_media_uid(entry.msg),
+            text_hash=store.normalize_fwd_text_hash(entry.raw_text),
+        )
+
+    async def _prepare_sticker_bytes(self, raw: bytes, mime: str) -> tuple[bytes, str, str]:
+        if raw[:4] == b"wxgf" or "wxgf" in (mime or "").lower():
+            with contextlib.suppress(MediaConversionError):
+                raw, mime = await wxgf_to_sticker(raw, ffmpeg_bin=self.core.ffmpeg_bin)
+        return await tg_sticker_to_png_or_gif(raw, mime or "image/webp", ffmpeg_bin=self.core.ffmpeg_bin)
+
+    async def _resolve_item(
+        self,
+        entry: ForwardEntry,
+        chosen_cand: tuple[int, int, str, str | None, str | None] | None,
+    ) -> dict[str, Any]:
+        """Resolve one `ForwardEntry` into normalized `{src_thread, sender, ts, wcdb_item, text, media_tuple}`."""
+        fwd_ts = int(entry.fwd_info.get("date") or 0)
+        wcdb_item: dict[str, Any] | None = None
+        src_thread = ""
+        src_uid = ""
+        src_svr = ""
+
+        if chosen_cand is not None:
+            _sc, _sm, src_thread, uid_opt, svr_opt = chosen_cand
+            src_uid = str(uid_opt or "")
+            src_svr = str(svr_opt or "")
+            with contextlib.suppress(Exception):
+                wcdb_item = await self.core.wechat.get_message_item(
+                    src_thread,
+                    msg_uid=src_uid,
+                    svr_id=src_svr,
+                )
+
+        if wcdb_item is not None:
+            wtype = str(wcdb_item.get("msg_type") or "text")
+            is_self = bool(wcdb_item.get("is_sender"))
+            sender = "我" if is_self else (str(wcdb_item.get("sender_name") or "").strip() or self.core.contact_display_name(src_thread))
+            item_ts = int(wcdb_item.get("create_time") or fwd_ts or 0)
+
+            if wtype in _CARD_TEXT_ONLY_WX_TYPES:
+                return {
+                    "entry": entry,
+                    "src_thread": src_thread,
+                    "sender": sender or "微信消息",
+                    "ts": item_ts,
+                    "kind": "text",
+                    "text": render_wcdb_item_text(wcdb_item),
+                    "media": None,
+                    "wcdb_item": wcdb_item,
+                }
+
+            if wtype in ("image", "video", "file"):
+                media_meta = wcdb_item.get("media") if isinstance(wcdb_item.get("media"), dict) else {}
+                eff_uid = str(wcdb_item.get("msg_uid") or src_uid)
+                raw_bytes: bytes | None = None
+                if eff_uid:
+                    with contextlib.suppress(Exception):
+                        raw_bytes, _ = await self.core.wechat.download_media(eff_uid, tier="full")
+                if not raw_bytes and entry.download_fn is not None:
+                    with contextlib.suppress(Exception):
+                        raw_bytes = await entry.download_fn()
+                default_ext = ".jpg" if wtype == "image" else (".mp4" if wtype == "video" else ".bin")
+                fname = str(media_meta.get("filename") or entry.tg_media_filename or f"forward{default_ext}")
+                if raw_bytes:
+                    return {
+                        "entry": entry,
+                        "src_thread": src_thread,
+                        "sender": sender or "微信消息",
+                        "ts": item_ts,
+                        "kind": "media",
+                        "text": str(wcdb_item.get("text") or "").strip(),
+                        "media": {"data": raw_bytes, "filename": fname, "kind": wtype},
+                        "wcdb_item": wcdb_item,
+                    }
+                return {
+                    "entry": entry,
+                    "src_thread": src_thread,
+                    "sender": sender or "微信消息",
+                    "ts": item_ts,
+                    "kind": "text",
+                    "text": f"[文件: {fname}]",
+                    "media": None,
+                    "wcdb_item": wcdb_item,
+                }
+
+            if wtype == "sticker":
+                eff_uid = str(wcdb_item.get("msg_uid") or src_uid)
+                raw_stk: bytes | None = None
+                stk_mime = ""
+                if eff_uid:
+                    with contextlib.suppress(Exception):
+                        raw_stk, stk_mime = await self.core.wechat.download_media(eff_uid, tier="full")
+                if not raw_stk and entry.download_fn is not None:
+                    with contextlib.suppress(Exception):
+                        raw_stk = await entry.download_fn()
+                        stk_mime = entry.tg_media_mime
+                if raw_stk:
+                    with contextlib.suppress(Exception):
+                        conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(raw_stk, stk_mime)
+                        return {
+                            "entry": entry,
+                            "src_thread": src_thread,
+                            "sender": sender or "微信消息",
+                            "ts": item_ts,
+                            "kind": "media",
+                            "text": "",
+                            "media": {"data": conv_bytes, "filename": conv_name, "kind": wx_kind},
+                            "wcdb_item": wcdb_item,
+                        }
+                return {
+                    "entry": entry,
+                    "src_thread": src_thread,
+                    "sender": sender or "微信消息",
+                    "ts": item_ts,
+                    "kind": "text",
+                    "text": "[动画表情]",
+                    "media": None,
+                    "wcdb_item": wcdb_item,
+                }
+
+            if wtype == "voice":
+                return {
+                    "entry": entry,
+                    "src_thread": src_thread,
+                    "sender": sender or "微信消息",
+                    "ts": item_ts,
+                    "kind": "voice",
+                    "text": render_wcdb_item_text(wcdb_item),
+                    "media": None,
+                    "wcdb_item": wcdb_item,
+                }
+
+        # Fallback: either external Telegram forward OR bridged row whose WCDB body wasn't returned
+        clean_text = entry.raw_text
+        sender = str(entry.fwd_info.get("author_name") or "").strip()
+        if src_thread:
+            stripped_who, stripped_body = strip_bot_sender_header(
+                clean_text,
+                is_group_source=src_thread.endswith("@chatroom"),
+            )
+            clean_text = stripped_body
+            sender = stripped_who or sender or self.core.contact_display_name(src_thread, fallback="微信消息")
+        elif not sender:
+            uid = entry.fwd_info.get("from_user_id")
+            if uid is not None and self.core.store.owner is not None and int(uid) == int(self.core.store.owner):
+                sender = "我"
+            else:
+                sender = "Telegram 转发"
+
+        if entry.tg_media_kind == "location" and entry.tg_location is not None:
+            lat, lng, label = entry.tg_location
+            loc_txt = f"📍 {label}\n({lat}, {lng})" if label else f"📍 位置 ({lat}, {lng})"
+            return {
+                "entry": entry,
+                "src_thread": src_thread,
+                "sender": sender,
+                "ts": fwd_ts,
+                "kind": "text",
+                "text": loc_txt,
+                "media": None,
+                "wcdb_item": None,
+            }
+
+        if entry.tg_media_kind in ("photo", "video", "document") and entry.download_fn is not None:
+            raw_dl: bytes | None = None
+            with contextlib.suppress(Exception):
+                raw_dl = await entry.download_fn()
+            if raw_dl:
+                wx_kind, fname = self.core._classify_outgoing_wx_media(
+                    entry.tg_media_kind,
+                    entry.tg_media_mime,
+                    entry.tg_media_filename,
+                    raw_dl,
+                )
+                return {
+                    "entry": entry,
+                    "src_thread": src_thread,
+                    "sender": sender,
+                    "ts": fwd_ts,
+                    "kind": "media",
+                    "text": clean_text.strip(),
+                    "media": {"data": raw_dl, "filename": fname, "kind": wx_kind},
+                    "wcdb_item": None,
+                }
+
+        if entry.tg_media_kind == "sticker" and entry.download_fn is not None:
+            raw_stk2: bytes | None = None
+            with contextlib.suppress(Exception):
+                raw_stk2 = await entry.download_fn()
+            if raw_stk2:
+                with contextlib.suppress(Exception):
+                    c_bytes, c_name, c_kind = await self._prepare_sticker_bytes(raw_stk2, entry.tg_media_mime)
+                    return {
+                        "entry": entry,
+                        "src_thread": src_thread,
+                        "sender": sender,
+                        "ts": fwd_ts,
+                        "kind": "media",
+                        "text": clean_text.strip(),
+                        "media": {"data": c_bytes, "filename": c_name, "kind": c_kind},
+                        "wcdb_item": None,
+                    }
+
+        if entry.tg_media_kind == "voice":
+            return {
+                "entry": entry,
+                "src_thread": src_thread,
+                "sender": sender,
+                "ts": fwd_ts,
+                "kind": "voice",
+                "text": clean_text.strip() or f"[语音 {int(round(entry.tg_voice_duration or 1))}s]",
+                "media": None,
+                "wcdb_item": None,
+            }
+
+        return {
+            "entry": entry,
+            "src_thread": src_thread,
+            "sender": sender,
+            "ts": fwd_ts,
+            "kind": "text",
+            "text": clean_text,
+            "media": None,
+            "wcdb_item": None,
+        }
+
+    async def _build_batch_title(self, resolved_items: list[dict[str, Any]]) -> str:
+        total = len(resolved_items)
+        threads = {str(r.get("src_thread") or "") for r in resolved_items}
+        if len(threads) == 1:
+            only_tid = next(iter(threads))
+            if only_tid:
+                if only_tid.endswith("@chatroom"):
+                    return f"📋 群聊的聊天记录（共 {total} 条）"
+                await self.core.refresh_contacts_if_empty()
+                peer = self.core.contact_display_name(only_tid, fallback="")
+                if not peer or peer == only_tid:
+                    peer = (
+                        (self.core.store.thread_title(only_tid) or "").strip()
+                        or (self.core.store.topic_title(only_tid) or "").strip()
+                    )
+                if (not peer or peer == only_tid) and resolved_items:
+                    peer = next(
+                        (
+                            str(r.get("sender") or "").strip()
+                            for r in resolved_items
+                            if str(r.get("sender") or "").strip() not in ("", "我", "微信消息")
+                        ),
+                        "",
+                    )
+                if peer and peer != only_tid:
+                    return f"📋 {peer}的聊天记录（共 {total} 条）"
+                return f"📋 聊天记录（共 {total} 条）"
+        return f"📋 转发的聊天记录（共 {total} 条）"
+
+    async def _send_single_resolved(
+        self,
+        buf: _ForwardBuffer,
+        resolved: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        entry: ForwardEntry = resolved["entry"]
+        dest_tid = buf.thread_id
+        tg_chat = buf.tg_chat
+        inflight_ev = self.core._begin_inflight_send(dest_tid)
+        try:
+            res: dict[str, Any] | None = None
+            kind = resolved["kind"]
+            if kind == "media" and resolved.get("media") is not None:
+                m = resolved["media"]
+                cap = self.core._normalize_outgoing_text(str(resolved.get("text") or ""))
+                res = await self.core.wechat.send_media(
+                    dest_tid,
+                    m["kind"],
+                    m["data"],
+                    filename=m["filename"],
+                    caption=cap,
+                )
+            elif kind == "voice" and entry.download_fn is not None:
+                raw_v = await entry.download_fn()
+                res = await self.core._send_outgoing_voice(
+                    dest_tid,
+                    raw_v,
+                    voice_duration=entry.tg_voice_duration,
+                    caption=self.core._normalize_outgoing_text(entry.raw_text),
+                )
+            else:
+                out_txt = self.core._normalize_outgoing_text(str(resolved.get("text") or ""))
+                if not out_txt.strip():
+                    return None
+                res = await self.core.wechat.send_text(dest_tid, out_txt)
+
+            if res:
+                self.core._record_outgoing_wx_mapping(
+                    tg_chat=tg_chat,
+                    tg_msg_id=entry.tg_msg_id,
+                    side=entry.side,
+                    thread_id=dest_tid,
+                    msg_uid=str(res.get("msg_uid") or ""),
+                    svr_id=str(res.get("svr_id") or ""),
+                    text=str(resolved.get("text") or ""),
+                )
+            return res
+        except TargetMismatchError as exc:
+            await self.core.bot.send_message(
+                tg_chat,
+                f"⛔ 转发已中止（防发错群校验未通过）：<code>{escape_html(exc.message)}</code>",
+                reply_to=entry.tg_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except WeChatdError as exc:
+            await self.core.bot.send_message(
+                tg_chat,
+                f"❌ 转发到微信失败：<code>{escape_html(exc.message)}</code>",
+                reply_to=entry.tg_msg_id,
+                parse_mode="html",
+            )
+            return None
+        finally:
+            self.core._end_inflight_send(dest_tid, inflight_ev)
+
+    async def _flush_buffer(self, buf: _ForwardBuffer) -> dict[str, Any] | None:
+        if not buf.items:
+            return None
+
+        ordered = sorted(buf.items, key=lambda it: it.tg_msg_id)
+        await self.core._ensure_bot_identity()
+
+        # Pass 1: find `tg_fwd_index` candidates and compute dominant source thread for disambiguation
+        cand_lists = [self._lookup_candidates(it) for it in ordered]
+        unambig = Counter(cands[0][2] for cands in cand_lists if len(cands) == 1)
+        dominant_tid = unambig.most_common(1)[0][0] if unambig else ""
+
+        chosen_cands: list[tuple[int, int, str, str | None, str | None] | None] = []
+        for cands in cand_lists:
+            chosen = None
+            if len(cands) == 1:
+                chosen = cands[0]
+            elif len(cands) > 1 and dominant_tid:
+                filt = [c for c in cands if c[2] == dominant_tid]
+                if len(filt) == 1:
+                    chosen = filt[0]
+            chosen_cands.append(chosen)
+
+        resolved_list = [
+            await self._resolve_item(entry, chosen)
+            for entry, chosen in zip(ordered, chosen_cands, strict=False)
+        ]
+
+        if len(resolved_list) == 1:
+            return await self._send_single_resolved(buf, resolved_list[0])
+
+        # Multi-message forward (`len >= 2`): build clean merged text + single media batch
+        dest_tid = buf.thread_id
+        tg_chat = buf.tg_chat
+        first_msg_id = ordered[0].tg_msg_id
+
+        batch_media_items: list[dict[str, Any]] = []
+        media_entry_refs: list[ForwardEntry] = []
+        merged_entries: list[dict[str, Any]] = []
+        has_non_media_text = False
+        img_idx = 0
+        vid_idx = 0
+
+        for r in resolved_list:
+            entry_obj: ForwardEntry = r["entry"]
+            if r["kind"] == "media" and r.get("media") is not None:
+                m = r["media"]
+                batch_media_items.append(m)
+                media_entry_refs.append(entry_obj)
+                mkind = m["kind"]
+                if mkind == "image":
+                    img_idx += 1
+                    anchor = f"[图片 {img_idx}]"
+                elif mkind == "video":
+                    vid_idx += 1
+                    anchor = f"[视频 {vid_idx}]"
+                else:
+                    anchor = f"[文件: {m['filename']}]"
+                extra_txt = self.core._normalize_outgoing_text(str(r.get("text") or "").strip())
+                if extra_txt:
+                    has_non_media_text = True
+                    body_txt = f"{anchor} {extra_txt}"
+                else:
+                    body_txt = anchor
+            else:
+                raw_t = self.core._normalize_outgoing_text(str(r.get("text") or "").strip())
+                if raw_t:
+                    has_non_media_text = True
+                body_txt = raw_t or "[消息]"
+
+            merged_entries.append(
+                {
+                    "sender": r["sender"],
+                    "ts": r["ts"],
+                    "body": body_txt,
+                }
+            )
+
+        distinct_senders = {str(e["sender"]) for e in merged_entries if e.get("sender")}
+        should_send_merged_text = has_non_media_text or not batch_media_items or len(distinct_senders) > 1
+
+        inflight_ev = self.core._begin_inflight_send(dest_tid)
+        last_res: dict[str, Any] | None = None
+        try:
+            if should_send_merged_text:
+                title = await self._build_batch_title(resolved_list)
+                chunks = format_merged_forward_chunks(title, merged_entries)
+                for chunk_idx, chunk in enumerate(chunks):
+                    t_res = await self.core.wechat.send_text(dest_tid, chunk)
+                    last_res = t_res
+                    svr = str(t_res.get("svr_id") or "")
+                    uid = str(t_res.get("msg_uid") or "")
+                    if svr:
+                        self.core.store.add_sent(dest_tid, svr)
+                    if chunk_idx == 0:
+                        for r in resolved_list:
+                            if r["kind"] != "media":
+                                e_ref: ForwardEntry = r["entry"]
+                                self.core._record_outgoing_wx_mapping(
+                                    tg_chat=tg_chat,
+                                    tg_msg_id=e_ref.tg_msg_id,
+                                    side=e_ref.side,
+                                    thread_id=dest_tid,
+                                    msg_uid=uid,
+                                    svr_id=svr,
+                                    text=str(r.get("text") or ""),
+                                )
+
+            if batch_media_items:
+                m_res = await self.core.wechat.send_media_batch(dest_tid, batch_media_items)
+                last_res = m_res
+                confirmed = list(m_res.get("items") or [])
+                for e_ref, hit in zip(media_entry_refs, confirmed, strict=False):
+                    self.core._record_outgoing_wx_mapping(
+                        tg_chat=tg_chat,
+                        tg_msg_id=e_ref.tg_msg_id,
+                        side=e_ref.side,
+                        thread_id=dest_tid,
+                        msg_uid=str(hit.get("msg_uid") or ""),
+                        svr_id=str(hit.get("svr_id") or ""),
+                    )
+            return last_res
+        except TargetMismatchError as exc:
+            await self.core.bot.send_message(
+                tg_chat,
+                f"⛔ 合并转发已中止（防发错群校验未通过）：<code>{escape_html(exc.message)}</code>",
+                reply_to=first_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except WeChatdError as exc:
+            await self.core.bot.send_message(
+                tg_chat,
+                f"❌ 合并转发到微信失败：<code>{escape_html(exc.message)}</code>",
+                reply_to=first_msg_id,
+                parse_mode="html",
+            )
+            return None
+        finally:
+            self.core._end_inflight_send(dest_tid, inflight_ev)

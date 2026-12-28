@@ -3918,6 +3918,313 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
         store.close()
 
 
+# ---------------------------------------------------------------------------
+# Native Telegram Forward Recognition, Source Restoration & Multi-Merge Tests
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_tg_native_forward_restore_pillow_cards_and_multi_merge_batch(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    sent_texts: list[dict[str, Any]] = []
+    sent_medias: list[dict[str, Any]] = []
+    sent_batches: list[list[str]] = []
+
+    wcdb_items: dict[str, dict[str, Any]] = {
+        "src_grp@chatroom:21": {
+            "msg_uid": "src_grp@chatroom:21",
+            "thread_id": "src_grp@chatroom",
+            "svr_id": "sv_link_21",
+            "is_group": True,
+            "sender_name": "产品阿珍",
+            "create_time": 1735020060,
+            "msg_type": "link",
+            "link": {
+                "title": "2026 年度路线图",
+                "description": "核心里程碑汇总",
+                "url": "https://mp.weixin.qq.com/s/roadmap2026",
+            },
+        },
+        "src_grp@chatroom:22": {
+            "msg_uid": "src_grp@chatroom:22",
+            "thread_id": "src_grp@chatroom",
+            "svr_id": "sv_txt_22",
+            "is_group": True,
+            "sender_name": "产品阿珍",
+            "create_time": 1735020120,
+            "msg_type": "text",
+            "text": "大家看下上面这篇文档",
+        },
+        "src_grp@chatroom:23": {
+            "msg_uid": "src_grp@chatroom:23",
+            "thread_id": "src_grp@chatroom",
+            "svr_id": "sv_img_23",
+            "is_group": True,
+            "sender_name": "研发阿强",
+            "create_time": 1735020180,
+            "msg_type": "image",
+            "media": {"available": True, "filename": "arch_hd.png", "mime": "image/png"},
+        },
+    }
+    orig_hd_png = _make_png_bytes((12, 210, 95))
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/messages/item":
+            uid = req.url.params.get("msg_uid", "")
+            item = wcdb_items.get(uid)
+            if item is None:
+                return httpx.Response(404, json={"ok": False, "error": "not_found", "message": "missing"})
+            return httpx.Response(200, json={"ok": True, "item": item})
+        if req.url.path == "/v1/media/src_grp@chatroom:23":
+            return httpx.Response(200, content=orig_hd_png, headers={"Content-Type": "image/png"})
+        if req.url.path == "/v1/send/text":
+            body = json.loads(req.content.decode("utf-8"))
+            sent_texts.append(body)
+            idx = len(sent_texts)
+            return httpx.Response(
+                200,
+                json={"ok": True, "local_id": 500 + idx, "svr_id": f"out_txt_{idx}", "msg_uid": f"{body['thread_id']}:{500 + idx}"},
+            )
+        if req.url.path == "/v1/send/media":
+            body = json.loads(req.content.decode("utf-8")) if not req.headers.get("content-type", "").startswith("multipart/") else {"thread_id": "wxid_dest"}
+            sent_medias.append(body)
+            idx = len(sent_medias)
+            return httpx.Response(
+                200,
+                json={"ok": True, "local_id": 600 + idx, "svr_id": f"out_med_{idx}", "msg_uid": f"wxid_dest:{600 + idx}"},
+            )
+        if req.url.path == "/v1/send/media_batch":
+            body = json.loads(req.content.decode("utf-8"))
+            files = body.get("files") or []
+            names = [Path(f["file_path"] if isinstance(f, dict) else f).name for f in files]
+            sent_batches.append(names)
+            items = [
+                {"local_id": 700 + i, "svr_id": f"out_bat_{i}", "msg_uid": f"{body['thread_id']}:{700 + i}"}
+                for i in range(1, len(files) + 1)
+            ]
+            return httpx.Response(
+                200,
+                json={"ok": True, "total": len(files), "confirmed_count": len(files), "partial": False, "items": items},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    store = Store(tmp_path / "fwd.db")
+    store.owner = 42
+    src_chat = -1008101
+    dest_chat = -1008102
+    store.link("src_grp@chatroom", src_chat, "👥 产品研发群")
+    store.link("wxid_dest", dest_chat, "老王")
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", staging_dir=staging, transport=httpx.MockTransport(handler))
+    bot = FakeBot()
+    user = FakeUser()
+    cfg = _make_config(tmp_path)
+    cfg.render_image_cards = True
+    cfg.tg_forward_window_sec = 0.05
+    cfg.tg_forward_max_wait_sec = 0.3
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=user)
+
+    def _mk_fwd_event(
+        *,
+        msg_id: int,
+        raw_text: str,
+        fwd_date_ts: int,
+        from_user_id: int | None = None,
+        from_name: str | None = None,
+        media: Any = None,
+        photo: Any = None,
+        saved_from_chat_id: int | None = None,
+        saved_from_msg_id: int | None = None,
+    ) -> Any:
+        from_id = types.PeerUser(from_user_id) if from_user_id is not None else None
+        saved_peer = None
+        if saved_from_chat_id is not None:
+            s = str(saved_from_chat_id)
+            if s.startswith("-100"):
+                saved_peer = types.PeerChannel(int(s[4:]))
+        fwd_hdr = SimpleNamespace(
+            date=datetime.fromtimestamp(fwd_date_ts, tz=UTC),
+            from_id=from_id,
+            from_name=from_name,
+            saved_from_peer=saved_peer,
+            saved_from_msg_id=saved_from_msg_id,
+            channel_post=None,
+        )
+        msg_ns = SimpleNamespace(
+            id=msg_id,
+            action=None,
+            sender_id=42,
+            raw_text=raw_text,
+            message=raw_text,
+            fwd_from=fwd_hdr,
+            reply_to=None,
+            grouped_id=None,
+            geo=None,
+            voice=None,
+            sticker=None,
+            photo=photo,
+            video=None,
+            document=None,
+            media=media,
+        )
+        return SimpleNamespace(chat_id=dest_chat, sender_id=42, is_private=False, message=msg_ns)
+
+    try:
+        # Index three bridged messages in `src_grp@chatroom` (simulating Pillow link card photo, group text, and image)
+        store.map_message(src_chat, "bot", 301, "src_grp@chatroom", "src_grp@chatroom:21", "sv_link_21")
+        store.index_tg_forward(
+            src_chat,
+            "bot",
+            301,
+            tg_date=1735020060,
+            sender_kind="bot",
+            media_uid="photo:990301",
+            text_hash="",
+            wx_thread="src_grp@chatroom",
+            wx_msg="src_grp@chatroom:21",
+            wx_server="sv_link_21",
+        )
+        store.map_message(src_chat, "bot", 302, "src_grp@chatroom", "src_grp@chatroom:22", "sv_txt_22")
+        store.index_tg_forward(
+            src_chat,
+            "bot",
+            302,
+            tg_date=1735020120,
+            sender_kind="bot",
+            media_uid="",
+            text_hash=store.normalize_fwd_text_hash("产品阿珍\n大家看下上面这篇文档"),
+            wx_thread="src_grp@chatroom",
+            wx_msg="src_grp@chatroom:22",
+            wx_server="sv_txt_22",
+        )
+        store.map_message(src_chat, "bot", 303, "src_grp@chatroom", "src_grp@chatroom:23", "sv_img_23")
+        store.index_tg_forward(
+            src_chat,
+            "bot",
+            303,
+            tg_date=1735020180,
+            sender_kind="bot",
+            media_uid="photo:990303",
+            text_hash="",
+            wx_thread="src_grp@chatroom",
+            wx_msg="src_grp@chatroom:23",
+            wx_server="sv_img_23",
+        )
+
+        # 1. Single forward of a bridged Pillow 800px Link Card photo -> MUST restore real clickable URL via send_text,
+        #    and NEVER upload the `link_card.png` screenshot via send_media!
+        card_media = types.MessageMediaPhoto(photo=SimpleNamespace(id=990301))
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=401,
+                raw_text="产品阿珍",
+                fwd_date_ts=1735020060,
+                from_user_id=999999,  # FakeBot.get_me().id
+                media=card_media,
+                photo=SimpleNamespace(id=990301),
+            )
+        )
+        await core.flush_tg_forwards(dest_chat, 0)
+        assert len(sent_medias) == 0
+        assert len(sent_texts) == 1
+        assert "2026 年度路线图" in sent_texts[-1]["text"]
+        assert "https://mp.weixin.qq.com/s/roadmap2026" in sent_texts[-1]["text"]
+        assert store.is_sent("wxid_dest", "out_txt_1") is True
+
+        # 2. Single external forward starting with `//` (code comment) -> NOT swallowed as internal note!
+        sent_texts.clear()
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=402,
+                raw_text="// external forwarded code snippet",
+                fwd_date_ts=1735020200,
+                from_name="Rust Daily",
+            )
+        )
+        await core.flush_tg_forwards(dest_chat, 0)
+        assert len(sent_texts) == 1
+        assert sent_texts[-1]["text"] == "// external forwarded code snippet"
+
+        # 3. Multi-select forward (3 bridged items: link card + group text + image) ->
+        #    debounced into ONE structured `📋 群聊的聊天记录` merged text + ONE original WeChat image send!
+        sent_texts.clear()
+        sent_medias.clear()
+        sent_batches.clear()
+        img_media = types.MessageMediaPhoto(photo=SimpleNamespace(id=990303))
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=410,
+                raw_text="产品阿珍",
+                fwd_date_ts=1735020060,
+                from_user_id=999999,
+                media=card_media,
+                photo=SimpleNamespace(id=990301),
+            )
+        )
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=411,
+                raw_text="产品阿珍\n大家看下上面这篇文档",
+                fwd_date_ts=1735020120,
+                from_user_id=999999,
+            )
+        )
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=412,
+                raw_text="研发阿强",
+                fwd_date_ts=1735020180,
+                from_user_id=999999,
+                media=img_media,
+                photo=SimpleNamespace(id=990303),
+            )
+        )
+        await asyncio.sleep(0.14)
+
+        assert len(sent_texts) == 1
+        merged_body = sent_texts[0]["text"]
+        assert "聊天记录" in merged_body
+        assert "产品阿珍" in merged_body
+        assert "https://mp.weixin.qq.com/s/roadmap2026" in merged_body
+        assert "大家看下上面这篇文档" in merged_body
+        assert "研发阿强" in merged_body
+        assert len(sent_batches) == 1
+        assert sent_batches[0] == ["arch_hd.png"]
+
+        # 4. Multi-select external Telegram forwards (2 external channel/friend messages) ->
+        #    merged into ONE structured `📋 转发的聊天记录` message instead of 2 separate spam messages!
+        sent_texts.clear()
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=420,
+                raw_text="第一条外部资讯",
+                fwd_date_ts=1735020300,
+                from_name="Tech News",
+            )
+        )
+        await core.handle_telethon_outgoing_event(
+            _mk_fwd_event(
+                msg_id=421,
+                raw_text="/release v2.0 已上线",
+                fwd_date_ts=1735020360,
+                from_name="Alice TG",
+            )
+        )
+        await asyncio.sleep(0.14)
+
+        assert len(sent_texts) == 1
+        ext_merged = sent_texts[0]["text"]
+        assert "转发的聊天记录" in ext_merged
+        assert "Tech News" in ext_merged and "第一条外部资讯" in ext_merged
+        assert "Alice TG" in ext_merged and "/release v2.0 已上线" in ext_merged
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+
 
 
 

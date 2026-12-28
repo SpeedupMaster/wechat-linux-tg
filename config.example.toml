@@ -73,6 +73,9 @@ group_create_min_interval_sec = 20.0
 album_debounce_s = 1.2
 tg_album_debounce_s = 0.7
 tg_album_max_wait_s = 2.5
+# Telegram 原生 Forward 多选转发防抖合并窗口（秒）：回查 WCDB 还原原文件/链接卡片，并将 2 条及以上转发整理为合并聊天记录文本 + 批量媒体
+tg_forward_debounce_s = 0.4
+tg_forward_max_wait_s = 2.5
 # 微信意外掉线后拟人随机延迟自动重新登录一次（默认关闭；需在手机微信开启「自动登录该设备」）
 # 防风控保护：检测到账号在另一台电脑登录时自动跳过防互踢；单次掉线仅尝试一次，失败或需扫码立即停止；内置 1 小时持久化冷却
 auto_relogin = false

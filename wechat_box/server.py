@@ -161,6 +161,7 @@ class WeChatdServer:
         app.router.add_get("/v1/groups/{room_id}/members", self._handle_group_members)
         app.router.add_get("/v1/avatars/{wx_id}", self._handle_avatar)
         app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
+        app.router.add_get("/v1/messages/item", self._handle_get_message_item)
         app.router.add_post("/v1/send/text", self._handle_send_text)
         app.router.add_post("/v1/send/media", self._handle_send_media)
         app.router.add_post("/v1/send/media_batch", self._handle_send_media_batch)
@@ -356,11 +357,25 @@ class WeChatdServer:
 
     async def _handle_avatar(self, request: web.Request) -> web.Response:
         wx_id = request.match_info["wx_id"]
-        result = self._watcher.get_avatar(wx_id)
+        result = await self._watcher.get_avatar(wx_id) if asyncio.iscoroutinefunction(getattr(self._watcher, "get_avatar", None)) else self._watcher.get_avatar(wx_id)
         if result is None:
             return _error_response("not_found", f"Avatar for {wx_id!r} not found", 404)
         raw_bytes, mime = result
         return web.Response(body=raw_bytes, content_type=mime or "image/jpeg")
+
+    async def _handle_get_message_item(self, request: web.Request) -> web.Response:
+        thread_id = (request.query.get("thread_id") or "").strip()
+        msg_uid = (request.query.get("msg_uid") or "").strip()
+        svr_id = (request.query.get("svr_id") or "").strip()
+        if not thread_id or (not msg_uid and not svr_id):
+            return _error_response("bad_request", "thread_id and (msg_uid or svr_id) are required", 400)
+        fn = getattr(self._watcher, "get_message_item", None)
+        if not callable(fn):
+            return _error_response("not_found", "Message item lookup unavailable", 404)
+        item = fn(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+        if item is None:
+            return _error_response("not_found", f"Message not found: {msg_uid or svr_id}", 404)
+        return web.json_response({"ok": True, "item": item})
 
     async def _handle_media(self, request: web.Request) -> web.StreamResponse:
         msg_uid = request.match_info["msg_uid"]

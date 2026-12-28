@@ -2069,6 +2069,64 @@ async def test_voice_transcribe_atspi_pillow_and_http_endpoint(tmp_path: Path) -
         await server.stop()
 
 
+@pytest.mark.asyncio
+async def test_server_get_message_item_endpoint(tmp_path: Path) -> None:
+    watcher = FakeDBWatcher()
+    items_db: dict[tuple[str, str, str], dict[str, Any]] = {
+        ("wxid_zs", "wxid_zs:10", ""): {
+            "msg_uid": "wxid_zs:10",
+            "thread_id": "wxid_zs",
+            "svr_id": "88010",
+            "msg_type": "link",
+            "sender_name": "老张",
+            "create_time": 1735010010,
+            "link": {"title": "架构文章", "description": "摘要", "url": "https://example.com/post"},
+        }
+    }
+    watcher.get_message_item = lambda tid, *, msg_uid="", svr_id="": items_db.get((tid, msg_uid, svr_id))  # type: ignore[attr-defined]
+
+    atspi = FakeAtspiBackend(_make_main_chat_tree("老张"))
+    x11 = FakeX11Backend()
+    queue = UIQueue(atspi=atspi, x11=x11, watcher=watcher, jitter=JitterConfig(enabled=False))
+    server = WeChatdServer(
+        token="tok-msg-item",
+        watcher=watcher,
+        ui_queue=queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        base = f"http://127.0.0.1:{server.bound_port}"
+        headers = {"Authorization": "Bearer tok-msg-item"}
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{base}/v1/messages/item", headers=headers) as r:
+                assert r.status == 400
+
+            async with session.get(
+                f"{base}/v1/messages/item",
+                headers=headers,
+                params={"thread_id": "wxid_zs", "msg_uid": "wxid_zs:999"},
+            ) as r:
+                assert r.status == 404
+
+            async with session.get(
+                f"{base}/v1/messages/item",
+                headers=headers,
+                params={"thread_id": "wxid_zs", "msg_uid": "wxid_zs:10"},
+            ) as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ok"] is True
+                assert body["item"]["msg_type"] == "link"
+                assert body["item"]["link"]["url"] == "https://example.com/post"
+    finally:
+        await server.stop()
+
+
+
 
 
 

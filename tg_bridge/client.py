@@ -285,6 +285,33 @@ class WeChatdClient:
             self._raise_for_payload(resp)
         return resp.content
 
+    async def get_message_item(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Read a single parsed WCDB message row via `GET /v1/messages/item` (returns `None` on 404)."""
+        params: dict[str, str] = {"thread_id": thread_id}
+        if msg_uid:
+            params["msg_uid"] = msg_uid
+        if svr_id:
+            params["svr_id"] = svr_id
+        resp = await self._client.get(
+            "/v1/messages/item",
+            params=params,
+            headers=self._auth_headers(),
+            timeout=15.0,
+        )
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        payload = resp.json()
+        item = payload.get("item") if isinstance(payload, dict) else None
+        return dict(item) if isinstance(item, dict) else None
+
     # --- media download ---------------------------------------------------
     async def download_media(
         self,

@@ -2334,4 +2334,89 @@ async def test_extract_voice_transcript_and_db_watcher_wait_for_voice_transcript
         pool.close()
 
 
+async def test_db_watcher_get_message_item_by_uid_and_svr_id(tmp_path: Path) -> None:
+    import hashlib
+
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+
+    account_root = tmp_path / "xwechat_files" / "wxid_me"
+    db_storage = account_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True, exist_ok=True)
+    (db_storage / "contact").mkdir(parents=True, exist_ok=True)
+    msg_db = db_storage / "message" / "message_0.db"
+    contact_db = db_storage / "contact" / "contact.db"
+
+    cconn = sqlite3.connect(contact_db)
+    cconn.execute(
+        "CREATE TABLE contact (username TEXT PRIMARY KEY, alias TEXT, remark TEXT, nick_name TEXT, small_head_url TEXT, big_head_url TEXT)"
+    )
+    cconn.execute("INSERT INTO contact VALUES ('wxid_bob', 'bob_id', '老鲍', 'Bob', '', '')")
+    cconn.commit()
+    cconn.close()
+
+    t_room = "Msg_" + hashlib.md5(b"555@chatroom").hexdigest()
+    mconn = sqlite3.connect(msg_db)
+    mconn.executescript(
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id VALUES (1, 'wxid_me'), (2, '555@chatroom'), (3, 'wxid_bob');
+        CREATE TABLE "{t_room}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id TEXT,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT,
+            packed_info_data BLOB
+        );
+        """
+    )
+    link_xml = (
+        "wxid_bob:\n<msg><appmsg><title>零注入架构解析</title>"
+        "<des>详细技术拆解</des><type>5</type>"
+        "<url>https://mp.weixin.qq.com/s/zero_inject</url></appmsg></msg>"
+    )
+    file_xml = (
+        "wxid_bob:\n<msg><appmsg><title>报价单2026.xlsx</title><type>6</type>"
+        "<appattach><totallen>128</totallen><fileext>xlsx</fileext></appattach></appmsg></msg>"
+    )
+    (account_root / "报价单2026.xlsx").write_bytes(b"PK\x03\x04fake-xlsx-bytes")
+
+    mconn.executemany(
+        f'INSERT INTO "{t_room}" VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [
+            (10, "95010", 49, 1735010010, 0, link_xml, None),
+            (11, "95011", (6 << 32) | 49, 1735010020, 0, file_xml, _encode_pb_bytes(1, "报价单2026.xlsx".encode())),
+        ],
+    )
+    mconn.commit()
+    mconn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, tmp_path / "events.db", media_root=account_root, self_wxid="wxid_me")
+    try:
+        watcher.get_contacts()
+        item_link = watcher.get_message_item("555@chatroom", msg_uid="555@chatroom:10")
+        assert item_link is not None
+        assert item_link["msg_type"] == "link"
+        assert item_link["sender_name"] == "老鲍"
+        assert item_link["link"]["url"] == "https://mp.weixin.qq.com/s/zero_inject"
+
+        item_file = watcher.get_message_item("555@chatroom", svr_id="95011")
+        assert item_file is not None
+        assert item_file["msg_type"] == "file"
+        assert item_file["media"]["available"] is True
+        assert item_file["media"]["filename"] == "报价单2026.xlsx"
+        # Media index must also be recorded so `/v1/media/555@chatroom:11` resolves historical rows!
+        resolved = watcher.resolve_media("555@chatroom:11", tier="full")
+        assert resolved is not None and resolved["filename"] == "报价单2026.xlsx"
+
+        assert watcher.get_message_item("555@chatroom", msg_uid="555@chatroom:999") is None
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+
 

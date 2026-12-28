@@ -2303,3 +2303,101 @@ class DBWatcher:
                 except ValueError:
                     pass
 
+    def get_message_item(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Read and parse a single WCDB message row by `msg_uid` or `svr_id` (indexing local media if present)."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid or (not clean_uid and not clean_svr):
+            return None
+
+        found = self._find_thread_table(clean_tid)
+        if found is None:
+            return None
+        db_rel, table_name = found
+
+        target_local_id = 0
+        if clean_uid:
+            tail = clean_uid.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                target_local_id = int(tail)
+
+        try:
+            cols = self._table_columns(db_rel, table_name)
+            target_row: dict[str, Any] | None = None
+            if target_local_id > 0:
+                rows = self.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                    (target_local_id,),
+                )
+                if rows:
+                    target_row = dict(rows[0])
+            if target_row is None and clean_svr:
+                svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
+                if svr_col is not None:
+                    rows = self.pool.query(
+                        db_rel,
+                        f'SELECT * FROM "{table_name}" WHERE CAST("{svr_col}" AS TEXT) = ? ORDER BY local_id DESC LIMIT 1',
+                        (clean_svr,),
+                    )
+                    if rows:
+                        target_row = dict(rows[0])
+        except Exception:
+            return None
+
+        if target_row is None:
+            return None
+
+        if not self._contacts_cache:
+            self.get_contacts()
+
+        name_map = self._load_name2id_map(db_rel)
+        enriched_row = dict(target_row)
+        if not enriched_row.get("sender_id") and enriched_row.get("real_sender_id") is not None:
+            mapped_sender = name_map.get(f"id:{enriched_row['real_sender_id']}", "")
+            if mapped_sender:
+                enriched_row["sender_id"] = mapped_sender
+
+        parsed = parse_wcdb_message(
+            enriched_row,
+            clean_tid,
+            self_wxid=self.self_wxid,
+            sender_name_resolver=self._resolve_sender_name,
+        )
+        data = dict(parsed.get("data") or {})
+        media_hints = parsed.get("media_hints") or {}
+
+        if data.get("msg_type") in _MEDIA_MSG_TYPES:
+            self._enrich_sticker_cdn_meta(data, media_hints)
+            full_path, thumb_path = self._locate_media_files(data, media_hints)
+            media = dict(data.get("media") or {})
+            media["available"] = full_path is not None
+            media["has_thumb"] = thumb_path is not None
+            if full_path is not None:
+                try:
+                    media["size"] = full_path.stat().st_size
+                    if not self._is_dat_file(full_path):
+                        with full_path.open("rb") as fh:
+                            magic_mime = detect_media_mime(fh.read(16))
+                        if magic_mime != "application/octet-stream":
+                            media["mime"] = magic_mime
+                except OSError:
+                    pass
+            elif data.get("msg_type") == "sticker" and not media.get("cdn_url"):
+                emo = self.lookup_emoticon(str(media.get("md5") or ""))
+                if emo:
+                    cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
+                    if cand_url.startswith(("http://", "https://")):
+                        media["cdn_url"] = cand_url
+            data["media"] = media
+            self._record_media_index(data, full_path, thumb_path)
+
+        return data
+

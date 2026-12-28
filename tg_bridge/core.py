@@ -73,6 +73,13 @@ from .formatting import (
     format_transfer,
     render_chat_history_html,
 )
+from .forwards import (
+    ForwardAggregator,
+    ForwardEntry,
+    extract_tg_fwd_info,
+    extract_tg_media_uid,
+    extract_tg_msg_date,
+)
 from .login import RELAY_NUMPAD_PREFIX, PairingGuard, TelegramLoginFlow, WeChatLoginFlow
 from .media import (
     MediaConversionError,
@@ -225,6 +232,8 @@ class BridgeConfig:
     album_window_sec: float = 0.8
     tg_album_window_sec: float = 0.7
     tg_album_max_wait_sec: float = 2.5
+    tg_forward_window_sec: float = 0.4
+    tg_forward_max_wait_sec: float = 2.5
     group_create_min_interval_sec: float = 20.0
     outbox_max_age_sec: float = 24 * 3600
     outbox_max_items: int = 2000
@@ -389,6 +398,20 @@ def load_config(
             _get(
                 "TG_ALBUM_MAX_WAIT_SEC",
                 _first_val(br_sec.get("tg_album_max_wait_sec"), br_sec.get("tg_album_max_wait_s")),
+                "2.5",
+            )
+        ),
+        tg_forward_window_sec=float(
+            _get(
+                "TG_FORWARD_WINDOW_SEC",
+                _first_val(br_sec.get("tg_forward_window_sec"), br_sec.get("tg_forward_debounce_s")),
+                "0.4",
+            )
+        ),
+        tg_forward_max_wait_sec=float(
+            _get(
+                "TG_FORWARD_MAX_WAIT_SEC",
+                _first_val(br_sec.get("tg_forward_max_wait_sec"), br_sec.get("tg_forward_max_wait_s")),
                 "2.5",
             )
         ),
@@ -634,6 +657,7 @@ class BridgeCore:
         self.wx_login = WeChatLoginFlow(wechat, bot, store, config=config)
         self.commands = CommandRouter(self)
         self.moments = MomentsService(self)
+        self.forwards = ForwardAggregator(self)
         self.sticker_packs = sticker_pack_manager or StickerPackManager(
             store,
             bot_token=config.tg_bot_token,
@@ -1424,6 +1448,24 @@ class BridgeCore:
             self._msg_snippets[(tg_chat, mid)] = (sender_name, snippet_text)
             if len(self._msg_snippets) > 5000:
                 self._msg_snippets.pop(next(iter(self._msg_snippets)))
+
+        tg_date = extract_tg_msg_date(sent_msg)
+        media_uid = extract_tg_media_uid(sent_msg)
+        raw_plain = getattr(sent_msg, "message", None)
+        text_hash = self.store.normalize_fwd_text_hash(raw_plain) if isinstance(raw_plain, str) else ""
+        if tg_date > 0 and (media_uid or text_hash):
+            self.store.index_tg_forward(
+                tg_chat,
+                "bot",
+                mid,
+                tg_date=tg_date,
+                sender_kind="bot",
+                media_uid=media_uid,
+                text_hash=text_hash,
+                wx_thread=thread_id,
+                wx_msg=msg_uid,
+                wx_server=svr_id,
+            )
 
     async def _get_bot_username(self) -> str:
         with contextlib.suppress(Exception):
@@ -3461,9 +3503,11 @@ class BridgeCore:
             )
             return {"status": "buffered_album", "grouped_id": gid_clean}
 
-        # Preserve ordering: flush any buffered outgoing album for this chat/topic before sending a standalone message
+        # Preserve ordering: flush any buffered outgoing album or forward batch for this chat/topic before sending
         if (int(tg_chat), int(tg_topic)) in self._tg_out_albums or (int(tg_chat), int(tg_topic)) in self._tg_out_album_inflight:
             await self.flush_tg_outgoing_album(tg_chat, tg_topic)
+        if self.forwards.has_pending(tg_chat, tg_topic):
+            await self.flush_tg_forwards(tg_chat, tg_topic)
 
         inflight_ev = self._begin_inflight_send(thread_id)
         try:
@@ -4204,6 +4248,10 @@ class BridgeCore:
             return full
         return str(getattr(sender, "title", "") or getattr(sender, "username", "") or "").strip()
 
+    async def flush_tg_forwards(self, tg_chat: int, tg_topic: int = 0) -> dict[str, Any] | None:
+        """Flush any buffered native Telegram forward batch for `(tg_chat, tg_topic)` immediately."""
+        return await self.forwards.flush(tg_chat, tg_topic)
+
     async def handle_telethon_outgoing_event(self, event: Any, *, via_bot: bool = False) -> dict[str, Any] | None:
         """Adapter converting a real Telethon `events.NewMessage.Event` into `handle_tg_outgoing`."""
         msg = event.message
@@ -4238,9 +4286,10 @@ class BridgeCore:
             if owner is None or sender_id is None or int(sender_id) != int(owner):
                 return None
 
+        fwd_info = extract_tg_fwd_info(msg)
         text = str(getattr(msg, "raw_text", "") or "")
-        # Ignore slash commands AND `//` internal Telegram-only notes
-        if text.startswith("/") or text.lstrip().startswith("//"):
+        # Ignore slash commands AND `//` internal Telegram-only notes ONLY on non-forwarded messages!
+        if fwd_info is None and (text.startswith("/") or text.lstrip().startswith("//")):
             return None
 
         # Deduplicate across `user` and `bot` listeners in supergroups so each message forwards at most once.
@@ -4265,6 +4314,91 @@ class BridgeCore:
                 if raw_reply:
                     reply_to_msg_id = int(raw_reply)
 
+        downloader = self.bot if via_bot else (self.user or self.bot)
+        side = "bot" if via_bot else "user"
+
+        if fwd_info is not None:
+            if (int(tg_chat), int(tg_topic)) in self._tg_out_albums or (int(tg_chat), int(tg_topic)) in self._tg_out_album_inflight:
+                await self.flush_tg_outgoing_album(tg_chat, tg_topic)
+            thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+            if not thread_id:
+                return None
+
+            f_kind: str | None = None
+            f_fname = ""
+            f_mime = ""
+            f_voice_dur = 0.0
+            f_loc: tuple[float, float, str] | None = None
+            f_dl: Callable[[], Awaitable[bytes]] | None = None
+
+            if getattr(msg, "geo", None) is not None:
+                f_kind = "location"
+                geo = msg.geo
+                v_title = str(getattr(getattr(msg, "venue", None), "title", "") or "")
+                f_loc = (float(geo.lat), float(geo.long), v_title)
+            elif getattr(msg, "voice", None) is not None:
+                f_kind = "voice"
+                for attr in getattr(getattr(msg, "document", None), "attributes", []) or []:
+                    if isinstance(attr, types.DocumentAttributeAudio):
+                        f_voice_dur = float(getattr(attr, "duration", 0) or 0)
+
+                async def _dl_v() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg))
+
+                f_dl = _dl_v
+            elif getattr(msg, "sticker", None) is not None:
+                f_kind = "sticker"
+                f_mime = str(getattr(getattr(msg, "file", None), "mime_type", "image/webp") or "image/webp")
+
+                async def _dl_s() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg))
+
+                f_dl = _dl_s
+            elif getattr(msg, "photo", None) is not None:
+                f_kind = "photo"
+                f_fname = "photo.jpg"
+
+                async def _dl_p() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg))
+
+                f_dl = _dl_p
+            elif getattr(msg, "video", None) is not None:
+                f_kind = "video"
+                f_fname = str(getattr(getattr(msg, "file", None), "name", "") or "video.mp4")
+
+                async def _dl_vid() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg))
+
+                f_dl = _dl_vid
+            elif getattr(msg, "document", None) is not None:
+                f_kind = "document"
+                f_fname = str(getattr(getattr(msg, "file", None), "name", "") or "file.bin")
+                f_mime = str(getattr(getattr(msg, "file", None), "mime_type", "") or "")
+
+                async def _dl_doc() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg))
+
+                f_dl = _dl_doc
+
+            return await self.forwards.enqueue(
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                entry=ForwardEntry(
+                    tg_msg_id=tg_msg_id,
+                    side=side,
+                    msg=msg,
+                    fwd_info=fwd_info,
+                    raw_text=text,
+                    tg_media_kind=f_kind,
+                    tg_media_filename=f_fname,
+                    tg_media_mime=f_mime,
+                    tg_voice_duration=f_voice_dur,
+                    tg_location=f_loc,
+                    download_fn=f_dl,
+                ),
+            )
+
         reply_sender = ""
         reply_text = ""
         if reply_to_msg_id:
@@ -4285,7 +4419,6 @@ class BridgeCore:
         voice_duration = 0.0
         location: tuple[float, float, str] | None = None
 
-        downloader = self.bot if via_bot else (self.user or self.bot)
         raw_gid = getattr(msg, "grouped_id", None)
         gid_clean = str(raw_gid).strip() if raw_gid is not None else ""
 
@@ -4363,7 +4496,7 @@ class BridgeCore:
             media_mime = str(getattr(msg.file, "mime_type", "") or "")
             media_bytes = bytes(await download_file_fast(downloader, msg))
 
-        return await self.handle_tg_outgoing(
+        out_res = await self.handle_tg_outgoing(
             tg_chat=tg_chat,
             tg_msg_id=tg_msg_id,
             text=text,
@@ -4377,8 +4510,26 @@ class BridgeCore:
             media_mime=media_mime,
             voice_duration=voice_duration,
             location=location,
-            side="bot" if via_bot else "user",
+            side=side,
         )
+        if out_res and out_res.get("thread_id"):
+            tg_date = extract_tg_msg_date(msg)
+            media_uid = extract_tg_media_uid(msg)
+            text_hash = self.store.normalize_fwd_text_hash(text)
+            if tg_date > 0 and (media_uid or text_hash):
+                self.store.index_tg_forward(
+                    tg_chat,
+                    side,
+                    tg_msg_id,
+                    tg_date=tg_date,
+                    sender_kind="user",
+                    media_uid=media_uid,
+                    text_hash=text_hash,
+                    wx_thread=str(out_res["thread_id"]),
+                    wx_msg=str(out_res.get("msg_uid") or "") or None,
+                    wx_server=str(out_res.get("svr_id") or "") or None,
+                )
+        return out_res
 
     # --- durable tg_outbox worker -----------------------------------------
     async def process_outbox_once(self, *, now: float | None = None, limit: int = 16) -> int:
@@ -4467,6 +4618,9 @@ class BridgeCore:
         for out_chat, out_topic in list(self._tg_out_albums):
             with contextlib.suppress(Exception):
                 await self.flush_tg_outgoing_album(out_chat, out_topic)
+        for fwd_chat, fwd_topic in self.forwards.pending_keys():
+            with contextlib.suppress(Exception):
+                await self.flush_tg_forwards(fwd_chat, fwd_topic)
         for task in list(self._notice_tasks) + list(self._bg_tasks):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

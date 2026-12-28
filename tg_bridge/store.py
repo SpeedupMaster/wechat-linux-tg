@@ -12,6 +12,7 @@ colliding with an old `agent-wechat` cursor value.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -730,6 +731,142 @@ class Store:
                     (norm_msg, wx_thread, norm_srv),
                 )
         return True
+
+    # --- tg_fwd_index (native Telegram Forward fingerprint index) ---------
+    @staticmethod
+    def normalize_fwd_text_hash(text: str | None) -> str:
+        s = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not s:
+            return ""
+        return hashlib.sha256(s.encode("utf-8")).hexdigest()[:32]
+
+    def index_tg_forward(
+        self,
+        tg_chat: int,
+        side: str,
+        tg_msg: int,
+        *,
+        tg_date: int,
+        sender_kind: str,
+        media_uid: str = "",
+        text_hash: str = "",
+        wx_thread: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+    ) -> None:
+        """Record fingerprint metadata for a bridged Telegram message so native Telegram Forwards resolve it."""
+        if int(tg_date) <= 0 or not (media_uid or text_hash):
+            return
+        self.db.execute(
+            "INSERT INTO tg_fwd_index("
+            "tg_chat, side, tg_msg, tg_date, sender_kind, media_uid, text_hash, wx_thread, wx_msg, wx_server"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(tg_chat, side, tg_msg) DO UPDATE SET "
+            "tg_date=excluded.tg_date, sender_kind=excluded.sender_kind, "
+            "media_uid=excluded.media_uid, text_hash=excluded.text_hash, "
+            "wx_thread=excluded.wx_thread, "
+            "wx_msg=COALESCE(excluded.wx_msg, wx_msg), "
+            "wx_server=COALESCE(excluded.wx_server, wx_server)",
+            (
+                int(tg_chat),
+                side,
+                int(tg_msg),
+                int(tg_date),
+                sender_kind,
+                media_uid or "",
+                text_hash or "",
+                wx_thread,
+                self._norm_id(wx_msg),
+                self._norm_id(wx_server),
+            ),
+        )
+        self._maybe_prune()
+
+    def lookup_native_forward(
+        self,
+        *,
+        tg_date: int,
+        sender_kind: str,
+        media_uid: str = "",
+        text_hash: str = "",
+    ) -> list[tuple[int, int, str, str | None, str | None]]:
+        """Find bridged WeChat source candidates `(tg_chat, tg_msg, wx_thread, wx_msg, wx_server)`."""
+        if int(tg_date) <= 0 or not (media_uid or text_hash):
+            return []
+        kinds = ("bot",) if sender_kind == "bot" else (("user",) if sender_kind == "user" else ("bot", "user"))
+        placeholders = ",".join("?" for _ in kinds)
+        d_int = int(tg_date)
+
+        def _dedup(rows: list[tuple[Any, ...]]) -> list[tuple[int, int, str, str | None, str | None]]:
+            out: list[tuple[int, int, str, str | None, str | None]] = []
+            seen: set[tuple[str, str, str]] = set()
+            for r in rows:
+                key = (str(r[2]), str(r[3] or ""), str(r[4] or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((int(r[0]), int(r[1]), str(r[2]), r[3], r[4]))
+            return out
+
+        if media_uid:
+            if text_hash:
+                rows = self.db.execute(
+                    f"SELECT tg_chat, tg_msg, wx_thread, wx_msg, wx_server FROM tg_fwd_index "
+                    f"WHERE tg_date=? AND sender_kind IN ({placeholders}) AND media_uid=? AND text_hash=? "
+                    f"ORDER BY rowid DESC",
+                    (d_int, *kinds, media_uid, text_hash),
+                ).fetchall()
+                if rows:
+                    return _dedup(rows)
+            rows = self.db.execute(
+                f"SELECT tg_chat, tg_msg, wx_thread, wx_msg, wx_server FROM tg_fwd_index "
+                f"WHERE tg_date=? AND sender_kind IN ({placeholders}) AND media_uid=? "
+                f"ORDER BY rowid DESC",
+                (d_int, *kinds, media_uid),
+            ).fetchall()
+            if rows:
+                return _dedup(rows)
+            span = 5 if sender_kind == "bot" else 1
+            rows = self.db.execute(
+                f"SELECT tg_chat, tg_msg, wx_thread, wx_msg, wx_server FROM tg_fwd_index "
+                f"WHERE tg_date BETWEEN ? AND ? AND sender_kind IN ({placeholders}) AND media_uid=? "
+                f"ORDER BY rowid DESC",
+                (d_int - span, d_int + span, *kinds, media_uid),
+            ).fetchall()
+            if rows:
+                return _dedup(rows)
+            prefix = media_uid.split(":", 1)[0] if ":" in media_uid else ""
+            media_like = f"{prefix}:%" if prefix in ("doc", "photo", "geo") else "%"
+            if text_hash or sender_kind == "bot":
+                rows = self.db.execute(
+                    f"SELECT tg_chat, tg_msg, wx_thread, wx_msg, wx_server FROM tg_fwd_index "
+                    f"WHERE tg_date BETWEEN ? AND ? AND sender_kind IN ({placeholders}) "
+                    f"AND media_uid != '' AND media_uid LIKE ? AND text_hash=? "
+                    f"ORDER BY rowid DESC",
+                    (d_int - 1, d_int + 1, *kinds, media_like, text_hash),
+                ).fetchall()
+                if rows:
+                    return _dedup(rows)
+
+        if text_hash:
+            rows = self.db.execute(
+                f"SELECT tg_chat, tg_msg, wx_thread, wx_msg, wx_server FROM tg_fwd_index "
+                f"WHERE tg_date=? AND sender_kind IN ({placeholders}) AND text_hash=? "
+                f"ORDER BY rowid DESC",
+                (d_int, *kinds, text_hash),
+            ).fetchall()
+            if rows:
+                return _dedup(rows)
+            rows = self.db.execute(
+                f"SELECT tg_chat, tg_msg, wx_thread, wx_msg, wx_server FROM tg_fwd_index "
+                f"WHERE tg_date BETWEEN ? AND ? AND sender_kind IN ({placeholders}) AND text_hash=? "
+                f"ORDER BY rowid DESC",
+                (d_int - 2, d_int + 2, *kinds, text_hash),
+            ).fetchall()
+            if rows:
+                return _dedup(rows)
+
+        return []
 
     # --- article_cache & articles -----------------------------------------
     def article_id(self, url: str) -> str:

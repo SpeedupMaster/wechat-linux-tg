@@ -2009,4 +2009,264 @@ async def test_e2e_incoming_voice_stt_button_and_wcdb_field5_closed_loop(tmp_pat
         pool.close()
 
 
+async def test_e2e_tg_native_forward_auto_index_card_restore_and_multi_merge_closed_loop(tmp_path: Path) -> None:
+    """Real cross-service E2E over live HTTP/SSE + SQLite WCDB:
+    1. Incoming WeChat `49/5` share link (delivered to TG as an 800px Pillow PNG card), text, and `.dat` encrypted
+       image in `wxid_alice` are bridged over live SSE and automatically indexed into `Store.tg_fwd_index`!
+    2. Owner multi-selects and natively Forwards all 3 bridged TG messages into `wxid_bob`'s TG group:
+       - `ForwardAggregator` resolves all 3 back to `wxid_alice` via `tg_fwd_index`, queries live
+         `GET /v1/messages/item` + `GET /v1/media/{uid}`, restores the real share URL (NEVER pasting the
+         `link_card.png` screenshot!), merges text + link into ONE `📋 Alice的聊天记录（共 3 条）` message, and
+         batch-pastes the decrypted original image once via `/v1/send/media_batch`!
+       - Zero self-sent echoes bounce back to Telegram when `DBWatcher` polls the newly confirmed outbound rows!
+    """
+    import asyncio
+    import contextlib
+    import hashlib
+    import re
+    import sqlite3
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from telethon.tl import types
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0009"
+
+    # Add destination contact `wxid_bob` ("Bob") into contact.db & Name2Id + Msg_<md5> table
+    t_alice = _e2e_msg_table("wxid_alice")
+    t_bob = "Msg_" + hashlib.md5(b"wxid_bob").hexdigest()
+    cconn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    cconn.execute("INSERT INTO contact VALUES ('wxid_bob', 'bob_alias', 'Bob', 'Bob Nick', '', '')")
+    cconn.commit()
+    cconn.close()
+
+    mconn = sqlite3.connect(msg_db)
+    mconn.execute("INSERT INTO Name2Id VALUES ('wxid_bob')")
+    mconn.execute(
+        f'CREATE TABLE "{t_bob}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, '
+        "create_time INTEGER, is_sender INTEGER, message_content BLOB, packed_info_data BLOB, source TEXT)"
+    )
+    mconn.commit()
+    mconn.close()
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.03,
+        media_wait_timeout=0.2,
+        bootstrap_from_zero=False,
+    )
+    await watcher.poll_once()
+
+    atspi = _E2EFakeAtspi("Bob")
+    x11 = _E2EFakeX11()
+    next_bob_lid = 10
+
+    def _on_return_bob() -> None:
+        nonlocal next_bob_lid
+        c = sqlite3.connect(msg_db)
+        clip_ev = next((ev for ev in reversed(x11.events) if ev[0] in ("clip_files", "clip_text")), None)
+        if clip_ev and clip_ev[0] == "clip_files":
+            for _ in clip_ev[1]:
+                next_bob_lid += 1
+                c.execute(
+                    f'INSERT INTO "{t_bob}" VALUES (?, ?, 3, 1735030500, 1, "<msg/>", NULL, NULL)',
+                    (next_bob_lid, f"97{next_bob_lid}"),
+                )
+        elif clip_ev and clip_ev[0] == "clip_text":
+            next_bob_lid += 1
+            c.execute(
+                f'INSERT INTO "{t_bob}" VALUES (?, ?, 1, 1735030501, 1, ?, NULL, NULL)',
+                (next_bob_lid, f"97{next_bob_lid}", str(clip_ev[1])),
+            )
+        c.commit()
+        c.close()
+
+    x11.on_return = _on_return_bob
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    class _TelethonLikeBot(_E2EFakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self._ts = 1735030100
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: Any):
+            self._seq += 1
+            self._ts += 10
+            plain = re.sub(r"<[^>]+>", "", text)
+            dt = datetime.fromtimestamp(self._ts, tz=UTC)
+            obj = SimpleNamespace(id=self._seq, date=dt, message=plain, media=None)
+            self.sent_messages.append({"id": self._seq, "chat_id": chat_id, "text": text, "obj": obj, **kwargs})
+            return obj
+
+        async def send_file(self, chat_id: int, file: Any, **kwargs: Any):
+            self._seq += 1
+            self._ts += 10
+            cap = str(kwargs.get("caption") or "")
+            plain = re.sub(r"<[^>]+>", "", cap)
+            dt = datetime.fromtimestamp(self._ts, tz=UTC)
+            media = types.MessageMediaPhoto(photo=SimpleNamespace(id=800000 + self._seq))
+            obj = SimpleNamespace(id=self._seq, date=dt, message=plain, media=media)
+            self.sent_files.append({"id": self._seq, "chat_id": chat_id, "file": file, "obj": obj, **kwargs})
+            return obj
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 42
+    alice_tg_chat = -1005550066001
+    bob_tg_chat = -1005550066002
+    store.link("wxid_alice", alice_tg_chat, "Alice")
+    store.link("wxid_bob", bob_tg_chat, "Bob")
+    bot = _TelethonLikeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        album_window_sec=0.0,
+        render_image_cards=True,
+        tg_forward_window_sec=0.05,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+    sse_task = asyncio.create_task(core.run_sse_loop())
+
+    try:
+        # 1. Insert 3 incoming messages from Alice in WCDB: 49/5 link card, plain text, and XOR .dat encrypted PNG
+        orig_png = _make_e2e_png(24, 24, (30, 160, 230))
+        img_md5 = "aabbccddeeff00112233445566778899"
+        (media_root / f"{img_md5}.dat").write_bytes(bytes(b ^ 0x5A for b in orig_png))
+
+        link_xml = (
+            "<msg><appmsg><title>深入理解零注入</title><des>纯用户态架构</des><type>5</type>"
+            "<url>https://mp.weixin.qq.com/s/e2e_zero</url></appmsg></msg>"
+        )
+        c_in = sqlite3.connect(msg_db)
+        c_in.execute(
+            f'INSERT INTO "{t_alice}" VALUES (20, "96020", 49, 1735030020, 0, ?, NULL, NULL)',
+            (link_xml,),
+        )
+        c_in.execute(
+            f'INSERT INTO "{t_alice}" VALUES (21, "96021", 1, 1735030025, 0, "配合下面这张架构图一起看", NULL, NULL)'
+        )
+        c_in.execute(
+            f'INSERT INTO "{t_alice}" VALUES (22, "96022", 3, 1735030030, 0, ?, NULL, NULL)',
+            (f'<msg><img md5="{img_md5}" length="{len(orig_png)}" /></msg>',),
+        )
+        c_in.commit()
+        c_in.close()
+
+        for _ in range(40):
+            if len(bot.sent_files) >= 2 and len(bot.sent_messages) >= 1:
+                break
+            await asyncio.sleep(0.04)
+
+        assert len(bot.sent_files) == 2  # [0] = link_card.png, [1] = decrypted photo
+        assert len(bot.sent_messages) == 1
+        card_tg_obj = bot.sent_files[0]["obj"]
+        txt_tg_obj = bot.sent_messages[0]["obj"]
+        img_tg_obj = bot.sent_files[1]["obj"]
+
+        # 2. Simulate owner selecting all 3 messages in Alice's TG chat and natively Forwarding them to Bob's TG chat!
+        def _fwd_wrap(new_id: int, src_obj: Any, *, has_photo: bool) -> Any:
+            fwd_hdr = SimpleNamespace(
+                date=src_obj.date,
+                from_id=types.PeerUser(777777),  # _E2EFakeBot.get_me().id
+                from_name=None,
+                saved_from_peer=None,
+                saved_from_msg_id=None,
+                channel_post=None,
+            )
+            msg_ns = SimpleNamespace(
+                id=new_id,
+                action=None,
+                sender_id=42,
+                raw_text=src_obj.message,
+                message=src_obj.message,
+                fwd_from=fwd_hdr,
+                reply_to=None,
+                grouped_id=None,
+                geo=None,
+                voice=None,
+                sticker=None,
+                photo=getattr(src_obj.media, "photo", None) if has_photo else None,
+                video=None,
+                document=None,
+                media=src_obj.media,
+            )
+            return SimpleNamespace(chat_id=bob_tg_chat, sender_id=42, is_private=False, message=msg_ns)
+
+        await core.handle_telethon_outgoing_event(_fwd_wrap(701, card_tg_obj, has_photo=True))
+        await core.handle_telethon_outgoing_event(_fwd_wrap(702, txt_tg_obj, has_photo=False))
+        await core.handle_telethon_outgoing_event(_fwd_wrap(703, img_tg_obj, has_photo=True))
+
+        await asyncio.sleep(0.18)
+        await watcher.poll_once()
+        await asyncio.sleep(0.08)
+
+        # Verify: ONE merged text (`📋 Alice的聊天记录（共 3 条）`) + ONE batch media paste (the real image, NOT link_card.png!)
+        assert len(x11.clipboard_texts) == 1
+        pasted_text = x11.clipboard_texts[0]
+        assert "📋 Alice的聊天记录（共 3 条）" in pasted_text
+        assert "https://mp.weixin.qq.com/s/e2e_zero" in pasted_text
+        assert "配合下面这张架构图一起看" in pasted_text
+        assert "[图片 1]" in pasted_text
+
+        assert len(x11.clipboard_files) == 1
+        assert len(x11.clipboard_files[0]) == 1
+        assert x11.clipboard_files[0][0].name == f"{img_md5}.jpg"
+
+        # Verify zero self-sent echoes bounced back into Bob's Telegram chat!
+        assert not any(m["chat_id"] == bob_tg_chat for m in bot.sent_messages)
+        assert not any(f["chat_id"] == bob_tg_chat for f in bot.sent_files)
+    finally:
+        await core.stop()
+        sse_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sse_task
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+
+
 
