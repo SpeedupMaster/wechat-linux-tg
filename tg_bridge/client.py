@@ -565,6 +565,25 @@ class WeChatdClient:
         }
         return await self._request_json("POST", "/v1/revoke", json_body=body, timeout=45.0)
 
+    async def transcribe_voice(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Trigger official WeChat 4.x native voice-to-text via `POST /v1/voice/transcribe`."""
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "msg_uid": msg_uid,
+            "svr_id": svr_id,
+        }
+        if timeout is not None and timeout > 0:
+            body["timeout"] = float(timeout)
+        http_timeout = max(45.0, float(timeout) + 10.0) if (timeout is not None and timeout > 0) else 45.0
+        return await self._request_json("POST", "/v1/voice/transcribe", json_body=body, timeout=http_timeout)
+
     async def calls_current(self) -> dict[str, Any]:
         """Fetch current 1-on-1 VoIP call state and virtual device capabilities via `GET /v1/calls/current`."""
         return await self._request_json("GET", "/v1/calls/current", timeout=15.0)

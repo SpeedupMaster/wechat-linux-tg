@@ -52,10 +52,13 @@ from wechat_box.atspi_tree import (
     find_search_candidates,
     find_search_input,
     find_send_button,
+    find_voice_bubble_pillow,
     find_voice_button,
+    find_voice_message_bubble,
     find_voip_action_buttons_pillow,
     find_voip_dial_button,
     inspect_payment_modal,
+    inspect_voice_context_menu,
     inspect_voip_window,
     match_template_pillow,
     read_active_chat_title,
@@ -72,6 +75,7 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "group_call_unsupported": 400,
     "recall_window_expired": 400,
     "not_eligible": 400,
+    "voice_message_required": 400,
     "unauthorized": 401,
     "not_found": 404,
     "call_not_found": 404,
@@ -82,15 +86,19 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "call_busy": 409,
     "needs_review": 409,
     "revoke_ui_failed": 422,
+    "voice_out_of_view": 422,
+    "voice_transcribe_ui_failed": 422,
     "voip_ui_failed": 422,
     "moments_privacy_unsupported": 422,
     "voice_unavailable": 501,
     "moments_unsupported": 501,
+    "voice_transcription_failed": 502,
     "wechat_offline": 503,
     "db_not_ready": 503,
     "moments_ui_unavailable": 503,
     "ui_timeout": 504,
     "db_confirm_timeout": 504,
+    "voice_transcription_timeout": 504,
     "internal_error": 500,
 }
 
@@ -1191,6 +1199,145 @@ class UIQueue:
                     "thread_id": clean_tid,
                     "local_id": target_local_id,
                     "svr_id": resolved_svr,
+                }
+        finally:
+            self._queued_count -= 1
+
+    async def transcribe_voice(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Trigger official WeChat 4.x native voice-to-text ('转文字') or return cached WCDB Field 5 text."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not clean_uid and not clean_svr:
+            raise UIQueueError("bad_request", "msg_uid or svr_id is required")
+
+        inspect_fn = getattr(self._watcher, "inspect_voice_message", None)
+        if not callable(inspect_fn):
+            raise UIQueueError("db_not_ready", "DBWatcher does not support voice message inspection")
+
+        def _validate_or_cached() -> tuple[dict[str, Any], dict[str, Any] | None]:
+            meta_now = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+            if meta_now is None:
+                raise UIQueueError("not_found", f"Voice message not found in WCDB: {clean_uid or clean_svr}")
+            if not meta_now.get("is_voice"):
+                raise UIQueueError("voice_message_required", "Target message is not a WeChat voice message")
+            tr_now = meta_now.get("transcript")
+            if isinstance(tr_now, dict) and tr_now.get("status") == "done" and tr_now.get("text"):
+                return meta_now, {
+                    "ok": True,
+                    "thread_id": clean_tid,
+                    "local_id": int(meta_now.get("local_id") or 0),
+                    "svr_id": str(meta_now.get("svr_id") or clean_svr),
+                    "status": "done",
+                    "text": str(tr_now["text"]),
+                    "cached": True,
+                }
+            return meta_now, None
+
+        _pre_meta, cached_hit = _validate_or_cached()
+        if cached_hit is not None:
+            return cached_hit
+
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                meta, cached_hit = _validate_or_cached()
+                if cached_hit is not None:
+                    return cached_hit
+
+                target = self._watcher.resolve_contact_target(clean_tid)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
+
+                target_local_id = int(meta.get("local_id") or 0)
+                resolved_svr = str(meta.get("svr_id") or clean_svr)
+                is_outbound = bool(meta.get("is_outbound"))
+                side_offset = int(meta.get("side_offset") or 0)
+                total_offset = int(meta.get("total_offset") or 0)
+                duration_sec = int(meta.get("duration_sec") or 0)
+
+                if total_offset > 15 or side_offset > 12:
+                    raise UIQueueError(
+                        "voice_out_of_view",
+                        "该语音消息已被过多新消息滚出当前聊天可视区，请在手机微信查看",
+                    )
+
+                root = await self._ensure_active_chat(target)
+
+                bubble_node = find_voice_message_bubble(
+                    root,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    duration_sec=duration_sec,
+                )
+                coords: tuple[int, int] | None = (
+                    bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
+                )
+                if coords is None:
+                    screen = await self._x11.capture_screen_png()
+                    coords = find_voice_bubble_pillow(
+                        screen,
+                        is_outbound=is_outbound,
+                        side_offset=side_offset,
+                    )
+                if coords is None:
+                    raise UIQueueError(
+                        "voice_transcribe_ui_failed",
+                        "未能在当前聊天可视区定位到目标语音气泡，请在手机微信查看",
+                    )
+
+                await self._x11.click(coords[0], coords[1], button=3)
+                await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+                menu_root = self._atspi.get_wechat_root()
+                menu_info = inspect_voice_context_menu(menu_root)
+                if menu_info["state"] == "transcribe":
+                    transcribe_item = menu_info["item"]
+                    assert isinstance(transcribe_item, AtspiNode)
+                    clicked = await self._click_node_or_coords(transcribe_item)
+                    if not clicked:
+                        with contextlib.suppress(Exception):
+                            await self._x11.key_press("Escape")
+                        raise UIQueueError("voice_transcribe_ui_failed", "未能点击右键菜单「转文字」项")
+                    await self._settle(self._switch_settle_sec)
+                elif menu_info["state"] == "already_expanded":
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                else:
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
+
+                wait_fn = getattr(self._watcher, "wait_for_voice_transcript", None)
+                if not callable(wait_fn):
+                    raise UIQueueError("db_not_ready", "DBWatcher does not support voice transcript waiting")
+
+                wait_timeout = (
+                    float(timeout)
+                    if (timeout is not None and timeout > 0)
+                    else max(self._db_confirm_timeout * 2.0, 25.0)
+                )
+                tr_res = await wait_fn(clean_tid, target_local_id, timeout=wait_timeout)
+                if tr_res is None:
+                    raise UIQueueError("voice_transcription_timeout", "微信语音转文字等待超时，请稍后重试")
+
+                return {
+                    "ok": True,
+                    "thread_id": clean_tid,
+                    "local_id": target_local_id,
+                    "svr_id": resolved_svr,
+                    "status": str(tr_res.get("status") or "failed"),
+                    "text": str(tr_res.get("text") or ""),
+                    "cached": False,
                 }
         finally:
             self._queued_count -= 1

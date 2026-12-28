@@ -1917,6 +1917,159 @@ async def test_send_media_batch_chunking_caption_and_anti_wrong_chat(tmp_path: P
         await server.stop()
 
 
+@pytest.mark.asyncio
+async def test_voice_transcribe_atspi_pillow_and_http_endpoint(tmp_path: Path) -> None:
+    watcher = FakeDBWatcher()
+    watcher.targets["wxid_zs"] = {"expected_titles": ["老张"], "search_term": "老张", "is_group": False}
+
+    voice_meta_map: dict[str, dict[str, Any]] = {
+        "cached_svr": {
+            "is_voice": True,
+            "local_id": 10,
+            "svr_id": "cached_svr",
+            "is_outbound": False,
+            "side_offset": 0,
+            "total_offset": 0,
+            "duration_sec": 4,
+            "transcript": {"status": "done", "text": "无需点界面的缓存转写"},
+        },
+        "text_svr": {
+            "is_voice": False,
+            "local_id": 11,
+            "svr_id": "text_svr",
+            "msg_type": "text",
+        },
+        "live_left_svr": {
+            "is_voice": True,
+            "local_id": 12,
+            "svr_id": "live_left_svr",
+            "is_outbound": False,
+            "side_offset": 1,
+            "total_offset": 2,
+            "duration_sec": 8,
+            "transcript": None,
+        },
+    }
+
+    def _fake_inspect_voice(thread_id: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, Any] | None:
+        _ = (thread_id, msg_uid)
+        return voice_meta_map.get(svr_id)
+
+    async def _fake_wait_transcript(thread_id: str, local_id: int, *, timeout: float = 25.0) -> dict[str, str] | None:
+        _ = (thread_id, timeout)
+        if local_id == 12:
+            return {"status": "done", "text": "左侧语音转文字成功"}
+        return None
+
+    watcher.inspect_voice_message = _fake_inspect_voice  # type: ignore[attr-defined]
+    watcher.wait_for_voice_transcript = _fake_wait_transcript  # type: ignore[attr-defined]
+
+    # Build a 1280x800 chat canvas (#F5F5F5) with two left white bubbles (#FFFFFF) and one right green bubble (#95EC69)
+    canvas = Image.new("RGB", (1280, 800), (245, 245, 245))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((400, 260, 560, 304), fill=(255, 255, 255))  # side_offset=1 target left bubble (center ~ 480, 282)
+    draw.rectangle((400, 420, 540, 464), fill=(255, 255, 255))  # side_offset=0 newer left bubble
+    draw.rectangle((920, 340, 1120, 384), fill=(149, 236, 105))  # right outgoing bubble
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+
+    x11 = FakeX11Backend(screen_png=buf.getvalue())
+    atspi = FakeAtspiBackend(_make_main_chat_tree("李四"))
+    queue = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token="tok-stt",
+        watcher=watcher,
+        ui_queue=queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        base = f"http://127.0.0.1:{server.bound_port}"
+        headers = {"Authorization": "Bearer tok-stt"}
+        async with aiohttp.ClientSession() as session:
+            # 1. Pre-saved WCDB transcript -> 200 cached=True with zero X11 clicks
+            async with session.post(
+                f"{base}/v1/voice/transcribe",
+                headers=headers,
+                json={"thread_id": "wxid_zs", "svr_id": "cached_svr"},
+            ) as r:
+                assert r.status == 200
+                c_body = await r.json()
+                assert c_body["status"] == "done"
+                assert c_body["cached"] is True
+                assert c_body["text"] == "无需点界面的缓存转写"
+                assert x11.events == []
+
+            # 2. Non-voice row -> 400 voice_message_required
+            async with session.post(
+                f"{base}/v1/voice/transcribe",
+                headers=headers,
+                json={"thread_id": "wxid_zs", "svr_id": "text_svr"},
+            ) as r:
+                assert r.status == 400
+                err = await r.json()
+                assert err["error"] == "voice_message_required"
+
+            # 3. Title mismatch ("李四" != "老张") -> 409 target_mismatch, zero right-clicks
+            async with session.post(
+                f"{base}/v1/voice/transcribe",
+                headers=headers,
+                json={"thread_id": "wxid_zs", "svr_id": "live_left_svr"},
+            ) as r:
+                assert r.status == 409
+                err = await r.json()
+                assert err["error"] == "target_mismatch"
+                assert not any(ev[0] == "click" and ev[1][2] == 3 for ev in x11.events)
+
+            # 4. Active chat "老张": Pillow fallback locates 2nd-from-bottom left white bubble (~480, 282),
+            #    right-clicks -> opens popup menu -> clicks "转文字" -> awaits WCDB Field 5 transcript!
+            atspi.root = _make_main_chat_tree("老张")
+            atspi.allow_native_click = False
+            x11.events.clear()
+
+            def _on_right_click_voice(op: str, payload: Any) -> None:
+                if op == "click" and payload[2] == 3:
+                    assert 440 <= payload[0] <= 520 and 260 <= payload[1] <= 304
+                    m_tree = _make_main_chat_tree("老张")
+                    m_tree.children.append(
+                        AtspiNode(
+                            role="popup menu",
+                            name="",
+                            children=[
+                                AtspiNode(role="menu item", name="播放", bounds=(500, 280, 90, 28)),
+                                AtspiNode(role="menu item", name="转文字", bounds=(500, 310, 90, 28)),
+                                AtspiNode(role="menu item", name="删除", bounds=(500, 340, 90, 28)),
+                            ],
+                        )
+                    )
+                    atspi.root = m_tree
+
+            x11.on_event = _on_right_click_voice
+            async with session.post(
+                f"{base}/v1/voice/transcribe",
+                headers=headers,
+                json={"thread_id": "wxid_zs", "svr_id": "live_left_svr"},
+            ) as r:
+                assert r.status == 200
+                ok_body = await r.json()
+                assert ok_body["ok"] is True
+                assert ok_body["status"] == "done"
+                assert ok_body["text"] == "左侧语音转文字成功"
+                assert ("click", (545, 324, 1, 1)) in x11.events
+    finally:
+        await server.stop()
+
+
+
 
 
 

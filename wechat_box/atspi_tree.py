@@ -1057,6 +1057,21 @@ def find_payment_modal_button_pillow(screen_png: bytes, *, kind: str) -> tuple[i
 
 
 _REVOKE_MENU_LABELS: tuple[str, ...] = ("撤回", "revoke", "recall")
+_VOICE_TRANSCRIBE_MENU_LABELS: tuple[str, ...] = (
+    "转文字",
+    "语音转文字",
+    "重新转文字",
+    "转换文字",
+    "convert to text",
+    "transcribe",
+)
+_VOICE_COLLAPSE_MENU_LABELS: tuple[str, ...] = (
+    "收起文字",
+    "隐藏文字",
+    "关闭转文字",
+    "hide text",
+    "collapse text",
+)
 
 
 def find_outgoing_message_bubble(
@@ -1201,6 +1216,173 @@ def find_context_menu_revoke_item(root: AtspiNode | None) -> AtspiNode | None:
             if label in _REVOKE_MENU_LABELS:
                 return node
     return None
+
+
+def find_voice_message_bubble(
+    root: AtspiNode,
+    *,
+    is_outbound: bool,
+    side_offset: int = 0,
+    duration_sec: int = 0,
+) -> AtspiNode | None:
+    """Locate an incoming (left) or outgoing (right) voice message bubble by side-relative offset."""
+    _ = duration_sec
+    if is_outbound:
+        return find_outgoing_message_bubble(root, hint_text="", outbound_offset=side_offset)
+
+    root_x = root.x if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    left_min_x = root_x + 320
+    left_avatar_max_x = root_x + 375
+    right_threshold_center = root_x + int(root_w * 0.56)
+    right_threshold_edge = root_x + int(root_w * 0.66)
+
+    left_bubbles: list[AtspiNode] = []
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if node.x < left_min_x or node.y < 85 or node.bottom > 630:
+            continue
+        if node.width < 20 or node.height < 18:
+            continue
+        if node.width >= int(root_w * 0.60) and node.height >= 260:
+            continue
+        if node.x < left_avatar_max_x and node.width <= 56 and node.height <= 56:
+            continue
+        if node.height <= 24 and node.role in {"label", "static", "text"}:
+            combined_l = f"{node.name} {node.text}".strip().lower()
+            if not any(k in combined_l for k in ("语音", "voice", '"', "″", "秒")):
+                continue
+
+        cx, _cy = node.center
+        if cx < right_threshold_center and node.right < right_threshold_edge:
+            left_bubbles.append(node)
+
+    if not left_bubbles:
+        return None
+
+    left_bubbles.sort(key=lambda n: (n.center[1], -(n.width * n.height)))
+    deduped: list[AtspiNode] = []
+    for cand in left_bubbles:
+        if deduped and abs(cand.center[1] - deduped[-1].center[1]) < 18:
+            continue
+        deduped.append(cand)
+
+    idx = len(deduped) - 1 - max(0, int(side_offset))
+    if 0 <= idx < len(deduped):
+        return deduped[idx]
+    return None
+
+
+def find_voice_bubble_pillow(
+    screen_png: bytes,
+    *,
+    is_outbound: bool,
+    side_offset: int = 0,
+) -> tuple[int, int] | None:
+    """Pure-Pillow fallback locating the N-th from bottom incoming white (#FFFFFF) or outgoing green bubble."""
+    if is_outbound:
+        return find_outgoing_bubble_pillow(screen_png, outbound_offset=side_offset)
+
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left = max(0, int(w * 0.29))
+    right = min(w, int(w * 0.62))
+    top = max(0, int(h * 0.11))
+    bottom = min(h, int(h * 0.79))
+    raw = img.tobytes()
+
+    step = 3
+    max_gap = 27  # bridges dark speaker wave icon inside a white voice bubble
+    matching_rows: list[tuple[int, int, int]] = []
+    for y in range(top, bottom, step):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(left, right, step):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            # Official WeChat 4.x incoming white bubble (#FFFFFF) against #F5F5F5/#EDEDED chat background
+            if r >= 252 and g >= 252 and b >= 252:
+                xs.append(x)
+        if len(xs) < 8:
+            continue
+
+        best_seg: tuple[int, int] | None = None
+        seg_start = xs[0]
+        seg_prev = xs[0]
+        for x in xs[1:]:
+            if x - seg_prev <= max_gap:
+                seg_prev = x
+            else:
+                if (seg_prev - seg_start) >= 42 and (best_seg is None or (seg_prev - seg_start) > (best_seg[1] - best_seg[0])):
+                    best_seg = (seg_start, seg_prev)
+                seg_start = x
+                seg_prev = x
+        if (seg_prev - seg_start) >= 42 and (best_seg is None or (seg_prev - seg_start) > (best_seg[1] - best_seg[0])):
+            best_seg = (seg_start, seg_prev)
+
+        if best_seg is not None:
+            matching_rows.append((y, best_seg[0], best_seg[1]))
+
+    if len(matching_rows) < 5:
+        return None
+
+    clusters: list[list[tuple[int, int, int]]] = []
+    cur: list[tuple[int, int, int]] = [matching_rows[0]]
+    for row_info in matching_rows[1:]:
+        if row_info[0] - cur[-1][0] <= step * 3:
+            cur.append(row_info)
+        else:
+            clusters.append(cur)
+            cur = [row_info]
+    clusters.append(cur)
+
+    valid = [c for c in clusters if (c[-1][0] - c[0][0]) >= 18]
+    if not valid:
+        return None
+
+    idx = len(valid) - 1 - max(0, int(side_offset))
+    if not (0 <= idx < len(valid)):
+        return None
+    chosen = valid[idx]
+    mid_y = (chosen[0][0] + chosen[-1][0]) // 2
+    min_x = min(r[1] for r in chosen)
+    max_x = max(r[2] for r in chosen)
+    return ((min_x + max_x) // 2, mid_y)
+
+
+def inspect_voice_context_menu(root: AtspiNode | None) -> dict[str, Any]:
+    """Inspect an open message context menu for WeChat native '转文字' action (excluding '翻译')."""
+    if root is None:
+        return {"state": "missing", "item": None}
+
+    menus = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
+    ]
+    search_roots = menus if menus else [root]
+
+    collapse_item: AtspiNode | None = None
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role not in {"menu item", "push button", "button", "label", "list item"}:
+                continue
+            label = node.display_text.strip().lower()
+            if label in _VOICE_TRANSCRIBE_MENU_LABELS:
+                return {"state": "transcribe", "item": node}
+            if collapse_item is None and label in _VOICE_COLLAPSE_MENU_LABELS:
+                collapse_item = node
+
+    if collapse_item is not None:
+        return {"state": "already_expanded", "item": collapse_item}
+    return {"state": "missing", "item": None}
 
 
 def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:

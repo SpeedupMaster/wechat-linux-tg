@@ -17,6 +17,7 @@ from .commands import UI_CALLBACK_PREFIX
 from .core import (
     ALBUM_RETRY_CALLBACK_PREFIX,
     PAY_CALLBACK_PREFIX,
+    VOICE_STT_CALLBACK_PREFIX,
     BridgeConfig,
     BridgeCore,
     load_config,
@@ -183,6 +184,17 @@ async def run_bridge(config: BridgeConfig) -> None:
     @bot.on(events.CallbackQuery(pattern=rf"^{ALBUM_RETRY_CALLBACK_PREFIX}"))
     async def _on_album_retry(event: events.CallbackQuery.Event) -> None:
         res = await core.handle_album_retry_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{VOICE_STT_CALLBACK_PREFIX}"))
+    async def _on_voice_stt(event: events.CallbackQuery.Event) -> None:
+        res = await core.handle_voice_stt_callback(
             event.data,
             sender_id=event.sender_id,
             chat_id=int(event.chat_id),

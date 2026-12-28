@@ -323,6 +323,52 @@ def extract_media_hints_from_packed_info(packed_info: bytes | str | None) -> dic
     return hints
 
 
+def extract_voice_transcript(packed_info: bytes | str | None) -> dict[str, str] | None:
+    """Decode official WeChat 4.x voice-to-text state from WCDB `packed_info_data` Field 5.
+
+    Wire layout in `Msg_<md5>.packed_info_data`:
+    - Outer Field 5 (wire_type=2, embedded message; repeated chunks are concatenated):
+      - Subfield 1 (varint): status (`1` = pending/in-progress, `2` = done, `3` = failed)
+      - Subfield 2 (bytes): UTF-8 transcribed text
+    """
+    if not packed_info:
+        return None
+    data = decompress_wcdb_field(packed_info)
+    if isinstance(data, str):
+        raw_bytes = data.encode("utf-8")
+    elif isinstance(data, bytes):
+        raw_bytes = data
+    else:
+        return None
+    if not raw_bytes:
+        return None
+    try:
+        outer = parse_protobuf_fields(raw_bytes)
+    except ValueError:
+        return None
+
+    chunks = [v for v in outer.get(5, ()) if isinstance(v, bytes)]
+    if not chunks:
+        return None
+    try:
+        inner = parse_protobuf_fields(b"".join(chunks))
+    except ValueError:
+        return None
+
+    status_vals = [v for v in inner.get(1, ()) if isinstance(v, int)]
+    status_code = status_vals[-1] if status_vals else 0
+    text_vals = [v for v in inner.get(2, ()) if isinstance(v, bytes)]
+    text = text_vals[-1].decode("utf-8", errors="replace").strip() if text_vals else ""
+
+    if text:
+        return {"status": "done", "text": text}
+    if status_code in (2, 3):
+        return {"status": "failed", "text": ""}
+    if status_code == 1:
+        return {"status": "pending", "text": ""}
+    return None
+
+
 def _infer_link_app_name(url: str, source_name: str, app_name: str, source_wxid: str) -> str:
     host = urlparse(url).netloc.lower() if url else ""
     if "mp.weixin.qq.com" in host or source_wxid.startswith("gh_"):
@@ -856,6 +902,7 @@ def _base_payload(
     call: dict[str, Any] | None = None,
     channels: dict[str, Any] | None = None,
     note: dict[str, Any] | None = None,
+    transcript: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "msg_uid": f"{thread_id}:{local_id}",
@@ -885,6 +932,8 @@ def _base_payload(
         out["channels"] = channels
     if note is not None:
         out["note"] = note
+    if transcript is not None:
+        out["transcript"] = transcript
     return out
 
 
@@ -1034,6 +1083,8 @@ def parse_wcdb_message(
             "height": 0,
             "md5": media_hints["md5"],
         }
+        tr = extract_voice_transcript(packed_raw)
+        final_tr = tr if (tr and tr.get("status") in ("done", "failed")) else None
         payload = _base_payload(
             thread_id=thread_id,
             local_id=local_id,
@@ -1045,6 +1096,7 @@ def parse_wcdb_message(
             msg_type="voice",
             mentions=mentions,
             media=media,
+            transcript=final_tr,
         )
         return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 

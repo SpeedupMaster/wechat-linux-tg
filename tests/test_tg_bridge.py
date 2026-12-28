@@ -3737,6 +3737,188 @@ async def test_tg_outgoing_album_debounce_mapping_echo_suppression_and_partial_r
         store.close()
 
 
+# ---------------------------------------------------------------------------
+# Native WeChat Voice-to-Text (`📝 转文字`) Tests
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_path: Path) -> None:
+    from tg_bridge.core import VOICE_STT_CALLBACK_PREFIX
+
+    stt_calls: list[dict[str, Any]] = []
+    stt_mock_response: tuple[int, dict[str, Any]] = (
+        200,
+        {"ok": True, "status": "done", "text": "收到 <ok> & 马上到"},
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/v1/media/"):
+            return httpx.Response(200, content=b"fake-silk-bytes", headers={"Content-Type": "audio/silk"})
+        if req.url.path == "/v1/voice/transcribe":
+            body = json.loads(req.content.decode("utf-8"))
+            stt_calls.append(body)
+            code, payload = stt_mock_response
+            return httpx.Response(code, json=payload)
+        return httpx.Response(200, json={"ok": True})
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 424242
+    store.link("123@chatroom", -1004001, "测试群")
+    store.link("wxid_bob", -1004002, "Bob")
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    bot = FakeBot()
+    cfg = _make_config(tmp_path)
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=FakeUser())
+
+    async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
+        _ = raw
+        return b"OggS-fake-opus", 5.0
+
+    try:
+        with patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus):
+            # 1. Group voice without pre-saved transcript -> attaches `[📝 转文字]` button
+            await core.handle_event(
+                {
+                    "id": 1,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "123@chatroom:101",
+                        "thread_id": "123@chatroom",
+                        "svr_id": "sv_v101",
+                        "is_group": True,
+                        "sender_name": "张三 <A>",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 5.0},
+                    },
+                }
+            )
+            sent_v1 = bot.sent_files[-1]
+            btn1 = sent_v1["buttons"][0][0]
+            cb1 = (getattr(btn1, "data", None) or btn1.type.data).decode("utf-8")
+            assert cb1 == f"{VOICE_STT_CALLBACK_PREFIX}run"
+
+            # Non-owner click rejected
+            forb = await core.handle_voice_stt_callback(
+                cb1,
+                sender_id=999999,
+                chat_id=-1004001,
+                msg_id=sent_v1["id"],
+            )
+            assert forb["status"] == "forbidden"
+            assert stt_calls == []
+
+            # Owner click -> shows busy button, calls `/v1/voice/transcribe`, edits caption preserving HTML bold sender!
+            ok_res = await core.handle_voice_stt_callback(
+                cb1,
+                sender_id=424242,
+                chat_id=-1004001,
+                msg_id=sent_v1["id"],
+            )
+            assert ok_res["status"] == "done"
+            assert len(stt_calls) == 1
+            assert stt_calls[0]["msg_uid"] == "123@chatroom:101"
+            final_edit = bot.edited_messages[-1]
+            assert "<b>张三 &lt;A&gt;</b>" in final_edit["text"]
+            assert "<blockquote>📝 收到 &lt;ok&gt; &amp; 马上到</blockquote>" in final_edit["text"]
+            assert final_edit.get("buttons") is None
+
+            # 2. Voice with pre-saved WCDB transcript -> renders blockquote directly in caption, NO button attached!
+            await core.handle_event(
+                {
+                    "id": 2,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:102",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_v102",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 3.0},
+                        "transcript": {"status": "done", "text": "手机端已转好的文字"},
+                    },
+                }
+            )
+            sent_v2 = bot.sent_files[-1]
+            assert sent_v2.get("buttons") is None
+            assert sent_v2["caption"] == "<blockquote>📝 手机端已转好的文字</blockquote>"
+
+            # 3. Long transcript exceeding 1024 UTF-16 code units -> clears button & sends silent reply
+            await core.handle_event(
+                {
+                    "id": 3,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:103",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_v103",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 58.0},
+                    },
+                }
+            )
+            sent_v3 = bot.sent_files[-1]
+            long_emoji_text = "😀" * 530  # 1060 UTF-16 code units (> 1024)
+            stt_mock_response = (200, {"ok": True, "status": "done", "text": long_emoji_text})
+            before_msgs = len(bot.sent_messages)
+            ov_res = await core.handle_voice_stt_callback(
+                f"{VOICE_STT_CALLBACK_PREFIX}run",
+                sender_id=424242,
+                chat_id=-1004002,
+                msg_id=sent_v3["id"],
+            )
+            assert ov_res["status"] == "done"
+            assert bot.edited_messages[-1].get("buttons") is None
+            assert len(bot.sent_messages) == before_msgs + 1
+            rep_msg = bot.sent_messages[-1]
+            assert rep_msg.get("reply_to") == sent_v3["id"]
+            assert rep_msg.get("silent") is True
+            assert long_emoji_text in rep_msg["text"]
+
+            # 4. Failed empty speech & timeout error -> restores `[📝 转文字]` button for retry
+            await core.handle_event(
+                {
+                    "id": 4,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:104",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_v104",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 2.0},
+                    },
+                }
+            )
+            sent_v4 = bot.sent_files[-1]
+            stt_mock_response = (200, {"ok": True, "status": "failed", "text": ""})
+            fail_res = await core.handle_voice_stt_callback(
+                f"{VOICE_STT_CALLBACK_PREFIX}run",
+                sender_id=424242,
+                chat_id=-1004002,
+                msg_id=sent_v4["id"],
+            )
+            assert fail_res["status"] == "failed"
+            assert "未识别到有效语音内容" in fail_res["toast"]
+            assert bot.edited_messages[-1]["buttons"] is not None
+
+            stt_mock_response = (
+                504,
+                {"ok": False, "error": "voice_transcription_timeout", "message": "微信语音转文字等待超时"},
+            )
+            to_res = await core.handle_voice_stt_callback(
+                f"{VOICE_STT_CALLBACK_PREFIX}run",
+                sender_id=424242,
+                chat_id=-1004002,
+                msg_id=sent_v4["id"],
+            )
+            assert to_res["status"] == "error"
+            assert to_res["alert"] is True
+            assert "超时" in to_res["toast"]
+            assert bot.edited_messages[-1]["buttons"] is not None
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+
 
 
 

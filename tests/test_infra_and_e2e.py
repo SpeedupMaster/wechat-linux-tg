@@ -1767,3 +1767,246 @@ async def test_e2e_auto_relogin_and_tg_album_batch_closed_loop(tmp_path: Path) -
         await watcher.stop()
 
 
+async def test_e2e_incoming_voice_stt_button_and_wcdb_field5_closed_loop(tmp_path: Path) -> None:
+    """Real cross-service E2E over live HTTP/SSE + SQLite WCDB:
+    1. Incoming `local_type=34` voice row + `.silk` file -> live SSE `message.created` ->
+       `BridgeCore` downloads `/v1/media/wxid_alice:60` and delivers TG voice note with `[📝 转文字]`.
+    2. Owner clicks `[📝 转文字]` -> `POST /v1/voice/transcribe` -> `UIQueue` verifies `"Alice"` title,
+       right-clicks left voice bubble (`button=3`), clicks `"转文字"` in context menu ->
+       simulated WeChat writes `status=1` then Zstd-compressed Field 5 `status=2` text into `packed_info_data` ->
+       `DBWatcher.wait_for_voice_transcript` resolves -> TG voice note caption edited in-place & button cleared!
+    3. Subsequent `watcher.poll_once()` emits zero duplicate `message.created` for the in-place `packed_info_data`
+       mutation, and a second `client.transcribe_voice(...)` returns `cached=True` with zero new X11 clicks!
+    """
+    import asyncio
+    import contextlib
+    import sqlite3
+    from unittest.mock import patch
+
+    import zstandard as zstd
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import VOICE_STT_CALLBACK_PREFIX, BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        v = int(val)
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _pb_bytes(fnum: int, payload: bytes) -> bytes:
+        return _pb_varint((fnum << 3) | 2) + _pb_varint(len(payload)) + payload
+
+    def _pb_uint(fnum: int, val: int) -> bytes:
+        return _pb_varint((fnum << 3) | 0) + _pb_varint(val)
+
+    def _zstd_field5(status: int, text: str = "") -> bytes:
+        inner = _pb_uint(1, status)
+        if text:
+            inner += _pb_bytes(2, text.encode("utf-8"))
+        raw_pb = _pb_bytes(1, b"voice_60.silk") + _pb_bytes(5, inner)
+        return zstd.ZstdCompressor().compress(raw_pb)
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-0008"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.02,
+        media_wait_timeout=0.2,
+        bootstrap_from_zero=False,
+    )
+    await watcher.poll_once()
+
+    class _VoiceSttAtspi(_E2EFakeAtspi):
+        def __init__(self) -> None:
+            super().__init__("Alice")
+            self.menu_open = False
+
+        def get_wechat_root(self):
+            root = super().get_wechat_root()
+            # Left incoming voice bubble in chat pane (x=400, y=380, w=150, h=42 -> center=(475, 401))
+            root.children.append(AtspiNode(role="panel", name='6" 语音', bounds=(400, 380, 150, 42)))
+            if self.menu_open:
+                root.children.append(
+                    AtspiNode(
+                        role="popup menu",
+                        name="",
+                        children=[
+                            AtspiNode(role="menu item", name="播放", bounds=(490, 390, 90, 28)),
+                            AtspiNode(role="menu item", name="转文字", bounds=(490, 420, 90, 28)),
+                            AtspiNode(role="menu item", name="删除", bounds=(490, 450, 90, 28)),
+                        ],
+                    )
+                )
+            return root
+
+        def click_node(self, node) -> bool:
+            return False  # Exercise real X11 coordinate right-click + menu left-click path
+
+    atspi = _VoiceSttAtspi()
+    x11 = _E2EFakeX11()
+    t_alice = _e2e_msg_table("wxid_alice")
+    bg_tasks: list[asyncio.Task[None]] = []
+
+    async def _simulate_async_cgi_write() -> None:
+        await asyncio.sleep(0.02)
+        c1 = sqlite3.connect(msg_db)
+        c1.execute(f'UPDATE "{t_alice}" SET packed_info_data = ? WHERE local_id = 60', (_zstd_field5(1, ""),))
+        c1.commit()
+        c1.close()
+        await asyncio.sleep(0.03)
+        c2 = sqlite3.connect(msg_db)
+        c2.execute(
+            f'UPDATE "{t_alice}" SET packed_info_data = ? WHERE local_id = 60',
+            (_zstd_field5(2, "跨服务原生语音转文字端到端验证通过！"),),
+        )
+        c2.commit()
+        c2.close()
+
+    orig_click = x11.click
+
+    async def _stt_click(x: int, y: int, button: int = 1, clicks: int = 1) -> None:
+        _ = clicks
+        await orig_click(x, y, button)
+        if button == 3 and (x, y) == (475, 401):
+            atspi.menu_open = True
+        elif button == 1 and (x, y) == (535, 434):
+            atspi.menu_open = False
+            bg_tasks.append(asyncio.create_task(_simulate_async_cgi_write()))
+
+    x11.click = _stt_click  # type: ignore[method-assign]
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 42
+    tg_chat = -1005550077777
+    store.link("wxid_alice", tg_chat, "Alice")
+    bot = _E2EFakeBot()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+    )
+    core = BridgeCore(cfg, store, client, bot)
+
+    async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
+        assert raw == b"\x02#!SILK_V3_FAKE_AUDIO"
+        return b"OggS-fake-opus", 6.0
+
+    sse_task: asyncio.Task[Any] | None = None
+    try:
+        with patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus):
+            sse_task = asyncio.create_task(core.run_sse_loop())
+
+            # 1. Land `.silk` file + insert `local_type=34` row in WCDB -> delivered via live SSE with `[📝 转文字]`
+            silk_file = media_root / "voice_99060.silk"
+            silk_file.write_bytes(b"\x02#!SILK_V3_FAKE_AUDIO")
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (60, "99060", 34, 1735000600, 0, ?, ?, NULL)',
+                ('<msg><voicemsg voicelength="6000" length="21" /></msg>', _pb_bytes(1, b"voice_99060.silk")),
+            )
+            conn.commit()
+            conn.close()
+
+            for _ in range(40):
+                if bot.sent_files:
+                    break
+                await asyncio.sleep(0.03)
+
+            assert len(bot.sent_files) == 1
+            voice_msg = bot.sent_files[0]
+            btn = voice_msg["buttons"][0][0]
+            cb_str = (getattr(btn, "data", None) or btn.type.data).decode("utf-8")
+            assert cb_str == f"{VOICE_STT_CALLBACK_PREFIX}run"
+
+            # 2. Owner taps `[📝 转文字]` -> UI right-clicks bubble -> clicks "转文字" -> WCDB Field 5 -> caption edited!
+            cb_res = await core.handle_voice_stt_callback(
+                cb_str,
+                sender_id=42,
+                chat_id=tg_chat,
+                msg_id=voice_msg["id"],
+            )
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks)
+
+            assert cb_res["status"] == "done"
+            assert ("click", (475, 401, 3)) in x11.events
+            assert ("click", (535, 434, 1)) in x11.events
+            assert bot.edited_messages[-1]["text"] == "<blockquote>📝 跨服务原生语音转文字端到端验证通过！</blockquote>"
+            assert bot.edited_messages[-1].get("buttons") is None
+
+            # 3. In-place `packed_info_data` update MUST NOT emit a duplicate `message.created`,
+            #    and repeat transcription hits WCDB cache with zero X11 clicks!
+            await watcher.poll_once()
+            await asyncio.sleep(0.08)
+            assert len(bot.sent_files) == 1
+            assert len(bot.sent_messages) == 0
+
+            clicks_before = len(x11.events)
+            cached_res = await client.transcribe_voice("wxid_alice", msg_uid="wxid_alice:60", svr_id="99060")
+            assert cached_res["status"] == "done"
+            assert cached_res["cached"] is True
+            assert cached_res["text"] == "跨服务原生语音转文字端到端验证通过！"
+            assert len(x11.events) == clicks_before
+    finally:
+        await core.stop()
+        if sse_task is not None:
+            sse_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await sse_task
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+
+

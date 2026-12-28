@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import io
 import json
 import logging
@@ -110,9 +111,38 @@ TOPIC_COLOR_GROUP = 0x8EEE98
 TOPIC_COLOR_OFFICIAL = 0xCB86DB
 PAY_CALLBACK_PREFIX = "wxpay:"
 ALBUM_RETRY_CALLBACK_PREFIX = "wxmb:"
+VOICE_STT_CALLBACK_PREFIX = "wxstt:"
 
 _TRANSIENT_ERRORS = (FloodWaitError, ConnectionError, TimeoutError, OSError)
 _MENTION_RE = re.compile(r"@([^\s@]+)")
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _utf16_len_of_html(rendered_html: str) -> int:
+    """Measure Telegram visible text length in UTF-16 code units after stripping HTML tags."""
+    plain = html.unescape(_HTML_TAG_STRIP_RE.sub("", rendered_html or ""))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def _chunk_text_utf16(text: str, *, max_units: int = 3800) -> list[str]:
+    """Split text into chunks whose UTF-16 code unit count never exceeds `max_units`."""
+    if not text:
+        return []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_units = 0
+    for ch in text:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if cur and (cur_units + ch_units) > max_units:
+            chunks.append("".join(cur))
+            cur = [ch]
+            cur_units = ch_units
+        else:
+            cur.append(ch)
+            cur_units += ch_units
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
 _ALL_MENTION_TOKENS = frozenset({"notify@all", "@all", "all"})
 _GENERIC_LINK_TITLES = frozenset({"小红书笔记", "抖音视频", "哔哩哔哩视频", "快手作品", "分享链接"})
 
@@ -207,6 +237,7 @@ class BridgeConfig:
     voice_out_format: str = "m4a"
     native_voice_out: bool = True
     native_voice_max_sec: float = 120.0
+    voice_stt_button: bool = True
     auto_revoke_on_delete: bool = True
     recall_notice_ttl_sec: float = 5.0
     moment_notice_ttl_sec: float = 3600.0
@@ -386,6 +417,12 @@ def load_config(
                 "120.0",
             )
         ),
+        voice_stt_button=_get(
+            "VOICE_STT_BUTTON",
+            _first_val(br_sec.get("voice_stt_button"), media_sec.get("voice_stt_button")),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
         auto_revoke_on_delete=_get(
             "AUTO_REVOKE_ON_DELETE",
             br_sec.get("auto_revoke_on_delete"),
@@ -656,6 +693,11 @@ class BridgeCore:
         # In-flight manual payment/red-packet callback tokens preventing double-tap races
         self._pay_inflight: set[str] = set()
 
+        # Native WeChat voice-to-text (`📝 转文字`) state & bounded sender header cache
+        self._voice_headers: OrderedDict[tuple[int, int], str] = OrderedDict()
+        self._voice_headers_cap = 500
+        self._stt_inflight: set[tuple[int, int]] = set()
+
         # Remote recall state (matching wechat-telegram-bridge UX)
         self._tg_recalls: set[tuple[str, str]] = set()
         self._recent_tg_recall_threads: dict[str, float] = {}
@@ -854,6 +896,11 @@ class BridgeCore:
             if cid == old_chat:
                 self._recent_stickers[(new_chat, mid)] = sval
                 self._recent_stickers.pop((cid, mid), None)
+
+        for (cid, mid), hval in list(self._voice_headers.items()):
+            if cid == old_chat:
+                self._voice_headers[(new_chat, mid)] = hval
+                self._voice_headers.pop((cid, mid), None)
 
         log.info("Migrated upgraded Telegram group %s -> %s", old_chat, new_chat)
         return True
@@ -2290,6 +2337,47 @@ class BridgeCore:
             sender_name=sender_name, snippet_text=fallback_label,
         )
 
+    def _remember_voice_header(self, tg_chat: int, tg_msg_id: int, header_html: str) -> None:
+        key = (int(tg_chat), int(tg_msg_id))
+        self._voice_headers[key] = header_html
+        self._voice_headers.move_to_end(key)
+        while len(self._voice_headers) > self._voice_headers_cap:
+            self._voice_headers.popitem(last=False)
+
+    async def _recover_voice_header_html(self, tg_chat: int, tg_msg_id: int) -> str:
+        get_fn = getattr(self.bot, "get_messages", None)
+        if not callable(get_fn):
+            return ""
+        with contextlib.suppress(Exception):
+            res = await get_fn(tg_chat, ids=tg_msg_id)
+            msg = res[0] if isinstance(res, list) and res else res
+            if msg is None:
+                return ""
+            raw_msg = str(getattr(msg, "message", "") or "").strip()
+            if not raw_msg:
+                return ""
+            first_line = raw_msg.splitlines()[0].strip()
+            if first_line.startswith("📝"):
+                return ""
+            return f"<b>{escape_html(first_line)}</b>"
+        return ""
+
+    async def _send_voice_transcript_replies(
+        self,
+        tg_chat: int,
+        reply_to_msg_id: int,
+        transcript_text: str,
+    ) -> None:
+        for chunk in _chunk_text_utf16(transcript_text, max_units=3800):
+            rendered = f"<blockquote>📝 {escape_html(chunk)}</blockquote>"
+            await self.bot.send_message(
+                tg_chat,
+                rendered,
+                reply_to=reply_to_msg_id,
+                silent=True,
+                parse_mode="html",
+            )
+
     async def _deliver_voice(
         self,
         *,
@@ -2305,9 +2393,38 @@ class BridgeCore:
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
         media = data.get("media") if isinstance(data.get("media"), dict) else {}
-        caption = format_sender_header(
+        transcript_info = data.get("transcript") if isinstance(data.get("transcript"), dict) else None
+        presaved_text = (
+            str(transcript_info.get("text") or "").strip()
+            if (transcript_info and transcript_info.get("status") == "done")
+            else ""
+        )
+
+        header_html = format_sender_header(
             sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me,
-        ).rstrip("\n") or None
+        ).rstrip("\n")
+
+        voice_buttons = (
+            [[Button.inline("📝 转文字", f"{VOICE_STT_CALLBACK_PREFIX}run")]]
+            if (not presaved_text and self.config.voice_stt_button)
+            else None
+        )
+
+        overflow_text = ""
+        if presaved_text:
+            bq = f"<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
+            combined = f"{header_html}\n{bq}" if header_html else bq
+            if _utf16_len_of_html(combined) <= 1024:
+                caption: str | None = combined
+            else:
+                caption = header_html or None
+                overflow_text = presaved_text
+        else:
+            caption = header_html or None
+
+        voice_send_kw = dict(send_kw)
+        if voice_buttons is not None:
+            voice_send_kw["buttons"] = voice_buttons
 
         raw: bytes | None = None
         if msg_uid:
@@ -2315,9 +2432,20 @@ class BridgeCore:
                 raw, _ = await self.wechat.download_media(msg_uid, tier="full")
         if not raw:
             dur = media.get("duration_sec") or 0
-            text = f"{caption + chr(10) if caption else ''}🎙️ [语音 {dur}s]（音频未落盘）"
-            sent = await self.bot.send_message(tg_chat, text, **send_kw)
-            self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
+            base_line = f"{header_html + chr(10) if header_html else ''}🎙️ [语音 {dur}s]（音频未落盘）"
+            if presaved_text and not overflow_text:
+                base_line = f"{base_line}\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
+            sent = await self.bot.send_message(tg_chat, base_line, **voice_send_kw)
+            self._record_tg_msg(
+                sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
+                sender_name=sender_name, snippet_text=presaved_text or "[语音]",
+            )
+            sent_id = getattr(sent, "id", None)
+            if sent_id is not None:
+                if voice_buttons is not None:
+                    self._remember_voice_header(tg_chat, int(sent_id), base_line)
+                if overflow_text:
+                    await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
             return
 
         try:
@@ -2330,19 +2458,32 @@ class BridgeCore:
                 caption=caption,
                 voice_note=True,
                 attributes=[types.DocumentAttributeAudio(duration=int(round(duration or 1)), voice=True)],
-                **send_kw,
+                **voice_send_kw,
             )
+            remembered_hdr = header_html
         except MediaConversionError as exc:
             log.warning("SILK->Opus conversion failed (%s); falling back to raw attachment", exc)
             buf = io.BytesIO(raw)
             buf.name = str(media.get("filename") or "voice.silk")
-            fb_cap = f"{caption + chr(10) if caption else ''}🎙️ [语音原始文件]"
-            sent = await self.bot.send_file(tg_chat, buf, caption=fb_cap, force_document=True, **send_kw)
+            fb_hdr = f"{header_html + chr(10) if header_html else ''}🎙️ [语音原始文件]"
+            fb_cap = (
+                f"{fb_hdr}\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
+                if (presaved_text and not overflow_text)
+                else fb_hdr
+            )
+            sent = await self.bot.send_file(tg_chat, buf, caption=fb_cap, force_document=True, **voice_send_kw)
+            remembered_hdr = fb_hdr
 
         self._record_tg_msg(
             sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
-            sender_name=sender_name, snippet_text="[语音]",
+            sender_name=sender_name, snippet_text=presaved_text or "[语音]",
         )
+        sent_id = getattr(sent, "id", None)
+        if sent_id is not None:
+            if voice_buttons is not None:
+                self._remember_voice_header(tg_chat, int(sent_id), remembered_hdr)
+            if overflow_text:
+                await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
 
     async def _download_sticker_cdn(
         self,
@@ -3528,6 +3669,117 @@ class BridgeCore:
         buf = io.BytesIO(png)
         buf.name = fname
         return buf
+
+    async def handle_voice_stt_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle `[📝 转文字]` inline button clicks on bridged WeChat voice notes."""
+        raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw.startswith(VOICE_STT_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden", "toast": "⛔ 仅主人账号可使用语音转文字"}
+
+        action = raw[len(VOICE_STT_CALLBACK_PREFIX) :].strip()
+        msg_key = (int(chat_id), int(msg_id))
+        if action == "busy" or msg_key in self._stt_inflight:
+            return {"status": "busy", "toast": "⏳ 正在微信中转写该语音，请稍候…"}
+
+        entry = self.store.wx_entry_for_tg(int(chat_id), int(msg_id), side="bot") or self.store.wx_entry_for_tg(
+            int(chat_id), int(msg_id), side="user"
+        )
+        if not entry:
+            return {"status": "not_found", "toast": "⚠️ 找不到该语音对应的微信消息记录", "alert": True}
+
+        thread_id, msg_uid_opt, svr_id_opt = entry
+        msg_uid = str(msg_uid_opt or "")
+        svr_id = str(svr_id_opt or "")
+        if not thread_id or (not msg_uid and not svr_id):
+            return {"status": "not_found", "toast": "⚠️ 找不到该语音对应的微信消息标识", "alert": True}
+
+        header_html = self._voice_headers.get(msg_key)
+        if header_html is None:
+            header_html = await self._recover_voice_header_html(int(chat_id), int(msg_id))
+
+        run_buttons = [[Button.inline("📝 转文字", f"{VOICE_STT_CALLBACK_PREFIX}run")]]
+        busy_buttons = [[Button.inline("⏳ 转写中…", f"{VOICE_STT_CALLBACK_PREFIX}busy")]]
+        edit_fn = getattr(self.bot, "edit_message", None)
+
+        self._stt_inflight.add(msg_key)
+        try:
+            if callable(edit_fn):
+                with contextlib.suppress(Exception):
+                    await edit_fn(chat_id, msg_id, header_html, buttons=busy_buttons, parse_mode="html")
+
+            try:
+                res = await self.wechat.transcribe_voice(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+            except WeChatdError as exc:
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, header_html, buttons=run_buttons, parse_mode="html")
+                return {
+                    "status": "error",
+                    "error": exc.code,
+                    "toast": f"⚠️ {exc.message}",
+                    "alert": True,
+                }
+            except Exception as exc:
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, header_html, buttons=run_buttons, parse_mode="html")
+                return {
+                    "status": "error",
+                    "toast": f"⚠️ 语音转文字请求失败：{exc}",
+                    "alert": True,
+                }
+
+            status = str(res.get("status") or "")
+            tr_text = str(res.get("text") or "").strip()
+            if status != "done" or not tr_text:
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, header_html, buttons=run_buttons, parse_mode="html")
+                return {
+                    "status": "failed",
+                    "toast": "⚠️ 未识别到有效语音内容",
+                    "alert": False,
+                }
+
+            prev_snip = self._msg_snippets.get(msg_key)
+            self._msg_snippets[msg_key] = (prev_snip[0] if prev_snip else "", tr_text)
+
+            bq = f"<blockquote>📝 {escape_html(tr_text)}</blockquote>"
+            combined_html = f"{header_html}\n{bq}" if header_html else bq
+            overflowed = _utf16_len_of_html(combined_html) > 1024
+
+            if not overflowed and callable(edit_fn):
+                try:
+                    await edit_fn(chat_id, msg_id, combined_html, buttons=None, parse_mode="html")
+                except Exception as exc:
+                    err_u = f"{type(exc).__name__} {exc}".upper()
+                    if "CAPTION_TOO_LONG" in err_u or "MEDIACAPTIONTOOLONG" in err_u:
+                        overflowed = True
+                    else:
+                        log.warning("Failed to edit voice caption in-place (%s); falling back to silent reply", exc)
+                        overflowed = True
+
+            if overflowed:
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, header_html, buttons=None, parse_mode="html")
+                await self._send_voice_transcript_replies(int(chat_id), int(msg_id), tr_text)
+
+            self._voice_headers.pop(msg_key, None)
+            return {"status": "done", "text": tr_text, "toast": ""}
+        finally:
+            self._stt_inflight.discard(msg_key)
 
     async def handle_pay_callback(
         self,

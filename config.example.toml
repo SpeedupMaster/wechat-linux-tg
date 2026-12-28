@@ -99,6 +99,8 @@ emoji_to_wechat = false
 sticker_pack_auto = "off"
 sticker_pack_title_prefix = "微信表情"
 sticker_pack_emoji = "😊"
+# 微信语音消息在 Telegram 底部默认附带「📝 转文字」按钮（点击触发官方微信原生右键转文字并监听 WCDB Field 5 回填；已转写语音直接内联展示）
+voice_stt_button = true
 # 在 Telegram 中删除单条自发消息（含手机微信发出同步到 TG 的消息）时自动联动撤回微信消息（批量清历史不触发）
 auto_revoke_on_delete = true
 # 撤回成功「↩️ 已从微信撤回」静默提示自动清理秒数
