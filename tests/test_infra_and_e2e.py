@@ -193,7 +193,15 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
 def test_dockerfile_bridge_requirements() -> None:
     df_text = (REPO_ROOT / "Dockerfile.bridge").read_text(encoding="utf-8")
     assert "FROM python:3.12-slim" in df_text
-    for token in ("ffmpeg", "gifsicle", "pilk", "telethon", 'CMD ["python", "-m", "tg_bridge"]'):
+    for token in (
+        "ffmpeg",
+        "gifsicle",
+        "fonts-wqy-zenhei",
+        "fonts-noto-color-emoji",
+        "pilk",
+        "telethon",
+        'CMD ["python", "-m", "tg_bridge"]',
+    ):
         assert token in df_text
 
 
@@ -216,6 +224,8 @@ def test_open_source_license_and_github_ghcr_workflow() -> None:
         "wechat-linux-tg-tg-bridge",
         "Dockerfile.wechat",
         "Dockerfile.bridge",
+        "fonts-wqy-zenhei",
+        "fonts-noto-color-emoji",
         "linux/amd64",
         "uv run ruff check .",
         "uv run pytest -v",

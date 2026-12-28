@@ -40,6 +40,6 @@ COPY tg_bridge /app/tg_bridge
 COPY config.example.toml /etc/wxbridge/config.example.toml
 
 RUN mkdir -p /app/data /run/wxbridge \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, telethon, tg_bridge"
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, telethon, tg_bridge; from tg_bridge.cards import render_link_card; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None"
 
 CMD ["python", "-m", "tg_bridge"]
