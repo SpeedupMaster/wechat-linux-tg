@@ -37,13 +37,21 @@ log_warn() { echo "[WARN]  $*"; }
 log_err()  { echo "[ERROR] $*" >&2; }
 
 check_arch_and_docker() {
-  local arch
+  local arch target_platform
   arch="$(uname -m)"
-  if [[ "${arch}" != "x86_64" && "${arch}" != "amd64" ]]; then
-    log_err "官方 Linux 微信 4.x 仅支持 x86_64 (amd64)，当前架构为: ${arch}"
-    exit 1
-  fi
-  log_info "CPU 架构检查通过: ${arch}"
+  case "${arch}" in
+    x86_64|amd64)
+      target_platform="linux/amd64"
+      ;;
+    aarch64|arm64)
+      target_platform="linux/arm64"
+      ;;
+    *)
+      log_err "当前仅支持 x86_64 (linux/amd64) 与 aarch64 (linux/arm64) 架构，当前架构为: ${arch}"
+      exit 1
+      ;;
+  esac
+  log_info "CPU 架构检查通过: ${arch} (${target_platform})"
 
   if ! command -v docker >/dev/null 2>&1; then
     log_err "未检测到 docker，请先安装 Docker Engine。"

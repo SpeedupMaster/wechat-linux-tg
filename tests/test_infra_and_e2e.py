@@ -141,6 +141,9 @@ def test_compose_topology_security_and_memory_budget() -> None:
     assert compose_text.count("./config.toml:/etc/wxbridge/config.toml:ro") == 2
     assert '["python", "-m", "tg_bridge"]' in compose_text
 
+    # Multi-arch compose: must not hardcode a single platform so amd64 & arm64 hosts pull natively
+    assert "platform: linux/amd64" not in compose_text
+
     # Compose must not inject env defaults that shadow config.toml settings
     for shadowed in (
         "BRIDGE_MODE:",
@@ -158,10 +161,17 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     df_text = (REPO_ROOT / "Dockerfile.wechat").read_text(encoding="utf-8")
     df_lower = df_text.lower()
 
-    assert "debian:bookworm-slim" in df_lower
+    assert "from debian:bookworm-slim" in df_lower
+    assert "--platform=linux/amd64" not in df_lower
+    assert "arg targetarch" in df_lower
     assert "arg wechat_deb_url" in df_lower
     assert "arg wechat_deb_sha256" in df_lower
     assert "sha256sum -c" in df_lower
+    assert "WeChatLinux_x86_64.deb" in df_text
+    assert "WeChatLinux_arm64.deb" in df_text
+    assert "hev-socks5-tunnel-linux-x86_64" in df_text
+    assert "hev-socks5-tunnel-linux-arm64" in df_text
+    assert "sqlcipher3-wheels" in df_text
 
     required_packages = (
         "tigervnc-standalone-server",
@@ -256,6 +266,7 @@ def test_open_source_license_and_github_ghcr_workflow() -> None:
     build_override = (REPO_ROOT / "compose.build.yaml").read_text(encoding="utf-8")
     assert "Dockerfile.wechat" in build_override
     assert "Dockerfile.bridge" in build_override
+    assert "WeChatLinux_x86_64.deb" not in build_override
 
     wf_text = (REPO_ROOT / ".github" / "workflows" / "image.yml").read_text(encoding="utf-8")
     for token in (
@@ -267,6 +278,9 @@ def test_open_source_license_and_github_ghcr_workflow() -> None:
         "fonts-wqy-zenhei",
         "fonts-noto-color-emoji",
         "linux/amd64",
+        "linux/arm64",
+        "ubuntu-24.04-arm",
+        "docker buildx imagetools create",
         "uv run ruff check .",
         "uv run pytest -v",
     ):
@@ -275,7 +289,18 @@ def test_open_source_license_and_github_ghcr_workflow() -> None:
 
 def test_setup_script_migration_verifier() -> None:
     setup_text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
-    for token in ("--migrate", "bridge.db", "user.session", "bot.session", "threads", "topics", "msgmap", "sent"):
+    for token in (
+        "--migrate",
+        "bridge.db",
+        "user.session",
+        "bot.session",
+        "threads",
+        "topics",
+        "msgmap",
+        "sent",
+        "x86_64|amd64",
+        "aarch64|arm64",
+    ):
         assert token in setup_text
     assert "/oaforum" in setup_text
     assert "gh_" in setup_text

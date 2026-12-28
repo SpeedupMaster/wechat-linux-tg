@@ -32,9 +32,9 @@ jobs:
         run: uv run pytest -v
 
   image:
-    name: Build ${{ matrix.component }} (linux/amd64)
+    name: Build ${{ matrix.component }} (${{ matrix.platform }})
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,11 +42,29 @@ jobs:
           - component: wechat-box
             image_name: wechat-linux-tg-wechat-box
             dockerfile: Dockerfile.wechat
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - component: wechat-box
+            image_name: wechat-linux-tg-wechat-box
+            dockerfile: Dockerfile.wechat
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
           - component: tg-bridge
             image_name: wechat-linux-tg-tg-bridge
             dockerfile: Dockerfile.bridge
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - component: tg-bridge
+            image_name: wechat-linux-tg-tg-bridge
+            dockerfile: Dockerfile.bridge
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     concurrency:
-      group: ghcr-${{ matrix.component }}-${{ github.event_name == 'pull_request' && github.run_id || 'publish' }}
+      group: ghcr-${{ matrix.component }}-${{ matrix.arch }}-${{ github.event_name == 'pull_request' && github.run_id || 'publish' }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -71,15 +89,104 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
-      - name: Build and push ${{ matrix.image_name }}
+      - name: Resolve lowercase image repository
+        id: repo
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "name=ghcr.io/${owner}/${{ matrix.image_name }}" >> "${GITHUB_OUTPUT}"
+      - name: Build and push ${{ matrix.image_name }} (${{ matrix.platform }}) by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
-          outputs: ${{ github.event_name != 'pull_request' && 'type=image,push=true,compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true' || '' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true,compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true', steps.repo.outputs.name) || '' }}
+          cache-from: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}-${{ matrix.arch }}
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.component }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge ${{ matrix.component }} multi-arch manifest
+    needs: image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: wechat-box
+            image_name: wechat-linux-tg-wechat-box
+          - component: tg-bridge
+            image_name: wechat-linux-tg-tg-bridge
+    concurrency:
+      group: ghcr-${{ matrix.component }}-merge
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.component }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image_name }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+      - name: Create and push multi-arch manifest list
+        env:
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner}/${{ matrix.image_name }}"
+          mapfile -t tag_args < <(jq -r '.tags[] | "-t", .' <<< "${DOCKER_METADATA_OUTPUT_JSON}")
+          sources=()
+          for digest_file in /tmp/digests/*; do
+            sources+=("${image}@sha256:$(basename "${digest_file}")")
+          done
+          if [ "${#sources[@]}" -ne 2 ]; then
+            echo "Expected 2 architecture digests, got ${#sources[@]}" >&2
+            exit 1
+          fi
+          docker buildx imagetools create \
+            "${tag_args[@]}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            "${sources[@]}"
+      - name: Inspect published multi-arch manifest
+        env:
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          first_tag="$(jq -r '.tags[0]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")"
+          docker buildx imagetools inspect "${first_tag}"

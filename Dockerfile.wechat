@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1.7
-FROM --platform=linux/amd64 debian:bookworm-slim
+FROM debian:bookworm-slim
 
-ARG WECHAT_DEB_URL="https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
+ARG TARGETARCH
+# Leave WECHAT_DEB_URL empty to auto-select the official package matching TARGETARCH
+# (WeChatLinux_x86_64.deb for amd64, WeChatLinux_arm64.deb for arm64).
+ARG WECHAT_DEB_URL=""
 ARG WECHAT_DEB_SHA256=""
 ARG HEV_SOCKS5_TUNNEL_VERSION="2.7.5"
 ARG HEV_SOCKS5_TUNNEL_SHA256=""
@@ -58,8 +61,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install official Linux WeChat 4.x (.deb) unmodified, with optional SHA-256 lock.
-RUN curl -fsSL "${WECHAT_DEB_URL}" -o /tmp/wechat.deb \
+# Install official Linux WeChat 4.x (.deb) unmodified for the target architecture, with optional SHA-256 lock.
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && DEB_URL="${WECHAT_DEB_URL}" \
+    && if [ -z "${DEB_URL}" ]; then \
+         case "${ARCH}" in \
+           amd64) DEB_URL="https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb" ;; \
+           arm64) DEB_URL="https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_arm64.deb" ;; \
+           *) echo "Unsupported architecture for WeChat Linux: ${ARCH}" >&2; exit 1 ;; \
+         esac; \
+       fi \
+    && curl -fsSL "${DEB_URL}" -o /tmp/wechat.deb \
     && if [ -n "${WECHAT_DEB_SHA256}" ]; then \
          echo "${WECHAT_DEB_SHA256}  /tmp/wechat.deb" | sha256sum -c -; \
        fi \
@@ -69,9 +81,15 @@ RUN curl -fsSL "${WECHAT_DEB_URL}" -o /tmp/wechat.deb \
     && rm -rf /var/lib/apt/lists/*
 
 # Install hev-socks5-tunnel (tun2socks) for optional zero-injection NIC-level WECHAT_PROXY.
-RUN curl -fsSL \
-      "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_SOCKS5_TUNNEL_VERSION}/hev-socks5-tunnel-linux-x86_64" \
-      -o /usr/local/bin/hev-socks5-tunnel \
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
+         amd64) HEV_BIN="hev-socks5-tunnel-linux-x86_64" ;; \
+         arm64) HEV_BIN="hev-socks5-tunnel-linux-arm64" ;; \
+         *) echo "Unsupported architecture for hev-socks5-tunnel: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL \
+         "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_SOCKS5_TUNNEL_VERSION}/${HEV_BIN}" \
+         -o /usr/local/bin/hev-socks5-tunnel \
     && if [ -n "${HEV_SOCKS5_TUNNEL_SHA256}" ]; then \
          echo "${HEV_SOCKS5_TUNNEL_SHA256}  /usr/local/bin/hev-socks5-tunnel" | sha256sum -c -; \
        fi \
@@ -83,20 +101,26 @@ COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml ./
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    ninja-build \
-    pkg-config \
-    libffi-dev \
-    libglib2.0-dev \
-    libgirepository1.0-dev \
-    libcairo2-dev \
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
+         amd64) SQLCIPHER_PKG="sqlcipher3-binary>=0.5.4" ;; \
+         arm64) SQLCIPHER_PKG="sqlcipher3-wheels>=0.5.4" ;; \
+         *) echo "Unsupported architecture for sqlcipher3: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update && apt-get install -y --no-install-recommends \
+       gcc \
+       ninja-build \
+       pkg-config \
+       libffi-dev \
+       libglib2.0-dev \
+       libgirepository1.0-dev \
+       libcairo2-dev \
     && uv python install 3.12 \
     && uv venv --python 3.12 /opt/venv \
     && uv pip install --python /opt/venv/bin/python \
        aiohttp cryptography zstandard Pillow segno \
        "PyGObject>=3.42,<3.50" \
-       "sqlcipher3-binary>=0.5.4" \
+       "${SQLCIPHER_PKG}" \
     && apt-get purge -y --auto-remove gcc ninja-build pkg-config libffi-dev libglib2.0-dev libgirepository1.0-dev libcairo2-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -108,7 +132,7 @@ COPY docker/wechat-entrypoint.sh /usr/local/bin/wechat-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/wechat-entrypoint.sh /app/scripts/inspect_atspi.py \
     && mkdir -p /var/lib/wechat /run/wxbridge \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; import sqlcipher3, wechat_box"
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; import sqlcipher3, wechat_box; conn = sqlcipher3.connect(':memory:'); ver = conn.execute('PRAGMA cipher_version').fetchone()[0]; assert ver.startswith('4.'), f'Expected SQLCipher 4.x, got {ver}'; conn.close()"
 
 EXPOSE 6080
 

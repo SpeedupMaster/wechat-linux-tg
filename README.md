@@ -2,13 +2,13 @@
 
 [![Build & Publish GHCR Images](https://github.com/SpeedupMaster/wechat-linux-tg/actions/workflows/image.yml/badge.svg)](https://github.com/SpeedupMaster/wechat-linux-tg/actions/workflows/image.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Platform linux/amd64](https://img.shields.io/badge/platform-linux%2Famd64-2496ED?logo=docker&logoColor=white)](./compose.yaml)
+[![Platform linux/amd64 | linux/arm64](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20linux%2Farm64-2496ED?logo=docker&logoColor=white)](./compose.yaml)
 [![Memory < 950 MiB](https://img.shields.io/badge/RAM-%3C%20950%20MiB-2EA043)](./compose.yaml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-面向 `2 GiB+` `linux/amd64` VPS 的**官方原版 Linux 微信 4.x ↔ Telegram MTProto** 独立双向桥接服务。
+面向 `2 GiB+` `linux/amd64` / `linux/arm64` VPS 的**官方原版 Linux 微信 4.x ↔ Telegram MTProto** 独立双向桥接服务。
 
-在隔离容器内运行 **100% 未修改的官方 `WeChatLinux_x86_64.deb`**，通过**只读内存恢复密钥 + SQLCipher 4 实时读库收信**与 **AT-SPI2 无障碍树 + X11 XTEST 单锁串行 UI 发信**，实现零二进制篡改、零进程注入、防发错群闭环核验的长期稳定桥接。
+在隔离容器内运行 **100% 未修改的官方 `WeChatLinux_x86_64.deb` / `WeChatLinux_arm64.deb`**，通过**只读内存恢复密钥 + SQLCipher 4 实时读库收信**与 **AT-SPI2 无障碍树 + X11 XTEST 单锁串行 UI 发信**，实现零二进制篡改、零进程注入、防发错群闭环核验的长期稳定桥接。
 
 [核心设计原则](#核心设计原则) · [架构与数据流](#架构与数据流) · [双向功能矩阵](#双向功能矩阵) · [快速部署](#快速部署) · [路由模式与配额治理](#路由模式与配额治理) · [日常使用与命令](#日常使用与命令) · [进阶配置](#进阶配置) · [旧版无损迁移](#旧版无损迁移) · [排障与开发](#排障与开发)
 
@@ -17,7 +17,7 @@
 ## 核心设计原则
 
 ### 1. 零注入抗风控（Strict Zero-Injection）
-- **原版二进制直跑**：直接安装官方 `WeChatLinux_x86_64.deb`（支持 `SHA-256` 哈希锁定），容器入口主动清空 `LD_PRELOAD` 与 `LD_AUDIT`，严禁使用 Frida、GDB、`ptrace` 或 `proxychains4` 触碰微信进程。
+- **原版二进制直跑**：按目标架构直接安装官方 `WeChatLinux_x86_64.deb` 或 `WeChatLinux_arm64.deb`（支持 `SHA-256` 哈希锁定），容器入口主动清空 `LD_PRELOAD` 与 `LD_AUDIT`，严禁使用 Frida、GDB、`ptrace` 或 `proxychains4` 触碰微信进程。
 - **纯只读密钥恢复**：仅以 `O_RDONLY` 只读扫描 `/proc/<pid>/mem` 恢复 SQLCipher 4 密钥（Tier 1 Salt-XOR 混淆字面量反推 + Tier 2 `CodecContext` 堆结构对齐扫描），所有候选密钥均经 **Page 1 `HMAC-SHA512` 密码学验真**后以 `0600` 权限缓存。
 - **网卡层透明代理**：如需为微信单独配置代理（`WECHAT_PROXY`），仅在 `wechat-box` 独立网络命名空间（`wx_net`）的虚拟网卡层通过 `hev-socks5-tunnel`（`tun2socks`）接管路由，微信进程空间 100% 纯净零感知，且不影响 `tg-bridge` 直连 Telegram。
 
@@ -108,7 +108,7 @@
 
 ### 前置准备
 
-1. **服务器要求**：`x86_64`（`amd64`）架构 Linux VPS（官方 Linux 微信 4.x 仅提供 `amd64` 包），建议物理内存 `≥ 2 GiB`（若物理内存较小且未开 Swap，初始化脚本会给出 `2G Swap` 创建命令），已安装 Docker Engine 与 Docker Compose v2。
+1. **服务器要求**：`x86_64`（`linux/amd64`）或 `aarch64`（`linux/arm64`）架构 Linux VPS（GHCR 预构建镜像与本地构建均原生支持双架构），建议物理内存 `≥ 2 GiB`（若物理内存较小且未开 Swap，初始化脚本会给出 `2G Swap` 创建命令），已安装 Docker Engine 与 Docker Compose v2。
 2. **Telegram API 凭据**：前往 [my.telegram.org/apps](https://my.telegram.org/apps) 创建应用获取 `TG_API_ID` 与 `TG_API_HASH`。
 3. **Telegram Bot Token**：私聊 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 创建机器人获取 `TG_BOT_TOKEN`，并在 Bot 设置中**关闭 Group Privacy（隐私模式）**（`/setprivacy` → `Disable`），确保机器人在群内能接收普通消息。
 
@@ -272,7 +272,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
 | `WECHAT_V4L2_DEVICE` | *空（仅下行看对方）* | 可选宿主机 `v4l2loopback` 虚拟摄像头设备（如 `/dev/video0`），开启后支持把 TG 摄像头画面实时注入微信视频通话上行 |
 | `TZ` | `Asia/Shanghai` | 双容器系统时区 |
-| `WECHAT_DEB_URL` | 官方直链 | 本地源码构建（`compose.build.yaml`）时下载的官方 `WeChatLinux_x86_64.deb` 地址 |
+| `WECHAT_DEB_URL` | *空（按架构自动选择）* | 本地源码构建（`compose.build.yaml`）时可选自定义的官方微信 `.deb` 地址；留空则按架构自动下载 `WeChatLinux_x86_64.deb` 或 `WeChatLinux_arm64.deb` |
 | `WECHAT_DEB_SHA256` | *空* | 本地源码构建时可选的微信 `.deb` 包 `SHA-256` 完整性校验值 |
 
 ### 2. `config.toml` 功能与运行参数
@@ -361,7 +361,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
    # 确认设备节点已就绪
    ls -l /dev/video0
    ```
-   *(注：若 `apt` 提示找不到 `linux-headers-$(uname -r)`，说明当前运行的是云镜像旧内核而软件源中仅保留新内核头文件，执行一次 `sudo apt install -y linux-image-amd64 linux-headers-amd64 && sudo reboot` 升级内核重启后再运行上述命令即可。)*
+   *(注：若 `apt` 提示找不到 `linux-headers-$(uname -r)`，说明当前运行的是云镜像旧内核而软件源中仅保留新内核头文件，执行一次 `sudo apt install -y linux-image-$(dpkg --print-architecture) linux-headers-$(dpkg --print-architecture) && sudo reboot` 升级内核重启后再运行上述命令即可。)*
 
 3. **映射进 `wechat-box` 容器并启用**  
    在项目目录新建或编辑 `compose.override.yaml`（避免直接修改主 `compose.yaml` 影响后续 `git pull`）：
