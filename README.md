@@ -1,54 +1,115 @@
 # wechat-linux-tg
 
-面向海外 2GB+ `amd64` VPS 的**官方 Linux 微信 4.x ↔ Telegram MTProto** 独立双向桥接项目。
+[![Build & Publish GHCR Images](https://github.com/SpeedupMaster/wechat-linux-tg/actions/workflows/image.yml/badge.svg)](https://github.com/SpeedupMaster/wechat-linux-tg/actions/workflows/image.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Platform linux/amd64](https://img.shields.io/badge/platform-linux%2Famd64-2496ED?logo=docker&logoColor=white)](./compose.yaml)
+[![Memory < 950 MiB](https://img.shields.io/badge/RAM-%3C%20950%20MiB-2EA043)](./compose.yaml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-在容器内运行 **100% 原版官方 Linux 微信 4.x（`WeChatLinux_x86_64.deb`）**，通过**只读内存恢复密钥 + SQLCipher 4 实时读库接收**与 **AT-SPI2 + X11 XTEST 单锁串行 UI 发送**，实现零二进制修改、零进程注入的长期稳定桥接。
+面向 `2 GiB+` `linux/amd64` VPS 的**官方原版 Linux 微信 4.x ↔ Telegram MTProto** 独立双向桥接服务。
 
----
+在隔离容器内运行 **100% 未修改的官方 `WeChatLinux_x86_64.deb`**，通过**只读内存恢复密钥 + SQLCipher 4 实时读库收信**与 **AT-SPI2 无障碍树 + X11 XTEST 单锁串行 UI 发信**，实现零二进制篡改、零进程注入、防发错群闭环核验的长期稳定桥接。
 
-## 核心特性与安全不变量
-
-- **零注入抗风控（Strict Anti-Goals）**：
-  - 绝不修改微信二进制，绝不使用 `LD_PRELOAD`、`LD_AUDIT`、Frida、GDB 断点或 `proxychains4` 污染微信进程。
-  - 仅以只读方式扫描 `/proc/<pid>/mem` 恢复 SQLCipher 4 密钥（支持 Salt-XOR 反推 + CodecContext 兜底 + Page 1 HMAC-SHA512 验真），持久化密钥文件权限严格为 `0600`。
-  - 如需为微信单独走代理（`WECHAT_PROXY`），仅在 `wechat-box` 独立网络命名空间的网卡层启用 `hev-socks5-tunnel` (`tun2socks`) 透明接管，进程自身零感知、零注入。
-- **2GB VPS 极简内存预算（`< 950 MiB`）**：
-  - 淘汰 XFCE4、Selkies WebRTC、PyTorch/YOLO/OCR；采用 `Xtigervnc (1280x800x24) + openbox (无边框固定几何) + AT-SPI2 + noVNC`。
-  - `wechat-box` 限制 `700m`、`tg-bridge` 限制 `250m`，通过共享卷 Unix Domain Socket (`/run/wxbridge/wechatd.sock`) 与 32 字节 Bearer Token (`0600`) 通信。
-  - noVNC 端口严格仅绑定 `127.0.0.1:6080`，禁止公网暴露。
-- **防发错群双重核验与高频体验全面对齐**：
-  - 所有 UI 发送经单一异步锁串行执行，严禁并发争抢 X11 焦点；切换会话后强制通过 AT-SPI2 核验右侧聊天顶栏标题，不一致立即中止并返回 `target_mismatch`。
-  - **微信风格高清视觉卡片引擎（Pillow 800px，零外部重依赖）**：默认将分享链接/小程序（含矢量品牌角标与圆角缩略图）、`49/19` 合并转发聊天记录、个人/公众号名片（自动拉取微信头像）、微信转账与微信红包渲染为原生微信视觉卡片；**单聊好友转账 `[💸 确认收款]` / 单聊红包 `[🧧 拆开红包]` 点击领取后卡片原地从亮橙色 `#EB9338` 变暗为已收款暗橙色 `#AF6E2A`**（群红包遵循官方桌面端限制仅做提醒）。
-  - **社交分享口令净化、短链解析与内置轻量阅读器**：自动识别抖音、小红书、哔哩哔哩、快手纯文本分享口令并剥离乱码噪声升级为清爽链接卡片；趁 `xsec_token` 新鲜自动预取小红书 `window.__INITIAL_STATE__` 无水印原图/H.264 视频流并解析 `b23.tv` / `v.douyin.com` 短链（支持独立 `ARTICLE_PROXY`）；可选配置 `WEB_APP_URL` 启用仅绑定本机 `127.0.0.1:8780` 的轻量阅读器（支持小红书多图/视频直读、抖音/B站官方免登录内嵌播放与 `49/19` 合并转发在线浏览，兼容 Telegram Mini App）。
-  - 支持文本、引用回复、群聊真 `@`（收到 `@自己` / `@所有人` 自动高亮 **`🔔@我`** 并响铃；手机自发消息静音 `silent=True` 同步免打扰；`//` 开头消息仅留 TG 内部备忘不发微信）、全量微信 8.0+ 小黄脸（简/繁/英/旧版斜杠/SoftBank PUA）双向转换、图片/贴纸（TG「以文件发送」静态图自动按微信原图送达）、视频/文件、原生 **Telegram Venue 地点卡片**、**公众号文章原始高清封面图直出**、基于用户态 PulseAudio 虚拟麦克风的 **Telegram → 微信原生「按住说话」语音条**（`<1.1s` 自动补静音、`>60s` 自动按 `58s` 切片，超长录音或环境不支持时无缝降级为 `.m4a` 文件）、**远程消息撤回**（支持回复 `/recall` 撤回或直接删除单条 TG 消息自动联动撤回，覆盖 TG 发出的消息与手机微信发出同步到 TG 的消息）以及**微信表情收藏与自动归集 Telegram Sticker Pack**（回复 `/addsticker` 或配置 `sticker_pack_auto`）。
-  - **全量 WCDB 4.x 读库解析与跨库联动**：支持微信专属 **`WXGF`（HEVC+Alpha 双流）动态表情**自动解密转码 VP9 `.webm` 贴纸与 `emoticon.db` CDN 回退、`openim_contact.db` 企业微信联系人/机构名及多类型名片（个人/公众号/企微/客服/视频号 + HTTP 头像兜底）、VoIP 音视频通话记录、视频号动态与视频号直播、公众号多图文同推（`2..N` 副篇列表）与微信支付/服务通知结构化卡片、小程序折叠元数据（`AppID` / 页面路径）、群接龙、群公告、收藏笔记、群收款、实时位置共享、递归富消息引用与局部选段引用（`<partialtext>`）、多层嵌套合并转发（`<details>` 折叠）、`<sysmsgtemplate>` 系统模板渲染以及尾部窗口**原地行变更追踪**（文件上传 `49/74 → 49/6` 转正与原地撤回通知检测）。
-  - 发送完成后回查 SQLCipher 对应 `Msg_<md5>` 表新增 `is_sender=1` 记录，写入 `sent` / `msgmap` 表避免自发回推重复。
-- **原生无损兼容旧版 `wechat-telegram-bridge` 与配额治理**：
-  - 完整兼容 `bridge.db` 核心表（`kv`、`threads`、`topics`、`msgmap`、`sent`、`article_cache`、`chat_histories`、`tg_outbox`、`sticker_packs`、`sticker_pack_items`）及 Telethon `user.session` / `bot.session`，支持 `groups` / `topics` 双模式与 `/oaforum` 公众号聚合话题路由。
-  - `groups` 模式默认新建 **Telegram 普通群（Basic Group）**（不占用账号 500 超级群配额，手动升级超级群自动无缝迁移群 ID 与消息映射），`topics` 模式子话题被删后收到新消息自动自愈重建。
+[核心设计原则](#核心设计原则) · [架构与数据流](#架构与数据流) · [双向功能矩阵](#双向功能矩阵) · [快速部署](#快速部署) · [路由模式与配额治理](#路由模式与配额治理) · [日常使用与命令](#日常使用与命令) · [进阶配置](#进阶配置) · [旧版无损迁移](#旧版无损迁移) · [排障与开发](#排障与开发)
 
 ---
 
-## 容器拓扑
+## 核心设计原则
+
+### 1. 零注入抗风控（Strict Zero-Injection）
+- **原版二进制直跑**：直接安装官方 `WeChatLinux_x86_64.deb`（支持 `SHA-256` 哈希锁定），容器入口主动清空 `LD_PRELOAD` 与 `LD_AUDIT`，严禁使用 Frida、GDB、`ptrace` 或 `proxychains4` 触碰微信进程。
+- **纯只读密钥恢复**：仅以 `O_RDONLY` 只读扫描 `/proc/<pid>/mem` 恢复 SQLCipher 4 密钥（Tier 1 Salt-XOR 混淆字面量反推 + Tier 2 `CodecContext` 堆结构对齐扫描），所有候选密钥均经 **Page 1 `HMAC-SHA512` 密码学验真**后以 `0600` 权限缓存。
+- **网卡层透明代理**：如需为微信单独配置代理（`WECHAT_PROXY`），仅在 `wechat-box` 独立网络命名空间（`wx_net`）的虚拟网卡层通过 `hev-socks5-tunnel`（`tun2socks`）接管路由，微信进程空间 100% 纯净零感知，且不影响 `tg-bridge` 直连 Telegram。
+
+### 2. 2 GiB VPS 极简内存预算（`< 950 MiB`）
+- **去重型桌面与视觉模型**：彻底剔除 XFCE4、Selkies WebRTC 及 PyTorch / YOLO / OCR 等高内存依赖，精简为 `Xtigervnc (1280×800×24) + Openbox (无边框固定几何) + AT-SPI2 + noVNC`。
+- **双容器硬限额隔离**：`wechat-box` 内存上限 `700 MiB`，`tg-bridge` 内存上限 `250 MiB`（Pillow 渲染引擎按需懒加载，内置阅读器未配置时零端口/零内存占用）。
+- **最小暴露面**：双容器仅通过共享卷上的 Unix Domain Socket（`/run/wxbridge/wechatd.sock`）与一次性生成的 32 字节 Bearer Token（`0600`）通信；应急 `noVNC` 严格仅绑定宿主机 `127.0.0.1:6080`，杜绝公网裸奔。
+
+### 3. 防发错群双重闭环核验
+- **单锁串行 UI 队列**：所有 X11 / AT-SPI2 交互（切会话、发文本/媒体/原生语音、确认收款、撤回、截图）经单一 `asyncio.Lock` 串行调度并注入拟人微抖动，彻底消除焦点争抢。
+- **顶栏标题强校验**：切换目标会话后强制通过 AT-SPI2 读取右侧聊天主面板顶栏标题二次比对；一旦不匹配立即发送 `Escape` 中止，**绝不粘贴剪贴板、绝不敲击回车**，直接向 TG 返回 `target_mismatch`。
+- **出站落库确认**：点击发送后回查 SQLCipher 对应 `Msg_<md5>` 表新增 `is_sender=1` 记录并写入 `sent` / `msgmap` 映射，既确保真实发出又杜绝自发消息重复回推。
+
+### 4. Telethon MTProto 双引擎与老数据兼容
+- **User + Bot 协同**：结合 Bot 富交互内联按钮与 Telethon MTProto 用户态会话，突破 Bot API 体积限制，支持 `512 KiB × 多连接` 并发大文件传输、首次登录 `MAX(local_id)` 高水位防刷屏保护与 `tg_outbox` 持久化退避重试队列。
+- **100% 兼容旧版数据库**：原生兼容 `wechat-telegram-bridge` 的 `bridge.db` 表结构与 `user.session` / `bot.session`，支持一键校验无损迁移。
+
+---
+
+## 架构与数据流
 
 ```text
-token-init (alpine:3.20) ──▶ 生成 /run/wxbridge/token (0600) & staging/ (0700)
-                                    │
-        ┌───────────────────────────┴───────────────────────────┐
-        ▼                                                       ▼
-wechat-box (wx_net · 700 MiB)                          tg-bridge (tg_net · 250 MiB)
-  • 官方 Linux 微信 4.x (/opt/wechat/wechat)             • Telethon MTProto (User + Bot)
-  • Xtigervnc + openbox + noVNC (127.0.0.1:6080)        • BridgeCore + Pillow Card Engine
-  • KeyExtractor + DBWatcher + UIController             • SocialLinkFetcher + StickerPackManager
-  • wechatd HTTP+SSE (/run/wxbridge/wechatd.sock)       • 可选 ReaderServer (127.0.0.1:8780)
-  • 可选 hev-socks5-tunnel (WECHAT_PROXY)               • SQLite bridge.db (/app/data)
+                       token-init (alpine:3.20)
+         初始化共享卷 /run/wxbridge: token (0600) + staging/ (0700)
+                                  │
+       ┌──────────────────────────┴──────────────────────────┐
+       ▼                                                     ▼
+┌─────────────────────────────────────┐     ┌─────────────────────────────────────┐
+│ wechat-box (wx_net · 上限 700 MiB)  │     │ tg-bridge (tg_net · 上限 250 MiB)   │
+│                                     │     │                                     │
+│ • 官方 Linux 微信 4.x (/opt/wechat) │     │ • Telethon MTProto (User + Bot)     │
+│ • Xtigervnc + Openbox + AT-SPI2     │     │ • BridgeCore 路由 / 相册聚合 / 队列 │
+│ • PulseAudio 用户态虚拟麦克风       │     │ • Pillow 800px 微信风格高清卡片引擎 │
+│ • KeyExtractor (/proc/<pid>/mem RO) │     │ • SocialLinkFetcher 社交口令/预取   │
+│ • DBWatcher (inotify + SQLCipher 4) │     │ • StickerPackManager 贴纸包自动归集 │
+│ • UIQueue (单锁串行 + 标题强核验)   │     │ • ReaderServer (可选 127.0.0.1:8780)│
+│ • noVNC 应急桌面 (仅 127.0.0.1:6080)│     │ • SQLite 状态库 (/app/data/bridge.db)│
+│ • 可选 hev-socks5-tunnel (网卡代理) │     │                                     │
+└─────────────────┬───────────────────┘     └─────────────────▲───────────────────┘
+                  │   Unix Domain Socket + Bearer Token       │
+                  └────── /run/wxbridge/wechatd.sock ─────────┘
+                         (REST 控制/媒体流 + SSE 事件流)
 ```
+
+- **收信链路（微信 → Telegram）**：Linux `inotify` 结合 WAL 轮询亚秒级感知微信落库 → SQLCipher 4 连接池解密并解压 WCDB Zstd 字段 → XML + Wire Protobuf 解析器提取结构化消息，配合 `.dat`（V3 XOR / V4 AES-128-ECB+XOR）与 `WXGF` 动态表情实时解密 → 写入持久化环形事件表并通过 SSE（支持 `after=<cursor>` 断线续传）推送至 `tg-bridge` 渲染投递。
+- **发信链路（Telegram → 微信）**：`tg-bridge` 解析 TG 消息、回复映射或媒体文件，暂存至 `/run/wxbridge/staging` 后调用 `wechatd` REST 接口 → `UIQueue` 串行获取锁、定位会话并通过 AT-SPI2 核验聊天顶栏标题 → 通过剪贴板 / XTEST 键鼠 / PulseAudio 虚拟麦克风执行发送 → `DBWatcher` 确认 `Msg_<md5>` 新增 `is_sender=1` 记录后闭环返回。
 
 ---
 
-## 快速部署（Linux amd64 VPS）
+## 双向功能矩阵
 
-### 1. 环境初始化
+### 微信 → Telegram（收信与全量 WCDB 4.x 解析）
+
+| 消息类型 | 桥接呈现与增强处理 |
+| :--- | :--- |
+| **文本、Emoji 与 `@` 提醒** | 全量微信 8.0+ 小黄脸（简/繁/英/旧版斜杠/SoftBank PUA）转 Unicode Emoji；群内收到 `@自己` / `@所有人` 自动高亮 **`🔔@我`** 并响铃；**手机微信自发消息**带 `📱 我` 标识并以 `silent=True` 静默同步，避免手机双响 |
+| **引用与局部选段引用** | 已映射消息自动转为 Telegram 原生回复；历史未映射消息、递归富消息引用及微信 4.x `<partialtext>` 局部选段引用自动渲染为 HTML 引用块 |
+| **图片、视频与相册** | 实时流式解密 V3 / V4 `.dat` 加密媒体；连续多图/视频自动在防抖窗口内聚合为 Telegram 相册；超出自动下载阈值未落盘的超大文件无缝回退高清缩略图与体积提示 |
+| **语音消息** | 微信 `SILK v3` 实时转码为 `32 kbps` Opus，以 Telegram 原生可倍速语音条送达 |
+| **动态表情与 `WXGF` 贴纸** | 支持 GIF 及微信专属 **`WXGF`（HEVC + Alpha 透明双流）** 动态表情自动解密合成透明 `VP9 .webm` 原生贴纸（含 `emoticon.db` CDN 兜底），可自动或手动归集至专属 Telegram Sticker Pack |
+| **分享链接、公众号与小程序** | 默认使用 **Pillow 渲染 800px 微信风格横版卡片**（带矢量品牌角标与圆角缩略图）；公众号推送支持原始高清封面图直出及 `2..N` 多图文副篇列表；小程序卡片附带可折叠 `AppID` 与页面路径元数据 |
+| **社交口令净化与内容预取** | 自动识别抖音、小红书、哔哩哔哩、快手纯文本分享口令，剥离乱码与追踪参数升级为清爽链接卡片；趁 `xsec_token` 有效自动预取小红书 `window.__INITIAL_STATE__` 正文、无水印原图与 H.264 视频流，并解析 `b23.tv` / `v.douyin.com` 短链 |
+| **`49/19` 合并转发记录** | 渲染微信风格白底聊天记录摘要卡，附带离线响应式 HTML 档案（支持多层嵌套 `<details>` 折叠）或内置轻量阅读器 / Mini App 一键在线浏览按钮 |
+| **多类型名片** | 联动 `contact.db` 与 `openim_contact.db`（企业微信联系人与机构后缀），自动拉取微信头像（含 HTTP URL 兜底）渲染高清名片卡，覆盖个人、公众号、企业微信、微信客服与视频号名片 |
+| **微信转账与红包** | 渲染 800px 亮橙色 `#EB9338` 视觉卡片：**单聊好友转账附 `[💸 确认收款]`、单聊红包附 `[🧧 拆开红包]` 按钮**，点击领取后卡片原地切换为已收款暗橙色 `#AF6E2A`；群红包遵循官方桌面端限制仅提示前往手机查看 |
+| **位置与实时位置** | 静态位置以原生 **Telegram Venue 地点卡片**（含地标名、详细地址与地图坐标）发送；实时位置共享发送状态提醒 |
+| **视频号、通话与丰富通知** | 完整解析视频号作品与视频号直播卡片、VoIP 音视频通话记录、群接龙、群公告、收藏笔记、群收款、微信支付/服务通知结构化卡片（带详情跳转按钮）、拍一拍及 `<sysmsgtemplate>` 系统模板消息 |
+| **原地行变更与撤回追踪** | 持续追踪数据库尾部窗口原地更新：大文件上传完成（`49/74 → 49/6`）自动触发正式文件投递；对方撤回消息（含原地状态变更）实时推送撤回提示并引用原消息 |
+
+### Telegram → 微信（发信与双向联动）
+
+| Telegram 操作 | 微信端效果与处理机制 |
+| :--- | :--- |
+| **发送文本与 Emoji** | 直发对应微信好友或群聊；可选开启 `EMOJI_TO_WECHAT=1` 将常见 Unicode Emoji 反向转换为微信 `[微笑]` 等原生小黄脸代码 |
+| **`//` 内部备忘消息** | 在已绑定群或话题内发送以 **`//` 开头**的任意文本，仅保留在 Telegram 内作为个人备忘录，**绝不会转发至微信** |
+| **回复消息与群聊真 `@`** | 在 TG 回复某条消息自动转换为微信端引用格式；在群内输入 `@昵称`（可通过 `/members` 点按一键复制）自动唤起微信 `@` 候选列表完成真艾特 |
+| **发送语音（原生按住说话）** | 默认通过容器内用户态 PulseAudio 虚拟麦克风触发**微信原生「按住说话」语音条**（需微信 `>= 4.1.13`）：`< 1.1s` 自动补齐静音防吞字、`≤ 120s` 自动按 `58s` 切片连发；超长语音或不支持环境无缝回退为 `.m4a` 音频文件秒发 |
+| **发送照片、原图文件与视频** | 普通照片按图片发送；在 TG 选择**「以文件发送」静态图片**时自动按**微信原图（无损文件）**送达；视频与各类文档支持 MTProto 多连接高速拉取转发 |
+| **发送 Telegram 贴纸** | 静态贴纸自动转码 PNG、动态/视频贴纸自动转码 GIF 表情发往微信 |
+| **消息撤回（命令 / 删消息联动）** | 支持回复消息发送 `/recall`（或 `/revoke`）撤回，也支持**直接在 TG 删除单条消息自动联动撤回微信端消息**（同时覆盖 TG 发出的消息与手机微信发出同步到 TG 的消息；批量清空历史不触发防误触） |
+
+---
+
+## 快速部署
+
+### 前置准备
+
+1. **服务器要求**：`x86_64`（`amd64`）架构 Linux VPS（官方 Linux 微信 4.x 仅提供 `amd64` 包），建议物理内存 `≥ 2 GiB`（若物理内存较小且未开 Swap，初始化脚本会给出 `2G Swap` 创建命令），已安装 Docker Engine 与 Docker Compose v2。
+2. **Telegram API 凭据**：前往 [my.telegram.org/apps](https://my.telegram.org/apps) 创建应用获取 `TG_API_ID` 与 `TG_API_HASH`。
+3. **Telegram Bot Token**：私聊 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 创建机器人获取 `TG_BOT_TOKEN`，并在 Bot 设置中**关闭 Group Privacy（隐私模式）**（`/setprivacy` → `Disable`），确保机器人在群内能接收普通消息。
+
+### 1. 初始化环境与配置
 
 ```bash
 git clone https://github.com/SpeedupMaster/wechat-linux-tg.git
@@ -57,11 +118,19 @@ chmod +x setup.sh
 ./setup.sh
 ```
 
-编辑生成的 `.env`，填入 `TG_API_ID`、`TG_API_HASH`、`TG_BOT_TOKEN`（海外 VPS 留空 `TG_PROXY` 与 `WECHAT_PROXY` 即可）。
+`setup.sh` 会自动检查 CPU 架构、Docker 环境、物理内存与 Swap，并生成权限为 `0600` 的 `.env` 与 `config.toml`。编辑 `.env` 填入必填凭据：
 
-### 2. 启动双容器（默认使用 GitHub Actions 预构建 GHCR 镜像）
+```dotenv
+TG_API_ID=12345678
+TG_API_HASH=0123456789abcdef0123456789abcdef
+TG_BOT_TOKEN=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij
+```
 
-仓库已配置 GitHub Actions 自动构建并发布 `linux/amd64` 镜像至 GHCR，2GB VPS 无需本地编译：
+> 海外 VPS 直连 Telegram 无需填写 `TG_PROXY`；`WECHAT_PROXY` 同样可留空直连，仅在需要固定国内/住宅出口降低异地登录验证概率时按需配置。
+
+### 2. 启动容器
+
+**方式 A：拉取 GitHub Actions 预构建 GHCR 镜像（推荐，2 GiB VPS 免编译秒启）**
 
 ```bash
 docker compose pull
@@ -69,72 +138,214 @@ docker compose up -d
 docker compose ps
 ```
 
-如需在本地从源码构建（例如锁定自定义 `WECHAT_DEB_URL` / `WECHAT_DEB_SHA256`），可叠加 `compose.build.yaml`：
+**方式 B：本地从源码构建镜像（适用于自定义代码或锁定特定微信安装包 `WECHAT_DEB_SHA256`）**
 
 ```bash
 docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ```
 
-### 3. 安全配对、登录与应急远程桌面
+### 3. 安全配对与双端登录
 
-- **首次安全配对**：查看日志获取一次性配对码（连续输错 10 次自动锁定防抢绑）：
-  ```bash
-  docker compose logs tg-bridge | grep "PAIRING CODE"
-  ```
-  私聊你的 Telegram Bot 发送 `/login <配对码>` 完成主人绑定。
-- **登录 Telegram 个人号与微信**：发送 `/login tg`（零明文数字键盘）或 `/login tg qr`（手机 Telegram 扫码）完成个人号授权，随后发送 `/login` 获取微信二维码或触发一键重登。
-- 如需排查登录验证弹窗，可在本地通过 SSH 隧道安全访问 `127.0.0.1:6080`：
-  ```bash
-  ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
-  # 浏览器访问 http://127.0.0.1:6080/vnc.html
-  ```
+1. **绑定主人账号（防抢绑一次性配对码）**  
+   首次启动尚未绑定主人时，从日志获取一次性配对码（连续输错 10 次自动锁定）：
+   ```bash
+   docker compose logs tg-bridge | grep "PAIRING CODE"
+   ```
+   在 Telegram 私聊你的 Bot 发送 `/login <配对码>` 完成主人绑定。
+
+2. **授权 Telegram 个人号（MTProto User Session）**  
+   私聊 Bot 选择以下任一方式完成授权：
+   - **零明文数字键盘登录**：发送 `/login tg`，通过内联数字键盘点击输入手机号与验证码（全程不在聊天记录留下明文验证码；若开启两步验证，输入 2FA 密码后消息会被自动立即删除）。
+   - **扫码登录**：发送 `/login tg qr`，使用手机 Telegram 客户端「设置 → 设备 → 连接桌面设备」扫码授权。
+
+3. **扫码登录 Linux 微信**  
+   私聊 Bot 发送 `/login`，机器人会自动截取微信登录二维码发回（若此前已登录过，会自动触发「进入微信」一键重登）；手机微信扫码确认后，`KeyExtractor` 与 `DBWatcher` 将自动提取密钥并就绪，可通过 `/status` 查看实时状态。
+
+### 4. 应急远程桌面（可选）
+
+如遇新设备滑块或安全验证弹窗，除了直接发 `/screen` 查看桌面截图外，也可在本地电脑通过 SSH 端口转发安全访问容器内的 `noVNC` 桌面（仅监听 `127.0.0.1:6080`）：
+
+```bash
+ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
+```
+
+随后在本机浏览器打开 `http://127.0.0.1:6080/vnc.html` 即可交互操作。
 
 ---
 
-## 旧版 `wechat-telegram-bridge` 无损迁移
+## 路由模式与配额治理
 
-如果你此前运行过 `wechat-telegram-bridge`，可保留已有 Telegram 群绑定与会话文件：
+`tg-bridge` 支持两种主会话路由模式（通过 `.env` 中的 `BRIDGE_MODE` 或运行时 `/mode` 命令切换），并可随时叠加**公众号聚合话题群（`/oaforum`）**：
+
+| 模式 | 会话组织方式 | 核心优势与自愈机制 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **`groups` 模式**<br>（默认） | 每个活跃微信好友或微信群对应一个独立的 **Telegram 普通群（Basic Group）** | • **零超级群配额消耗**：普通群不占用 Telegram 账号 500 个超级群/频道上限；且内置 `20s` 建群限速防 `FloodWait`<br>• **升级自动无缝迁移**：若手动将某普通群升级为超级群，桥接自动捕获迁移事件并无损更新群 ID 与历史消息映射<br>• **独立微信头像**：每个群自动同步对应微信好友或群聊头像 | 追求类似原生 IM 独立会话列表、置顶/归档自由度高的大多数用户 |
+| **`topics` 模式** | 所有微信会话集中在一个开启了 **话题（Topics / Forum）** 的 Telegram 超级群内，按私聊/群聊/公众号自动着不同话题图标色 | • **单群收纳不刷屏**：Telegram 主列表永远只占一个群入口<br>• **删话题自动自愈**：若在 TG 手动删除某个子话题，下次该联系人发来新消息时自动重建新话题并重新绑定 | 微信会话极多、希望统一收纳在单个工作台超级群内的用户 |
+| **`/oaforum` 公众号聚合**<br>（强烈推荐） | 将所有 `gh_*` 微信公众号推送集中路由至指定的**公众号话题超级群**（每个公众号一个子话题） | • **跨模式通用**：无论主模式是 `groups` 还是 `topics` 均可独立生效<br>• **彻底防建群轰炸**：避免几十上百个公众号推送瞬间触发批量新建独立群 | **所有用户均建议启用**（新建一个开启 Topics 的超级群，拉入 Bot 并给管理权限后在群内发送 `/oaforum` 即可） |
+
+> **如何切换到 `topics` 模式？**  
+> 在 Telegram 新建一个超级群并在群设置中开启 **Topics（话题）**，将你的 Bot 拉入群内并赋予**管理员权限（需包含管理话题 `Manage Topics` 权限）**，在该群内发送 `/forum` 设为总群，随后发送 `/mode topics` 即可生效。
+
+---
+
+## 日常使用与命令
+
+### 高频实用技巧
+
+- **拼音首字母极速找人**：无需打开微信客户端，私聊 Bot 发送 `/find zs` 即可通过零依赖汉字拼音引擎匹配「张三」并点击内联按钮一键创建/跳转对应 Telegram 群或话题。
+- **主动发起新对话**：对尚未发来过消息的微信好友或群聊，使用 `/find <关键词>` 点选或直接 `/open <关键词|wxid>` 即可立即建好会话开始发消息。
+- **群聊真 `@` 成员**：在微信群对应的 TG 群/话题内发送 `/members`（或 `/at`，支持拼音筛选如 `/at lisi`），点按返回的 `@昵称` 代码块即可复制，粘贴发出后自动触发微信原生 `@` 弹窗选中对应群友。
+- **`//` 内部备忘不外发**：在任何已绑定的微信群/话题中，发送 `// 待会儿记得回他合同` 等以 `//` 开头的消息，桥接会自动忽略外发，方便在聊天上下文里随手记备忘。
+- **删消息即撤回**：发现发错消息时，除了回复 `/recall`，**直接在 Telegram 里删除刚刚发出的那条单条消息（勾选为所有人删除）**，桥接就会自动在微信端执行撤回，并在 `5 秒` 后自动清理「`↩️ 已从微信撤回`」静默提示（手机微信发出的消息同步到 TG 后同样支持远程撤回）。
+- **一键攒微信表情包**：遇到喜欢的微信表情或图片，回复它发送 `/addsticker`（可指定包名与 Emoji，如 `/addsticker 常用斗图 😂`），即可自动转码归集到你专属的 Telegram Sticker Pack（满 120 张自动分卷）。
+
+### Telegram Bot 命令全表
+
+Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用域的 `/` 快捷菜单，仅响应已配对主人账号的操作：
+
+#### 📒 导航与会话查询
+| 命令 | 别名 | 说明 |
+| :--- | :--- | :--- |
+| `/find [关键词]` | `/search` | 搜索微信联系人/群聊（支持中文、备注、微信号及**拼音首字母**），点击按钮一键打开或创建会话 |
+| `/open <关键词\|wxid>` | — | 主动为指定联系人或微信群创建/定位 Telegram 群组或子话题 |
+| `/chats [关键词]` | `/list` | 分页查看当前已绑定的全部微信会话列表与一键跳转链接 |
+| `/wx` | — | 在已绑定群或话题内查看对应的微信备注、昵称、微信号与原始会话 ID |
+| `/members [关键词]` | `/at` | 在微信群会话内列出群成员（支持拼音首字母筛选与分页），点按代码块即可复制 `@昵称` |
+
+#### 🔗 绑定、外观与消息操作
+| 命令 | 别名 | 说明 |
+| :--- | :--- | :--- |
+| `/recall` | `/revoke` | 在群/话题内**回复**一条自己发出的消息，立即从微信端撤回该消息 |
+| `/addsticker [包名] [Emoji]` | — | **回复**一条微信表情或图片消息，将其收藏至专属 Telegram 贴纸包 |
+| `/rename` | `/title` | 拉取最新微信备注名/群名，立即刷新当前群或话题标题 |
+| `/avatar` | — | 重新拉取微信头像并同步为当前独立 Telegram 群头像 |
+| `/sync` | — | 批量同步所有已绑定会话的最新微信备注/群名与群头像 |
+| `/link [关键词\|wxid]` | — | 在当前群/话题内弹出候选按钮交互式绑定，或直接指定 `wxid` 手动绑定 |
+| `/unlink` | — | 解除当前 Telegram 群或子话题与微信会话的绑定关系 |
+
+#### ⚙️ 登录、路由模式与运维排障
+| 命令 | 别名 | 说明 |
+| :--- | :--- | :--- |
+| `/login` | `/wxlogin` | 触发 Linux 微信扫码登录或已登录账号一键重登 |
+| `/login tg [qr]` | — | 授权 Telegram 个人号：`/login tg` 启动零明文数字键盘；`/login tg qr` 生成二维码供手机 TG 扫码 |
+| `/mode [groups\|topics]` | — | 查看或切换 `groups`（独立普通群）与 `topics`（单超级群多话题）路由模式 |
+| `/forum` | — | 在开启话题的超级群内执行，将其绑定为 `topics` 模式的默认总群 |
+| `/oaforum [off]` | — | 在开启话题的超级群内执行，将其设为 `gh_*` 公众号聚合群（传 `off` 取消绑定） |
+| `/status` | — | 查看微信进程 PID、登录态、SQLCipher 解密就绪度、虚拟麦克风、UI 队列深度与绑定统计 |
+| `/screen` | — | 实时截取 `:1` 虚拟桌面完整 PNG 发回 Telegram，用于秒级查看弹窗或排障 |
+| `/vnc` | — | 查看本地 SSH 隧道映射 `noVNC` 应急桌面的完整命令提示 |
+| `/help` | — | 查看完整命令帮助指南 |
+
+---
+
+## 进阶配置
+
+### 1. `.env` 常用环境变量
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `TG_API_ID` | *必填* | Telegram MTProto `api_id`（从 [my.telegram.org](https://my.telegram.org/apps) 获取） |
+| `TG_API_HASH` | *必填* | Telegram MTProto `api_hash` |
+| `TG_BOT_TOKEN` | *必填* | Telegram Bot Token（从 `@BotFather` 获取） |
+| `BRIDGE_MODE` | `groups` | 默认路由模式：`groups`（独立普通群）或 `topics`（单超级群多话题） |
+| `TG_PROXY` | *空（直连）* | `tg-bridge` 连接 Telegram 的代理，支持 `socks5://user:pass@host:port` 或 `http://host:port` |
+| `WECHAT_PROXY` | *空（直连）* | `wechat-box` 容器网卡层透明 SOCKS5 代理（`socks5://[user:pass@]host:port`），由 `hev-socks5-tunnel` 接管 |
+| `WECHAT_PROXY_BYPASS_CIDRS` | 内网网段 | 启用 `WECHAT_PROXY` 时直连绕过 `tun2socks` 的 CIDR 列表（逗号分隔） |
+| `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
+| `VNC_GEOMETRY` | `1280x800` | 容器内 `Xtigervnc` 与 Openbox 固定桌面分辨率 |
+| `WECHAT_DEB_URL` | 官方直链 | 本地构建 `wechat-box` 时下载的官方 `WeChatLinux_x86_64.deb` 地址 |
+| `WECHAT_DEB_SHA256` | *空* | 本地构建时可选的微信 `.deb` 包 `SHA-256` 完整性校验值 |
+| `TZ` | `Asia/Shanghai` | 双容器时区 |
+| `LOG_LEVEL` | `INFO` | 日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
+
+### 2. 挂载 `config.toml` 与功能微调参数
+
+`./setup.sh` 会在项目根目录生成带完整中文注释的 `config.toml`（模板见 [`config.example.toml`](./config.example.toml)）。`wechat-box` 与 `tg-bridge` 均会自动读取容器内的 `/etc/wxbridge/config.toml`（且环境变量优先级高于 TOML）。
+
+如需在 Docker Compose 中启用自定义 `config.toml`（或暴露内置阅读器端口），可在同目录新建 `compose.override.yaml`（Docker Compose 会自动合并加载）：
+
+```yaml
+services:
+  wechat-box:
+    volumes:
+      - ./config.toml:/etc/wxbridge/config.toml:ro
+
+  tg-bridge:
+    volumes:
+      - ./config.toml:/etc/wxbridge/config.toml:ro
+    # 仅在启用内置轻量阅读器 (web_app_url) 且需在宿主机反代时取消下方注释：
+    # ports:
+    #   - "127.0.0.1:8780:8780"
+```
+
+常用高阶体验开关（可在 `config.toml` 的 `[bridge]` / `[media]` 段或环境变量中配置）：
+
+| `config.toml` 键名 | 对应环境变量 | 默认值 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| `bridge.render_image_cards` | `RENDER_IMAGE_CARDS` | `true` | 使用 Pillow 渲染 800px 微信风格分享链接、合并转发、名片、转账与红包高清图片卡 |
+| `bridge.oa_cover_photo` | `OA_COVER_PHOTO` | `true` | 公众号文章与带封面链接优先拉取高清封面图直出图文消息（失败无损回退 HTML 卡片） |
+| `media.native_voice_out` | `NATIVE_VOICE_OUT` | `true` | 开启 Telegram → 微信 PulseAudio 虚拟麦克风原生「按住说话」语音条 |
+| `media.native_voice_max_s` | `NATIVE_VOICE_MAX_SEC` | `120.0` | 原生语音条最大总秒数（`≤ 120s` 按 `58s` 自动切片，超出回退 `.m4a` 文件秒发） |
+| `bridge.auto_revoke_on_delete` | `AUTO_REVOKE_ON_DELETE` | `true` | 在 TG 删除单条自己发出的消息时自动联动撤回对应微信消息 |
+| `bridge.recall_notice_ttl_s` | `RECALL_NOTICE_TTL_SEC` | `5.0` | 撤回成功后「`↩️ 已从微信撤回`」提示在 TG 自动销毁的秒数 |
+| `bridge.emoji_to_wechat` | `EMOJI_TO_WECHAT` | `false` | 将 TG 发出的常见 Unicode Emoji（如 `🙂`）反向转换为微信小黄脸代码（`[微笑]`） |
+| `bridge.sticker_pack_auto` | `STICKER_PACK_AUTO` | `"off"` | 收到微信表情自动归集至 TG 贴纸包策略：`"off"`（仅手动 `/addsticker`）、`"direct"`（仅私聊）、`"all"`（全部） |
+| `bridge.album_debounce_s` | `ALBUM_WINDOW_SEC` | `0.8`~`1.2` | 连续收到多张微信图片/视频合并为单个 TG 相册的聚合等待窗口（秒） |
+| `bridge.skip_threads` | `SKIP_THREADS` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
+| `bridge.article_proxy` | `ARTICLE_PROXY` | `""` | 小红书笔记预取与抖音/B站短链解析专用代理（支持 `http://`、`https://`、`socks5://`） |
+| `bridge.web_app_url` | `WEB_APP_URL` | `""` | 内置轻量阅读器公网 HTTPS 根地址（留空则不启动 HTTP 服务，零内存/零端口开销） |
+| `bridge.web_app_name` | `WEB_APP_NAME` | `""` | 在 `@BotFather` 创建的 Telegram Mini App 短名（配置后支持 TG 内嵌一键弹窗阅读） |
+| `bridge.web_app_listen` | `WEB_APP_LISTEN` | `"127.0.0.1:8780"` | 内置阅读器在 `tg-bridge` 容器内的监听地址（若映射至宿主机 `127.0.0.1:8780` 反代可设为 `"0.0.0.0:8780"`） |
+
+### 3. 可选：内置轻量阅读器与 Telegram Mini App
+
+当配置了 `web_app_url`（例如通过 Cloudflare Tunnel 或 Nginx/Caddy 反向代理转发至公网 HTTPS 域名 `https://read.example.com`）时，`tg-bridge` 会启动极简无状态阅读服务：
+- **小红书多图/视频免登录直读**（`/read/<aid>`）：直接展示收到分享当下趁 `xsec_token` 新鲜预取缓存在本地 SQLite 的无水印高清多图画廊、正文与 H.264 视频，彻底告别在 TG 内点开链接跳登录墙或令牌过期。
+- **抖音 / 哔哩哔哩官方无登录内嵌播放**（`/read/<aid>`）：自动展开短链并渲染响应式全屏官方播放器。
+- **`49/19` 合并转发记录在线浏览**（`/history/<hid>`）：还原微信原生排版样式的合并转发网页视图，卡片底部自动附带「`📜 查看聊天记录`」按钮。
+- **Telegram Mini App 内嵌打开**：若同时在 `@BotFather`（`/newapp`）为该 Bot 绑定了同域名的 Mini App 并将短名填入 `web_app_name`，所有阅读与聊天记录按钮将升级为 `https://t.me/<bot>/<short_name>?startapp=...` 链接，在 Telegram 客户端内直接丝滑弹出阅读，无需跳出外部浏览器。
+
+---
+
+## 旧版无损迁移
+
+如果你此前运行过旧版 `wechat-telegram-bridge`，可完整保留全部已绑定的 Telegram 群组/话题、历史消息映射与 Telethon 登录会话，无需重新建群或重新授权 TG：
+
+### 1. 执行只读迁移前校验
 
 ```bash
 ./setup.sh --migrate /path/to/legacy-bridge-data
 ```
 
-脚本会自动校验：
-1. `bridge.db` 中 `threads`、`topics`、`msgmap`、`sent` 等核心表完整性；
-2. `user.session` 与 `bot.session` 是否存在；
-3. `kv.oa_forum_chat` 是否已绑定——若尚未绑定且旧库包含大量 `gh_*` 公众号，会在迁移前发出提示，建议启动后第一时间在目标话题群发送 `/oaforum` 避免公众号消息触发批量建群。
+脚本会以只读模式自动核查：
+1. `bridge.db` 中 `threads`、`topics`、`msgmap`、`sent` 等核心表完整性与记录数（新版 SSE 游标独立存储于 `kv.wechatd_cursor`，绝不与旧版 `kv.cursor` 冲突）；
+2. `user.session` 与 `bot.session` 会话文件是否存在；
+3. 是否存在未归拢的 `gh_*` 公众号——若旧库未绑定 `kv.oa_forum_chat` 且含大量公众号会话，脚本会提前发出告警。
+
+### 2. 导入数据至 Docker 卷并启动
+
+按脚本输出的命令将旧数据无损拷入 `bridge_data` 命名卷（不修改原目录文件）：
+
+```bash
+docker volume create wechat-linux-tg_bridge_data
+docker run --rm \
+  -v "/path/to/legacy-bridge-data:/src:ro" \
+  -v "wechat-linux-tg_bridge_data:/dst" \
+  alpine:3.20 \
+  sh -c 'cp -a /src/bridge.db /dst/ && [ -f /src/user.session ] && cp -a /src/user.session /dst/ || true; [ -f /src/bot.session ] && cp -a /src/bot.session /dst/ || true'
+
+docker compose pull && docker compose up -d
+```
+
+> **提示**：若旧库此前未配置公众号聚合群，建议启动后在扫码登录微信前，先在目标话题超级群发送 `/oaforum` 完成绑定，防止登录瞬间公众号消息触发新建独立群。
 
 ---
 
-## Telegram Bot 命令一览（启动时自动按私聊/群聊注册 `/` 菜单）
+## 排障与开发
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `/find [关键词]` | 搜索微信联系人/群聊（支持零依赖中文拼音首字母，如 `zs` 搜 `张三`）并点按钮一键打开会话（别名 `/search`） |
-| `/open <关键词\|wxid>` | 主动为尚未发来消息的好友或微信群创建/定位 Telegram 群组或话题 |
-| `/chats [关键词]` | 查看当前已绑定的所有微信会话列表与直达链接（别名 `/list`） |
-| `/wx` | 在已绑定群/话题内查看对应的微信备注、昵称、微信号与原始会话 ID |
-| `/members [关键词]` | 在微信群内列出群成员（支持拼音筛选与分页），点按代码块即可复制 `@昵称`（别名 `/at`） |
-| `/link [关键词\|wxid]` | 在目标群/话题内弹出交互式候选按钮点选绑定，或直接指定 `wxid` 绑定 |
-| `/unlink` | 解除当前 Telegram 群/话题绑定 |
-| `/rename` | 单独拉取最新微信备注/群名并同步为当前群或话题标题（别名 `/title`） |
-| `/avatar` | 单独重新拉取微信头像并同步为当前独立 Telegram 群头像 |
-| `/sync` | 批量同步全部已绑定会话的微信联系人/群名备注与头像 |
-| `/recall` | 回复自己发出的消息撤回微信端消息（直接删除单条 TG 消息也会自动联动撤回） |
-| `/addsticker [包名] [Emoji]` | 回复表情或图片消息收藏到专属 Telegram Sticker Pack（支持 120 张自动分卷） |
-| `/login [tg \| tg qr]` | 触发微信一键重登/扫码；加 `tg` 启动数字键盘或 `tg qr` 扫码登录 TG 个人号 |
-| `/mode [groups\|topics]` | 查看或切换独立群模式与单超级群话题模式 |
-| `/forum` | 在 `topics` 模式下绑定当前超级群为总话题群 |
-| `/oaforum [off]` | 绑定当前话题群为 `gh_*` 公众号聚合话题群（在 `groups` 模式下同样生效） |
-| `/status` | 查看微信进程、登录态、SQLCipher 解密就绪度、贴纸包归集与桥接状态 |
-| `/screen` | 实时截取 `:1` 虚拟桌面完整 PNG 用于秒级排障 |
-| `/vnc` | 查看本地 SSH 隧道与 noVNC 访问指引 |
+### Phase 0 容器纯净度、AT-SPI2 树与密钥恢复自检
 
----
-
-## Phase 0 自检与开发测试
-
-### 容器内纯净度与 AT-SPI2 控件树自检
+`wechat-box` 内置只读诊断工具 [`scripts/inspect_atspi.py`](./scripts/inspect_atspi.py)，可随时一键核验微信进程零注入纯净度、AT-SPI2 控件树可见性与 SQLCipher 4 Page 1 `HMAC-SHA512` 解密状态：
 
 ```bash
 docker compose exec wechat-box python /app/scripts/inspect_atspi.py \
@@ -143,10 +354,67 @@ docker compose exec wechat-box python /app/scripts/inspect_atspi.py \
   --verify-keys
 ```
 
-### 本地代码检查与测试
+### 常见问题（FAQ）
+
+- **发送 `/login` 后扫码提示新设备安全验证或界面无响应？**  
+  先私聊 Bot 发送 `/screen` 查看当前 `:1` 虚拟桌面实时截图；若出现滑块或手机端二次确认提示，按 [应急远程桌面](#4-应急远程桌面可选) 建立本地 SSH 隧道打开 `http://127.0.0.1:6080/vnc.html` 点选通过即可。
+- **在 TG 发消息提示 `target_mismatch`？**  
+  这是防发错群安全机制正常介入：说明微信端通过搜索定位到的会话顶栏标题与预期备注/群名不一致（例如联系人刚改名尚未同步，或存在同名会话）。可在该群内发送 `/wx` 检查绑定信息，或通过 `/status`、`/screen` 确认微信窗口未被弹窗遮挡。
+- **TG 发出的语音在微信端显示为 `.m4a` 文件而非原生语音条？**  
+  原生「按住说话」语音条依赖官方 Linux 微信 `>= 4.1.13`、容器内用户态 PulseAudio 虚拟麦克风就绪（可通过 `/status` 查看 `virtual_mic_ready` 状态）且单条语音总时长 `≤ native_voice_max_s`（默认 `120s`）。任一条件不满足时会自动无损降级为 `.m4a` 音频文件发送，确保消息绝不丢失。
+- **为什么群聊红包没有一键拆开按钮？**  
+  官方 Linux 微信 4.x 桌面端本身不支持在电脑上拆群红包（仅支持单聊好友转账收款与单聊红包领取），桥接严格遵循官方客户端原生行为，绝不使用任何协议破解或外挂接口，因此群红包仅在 TG 渲染卡片提醒前往手机微信领取。
+
+### 仓库目录结构
+
+```text
+.
+├── wechat_box/              # wechat-box 容器守护进程（运行于 Linux 微信侧）
+│   ├── key_extractor.py     # /proc/<pid>/mem 只读 SQLCipher 4 密钥提取与 Page 1 HMAC 验真
+│   ├── sqlcipher_pool.py    # SQLCipher 4 只读连接池（含纯 Python WAL 页叠加与 Zstd 解压）
+│   ├── db_watcher.py        # Linux inotify + WAL 监控、首登高水位保护与持久化事件环
+│   ├── parser.py            # WCDB 4.x 全量消息解析（XML + 零代码生成 Wire Protobuf）
+│   ├── dat_decrypt.py       # 微信 V3 XOR / V4 AES-128-ECB+XOR .dat 媒体流式解密
+│   ├── atspi_tree.py        # AT-SPI2 无障碍树探针、登录态检测与聊天顶栏标题提取
+│   ├── x11_input.py         # X11 XTEST 拟人键鼠、多目标剪贴板、截图与 PulseAudio 虚拟麦播音
+│   ├── ui_queue.py          # 单锁串行 UI 队列、防发错群核验与 is_sender=1 出站确认闭环
+│   ├── process.py           # Xtigervnc / Openbox / 微信进程监管与可选 tun2socks 网卡代理
+│   └── server.py            # Unix Socket HTTP REST + SSE 服务端 (wechatd)
+├── tg_bridge/               # tg-bridge 容器桥接引擎（运行于 Telegram MTProto 侧）
+│   ├── core.py              # SSE 消费、双模式路由、相册防抖、出站队列与双向消息调度
+│   ├── cards.py             # Pillow 800px 微信风格高清卡片渲染与纯文本社交分享口令提取
+│   ├── social.py            # 小红书笔记趁鲜预取、b23.tv/抖音短链解析与追踪参数清洗
+│   ├── reader.py            # 可选本机轻量阅读器、官方内嵌播放器与 Telegram Mini App 服务
+│   ├── media.py             # SILK v3 <-> Opus/PCM、WXGF HEVC+Alpha -> VP9 .webm 媒体转码
+│   ├── sticker_packs.py     # 微信表情自动归集与 /addsticker Telegram 贴纸包分卷管理
+│   ├── commands.py          # Bot 斜杠命令路由、交互式选择器与公私聊作用域菜单注册
+│   ├── pinyin.py            # 零外部依赖 GB2312 汉字拼音首字母与联系人权重检索
+│   ├── login.py             # 一次性安全配对守卫、TG 零明文数字键盘/扫码登录与微信扫码流
+│   ├── tgtransfer.py        # Telethon MTProto 多连接 512 KiB 分块并发大文件传输
+│   └── store.py             # 100% 兼容旧版 bridge.db 的 SQLite 状态存储
+├── docker/                  # Openbox 无边框固定窗口规则与零注入容器入口脚本
+├── scripts/inspect_atspi.py # Phase 0 进程纯净度、AT-SPI2 树与密钥恢复只读自检工具
+├── tests/                   # 基础设施反目标审计、数据解密解析、运行时与跨服务 E2E 测试集
+├── compose.yaml             # 生产环境双容器编排（默认拉取 GHCR 预构建镜像）
+├── compose.build.yaml       # 本地源码构建覆盖编排文件
+└── setup.sh                 # VPS 环境检查、配置初始化与旧版数据库无损迁移校验脚本
+```
+
+### 本地开发与测试
+
+项目使用 [`uv`](https://docs.astral.sh/uv/) 管理 Python 3.12+ 依赖，所有核心解析、纯 Python SQLCipher 4 解密、卡片渲染与 E2E 测试均可在无微信客户端的 CI 环境中离线运行：
 
 ```bash
-uv sync
+uv sync --dev
 uv run ruff check .
-uv run pytest
+uv run pytest -v
 ```
+
+---
+
+## 许可证与声明
+
+本项目基于 [MIT License](./LICENSE) 开源。
+
+- 本项目仅提供无障碍辅助操作与本地个人数据互操作工具，**不包含**任何微信客户端二进制文件（镜像构建时均直接从腾讯官方分发地址拉取原版安装包），亦**不包含**任何协议逆向破解、二进制补丁或进程注入代码。
+- 请仅将本项目用于您本人合法持有的个人账号消息同步，遵守所在地法律法规及对应平台服务条款。
