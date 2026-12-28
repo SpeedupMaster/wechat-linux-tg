@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import threading
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -275,6 +276,20 @@ class AtspiBackend(Protocol):
         ...
 
 
+_MAIN_CHAT_WINDOW_NAMES: frozenset[str] = frozenset({"微信", "wechat", "weixin"})
+_NON_VOIP_WINDOW_NAMES: frozenset[str] = frozenset({"朋友圈", "moments"})
+_VOIP_TOP_WINDOW_NAME_HINTS: tuple[str, ...] = (
+    "voip",
+    "语音通话",
+    "视频通话",
+    "通话窗口",
+    "来电",
+    "voice call",
+    "video call",
+    "通话",
+)
+
+
 class LinuxAtspiBackend:
     """Real Linux AT-SPI2 backend backed by PyGObject (gi.repository.Atspi)."""
 
@@ -282,6 +297,7 @@ class LinuxAtspiBackend:
         self._max_depth = max_depth
         self._max_nodes = max_nodes
         self._atspi: Any = None
+        self._lock = threading.Lock()
 
     def _ensure_atspi(self) -> Any:
         if self._atspi is not None:
@@ -294,32 +310,173 @@ class LinuxAtspiBackend:
         self._atspi = Atspi
         return Atspi
 
-    def get_wechat_root(self) -> AtspiNode | None:
-        try:
-            atspi = self._ensure_atspi()
-        except Exception as exc:
-            logger.debug("AT-SPI2 unavailable: %s", exc)
+    def _find_wechat_app(self, atspi: Any) -> Any | None:
+        desktop = atspi.get_desktop(0)
+        if desktop is None:
             return None
-
-        try:
-            desktop = atspi.get_desktop(0)
-            if desktop is None:
-                return None
-            count = desktop.get_child_count()
-            for idx in range(count):
-                app = desktop.get_child_at_index(idx)
-                if app is None:
-                    continue
-                app_name = (app.get_name() or "").strip().lower()
-                if any(tok in app_name for tok in ("wechat", "weixin", "微信")):
-                    budget = [self._max_nodes]
-                    return self._snapshot(app, atspi, depth=0, budget=budget)
-        except Exception:
-            logger.exception("Failed reading AT-SPI2 desktop tree")
+        count = desktop.get_child_count()
+        for idx in range(count):
+            app = desktop.get_child_at_index(idx)
+            if app is None:
+                continue
+            app_name = (app.get_name() or "").strip().lower()
+            if any(tok in app_name for tok in ("wechat", "weixin", "微信")):
+                return app
         return None
 
-    def _snapshot(self, acc: Any, atspi: Any, *, depth: int, budget: list[int]) -> AtspiNode:
-        budget[0] -= 1
+    def get_wechat_root(self) -> AtspiNode | None:
+        with self._lock:
+            try:
+                atspi = self._ensure_atspi()
+            except Exception as exc:
+                logger.debug("AT-SPI2 unavailable: %s", exc)
+                return None
+
+            try:
+                app = self._find_wechat_app(atspi)
+                if app is None:
+                    return None
+                budget = [self._max_nodes]
+                return self._snapshot(app, atspi, depth=0, budget=budget)
+            except Exception:
+                logger.exception("Failed reading AT-SPI2 desktop tree")
+            return None
+
+    def get_voip_window_root(self, *, max_depth: int = 12, max_nodes: int = 250) -> AtspiNode | None:
+        """Shallowly inspect WeChat top-level (`depth=1`) windows and snapshot only VoIP candidates.
+
+        Avoids traversing the ~4000-node main chat workspace during frequent VoIP polling while
+        preserving Pass 1/2/3 detection and chat-history-bubble false-positive guards in
+        `inspect_voip_window(...)`.
+        """
+        with self._lock:
+            try:
+                atspi = self._ensure_atspi()
+            except Exception as exc:
+                logger.debug("AT-SPI2 unavailable: %s", exc)
+                return None
+
+            try:
+                app = self._find_wechat_app(atspi)
+                if app is None:
+                    return None
+
+                app_role, app_name, _, app_states, app_bounds, _ = self._read_accessible_meta(
+                    app,
+                    atspi,
+                    include_text_and_actions=False,
+                )
+
+                has_main_window = False
+                has_main_workspace_input = False
+                visible_child_count = 0
+                candidate_windows: list[tuple[int, Any, str]] = []
+                main_window_candidates: list[tuple[int, int, Any, str]] = []
+                shallow_input_stubs: list[AtspiNode] = []
+
+                child_count = app.get_child_count()
+                for i in range(child_count):
+                    child_acc = app.get_child_at_index(i)
+                    if child_acc is None:
+                        continue
+                    c_role, c_name, _, c_states, c_bounds, _ = self._read_accessible_meta(
+                        child_acc,
+                        atspi,
+                        include_text_and_actions=False,
+                    )
+                    if "invisible" in c_states or "defunct" in c_states:
+                        continue
+                    visible_child_count += 1
+                    c_name_l = c_name.strip().lower()
+                    c_has_bounds = c_bounds[2] > 0 and c_bounds[3] > 0
+
+                    if c_role in {"frame", "window"}:
+                        if c_name_l in _NON_VOIP_WINDOW_NAMES:
+                            continue
+                        if c_name_l in _MAIN_CHAT_WINDOW_NAMES and (
+                            not c_has_bounds or (c_bounds[2] >= 650 and c_bounds[3] >= 480)
+                        ):
+                            area = (c_bounds[2] * c_bounds[3]) if c_has_bounds else 0
+                            main_window_candidates.append((area, i, child_acc, c_role))
+                            continue
+                        prio = 0 if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS) else 2
+                        candidate_windows.append((prio, child_acc, c_role))
+                    elif c_role in {"dialog", "alert"}:
+                        prio = 0 if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS) else 1
+                        candidate_windows.append((prio, child_acc, c_role))
+                    elif c_role == "panel":
+                        if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS):
+                            candidate_windows.append((3, child_acc, c_role))
+                    elif c_role in _INPUT_ROLES or "editable" in c_states:
+                        has_main_workspace_input = True
+                        shallow_input_stubs.append(
+                            AtspiNode(
+                                role=c_role,
+                                name=c_name,
+                                states=c_states,
+                                bounds=c_bounds,
+                                _native=child_acc,
+                            )
+                        )
+
+                if main_window_candidates:
+                    has_main_window = True
+                    # Skip at most one main chat workspace (the largest-area frame; break ties by first index)
+                    # so secondary landscape VoIP windows that inherit Qt's default "微信"/"WeChat" title
+                    # are still inspected.
+                    main_idx = max(
+                        range(len(main_window_candidates)),
+                        key=lambda idx: (main_window_candidates[idx][0], -main_window_candidates[idx][1]),
+                    )
+                    for idx, (_, _, m_acc, m_role) in enumerate(main_window_candidates):
+                        if idx != main_idx:
+                            candidate_windows.append((2, m_acc, m_role))
+
+                if candidate_windows:
+                    candidate_windows.sort(key=lambda item: item[0])
+                    budget = [max(1, int(max_nodes))]
+                    snapped_children: list[AtspiNode] = list(shallow_input_stubs)
+                    for _, cand_acc, cand_role in candidate_windows:
+                        if budget[0] <= 0:
+                            break
+                        node = self._snapshot(
+                            cand_acc,
+                            atspi,
+                            depth=0,
+                            budget=budget,
+                            max_depth=max_depth,
+                        )
+                        if cand_role == "panel" and not _has_voip_control_button(node):
+                            continue
+                        snapped_children.append(node)
+                    if len(snapped_children) == len(shallow_input_stubs):
+                        return None
+                    return AtspiNode(
+                        role=app_role,
+                        name=app_name,
+                        states=app_states,
+                        bounds=app_bounds,
+                        children=snapped_children,
+                        _native=app,
+                    )
+
+                if has_main_window or has_main_workspace_input or visible_child_count == 0:
+                    return None
+
+                # Standalone VoIP root (no main chat window / search / composer widgets present)
+                budget = [max(1, int(max_nodes))]
+                return self._snapshot(app, atspi, depth=0, budget=budget, max_depth=max_depth)
+            except Exception:
+                logger.exception("Failed reading shallow AT-SPI2 VoIP window tree")
+            return None
+
+    def _read_accessible_meta(
+        self,
+        acc: Any,
+        atspi: Any,
+        *,
+        include_text_and_actions: bool = True,
+    ) -> tuple[str, str, str, frozenset[str], tuple[int, int, int, int], list[str]]:
         role = ""
         name = ""
         text = ""
@@ -335,14 +492,15 @@ class LinuxAtspiBackend:
             name = acc.get_name() or ""
         except Exception:
             name = ""
-        try:
-            text_iface = acc.get_text_iface()
-            if text_iface is not None:
-                char_count = text_iface.get_character_count()
-                if char_count > 0:
-                    text = text_iface.get_text(0, min(char_count, 512)) or ""
-        except Exception:
-            text = ""
+        if include_text_and_actions:
+            try:
+                text_iface = acc.get_text_iface()
+                if text_iface is not None:
+                    char_count = text_iface.get_character_count()
+                    if char_count > 0:
+                        text = text_iface.get_text(0, min(char_count, 512)) or ""
+            except Exception:
+                text = ""
         try:
             state_set = acc.get_state_set()
             if state_set is not None:
@@ -359,19 +517,39 @@ class LinuxAtspiBackend:
                 bounds = (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
         except Exception:
             pass
-        try:
-            act = acc.get_action_iface()
-            if act is not None:
-                n_actions = act.get_n_actions()
-                for i in range(n_actions):
-                    aname = act.get_action_name(i)
-                    if aname:
-                        actions.append(aname.lower())
-        except Exception:
-            pass
+        if include_text_and_actions:
+            try:
+                act = acc.get_action_iface()
+                if act is not None:
+                    n_actions = act.get_n_actions()
+                    for i in range(n_actions):
+                        aname = act.get_action_name(i)
+                        if aname:
+                            actions.append(aname.lower())
+            except Exception:
+                pass
 
+        return role, name, text, frozenset(states), bounds, actions
+
+    def _snapshot(
+        self,
+        acc: Any,
+        atspi: Any,
+        *,
+        depth: int,
+        budget: list[int],
+        max_depth: int | None = None,
+    ) -> AtspiNode:
+        budget[0] -= 1
+        role, name, text, states, bounds, actions = self._read_accessible_meta(
+            acc,
+            atspi,
+            include_text_and_actions=True,
+        )
+
+        limit_depth = self._max_depth if max_depth is None else max_depth
         children: list[AtspiNode] = []
-        if depth < self._max_depth and budget[0] > 0:
+        if depth < limit_depth and budget[0] > 0:
             try:
                 child_count = acc.get_child_count()
                 for i in range(child_count):
@@ -379,7 +557,15 @@ class LinuxAtspiBackend:
                         break
                     child_acc = acc.get_child_at_index(i)
                     if child_acc is not None:
-                        children.append(self._snapshot(child_acc, atspi, depth=depth + 1, budget=budget))
+                        children.append(
+                            self._snapshot(
+                                child_acc,
+                                atspi,
+                                depth=depth + 1,
+                                budget=budget,
+                                max_depth=max_depth,
+                            )
+                        )
             except Exception:
                 pass
 
@@ -387,7 +573,7 @@ class LinuxAtspiBackend:
             role=role,
             name=name,
             text=text,
-            states=frozenset(states),
+            states=states,
             bounds=bounds,
             actions=actions,
             children=children,
@@ -398,20 +584,21 @@ class LinuxAtspiBackend:
         native = node._native
         if native is None:
             return False
-        try:
-            act = native.get_action_iface()
-            if act is None:
-                return False
-            n_actions = act.get_n_actions()
-            for preferred in ("click", "press", "activate", "select"):
-                for i in range(n_actions):
-                    if (act.get_action_name(i) or "").lower() == preferred:
-                        return bool(act.do_action(i))
-            if n_actions > 0:
-                return bool(act.do_action(0))
-        except Exception:
-            logger.debug("AT-SPI native action failed for node %r", node.display_text, exc_info=True)
-        return False
+        with self._lock:
+            try:
+                act = native.get_action_iface()
+                if act is None:
+                    return False
+                n_actions = act.get_n_actions()
+                for preferred in ("click", "press", "activate", "select"):
+                    for i in range(n_actions):
+                        if (act.get_action_name(i) or "").lower() == preferred:
+                            return bool(act.do_action(i))
+                if n_actions > 0:
+                    return bool(act.do_action(0))
+            except Exception:
+                logger.debug("AT-SPI native action failed for node %r", node.display_text, exc_info=True)
+            return False
 
 
 def normalize_chat_title(raw_title: str) -> str:

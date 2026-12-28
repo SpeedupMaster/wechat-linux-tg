@@ -129,12 +129,18 @@ class WeChatdServer:
         self._ui_queue = ui_queue
         self._atspi = atspi
         self._supervisor = supervisor
+        self.sock_path = Path(sock_path) if sock_path is not None else None
         if voip is None:
             from wechat_box.voip import VoipManager
 
-            voip = VoipManager(atspi=atspi, ui_queue=ui_queue, watcher=watcher, supervisor=supervisor)
+            voip = VoipManager(
+                atspi=atspi,
+                ui_queue=ui_queue,
+                watcher=watcher,
+                supervisor=supervisor,
+                shm_dir=self.sock_path.parent if self.sock_path is not None else None,
+            )
         self._voip = voip
-        self.sock_path = Path(sock_path) if sock_path is not None else None
         self.host = host
         self.port = port
         self.staging_dir = Path(staging_dir)

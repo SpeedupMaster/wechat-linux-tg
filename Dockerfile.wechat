@@ -13,6 +13,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
     PATH="/opt/venv/bin:/usr/local/bin:${PATH}"
 
 # Minimal desktop, accessibility, SQLCipher, X11 input, and NIC-level tunnel dependencies.

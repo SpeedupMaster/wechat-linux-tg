@@ -52,6 +52,73 @@
       <skip_taskbar>no</skip_taskbar>
     </application>
 
+    <!-- Prevent standalone 1-on-1 WeChat VoIP windows from maximizing to 1280x800 (saves Qt/X11/x11grab CPU and preserves portrait aspect) -->
+    <application class="wechat*" title="*通话*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*通話*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*VoIP*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Voice Call*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Video Call*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+
     <!-- Keep modal dialogs (login, security verification, file confirmations) centered and focused -->
     <application class="wechat*" type="dialog">
       <decor>no</decor>

@@ -305,6 +305,7 @@ class WeChatBoxDaemon:
             poll_interval=config.voip_poll_interval,
             video_quality=config.voip_video_quality,
             auto_orientation=config.voip_auto_orientation,
+            shm_dir=config.sock_path.parent if config.sock_path is not None else None,
         )
         self.ui_queue.set_voip_active_fn(lambda: self.voip.has_active_call)
 
@@ -340,20 +341,50 @@ class WeChatBoxDaemon:
             max_events=self.config.event_ring_capacity,
         )
 
+    @staticmethod
+    def _discover_db_files(db_dir: Path | None) -> frozenset[str]:
+        if db_dir is None or not db_dir.is_dir():
+            return frozenset()
+        out: set[str] = set()
+        with contextlib.suppress(OSError):
+            for path in db_dir.rglob("*.db"):
+                if path.is_file():
+                    out.add(path.relative_to(db_dir).as_posix())
+        return frozenset(out)
+
     async def _key_extraction_loop(self) -> None:
         from wechat_box.key_extractor import KeyExtractor
 
         loop = asyncio.get_running_loop()
         known_keys: dict[str, str] = {}
         active_db_dir: Path | None = None
+        base_interval = max(0.2, float(self.config.key_poll_interval))
+        max_interval = max(base_interval, 120.0)
+        poll_interval = base_interval
+        last_pid: int | None = None
+        last_db_files: frozenset[str] = frozenset()
 
         while not self._stop_event.is_set():
+            if self.voip.has_active_call:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=base_interval)
+                continue
+
             try:
                 pid = self.supervisor.wechat_pid
                 db_dir = discover_db_storage_dir(self.config.wechat_home)
+                db_files = await asyncio.to_thread(self._discover_db_files, db_dir)
+
+                pid_changed = pid != last_pid
+                db_files_changed = db_files != last_db_files
+                if pid_changed or db_files_changed:
+                    poll_interval = base_interval
+                last_pid = pid
+                last_db_files = db_files
 
                 if db_dir is not None and db_dir != active_db_dir:
                     active_db_dir = db_dir
+                    poll_interval = base_interval
                     if hasattr(self._pool, "db_storage_dir"):
                         self._pool.db_storage_dir = db_dir
                     if hasattr(self._watcher, "media_root"):
@@ -367,22 +398,31 @@ class WeChatBoxDaemon:
                         self._apply_keys(known_keys)
 
                     extracted = await loop.run_in_executor(None, extractor.extract_for_pid, pid)
-                    if extracted and extracted != known_keys:
+                    has_updates = bool(extracted) and any(known_keys.get(k) != v for k, v in extracted.items())
+                    if has_updates:
                         known_keys.update(extracted)
                         self._apply_keys(known_keys)
+                        poll_interval = base_interval
                         logger.info("Updated SQLCipher keys for %d database(s)", len(known_keys))
+                    elif known_keys and extracted and not pid_changed and not db_files_changed:
+                        poll_interval = min(max_interval, poll_interval * 2.0)
+                    else:
+                        poll_interval = base_interval
 
                     if known_keys and not self._watcher_started:
                         await self._watcher.start()
                         self._watcher_started = True
                         logger.info("DBWatcher started for %s", db_dir)
+                else:
+                    poll_interval = base_interval
             except asyncio.CancelledError:
                 raise
             except Exception:
+                poll_interval = base_interval
                 logger.exception("Key extraction loop iteration failed")
 
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.key_poll_interval)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=poll_interval)
 
     def _apply_keys(self, keys: dict[str, str]) -> None:
         if hasattr(self._pool, "update_keys"):
@@ -395,30 +435,31 @@ class WeChatBoxDaemon:
 
         last_signature: tuple[str, str, str, str] | None = None
         while not self._stop_event.is_set():
-            try:
-                running = self.supervisor.is_wechat_running
-                root = self.atspi.get_wechat_root() if running else None
-                state = detect_login_state(root, running)
-                logout_reason = detect_logout_reason(root)
-                wxid = str(getattr(self._watcher, "self_wxid", "") or "")
-                nickname = str(getattr(self._watcher, "self_nickname", "") or "")
-                sig = (state, wxid, nickname, logout_reason)
-                if sig != last_signature:
-                    last_signature = sig
-                    payload: dict[str, Any] = {"login_state": state, "wxid": wxid, "nickname": nickname}
-                    if logout_reason:
-                        payload["logout_reason"] = logout_reason
-                    self._watcher.emit_event("auth.changed", payload)
-                    logger.info(
-                        "Auth state changed: state=%s reason=%s wxid=%s",
-                        state,
-                        logout_reason or "-",
-                        wxid or "<unknown>",
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Auth state poll iteration failed")
+            if not self.voip.has_active_call:
+                try:
+                    running = self.supervisor.is_wechat_running
+                    root = await asyncio.to_thread(self.atspi.get_wechat_root) if running else None
+                    state = detect_login_state(root, running)
+                    logout_reason = detect_logout_reason(root)
+                    wxid = str(getattr(self._watcher, "self_wxid", "") or "")
+                    nickname = str(getattr(self._watcher, "self_nickname", "") or "")
+                    sig = (state, wxid, nickname, logout_reason)
+                    if sig != last_signature:
+                        last_signature = sig
+                        payload: dict[str, Any] = {"login_state": state, "wxid": wxid, "nickname": nickname}
+                        if logout_reason:
+                            payload["logout_reason"] = logout_reason
+                        self._watcher.emit_event("auth.changed", payload)
+                        logger.info(
+                            "Auth state changed: state=%s reason=%s wxid=%s",
+                            state,
+                            logout_reason or "-",
+                            wxid or "<unknown>",
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Auth state poll iteration failed")
 
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.auth_poll_interval)

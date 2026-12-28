@@ -1105,3 +1105,973 @@ async def test_voip_video_quality_presets_portrait_adaptation_and_midcall_rotati
         await server.stop()
         store.close()
 
+
+# ---------------------------------------------------------------------------
+# 4. VoIP CPU & Memory Optimizations (240p/eco, Shallow AT-SPI, Dedup, SHM,
+#    Uplink Throttle/Backpressure, Lazy PyTgCalls, KeyExtractor Write Dedup)
+# ---------------------------------------------------------------------------
+
+
+def test_voip_240p_eco_profile_ffmpeg_vf_and_infra_guards() -> None:
+    import xml.etree.ElementTree as ET
+
+    from tg_bridge.calls import resolve_voip_video_dimensions as tg_resolve_dims
+    from tg_bridge.calls import resolve_voip_video_profile as tg_resolve_prof
+    from wechat_box.voip import (
+        _build_downlink_video_vf,
+        _build_uplink_video_vf,
+        resolve_voip_video_dimensions,
+        resolve_voip_video_profile,
+    )
+
+    # 1. 240p / eco / ultralow profile parity across wechat_box and tg_bridge
+    for alias in ("240p", "240", "eco", "ultralow", "ECO"):
+        wx_p = resolve_voip_video_profile(alias)
+        tg_p = tg_resolve_prof(alias)
+        assert wx_p.name == "240p"
+        assert (wx_p.long_side, wx_p.short_side, wx_p.fps) == (426, 240, 12)
+        assert (wx_p.uplink_width, wx_p.uplink_height) == (426, 240)
+        assert tg_p.name == "240p"
+        assert (tg_p.long_side, tg_p.short_side, tg_p.fps) == (426, 240, 12)
+
+    assert resolve_voip_video_dimensions(360, 640, quality="eco", auto_orientation=True) == (240, 426)
+    assert resolve_voip_video_dimensions(800, 450, quality="240p", auto_orientation=True) == (426, 240)
+    assert resolve_voip_video_dimensions(360, 640, quality="240p", auto_orientation=False) == (426, 240)
+    assert tg_resolve_dims(360, 640, quality="eco", auto_orientation=True) == (240, 426)
+    assert tg_resolve_dims(800, 450, quality="240p", auto_orientation=True) == (426, 240)
+    assert tg_resolve_dims(360, 640, quality="240p", auto_orientation=False) == (426, 240)
+
+    # 2. FFmpeg filtergraph minimization (omit no-op -vf, fast_bilinear, omit pad on matching aspect)
+    assert _build_downlink_video_vf(426, 240, 426, 240) == ""
+    assert _build_downlink_video_vf(1280, 720, 640, 360) == "scale=640:360:flags=fast_bilinear"
+    dl_pad = _build_downlink_video_vf(480, 640, 360, 640)
+    assert "flags=fast_bilinear" in dl_pad and "pad=360:640:" in dl_pad
+
+    assert _build_uplink_video_vf(426, 240, 0, 426, 240) == ""
+    assert _build_uplink_video_vf(1280, 720, 0, 640, 360) == "scale=640:360:flags=fast_bilinear"
+    ul_rot = _build_uplink_video_vf(240, 426, 90, 426, 240)
+    assert ul_rot == "transpose=1"
+    ul_rot_pad = _build_uplink_video_vf(480, 640, 180, 426, 240)
+    assert ul_rot_pad.startswith("hflip,vflip,scale=426:240:") and "pad=426:240:" in ul_rot_pad
+
+    # 3. Mesa llvmpipe thread cap in sanitize_wechat_env (default 2, respects caller override)
+    env_default = sanitize_wechat_env({"PATH": "/usr/bin"})
+    assert env_default["LP_NUM_THREADS"] == "2"
+    env_custom = sanitize_wechat_env({"PATH": "/usr/bin", "LP_NUM_THREADS": "1"})
+    assert env_custom["LP_NUM_THREADS"] == "1"
+
+    # 4. Container allocator arena bounding & Openbox VoIP window geometry guard
+    repo_root = Path(__file__).resolve().parent.parent
+    assert "MALLOC_ARENA_MAX=2" in (repo_root / "Dockerfile.bridge").read_text(encoding="utf-8")
+    assert "MALLOC_ARENA_MAX=2" in (repo_root / "Dockerfile.wechat").read_text(encoding="utf-8")
+    compose_txt = (repo_root / "compose.yaml").read_text(encoding="utf-8")
+    assert compose_txt.count('MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"') == 2
+
+    rc_root = ET.fromstring((repo_root / "docker" / "openbox" / "rc.xml").read_text(encoding="utf-8"))
+    ns = {"ob": "http://openbox.org/3.4/rc"}
+    apps = rc_root.findall(".//ob:application", ns)
+    assert apps[0].attrib.get("class") == "wechat*" and apps[0].attrib.get("type") == "normal"
+    voip_rules = {
+        app.attrib.get("title"): app
+        for app in apps[1:]
+        if app.attrib.get("class") == "wechat*" and app.attrib.get("title")
+    }
+    for expected_title in ("*通话*", "*通話*", "*VoIP*", "*Voice Call*", "*Video Call*"):
+        assert expected_title in voip_rules, f"Missing Openbox VoIP override for {expected_title}"
+        rule = voip_rules[expected_title]
+        assert rule.findtext("ob:decor", namespaces=ns) == "no"
+        assert rule.findtext("ob:maximized", namespaces=ns) == "no"
+        assert rule.findtext("ob:size/ob:width", namespaces=ns) == "default"
+        assert rule.findtext("ob:size/ob:height", namespaces=ns) == "default"
+        assert rule.findtext("ob:position/ob:x", namespaces=ns) == "center"
+        assert rule.findtext("ob:position/ob:y", namespaces=ns) == "center"
+
+
+async def test_shallow_atspi_voip_polling_and_adaptive_interval() -> None:
+    from wechat_box.atspi_tree import LinuxAtspiBackend
+
+    class _FakeStateSet:
+        def __init__(self, states: list[str]) -> None:
+            self._states = states
+
+        def get_states(self) -> list[str]:
+            return list(self._states)
+
+    class _FakeComp:
+        def __init__(self, bounds: tuple[int, int, int, int]) -> None:
+            self._bounds = bounds
+
+        def get_extents(self, _coord_type: Any) -> Any:
+            return SimpleNamespace(
+                x=self._bounds[0],
+                y=self._bounds[1],
+                width=self._bounds[2],
+                height=self._bounds[3],
+            )
+
+    class _FakeText:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def get_character_count(self) -> int:
+            return len(self._text)
+
+        def get_text(self, start: int, end: int) -> str:
+            return self._text[start:end]
+
+    class _FakeNativeAcc:
+        def __init__(
+            self,
+            role: str,
+            name: str = "",
+            *,
+            text: str = "",
+            states: list[str] | None = None,
+            bounds: tuple[int, int, int, int] = (0, 0, 0, 0),
+            children: list[_FakeNativeAcc] | None = None,
+            forbid_child_traversal: bool = False,
+        ) -> None:
+            self._role = role
+            self._name = name
+            self._text = text
+            self._states = states or ["visible", "showing"]
+            self._bounds = bounds
+            self._children = list(children or [])
+            self._forbid = forbid_child_traversal
+            self.child_reads = 0
+
+        def get_role_name(self) -> str:
+            return self._role
+
+        def get_name(self) -> str:
+            return self._name
+
+        def get_text_iface(self) -> Any:
+            return _FakeText(self._text) if self._text else None
+
+        def get_state_set(self) -> Any:
+            return _FakeStateSet(self._states)
+
+        def get_component_iface(self) -> Any:
+            return _FakeComp(self._bounds)
+
+        def get_action_iface(self) -> Any:
+            return None
+
+        def get_child_count(self) -> int:
+            self.child_reads += 1
+            if self._forbid:
+                raise AssertionError(f"Shallow VoIP poller must not traverse {self._role}:{self._name}")
+            return len(self._children)
+
+        def get_child_at_index(self, idx: int) -> _FakeNativeAcc:
+            return self._children[idx]
+
+    class _FakeAtspiMod:
+        CoordType = SimpleNamespace(SCREEN=0)
+
+        def __init__(self, app: _FakeNativeAcc) -> None:
+            self._desktop = _FakeNativeAcc("desktop", "desktop", children=[app])
+
+        def get_desktop(self, _idx: int) -> _FakeNativeAcc:
+            return self._desktop
+
+        @staticmethod
+        def state_get_name(st: str) -> str:
+            return st
+
+    # 1. Idle: main 1280x800 "微信" frame + "朋友圈" frame MUST NOT be traversed; returns None
+    main_frame = _FakeNativeAcc(
+        "frame",
+        "微信",
+        bounds=(0, 0, 1280, 800),
+        forbid_child_traversal=True,
+    )
+    moments_frame = _FakeNativeAcc(
+        "frame",
+        "朋友圈",
+        bounds=(100, 50, 600, 700),
+        forbid_child_traversal=True,
+    )
+    app_idle = _FakeNativeAcc("application", "wechat", bounds=(0, 0, 1280, 800), children=[main_frame, moments_frame])
+    backend = LinuxAtspiBackend()
+    backend._atspi = _FakeAtspiMod(app_idle)
+    assert backend.get_voip_window_root() is None
+    assert main_frame.child_reads == 0
+    assert moments_frame.child_reads == 0
+
+    # 2. Active VoIP dialog alongside main "微信" frame: snapshots ONLY VoIP dialog, skips main frame
+    voip_dialog = _FakeNativeAcc(
+        "dialog",
+        "语音通话",
+        bounds=(420, 80, 360, 560),
+        children=[
+            _FakeNativeAcc("label", "Alice", text="Alice"),
+            _FakeNativeAcc("label", "邀请你语音通话", text="邀请你语音通话"),
+            _FakeNativeAcc("push button", "拒绝", bounds=(460, 540, 60, 60)),
+            _FakeNativeAcc("push button", "接受", bounds=(680, 540, 60, 60)),
+        ],
+    )
+    app_ringing = _FakeNativeAcc(
+        "application",
+        "wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[main_frame, moments_frame, voip_dialog],
+    )
+    backend._atspi = _FakeAtspiMod(app_ringing)
+    shallow_root = backend.get_voip_window_root()
+    assert shallow_root is not None
+    assert main_frame.child_reads == 0
+    assert moments_frame.child_reads == 0
+    snap = inspect_voip_window(shallow_root)
+    assert snap.state == "ringing_in"
+    assert snap.media == "voice"
+    assert snap.peer_name == "Alice"
+
+    # 2b. Secondary landscape Qt "微信" (854x480) VoIP frame alongside 1280x800 main "微信" frame:
+    #     must skip ONLY the largest-area main frame (still 0 child reads) and detect the landscape VoIP frame!
+    landscape_voip_frame = _FakeNativeAcc(
+        "frame",
+        "微信",
+        bounds=(213, 160, 854, 480),
+        children=[
+            _FakeNativeAcc("label", "Alice", text="Alice"),
+            _FakeNativeAcc("label", "01:12", text="01:12"),
+            _FakeNativeAcc("push button", "关闭摄像头", bounds=(460, 560, 48, 48)),
+            _FakeNativeAcc("push button", "挂断", bounds=(610, 560, 48, 48)),
+        ],
+    )
+    app_landscape = _FakeNativeAcc(
+        "application",
+        "wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[main_frame, moments_frame, landscape_voip_frame],
+    )
+    backend._atspi = _FakeAtspiMod(app_landscape)
+    landscape_root = backend.get_voip_window_root()
+    assert landscape_root is not None
+    assert main_frame.child_reads == 0
+    assert moments_frame.child_reads == 0
+    snap_land = inspect_voip_window(landscape_root)
+    assert snap_land.state == "connected"
+    assert snap_land.media == "video"
+    assert snap_land.peer_name == "Alice"
+    assert snap_land.window_bounds == (213, 160, 854, 480)
+
+    # 3. Standalone VoIP root (no main window / no workspace input): snapshots root directly
+    standalone_app = _FakeNativeAcc(
+        "application",
+        "wechat",
+        bounds=(420, 80, 360, 560),
+        children=[
+            _FakeNativeAcc("label", "Alice", text="Alice"),
+            _FakeNativeAcc("label", "00:19", text="00:19"),
+            _FakeNativeAcc("push button", "挂断", bounds=(570, 540, 60, 60)),
+        ],
+    )
+    backend._atspi = _FakeAtspiMod(standalone_app)
+    standalone_root = backend.get_voip_window_root()
+    assert standalone_root is not None
+    snap_sa = inspect_voip_window(standalone_root)
+    assert snap_sa.state == "connected"
+    assert snap_sa.duration_text == "00:19"
+
+    # 4. VoipManager uses get_voip_window_root() and adapts poll interval in connected state
+    class _SpyAtspi(FakeAtspi):
+        def __init__(self, root: AtspiNode) -> None:
+            super().__init__(root)
+            self.voip_root_calls = 0
+            self.full_root_calls = 0
+
+        def get_wechat_root(self) -> AtspiNode | None:
+            self.full_root_calls += 1
+            return self.root
+
+        def get_voip_window_root(self) -> AtspiNode | None:
+            self.voip_root_calls += 1
+            return self.root
+
+    incoming_win = AtspiNode(
+        role="dialog",
+        name="VoIP",
+        bounds=(400, 80, 360, 560),
+        children=[
+            AtspiNode(role="label", name="Alice"),
+            AtspiNode(role="label", name="邀请你语音通话"),
+            AtspiNode(role="push button", name="拒绝", actions=["click"]),
+            AtspiNode(role="push button", name="接受", actions=["click"]),
+        ],
+    )
+    spy_atspi = _SpyAtspi(AtspiNode(role="application", name="wechat", children=[incoming_win]))
+    watcher = FakeWatcher()
+    ui = UIQueue(atspi=spy_atspi, x11=FakeX11(), watcher=watcher, jitter=JitterConfig(enabled=False))
+
+    voip = VoipManager(atspi=spy_atspi, ui_queue=ui, watcher=watcher, poll_interval=0.4)
+    assert voip._next_poll_interval() == pytest.approx(0.4)
+
+    await voip.poll_once()
+    assert spy_atspi.voip_root_calls == 1
+    assert spy_atspi.full_root_calls == 0
+    assert voip.current_call is not None and voip.current_call.state == "ringing_in"
+    assert voip._next_poll_interval() == pytest.approx(0.4)
+
+    # Transition to connected -> poll interval expands to 1.2s
+    spy_atspi.root = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="window",
+                name="语音通话",
+                bounds=(400, 80, 360, 560),
+                children=[
+                    AtspiNode(role="label", name="Alice"),
+                    AtspiNode(role="label", name="00:05"),
+                    AtspiNode(role="push button", name="挂断"),
+                ],
+            )
+        ],
+    )
+    await voip.poll_once()
+    assert voip.current_call is not None and voip.current_call.state == "connected"
+    assert voip._next_poll_interval() == pytest.approx(1.2)
+
+    # Fast test poll_interval (< 0.2s) remains untouched even when connected
+    fast_voip = VoipManager(atspi=spy_atspi, ui_queue=ui, watcher=watcher, poll_interval=0.1)
+    fast_voip._current = voip.current_call
+    assert fast_voip._next_poll_interval() == pytest.approx(0.1)
+
+
+async def test_downlink_static_video_frame_deduplication_and_keepalive(tmp_path: Path) -> None:
+    import aiohttp
+
+    frame_a = b"\x11" * ((240 * 426 * 3) // 2)
+    frame_b = b"\x22" * ((240 * 426 * 3) // 2)
+    frame_c = b"\x33" * ((426 * 240 * 3) // 2)
+
+    # 15 identical frame_a (at 12fps -> frame #1 emitted, #2..#12 skipped, #13 keepalive emitted, #14..#15 skipped),
+    # then changed frame_b (emitted), 3 duplicate frame_b (skipped), then resized frame_c (emitted).
+    stream_frames = (
+        [(240, 426, frame_a)] * 15
+        + [(240, 426, frame_b)] * 4
+        + [(426, 240, frame_c)]
+    )
+
+    class _BurstVideoBackend(FakeVoipMediaBackend):
+        async def iter_downlink_video(
+            self,
+            _bounds_fn: Callable[[], tuple[int, int, int, int]],
+        ) -> AsyncIterator[tuple[int, int, bytes]]:
+            for item in self.downlink_video:
+                yield item
+                await asyncio.sleep(0)
+            while not self.closed:
+                await asyncio.sleep(0.05)
+
+    watcher = FakeWatcher()
+    incoming_win = AtspiNode(
+        role="dialog",
+        name="VoIP",
+        bounds=(400, 80, 360, 640),
+        children=[
+            AtspiNode(role="label", name="Alice"),
+            AtspiNode(role="label", name="邀请你视频通话"),
+            AtspiNode(role="push button", name="拒绝", actions=["click"]),
+            AtspiNode(role="push button", name="接受", actions=["click"]),
+        ],
+    )
+    atspi = FakeAtspi(_make_main_and_voip_tree("Alice", voip_window=incoming_win))
+    ui = UIQueue(atspi=atspi, x11=FakeX11(), watcher=watcher, jitter=JitterConfig(enabled=False))
+    backend = _BurstVideoBackend(downlink_audio=[], downlink_video=stream_frames)
+    voip = VoipManager(
+        atspi=atspi,
+        ui_queue=ui,
+        watcher=watcher,
+        media_backend_factory=lambda: backend,
+        video_quality="240p",
+        auto_orientation=True,
+        shm_dir=None,
+    )
+    server = WeChatdServer(
+        token="dedup-tok",
+        watcher=watcher,
+        ui_queue=ui,
+        atspi=atspi,
+        voip=voip,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        await voip.poll_once()
+        assert voip.current_call is not None
+        call_id = voip.current_call.call_id
+
+        received: list[tuple[int, int, bytes]] = []
+        ws_url = f"http://127.0.0.1:{server.bound_port}/v1/calls/{call_id}/media"
+        async with (
+            aiohttp.ClientSession() as http,
+            http.ws_connect(ws_url, headers={"Authorization": "Bearer dedup-tok"}) as ws,
+        ):
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    kind, w, h, _rot, payload = unpack_voip_frame(msg.data)
+                    if kind == VOIP_KIND_VIDEO:
+                        received.append((w, h, payload))
+                        if (w, h) == (426, 240):
+                            break
+        assert len(received) == 4
+        assert received == [
+            (240, 426, frame_a),
+            (240, 426, frame_a),
+            (240, 426, frame_b),
+            (426, 240, frame_c),
+        ]
+    finally:
+        await server.stop()
+
+
+async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path: Path) -> None:
+    import mmap
+    import os
+
+    import aiohttp
+
+    from tg_bridge.calls import (
+        VOIP_KIND_VIDEO_SHM as TG_KIND_SHM,
+    )
+    from tg_bridge.calls import (
+        VOIP_SHM_PTR_STRUCT as TG_SHM_PTR,
+    )
+    from wechat_box.voip import (
+        VOIP_KIND_VIDEO_SHM,
+        VOIP_SHM_PTR_STRUCT,
+        VOIP_SHM_SLOT_SIZE,
+    )
+
+    # 1. Binary framing & pointer validation parity
+    assert VOIP_KIND_VIDEO_SHM == TG_KIND_SHM == 3
+    ptr = VOIP_SHM_PTR_STRUCT.pack(VOIP_SHM_SLOT_SIZE, (426 * 240 * 3) // 2)
+    packed = pack_voip_frame(VOIP_KIND_VIDEO_SHM, 426, 240, ptr, rotation=90)
+    assert len(packed) == 16
+    assert tg_unpack_frame(packed) == (3, 426, 240, 90, ptr)
+    assert unpack_voip_frame(tg_pack_frame(TG_KIND_SHM, 426, 240, ptr, rotation=180)) == (3, 426, 240, 180, ptr)
+    with pytest.raises(ValueError, match="SHM"):
+        unpack_voip_frame(pack_voip_frame(VOIP_KIND_VIDEO_SHM, 426, 240, b"short"))
+    with pytest.raises(ValueError, match="SHM"):
+        tg_unpack_frame(tg_pack_frame(TG_KIND_SHM, 426, 240, b"short"))
+
+    # 2. Wire-level SHM test: media.ready["shm"], media.shm_ack -> immediate unlink,
+    #    16-byte kind=3 downlink slots [0, 1] + uplink slot [2], and out-of-bounds rejection.
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    dl_f1 = b"\x41" * ((240 * 426 * 3) // 2)
+    dl_f2 = b"\x42" * ((240 * 426 * 3) // 2)
+    ul_f1 = b"\x51" * ((426 * 240 * 3) // 2)
+    ul_f2 = b"\x52" * ((426 * 240 * 3) // 2)
+
+    ack_gate = asyncio.Event()
+
+    class _GatedShmBackend(FakeVoipMediaBackend):
+        async def iter_downlink_video(
+            self,
+            _bounds_fn: Callable[[], tuple[int, int, int, int]],
+        ) -> AsyncIterator[tuple[int, int, bytes]]:
+            await ack_gate.wait()
+            for item in self.downlink_video:
+                yield item
+                await asyncio.sleep(0.01)
+            while not self.closed:
+                await asyncio.sleep(0.05)
+
+    watcher = FakeWatcher()
+    incoming_win = AtspiNode(
+        role="dialog",
+        name="VoIP",
+        bounds=(400, 80, 360, 640),
+        children=[
+            AtspiNode(role="label", name="Alice"),
+            AtspiNode(role="label", name="邀请你视频通话"),
+            AtspiNode(role="push button", name="拒绝", actions=["click"]),
+            AtspiNode(role="push button", name="接受", actions=["click"]),
+            AtspiNode(role="push button", name="挂断", actions=["click"]),
+        ],
+    )
+    atspi = FakeAtspi(_make_main_and_voip_tree("Alice", voip_window=incoming_win))
+    ui = UIQueue(atspi=atspi, x11=FakeX11(), watcher=watcher, jitter=JitterConfig(enabled=False))
+    wire_backend = _GatedShmBackend(downlink_audio=[], downlink_video=[(240, 426, dl_f1), (240, 426, dl_f2)])
+    fake_sup = SimpleNamespace(
+        is_wechat_running=True,
+        virtual_mic_ready=True,
+        virtual_spk_ready=True,
+        virtual_cam_ready=True,
+        resolved_v4l2_device="/dev/video0",
+    )
+    voip = VoipManager(
+        atspi=atspi,
+        ui_queue=ui,
+        watcher=watcher,
+        supervisor=fake_sup,
+        media_backend_factory=lambda: wire_backend,
+        video_quality="240p",
+        auto_orientation=True,
+        shm_dir=shm_dir,
+    )
+    server = WeChatdServer(
+        token="shm-tok",
+        watcher=watcher,
+        ui_queue=ui,
+        atspi=atspi,
+        supervisor=fake_sup,
+        voip=voip,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+    try:
+        await voip.poll_once()
+        assert voip.current_call is not None
+        call_id = voip.current_call.call_id
+
+        ws_url = f"http://127.0.0.1:{server.bound_port}/v1/calls/{call_id}/media"
+        async with (
+            aiohttp.ClientSession() as http,
+            http.ws_connect(ws_url, headers={"Authorization": "Bearer shm-tok"}) as ws,
+        ):
+            ready_msg = await ws.receive_json()
+            assert ready_msg["type"] == "media.ready"
+            shm_meta = ready_msg["shm"]
+            assert shm_meta["dl_slots"] == [0, 1]
+            assert shm_meta["ul_slots"] == [2, 3]
+            slot_size = int(shm_meta["slot_size"])
+            shm_path = Path(shm_meta["path"])
+            assert shm_path.is_file()
+
+            fd = os.open(str(shm_path), os.O_RDWR)
+            try:
+                mm = mmap.mmap(fd, slot_size * 4, access=mmap.ACCESS_WRITE)
+            finally:
+                os.close(fd)
+
+            try:
+                await ws.send_json({"type": "media.shm_ack"})
+                for _ in range(30):
+                    if not shm_path.exists():
+                        break
+                    await asyncio.sleep(0.01)
+                # Server immediately unlinks .shm on media.shm_ack while mmap stays live!
+                assert not shm_path.exists()
+                assert list(shm_dir.glob("*.shm")) == []
+
+                ack_gate.set()
+                dl_received: list[tuple[int, int, int, bytes]] = []
+                while len(dl_received) < 2:
+                    msg = await ws.receive(timeout=3.0)
+                    assert msg.type == aiohttp.WSMsgType.BINARY
+                    assert len(msg.data) == 16
+                    kind, w, h, _rot, payload = unpack_voip_frame(msg.data)
+                    assert kind == VOIP_KIND_VIDEO_SHM
+                    off, flen = TG_SHM_PTR.unpack(payload)
+                    dl_received.append((off, w, h, bytes(mm[off : off + flen])))
+
+                assert dl_received[0] == (0, 240, 426, dl_f1)
+                assert dl_received[1] == (slot_size, 240, 426, dl_f2)
+
+                # Send invalid out-of-bounds SHM pointer (must be safely ignored)
+                bad_ptr = TG_SHM_PTR.pack(slot_size * 4, len(ul_f1))
+                await ws.send_bytes(tg_pack_frame(TG_KIND_SHM, 426, 240, bad_ptr))
+
+                # Send valid uplink SHM frame in slot 2
+                ul_off = slot_size * 2
+                mm[ul_off : ul_off + len(ul_f1)] = ul_f1
+                await ws.send_bytes(
+                    tg_pack_frame(TG_KIND_SHM, 426, 240, TG_SHM_PTR.pack(ul_off, len(ul_f1)), rotation=90)
+                )
+                await asyncio.wait_for(wire_backend.uplink_video_event.wait(), timeout=3.0)
+                assert wire_backend.uplink_video == [(426, 240, 90, ul_f1)]
+            finally:
+                mm.close()
+        await voip.hangup(call_id)
+    finally:
+        await server.stop()
+
+    assert list(shm_dir.glob("*.shm")) == []
+
+    # 3. Full E2E BridgeCore <-> WeChatdServer over SHM (and then fallback with shm_dir=None)
+    for use_shm in (True, False):
+        e2e_shm_dir = (tmp_path / "e2e_shm") if use_shm else None
+        if e2e_shm_dir is not None:
+            e2e_shm_dir.mkdir(exist_ok=True)
+        e2e_watcher = FakeWatcher()
+        e2e_atspi = FakeAtspi(_make_main_and_voip_tree("Alice", voip_window=incoming_win))
+        e2e_ui = UIQueue(atspi=e2e_atspi, x11=FakeX11(), watcher=e2e_watcher, jitter=JitterConfig(enabled=False))
+        e2e_media = FakeVoipMediaBackend(
+            downlink_audio=[],
+            downlink_video=[(240, 426, dl_f1), (240, 426, dl_f2)],
+        )
+        e2e_voip = VoipManager(
+            atspi=e2e_atspi,
+            ui_queue=e2e_ui,
+            watcher=e2e_watcher,
+            supervisor=fake_sup,
+            media_backend_factory=lambda m=e2e_media: m,
+            video_quality="240p",
+            auto_orientation=True,
+            shm_dir=e2e_shm_dir,
+        )
+        e2e_server = WeChatdServer(
+            token="e2e-shm-tok",
+            watcher=e2e_watcher,
+            ui_queue=e2e_ui,
+            atspi=e2e_atspi,
+            supervisor=fake_sup,
+            voip=e2e_voip,
+            host="127.0.0.1",
+            port=0,
+            staging_dir=tmp_path / f"staging_{use_shm}",
+        )
+        await e2e_server.start()
+
+        store = Store(tmp_path / f"bridge_shm_{use_shm}.db")
+        owner_id = 10001
+        store.owner = owner_id
+        store.link("wxid_alice", -20001, "Alice")
+        p2p_driver = FakeTgP2PDriver(connect_outcome="connected")
+        client = WeChatdClient(base_url=f"http://127.0.0.1:{e2e_server.bound_port}", token="e2e-shm-tok")
+        cfg = BridgeConfig(
+            tg_api_id=12345,
+            tg_api_hash="hash",
+            tg_bot_token="123:ABC",
+            data_dir=tmp_path,
+            voip_video_quality="240p",
+            voip_auto_orientation=True,
+        )
+        core = BridgeCore(
+            config=cfg,
+            store=store,
+            wechat=client,
+            bot=FakeBotClient(),
+            user=FakeMTProtoAccount(owner_id, username="owner_shm", phone="15550001111"),
+            relay=FakeMTProtoAccount(20002, username="relay_shm", phone="15550002222"),
+            user_authorized=True,
+            relay_authorized=True,
+            call_driver=p2p_driver,
+        )
+        sse_task = asyncio.create_task(core.run_sse_loop())
+        try:
+            await e2e_voip.poll_once()
+            await asyncio.wait_for(p2p_driver.connected_event.wait(), timeout=3.0)
+            for _ in range(50):
+                if len(p2p_driver.sent_video) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert p2p_driver.sent_video == [
+                (owner_id, 240, 426, dl_f1),
+                (owner_id, 240, 426, dl_f2),
+            ]
+
+            sess = core.calls.active_session
+            assert sess is not None
+            if use_shm:
+                assert sess.shm_mm is not None
+                assert e2e_shm_dir is not None
+                for _ in range(30):
+                    if not list(e2e_shm_dir.glob("*.shm")):
+                        break
+                    await asyncio.sleep(0.01)
+                assert list(e2e_shm_dir.glob("*.shm")) == []
+            else:
+                assert sess.shm_mm is None
+
+            # Send 2 uplink video frames (space past 12fps throttle window)
+            await p2p_driver.simulate_owner_camera(owner_id, 426, 240, 0, ul_f1)
+            sess.last_ul_video_ts = (sess.last_ul_video_ts or time.monotonic()) - 0.5
+            await p2p_driver.simulate_owner_camera(owner_id, 426, 240, 90, ul_f2)
+            for _ in range(40):
+                if len(e2e_media.uplink_video) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert e2e_media.uplink_video == [
+                (426, 240, 0, ul_f1),
+                (426, 240, 90, ul_f2),
+            ]
+            if use_shm:
+                assert sess.shm_ul_seq == 2
+            else:
+                assert sess.shm_ul_seq == 0
+
+            await p2p_driver.simulate_owner_hangup(owner_id)
+            for _ in range(30):
+                if not e2e_voip.has_active_call:
+                    break
+                await asyncio.sleep(0.03)
+            assert sess.shm_mm is None
+            if e2e_shm_dir is not None:
+                assert list(e2e_shm_dir.glob("*.shm")) == []
+        finally:
+            await core.stop()
+            sse_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sse_task
+            await client.close()
+            await e2e_server.stop()
+            store.close()
+
+
+async def test_tg_bridge_uplink_video_fps_throttle_and_socket_backpressure(tmp_path: Path) -> None:
+    from tg_bridge.calls import BridgedCallSession, CallBridgeManager
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.buf_size = 0
+
+        def get_write_buffer_size(self) -> int:
+            return self.buf_size
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.closed = False
+            self.transport_obj = _FakeTransport()
+            self._writer = SimpleNamespace(transport=self.transport_obj)
+            self.sent: list[bytes] = []
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.sent.append(data)
+
+    store = Store(tmp_path / "throttle.db")
+    store.owner = 10001
+    cfg = BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path, voip_video_quality="240p")
+    core = BridgeCore(
+        config=cfg,
+        store=store,
+        wechat=WeChatdClient(base_url="http://127.0.0.1:9", token="t"),
+        bot=FakeBotClient(),
+        call_driver=FakeTgP2PDriver(),
+    )
+    mgr: CallBridgeManager = core.calls
+    fake_ws = _FakeWs()
+    sess = BridgedCallSession(
+        call_id="wxcall_thr",
+        thread_id="wxid_alice",
+        peer_name="Alice",
+        media="video",
+        direction="inbound",
+        wx_state="connected",
+        tg_state="connected",
+        virtual_cam_ready=True,
+        video_quality="240p",
+        video_width=426,
+        video_height=240,
+        video_fps=12,
+        owner_id=10001,
+        media_ws=fake_ws,  # type: ignore[arg-type]
+    )
+    mgr._session = sess
+
+    i420 = b"\x66" * ((426 * 240 * 3) // 2)
+    try:
+        # 1. First frame passes; immediate back-to-back frame is dropped by 12fps throttle
+        await mgr._on_tg_video_frame(10001, 426, 240, 0, i420)
+        await mgr._on_tg_video_frame(10001, 426, 240, 0, i420)
+        assert len(fake_ws.sent) == 1
+        ts_after_first = sess.last_ul_video_ts
+        assert ts_after_first is not None
+
+        # 2. Once >= 0.92 / 12s elapses, next frame passes
+        sess.last_ul_video_ts = ts_after_first - 0.1
+        await mgr._on_tg_video_frame(10001, 426, 240, 0, i420)
+        assert len(fake_ws.sent) == 2
+
+        # 3. Under socket write-buffer backpressure (> max(len*2, 262144)), frame is dropped
+        #    and `last_ul_video_ts` is NOT advanced so recovery is immediate.
+        aged_ts = (sess.last_ul_video_ts or time.monotonic()) - 1.0
+        sess.last_ul_video_ts = aged_ts
+        fake_ws.transport_obj.buf_size = 512 * 1024
+        await mgr._on_tg_video_frame(10001, 426, 240, 0, i420)
+        assert len(fake_ws.sent) == 2
+        assert sess.last_ul_video_ts == aged_ts
+
+        # 4. Once backpressure clears, next frame is forwarded immediately
+        fake_ws.transport_obj.buf_size = 0
+        await mgr._on_tg_video_frame(10001, 426, 240, 0, i420)
+        assert len(fake_ws.sent) == 3
+    finally:
+        await core.wechat.close()
+        store.close()
+
+
+async def test_tg_bridge_lazy_pytgcalls_and_raw_incoming_call_discard(tmp_path: Path) -> None:
+    from telethon.tl import functions, types
+
+    class _RelayWithEvents(FakeMTProtoAccount):
+        def __init__(self, user_id: int) -> None:
+            super().__init__(user_id, username="relay_lazy", phone="15550002222")
+            self.handlers: list[tuple[Any, Any]] = []
+
+        def add_event_handler(self, callback: Any, event: Any = None) -> None:
+            self.handlers.append((callback, event))
+
+        def remove_event_handler(self, callback: Any, _event: Any = None) -> int:
+            before = len(self.handlers)
+            self.handlers = [(cb, ev) for cb, ev in self.handlers if cb != callback]
+            return before - len(self.handlers)
+
+    store = Store(tmp_path / "lazy.db")
+    owner_id = 10001
+    store.owner = owner_id
+    bot = FakeBotClient()
+    owner_user = FakeMTProtoAccount(owner_id, username="owner_lazy", phone="15550001111")
+    relay = _RelayWithEvents(20002)
+    cfg = BridgeConfig(tg_api_id=123, tg_api_hash="hash", tg_bot_token="123:ABC", data_dir=tmp_path)
+    core = BridgeCore(
+        config=cfg,
+        store=store,
+        wechat=WeChatdClient(base_url="http://127.0.0.1:9", token="t"),
+        bot=bot,
+        user=owner_user,
+        relay=relay,
+        user_authorized=True,
+        relay_authorized=True,
+        call_driver=None,
+    )
+    try:
+        # 1. ensure_driver_ready() stays lazy: does NOT construct/start PyTgCallsP2PDriver!
+        await core.calls.ensure_driver_ready()
+        await core.calls.ensure_driver_ready()  # idempotent
+        assert core.calls._driver is None
+        assert len(relay.handlers) == 1
+        raw_handler = relay.handlers[0][0]
+
+        # 2. Raw incoming PhoneCallRequested from owner while idle is cleanly discarded + hints user
+        proto = types.PhoneCallProtocol(min_layer=65, max_layer=92, library_versions=["4.0.0"])
+        upd_owner = types.UpdatePhoneCall(
+            phone_call=types.PhoneCallRequested(
+                id=777,
+                access_hash=888,
+                date=0,
+                admin_id=owner_id,
+                participant_id=20002,
+                g_a_hash=b"\x00" * 32,
+                protocol=proto,
+            )
+        )
+        await raw_handler(upd_owner)
+        discards = [r for r in relay.requests if isinstance(r, functions.phone.DiscardCallRequest)]
+        assert len(discards) == 1
+        assert discards[0].peer.id == 777
+        assert discards[0].peer.access_hash == 888
+        assert isinstance(discards[0].reason, types.PhoneCallDiscardReasonBusy)
+        assert any("当前没有待接听的微信来电" in m["text"] for m in bot.sent)
+        assert core.calls._driver is None
+
+        # 3. Non-owner incoming PhoneCallRequested is discarded without messaging owner
+        sent_before = len(bot.sent)
+        upd_stranger = types.UpdatePhoneCall(
+            phone_call=types.PhoneCallRequested(
+                id=999,
+                access_hash=111,
+                date=0,
+                admin_id=999999,
+                participant_id=20002,
+                g_a_hash=b"\x00" * 32,
+                protocol=proto,
+            )
+        )
+        await raw_handler(upd_stranger)
+        discards = [r for r in relay.requests if isinstance(r, functions.phone.DiscardCallRequest)]
+        assert len(discards) == 2
+        assert discards[1].peer.id == 999
+        assert len(bot.sent) == sent_before
+        assert core.calls._driver is None
+
+        # 4. stop() detaches the raw handler cleanly
+        await core.calls.stop()
+        assert relay.handlers == []
+    finally:
+        await core.wechat.close()
+        store.close()
+
+
+def test_key_extractor_skips_redundant_cache_disk_writes(tmp_path: Path) -> None:
+    import hashlib
+    import hmac
+    import struct
+
+    from wechat_box.key_extractor import (
+        SQLCIPHER4_HMAC_SIZE,
+        SQLCIPHER4_PAGE_SIZE,
+        SQLCIPHER4_SALT_SIZE,
+        KeyExtractor,
+        derive_sqlcipher4_hmac_key,
+        verify_sqlcipher4_page1,
+    )
+
+    def _make_sqlcipher4_page1(raw_key: bytes, salt: bytes) -> bytes:
+        body = bytes((i * 17 + 3) & 0xFF for i in range(SQLCIPHER4_PAGE_SIZE - SQLCIPHER4_SALT_SIZE - SQLCIPHER4_HMAC_SIZE))
+        mac_key = derive_sqlcipher4_hmac_key(raw_key, salt)
+        mac = hmac.new(mac_key, body + struct.pack("<I", 1), hashlib.sha512).digest()
+        page1 = salt + body + mac
+        assert verify_sqlcipher4_page1(page1, raw_key)
+        return page1
+
+    db_dir = tmp_path / "db_storage"
+    (db_dir / "message").mkdir(parents=True)
+    (db_dir / "contact").mkdir(parents=True)
+    cache_path = tmp_path / "db_keys.json"
+    proc_root = tmp_path / "proc"
+    pid_dir = proc_root / "4242"
+    pid_dir.mkdir(parents=True)
+
+    key1 = bytes(range(1, 33))
+    salt1 = bytes(range(101, 117))
+    (db_dir / "message" / "message_0.db").write_bytes(_make_sqlcipher4_page1(key1, salt1))
+
+    key2 = bytes(range(41, 73))
+    salt2 = bytes(range(121, 137))
+
+    mem_blob = (
+        b"\x00" * 64
+        + f"x'{key1.hex()}{salt1.hex()}'".encode("ascii")
+        + b"\x00" * 64
+        + f"x'{key2.hex()}{salt2.hex()}'".encode("ascii")
+        + b"\x00" * 64
+    )
+    (pid_dir / "mem").write_bytes(mem_blob)
+    (pid_dir / "maps").write_text(f"00000000-{len(mem_blob):08x} rw-p 00000000 00:00 0 [heap]\n", encoding="utf-8")
+
+    extractor = KeyExtractor(db_dir, cache_path, proc_root=proc_root)
+    save_calls = 0
+    orig_save = extractor.save_cached_keys
+
+    def _counting_save(keys: dict[str, str]) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        orig_save(keys)
+
+    extractor.save_cached_keys = _counting_save  # type: ignore[method-assign]
+
+    # 1. Initial extraction persists keys once
+    res1 = extractor.extract_for_pid(4242)
+    assert res1 == {"message/message_0.db": key1.hex()}
+    assert save_calls == 1
+    st1 = cache_path.stat()
+
+    # 2. Subsequent poll with unchanged keys MUST skip save_cached_keys disk write
+    res2 = extractor.extract_for_pid(4242)
+    assert res2 == res1
+    assert save_calls == 1
+    st2 = cache_path.stat()
+    assert st2.st_ino == st1.st_ino and st2.st_mtime_ns == st1.st_mtime_ns
+
+    # 3. Adding a new encrypted DB updates keys and persists once more
+    (db_dir / "contact" / "contact.db").write_bytes(_make_sqlcipher4_page1(key2, salt2))
+    res3 = extractor.extract_for_pid(4242)
+    assert res3 == {
+        "message/message_0.db": key1.hex(),
+        "contact/contact.db": key2.hex(),
+    }
+    assert save_calls == 2
+
+

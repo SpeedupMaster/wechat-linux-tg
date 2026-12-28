@@ -501,7 +501,9 @@ class KeyExtractor:
 
         result = {k: v.hex() for k, v in found_bytes.items()}
         if result:
-            self.save_cached_keys(result)
+            normalized_result = {k.replace("\\", "/"): v.lower() for k, v in result.items()}
+            if normalized_result != cached:
+                self.save_cached_keys(result)
         return result
 
     def _scan_proc_memory(

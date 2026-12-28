@@ -14,14 +14,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import gc
+import json
 import logging
+import mmap
 import os
 import secrets
 import shutil
 import struct
+import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from aiohttp import WSMsgType, web
@@ -33,12 +39,21 @@ from wechat_box.ui_queue import UIQueue, UIQueueError
 logger = logging.getLogger(__name__)
 
 # Compact 8-byte binary WebSocket media frame header:
-# magic(u8=0x57 'W'), kind(u8: 1=audio_s16le, 2=video_i420), param1(u16), param2(u16), rotation(u16)
+# magic(u8=0x57 'W'), kind(u8: 1=audio_s16le, 2=video_i420, 3=video_shm_ptr),
+# param1(u16), param2(u16), rotation(u16)
 VOIP_FRAME_MAGIC = 0x57
 VOIP_KIND_AUDIO = 1
 VOIP_KIND_VIDEO = 2
+VOIP_KIND_VIDEO_SHM = 3
 _FRAME_HDR = struct.Struct("!BBHHH")
 VOIP_HEADER_SIZE = _FRAME_HDR.size  # 8 bytes
+
+# Shared-memory video frame ring layout:
+# 4 slots x 1382400 bytes (720p I420 max) = 5529600 bytes total:
+# slots [0, 1] for downlink (wechat-box -> tg-bridge), slots [2, 3] for uplink (tg-bridge -> wechat-box).
+VOIP_SHM_PTR_STRUCT = struct.Struct("!II")  # (offset_bytes, frame_bytes) = 8 bytes
+VOIP_SHM_SLOT_SIZE = (1280 * 720 * 3) // 2  # 1382400 bytes
+VOIP_SHM_TOTAL_SLOTS = 4
 
 # 10 ms PCM16LE @ 48 kHz mono = 480 samples = 960 bytes (matches WebRTC/NTgCalls 10 ms frame quantum)
 VOIP_AUDIO_SAMPLE_RATE = 48000
@@ -53,9 +68,17 @@ VOIP_VIDEO_FPS = 15
 VOIP_VIDEO_FRAME_BYTES = (VOIP_VIDEO_WIDTH * VOIP_VIDEO_HEIGHT * 3) // 2
 
 
+def _trim_process_memory() -> None:
+    """Reclaim freed Python and glibc heap arenas back to the OS after a VoIP call."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
 @dataclass(frozen=True)
 class VoipVideoProfile:
-    """Configurable VoIP video resolution & framerate tier (`360p`, `480p`, `720p`)."""
+    """Configurable VoIP video resolution & framerate tier (`240p`, `360p`, `480p`, `720p`)."""
 
     name: str
     long_side: int
@@ -66,6 +89,14 @@ class VoipVideoProfile:
 
 
 VOIP_VIDEO_PRESETS: dict[str, VoipVideoProfile] = {
+    "240p": VoipVideoProfile(
+        name="240p",
+        long_side=426,
+        short_side=240,
+        fps=12,
+        uplink_width=426,
+        uplink_height=240,
+    ),
     "360p": VoipVideoProfile(
         name="360p",
         long_side=640,
@@ -93,6 +124,10 @@ VOIP_VIDEO_PRESETS: dict[str, VoipVideoProfile] = {
 }
 
 _QUALITY_ALIASES: dict[str, str] = {
+    "240": "240p",
+    "240p": "240p",
+    "eco": "240p",
+    "ultralow": "240p",
     "360": "360p",
     "360p": "360p",
     "low": "360p",
@@ -108,7 +143,7 @@ _QUALITY_ALIASES: dict[str, str] = {
 
 
 def resolve_voip_video_profile(quality: str | VoipVideoProfile | None = "360p") -> VoipVideoProfile:
-    """Normalize a user-configured quality string (`360p`/`480p`/`720p`) into a `VoipVideoProfile`."""
+    """Normalize a user-configured quality string (`240p`/`360p`/`480p`/`720p`) into a `VoipVideoProfile`."""
     if isinstance(quality, VoipVideoProfile):
         return quality
     key = _QUALITY_ALIASES.get(str(quality or "").strip().lower(), "360p")
@@ -132,6 +167,60 @@ def resolve_voip_video_dimensions(
     return (w - (w % 2), h - (h % 2))
 
 
+def _build_downlink_video_vf(in_w: int, in_h: int, out_w: int, out_h: int) -> str:
+    """Build minimal FFmpeg `-vf` filtergraph for downlink x11grab scaling (empty string if no-op)."""
+    if in_w == out_w and in_h == out_h:
+        return ""
+    if in_w * out_h == in_h * out_w:
+        return f"scale={out_w}:{out_h}:flags=fast_bilinear"
+    return (
+        f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
+    )
+
+
+def _build_uplink_video_vf(in_w: int, in_h: int, rotation: int, out_w: int, out_h: int) -> str:
+    """Build minimal FFmpeg `-vf` filtergraph for uplink v4l2 rotation/scaling (empty string if no-op)."""
+    filters: list[str] = []
+    eff_w, eff_h = in_w, in_h
+    if rotation == 90:
+        filters.append("transpose=1")
+        eff_w, eff_h = in_h, in_w
+    elif rotation == 180:
+        filters.extend(("hflip", "vflip"))
+    elif rotation == 270:
+        filters.append("transpose=2")
+        eff_w, eff_h = in_h, in_w
+
+    if eff_w != out_w or eff_h != out_h:
+        if eff_w * out_h == eff_h * out_w:
+            filters.append(f"scale={out_w}:{out_h}:flags=fast_bilinear")
+        else:
+            filters.append(
+                f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
+            )
+            filters.append(f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2")
+
+    return ",".join(filters)
+
+
+def _validate_voip_frame_payload(kind: int, param1: int, param2: int, payload_len: int) -> None:
+    if kind not in (VOIP_KIND_AUDIO, VOIP_KIND_VIDEO, VOIP_KIND_VIDEO_SHM):
+        raise ValueError(f"Unknown VoIP frame kind: {kind}")
+    if kind == VOIP_KIND_VIDEO:
+        expected = (param1 * param2 * 3) // 2
+        if param1 <= 0 or param2 <= 0 or payload_len != expected:
+            raise ValueError(
+                f"Invalid I420 payload length {payload_len} for {param1}x{param2} (expected {expected})"
+            )
+    elif kind == VOIP_KIND_VIDEO_SHM:
+        if param1 <= 0 or param2 <= 0 or payload_len != VOIP_SHM_PTR_STRUCT.size:
+            raise ValueError(
+                f"Invalid SHM video pointer payload length {payload_len} "
+                f"for {param1}x{param2} (expected {VOIP_SHM_PTR_STRUCT.size})"
+            )
+
+
 def pack_voip_frame(
     kind: int,
     param1: int,
@@ -140,7 +229,7 @@ def pack_voip_frame(
     *,
     rotation: int = 0,
 ) -> bytes:
-    """Pack an 8-byte binary header + raw PCM16LE or I420 media payload."""
+    """Pack an 8-byte binary header + raw PCM16LE, I420, or SHM pointer payload."""
     hdr = _FRAME_HDR.pack(
         VOIP_FRAME_MAGIC,
         int(kind) & 0xFF,
@@ -148,27 +237,30 @@ def pack_voip_frame(
         int(param2) & 0xFFFF,
         int(rotation) & 0xFFFF,
     )
-    return hdr + bytes(payload)
+    if isinstance(payload, bytes):
+        return hdr + payload
+    return b"".join((hdr, payload))
 
 
 def unpack_voip_frame(data: bytes | bytearray | memoryview) -> tuple[int, int, int, int, bytes]:
     """Unpack an 8-byte binary media frame into `(kind, param1, param2, rotation, payload)`."""
+    if isinstance(data, bytes):
+        if len(data) < VOIP_HEADER_SIZE:
+            raise ValueError(f"Truncated VoIP media frame ({len(data)} < {VOIP_HEADER_SIZE} bytes)")
+        magic, kind, param1, param2, rotation = _FRAME_HDR.unpack_from(data, 0)
+        if magic != VOIP_FRAME_MAGIC:
+            raise ValueError(f"Invalid VoIP frame magic: 0x{magic:02x}")
+        _validate_voip_frame_payload(kind, param1, param2, len(data) - VOIP_HEADER_SIZE)
+        return kind, param1, param2, rotation, data[VOIP_HEADER_SIZE:]
+
     mv = memoryview(data)
     if len(mv) < VOIP_HEADER_SIZE:
         raise ValueError(f"Truncated VoIP media frame ({len(mv)} < {VOIP_HEADER_SIZE} bytes)")
     magic, kind, param1, param2, rotation = _FRAME_HDR.unpack_from(mv, 0)
     if magic != VOIP_FRAME_MAGIC:
         raise ValueError(f"Invalid VoIP frame magic: 0x{magic:02x}")
-    payload = bytes(mv[VOIP_HEADER_SIZE:])
-    if kind not in (VOIP_KIND_AUDIO, VOIP_KIND_VIDEO):
-        raise ValueError(f"Unknown VoIP frame kind: {kind}")
-    if kind == VOIP_KIND_VIDEO:
-        expected = (param1 * param2 * 3) // 2
-        if param1 <= 0 or param2 <= 0 or len(payload) != expected:
-            raise ValueError(
-                f"Invalid I420 payload length {len(payload)} for {param1}x{param2} (expected {expected})"
-            )
-    return kind, param1, param2, rotation, payload
+    _validate_voip_frame_payload(kind, param1, param2, len(mv) - VOIP_HEADER_SIZE)
+    return kind, param1, param2, rotation, bytes(mv[VOIP_HEADER_SIZE:])
 
 
 def clamp_x11_grab_region(
@@ -374,6 +466,7 @@ class LinuxVoipMediaBackend:
 
         fps = self.video_profile.fps
         check_every = max(5, fps)
+        keepalive_every = max(1, fps)
 
         while not self._closed:
             gx, gy, gw, gh = clamp_x11_grab_region(bounds_fn(), screen_size=self.screen_size)
@@ -384,15 +477,18 @@ class LinuxVoipMediaBackend:
                 auto_orientation=self.auto_orientation,
             )
             frame_bytes = (out_w * out_h * 3) // 2
-            vf = (
-                f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
-                f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
-            )
-            proc = await asyncio.create_subprocess_exec(
+            vf = _build_downlink_video_vf(gw, gh, out_w, out_h)
+            cmd: list[str] = [
                 exe,
                 "-loglevel",
                 "error",
                 "-nostdin",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-fflags",
+                "nobuffer",
                 "-f",
                 "x11grab",
                 "-draw_mouse",
@@ -403,27 +499,51 @@ class LinuxVoipMediaBackend:
                 f"{gw}x{gh}",
                 "-i",
                 f"{self.display}+{gx},{gy}",
-                "-vf",
-                vf,
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "rawvideo",
-                "pipe:1",
+            ]
+            if vf:
+                cmd.extend(["-vf", vf])
+            cmd.extend(
+                [
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ]
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
                 env=self._base_env(),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                limit=max(262144, frame_bytes * 2),
             )
             self._rx_procs.add(proc)
             reconfigure = False
             frames_in_epoch = 0
+            prev_frame: bytes | None = None
+            skipped_run = 0
             try:
                 assert proc.stdout is not None
                 while not self._closed:
                     frame = await proc.stdout.readexactly(frame_bytes)
-                    yield (out_w, out_h, frame)
                     frames_in_epoch += 1
+
+                    should_yield = True
+                    if prev_frame is not None and frame == prev_frame:
+                        skipped_run += 1
+                        if skipped_run < keepalive_every:
+                            should_yield = False
+                        else:
+                            skipped_run = 0
+                    else:
+                        prev_frame = frame
+                        skipped_run = 0
+
+                    if should_yield:
+                        yield (out_w, out_h, frame)
+
                     if frames_in_epoch % check_every == 0:
                         nx, ny, nw, nh = clamp_x11_grab_region(bounds_fn(), screen_size=self.screen_size)
                         nout_w, nout_h = resolve_voip_video_dimensions(
@@ -473,18 +593,17 @@ class LinuxVoipMediaBackend:
                 spec = (width, height, rotation, dev)
                 if self._video_tx_proc is None or self._video_tx_proc.returncode is not None or self._video_tx_spec != spec:
                     await self._terminate_proc(self._video_tx_proc)
-                    rot_prefix = ""
-                    if rotation == 90:
-                        rot_prefix = "transpose=1,"
-                    elif rotation == 180:
-                        rot_prefix = "hflip,vflip,"
-                    elif rotation == 270:
-                        rot_prefix = "transpose=2,"
-                    vf = f"{rot_prefix}scale={ul_w}:{ul_h}:force_original_aspect_ratio=decrease,pad={ul_w}:{ul_h}:(ow-iw)/2:(oh-ih)/2"
-                    self._video_tx_proc = await asyncio.create_subprocess_exec(
+                    vf = _build_uplink_video_vf(width, height, rotation, ul_w, ul_h)
+                    cmd: list[str] = [
                         exe,
                         "-loglevel",
                         "error",
+                        "-threads",
+                        "1",
+                        "-filter_threads",
+                        "1",
+                        "-fflags",
+                        "nobuffer",
                         "-f",
                         "rawvideo",
                         "-pix_fmt",
@@ -495,13 +614,20 @@ class LinuxVoipMediaBackend:
                         str(ul_fps),
                         "-i",
                         "pipe:0",
-                        "-vf",
-                        vf,
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-f",
-                        "v4l2",
-                        dev,
+                    ]
+                    if vf:
+                        cmd.extend(["-vf", vf])
+                    cmd.extend(
+                        [
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-f",
+                            "v4l2",
+                            dev,
+                        ]
+                    )
+                    self._video_tx_proc = await asyncio.create_subprocess_exec(
+                        *cmd,
                         env=self._base_env(),
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.DEVNULL,
@@ -642,6 +768,7 @@ class VoipManager:
         dial_grace_sec: float = 6.0,
         video_quality: str | VoipVideoProfile = "360p",
         auto_orientation: bool = True,
+        shm_dir: Path | str | None = None,
     ) -> None:
         self._atspi = atspi
         self._ui_queue = ui_queue
@@ -652,6 +779,7 @@ class VoipManager:
         self._dial_grace_sec = max(0.5, float(dial_grace_sec))
         self._video_profile = resolve_voip_video_profile(video_quality)
         self._auto_orientation = bool(auto_orientation)
+        self._shm_dir: Path | None = Path(shm_dir) if shm_dir is not None else None
         self._media_backend_factory = media_backend_factory or self._default_media_backend
 
         self._current: VoipCall | None = None
@@ -817,6 +945,7 @@ class VoipManager:
             reason,
             snap["duration_sec"],
         )
+        _trim_process_memory()
         return snap
 
     async def poll_once(self) -> None:
@@ -832,7 +961,8 @@ class VoipManager:
                     await self._finish_call("wechat_offline")
                 return
 
-            root = self._atspi.get_wechat_root()
+            fn = getattr(self._atspi, "get_voip_window_root", self._atspi.get_wechat_root)
+            root = await asyncio.to_thread(fn)
             snap: VoipWindowSnapshot = inspect_voip_window(root)
             now = time.monotonic()
 
@@ -924,6 +1054,15 @@ class VoipManager:
                 call.revision += 1
                 self._emit("call.updated", self._call_dict(call))
 
+    def _next_poll_interval(self) -> float:
+        if (
+            self._current is not None
+            and self._current.state == "connected"
+            and self._poll_interval >= 0.2
+        ):
+            return max(self._poll_interval, 1.2)
+        return self._poll_interval
+
     async def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -933,7 +1072,7 @@ class VoipManager:
             except Exception:
                 logger.exception("VoIP window poll iteration failed")
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self._poll_interval)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._next_poll_interval())
 
     async def start(self) -> None:
         self._stop_event.clear()
@@ -1037,7 +1176,7 @@ class VoipManager:
             return {"ok": True, "call": self._call_dict(call)}
 
     async def handle_media_ws(self, request: web.Request, call_id: str) -> web.WebSocketResponse:
-        """Serve full-duplex binary PCM16LE + I420 WebSocket stream for `call_id`."""
+        """Serve full-duplex binary PCM16LE + I420 (inline or mmap SHM) WebSocket stream for `call_id`."""
         call = self._require_matching_call(call_id)
         await self._close_active_ws()
 
@@ -1047,29 +1186,41 @@ class VoipManager:
 
         backend = self._media_backend_factory()
         call_meta = self._call_dict(call)
-        await ws.send_json(
-            {
-                "type": "media.ready",
-                "call_id": call.call_id,
-                "media": call.media,
-                "audio": {
-                    "sample_rate": VOIP_AUDIO_SAMPLE_RATE,
-                    "channels": VOIP_AUDIO_CHANNELS,
-                    "frame_bytes": VOIP_AUDIO_FRAME_BYTES,
-                },
-                "video": {
-                    "quality": call_meta["video_quality"],
-                    "width": call_meta["video_width"],
-                    "height": call_meta["video_height"],
-                    "fps": call_meta["video_fps"],
-                    "orientation": call_meta["video_orientation"],
-                    "auto_orientation": self._auto_orientation,
-                    "uplink_enabled": self.virtual_cam_ready and call.media == "video",
-                },
-            }
-        )
+
+        shm_path: Path | None = None
+        shm_mm: mmap.mmap | None = None
+        shm_total_size = VOIP_SHM_SLOT_SIZE * VOIP_SHM_TOTAL_SLOTS
+        dl_shm_active = False
+
+        if call.media == "video" and self._shm_dir is not None:
+            try:
+                if self._shm_dir.is_dir() and os.access(self._shm_dir, os.W_OK):
+                    candidate = self._shm_dir / f"voip_{call.call_id}_{secrets.token_hex(4)}.shm"
+                    fd = os.open(str(candidate), os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600)
+                    try:
+                        os.ftruncate(fd, shm_total_size)
+                        shm_mm = mmap.mmap(fd, shm_total_size, access=mmap.ACCESS_WRITE)
+                        shm_path = candidate
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            candidate.unlink(missing_ok=True)
+                        raise
+                    finally:
+                        os.close(fd)
+            except Exception:
+                logger.debug("Shared-memory VoIP ring unavailable; using inline WS frames", exc_info=True)
+                if shm_mm is not None:
+                    with contextlib.suppress(Exception):
+                        shm_mm.close()
+                    shm_mm = None
+                if shm_path is not None:
+                    with contextlib.suppress(OSError):
+                        shm_path.unlink(missing_ok=True)
+                    shm_path = None
 
         stop_local = asyncio.Event()
+        audio_task: asyncio.Task[None] | None = None
+        video_task: asyncio.Task[None] | None = None
 
         async def _pump_downlink_audio() -> None:
             try:
@@ -1091,28 +1242,91 @@ class VoipManager:
         async def _pump_downlink_video() -> None:
             if call.media != "video":
                 return
+            dl_shm_seq = 0
+            prev_frame: bytes | None = None
+            prev_dims: tuple[int, int] | None = None
+            skipped_run = 0
+            keepalive_every = max(1, int(self._video_profile.fps))
+            last_sent_at = 0.0
+            keepalive_sec = 0.85
             try:
                 async for width, height, i420 in backend.iter_downlink_video(lambda: call.window_bounds):
                     if stop_local.is_set() or ws.closed or self._current is not call:
                         break
                     if call.media != "video":
                         break
+
+                    now = time.monotonic()
+                    is_duplicate = (
+                        prev_frame is not None
+                        and prev_dims == (width, height)
+                        and i420 == prev_frame
+                    )
+                    if is_duplicate:
+                        if skipped_run + 1 < keepalive_every and (now - last_sent_at) < keepalive_sec:
+                            skipped_run += 1
+                            continue
+
                     transport = request.transport
-                    max_buf = max(VOIP_VIDEO_FRAME_BYTES * 2, len(i420) * 2)
+                    use_shm = dl_shm_active and shm_mm is not None and len(i420) <= VOIP_SHM_SLOT_SIZE
+                    max_buf = 65536 if use_shm else max(VOIP_VIDEO_FRAME_BYTES * 2, len(i420) * 2)
                     if transport is not None and transport.get_write_buffer_size() > max_buf:
                         # Drop video frame on local socket backpressure so audio stays zero-lag
                         continue
-                    frame = pack_voip_frame(VOIP_KIND_VIDEO, width, height, i420)
+
+                    prev_frame = i420
+                    prev_dims = (width, height)
+                    skipped_run = 0
+                    last_sent_at = now
+
+                    if use_shm and shm_mm is not None:
+                        slot_idx = dl_shm_seq & 1
+                        dl_shm_seq += 1
+                        offset = slot_idx * VOIP_SHM_SLOT_SIZE
+                        frame_len = len(i420)
+                        shm_mm[offset : offset + frame_len] = i420
+                        ptr_bytes = VOIP_SHM_PTR_STRUCT.pack(offset, frame_len)
+                        frame = pack_voip_frame(VOIP_KIND_VIDEO_SHM, width, height, ptr_bytes)
+                    else:
+                        frame = pack_voip_frame(VOIP_KIND_VIDEO, width, height, i420)
                     await ws.send_bytes(frame)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.debug("VoIP downlink video pump stopped", exc_info=True)
 
-        audio_task = asyncio.create_task(_pump_downlink_audio(), name=f"voip-dl-audio-{call.call_id}")
-        video_task = asyncio.create_task(_pump_downlink_video(), name=f"voip-dl-video-{call.call_id}")
-
         try:
+            ready_payload: dict[str, Any] = {
+                "type": "media.ready",
+                "call_id": call.call_id,
+                "media": call.media,
+                "audio": {
+                    "sample_rate": VOIP_AUDIO_SAMPLE_RATE,
+                    "channels": VOIP_AUDIO_CHANNELS,
+                    "frame_bytes": VOIP_AUDIO_FRAME_BYTES,
+                },
+                "video": {
+                    "quality": call_meta["video_quality"],
+                    "width": call_meta["video_width"],
+                    "height": call_meta["video_height"],
+                    "fps": call_meta["video_fps"],
+                    "orientation": call_meta["video_orientation"],
+                    "auto_orientation": self._auto_orientation,
+                    "uplink_enabled": self.virtual_cam_ready and call.media == "video",
+                },
+            }
+            if shm_mm is not None and shm_path is not None:
+                ready_payload["shm"] = {
+                    "path": str(shm_path),
+                    "slot_size": VOIP_SHM_SLOT_SIZE,
+                    "dl_slots": [0, 1],
+                    "ul_slots": [2, 3],
+                }
+            await ws.send_json(ready_payload)
+
+            audio_task = asyncio.create_task(_pump_downlink_audio(), name=f"voip-dl-audio-{call.call_id}")
+            video_task = asyncio.create_task(_pump_downlink_video(), name=f"voip-dl-video-{call.call_id}")
+
             async for msg in ws:
                 if self._current is not call:
                     break
@@ -1126,17 +1340,49 @@ class VoipManager:
                             await backend.write_uplink_audio(payload)
                     elif kind == VOIP_KIND_VIDEO and call.media == "video":
                         await backend.write_uplink_video(p1, p2, rot, payload)
+                    elif kind == VOIP_KIND_VIDEO_SHM and call.media == "video" and shm_mm is not None:
+                        offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack_from(payload, 0)
+                        expected_len = (p1 * p2 * 3) // 2
+                        if (
+                            expected_len > 0
+                            and frame_len == expected_len
+                            and frame_len <= VOIP_SHM_SLOT_SIZE
+                            and offset + frame_len <= len(shm_mm)
+                        ):
+                            i420_bytes = bytes(shm_mm[offset : offset + frame_len])
+                            await backend.write_uplink_video(p1, p2, rot, i420_bytes)
+                elif msg.type == WSMsgType.TEXT:
+                    with contextlib.suppress(Exception):
+                        ctrl = json.loads(msg.data)
+                        if isinstance(ctrl, dict) and ctrl.get("type") == "media.shm_ack" and shm_mm is not None:
+                            dl_shm_active = True
+                            if shm_path is not None:
+                                with contextlib.suppress(OSError):
+                                    shm_path.unlink(missing_ok=True)
+                                shm_path = None
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
                     break
         finally:
             stop_local.set()
+            dl_shm_active = False
             for t in (audio_task, video_task):
-                t.cancel()
+                if t is not None:
+                    t.cancel()
             for t in (audio_task, video_task):
-                with contextlib.suppress(asyncio.CancelledError):
-                    await t
+                if t is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await t
             await backend.close()
+            if shm_mm is not None:
+                with contextlib.suppress(Exception):
+                    shm_mm.close()
+                shm_mm = None
+            if shm_path is not None:
+                with contextlib.suppress(OSError):
+                    shm_path.unlink(missing_ok=True)
+                shm_path = None
             if self._active_ws is ws:
                 self._active_ws = None
+            _trim_process_memory()
 
         return ws

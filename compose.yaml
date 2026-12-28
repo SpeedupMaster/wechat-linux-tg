@@ -53,6 +53,7 @@ services:
       WECHAT_PROXY: ${WECHAT_PROXY:-}
       WECHAT_V4L2_DEVICE: ${WECHAT_V4L2_DEVICE:-}
       TZ: ${TZ:-Asia/Shanghai}
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       NO_AT_BRIDGE: "0"
       GTK_MODULES: "gail:atk-bridge"
       QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1"
@@ -98,6 +99,7 @@ services:
       ARTICLE_PROXY: ${ARTICLE_PROXY:-}
       NOVNC_PORT: ${NOVNC_PORT:-6080}
       TZ: ${TZ:-Asia/Shanghai}
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
 
 networks:
   # Isolated network namespace for wechat-box so optional tun2socks routing

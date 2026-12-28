@@ -14,16 +14,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import gc
 import logging
+import mmap
+import os
+import stat
 import struct
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import aiohttp
-from telethon import Button
-from telethon.tl import types
+from telethon import Button, events
+from telethon.tl import functions, types
 from telethon.tl.functions.contacts import AddContactRequest, ImportContactsRequest
 
 from .client import WeChatdError
@@ -40,8 +46,10 @@ CALL_CALLBACK_PREFIX = "wxcall:"
 VOIP_FRAME_MAGIC = 0x57
 VOIP_KIND_AUDIO = 1
 VOIP_KIND_VIDEO = 2
+VOIP_KIND_VIDEO_SHM = 3
 _FRAME_HDR = struct.Struct("!BBHHH")
 VOIP_HEADER_SIZE = _FRAME_HDR.size
+VOIP_SHM_PTR_STRUCT = struct.Struct("!II")
 
 VOIP_AUDIO_SAMPLE_RATE = 48000
 VOIP_AUDIO_CHANNELS = 1
@@ -51,10 +59,34 @@ VOIP_VIDEO_WIDTH = 640
 VOIP_VIDEO_HEIGHT = 360
 VOIP_VIDEO_FPS = 15
 
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_TRIM_CHECKED = False
+
+
+def _reclaim_call_memory() -> None:
+    """Trigger GC and best-effort glibc `malloc_trim(0)` after VoIP call teardown."""
+    global _LIBC_MALLOC_TRIM, _LIBC_TRIM_CHECKED
+    with contextlib.suppress(Exception):
+        gc.collect()
+    if sys.platform != "linux":
+        return
+    if not _LIBC_TRIM_CHECKED:
+        _LIBC_TRIM_CHECKED = True
+        with contextlib.suppress(Exception):
+            libc = ctypes.CDLL("libc.so.6")
+            trim_fn = getattr(libc, "malloc_trim", None)
+            if trim_fn is not None:
+                trim_fn.argtypes = [ctypes.c_size_t]
+                trim_fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = trim_fn
+    if _LIBC_MALLOC_TRIM is not None:
+        with contextlib.suppress(Exception):
+            _LIBC_MALLOC_TRIM(0)
+
 
 @dataclass(frozen=True)
 class VoipVideoProfile:
-    """Self-contained VoIP video quality tier (`360p`, `480p`, `720p`) for `tg-bridge`."""
+    """Self-contained VoIP video quality tier (`240p`, `360p`, `480p`, `720p`) for `tg-bridge`."""
 
     name: str
     long_side: int
@@ -63,12 +95,17 @@ class VoipVideoProfile:
 
 
 VOIP_VIDEO_PRESETS: dict[str, VoipVideoProfile] = {
+    "240p": VoipVideoProfile(name="240p", long_side=426, short_side=240, fps=12),
     "360p": VoipVideoProfile(name="360p", long_side=640, short_side=360, fps=15),
     "480p": VoipVideoProfile(name="480p", long_side=854, short_side=480, fps=20),
     "720p": VoipVideoProfile(name="720p", long_side=1280, short_side=720, fps=24),
 }
 
 _QUALITY_ALIASES: dict[str, str] = {
+    "240": "240p",
+    "240p": "240p",
+    "eco": "240p",
+    "ultralow": "240p",
     "360": "360p",
     "360p": "360p",
     "low": "360p",
@@ -135,6 +172,9 @@ def unpack_voip_frame(data: bytes | bytearray | memoryview) -> tuple[int, int, i
         expected = (p1 * p2 * 3) // 2
         if p1 <= 0 or p2 <= 0 or len(payload) != expected:
             raise ValueError(f"Invalid I420 frame length {len(payload)} for {p1}x{p2}")
+    elif kind == VOIP_KIND_VIDEO_SHM:
+        if p1 <= 0 or p2 <= 0 or len(payload) != VOIP_SHM_PTR_STRUCT.size:
+            raise ValueError(f"Invalid SHM video pointer length {len(payload)} for {p1}x{p2}")
     return kind, p1, p2, rot, payload
 
 
@@ -191,6 +231,10 @@ class PyTgCallsP2PDriver:
         self._started = False
         self._start_lock = asyncio.Lock()
 
+        self._not_in_call_exc: type[BaseException] | None = None
+        self._device_enum: Any = None
+        self._frame_cls: Any = None
+
         self._tx_audio_buf = bytearray()
         self._rx_audio_buf = bytearray()
 
@@ -212,6 +256,10 @@ class PyTgCallsP2PDriver:
         self._on_remote_hangup = on_remote_hangup
         self._on_incoming_call = on_incoming_call
 
+    def clear_buffers(self) -> None:
+        self._tx_audio_buf.clear()
+        self._rx_audio_buf.clear()
+
     async def ensure_started(self) -> Any:
         if self._started and self._pytg is not None:
             return self._pytg
@@ -221,7 +269,12 @@ class PyTgCallsP2PDriver:
 
             from ntgcalls import VideoRotation
             from pytgcalls import PyTgCalls, filters
-            from pytgcalls.types import ChatUpdate, Device, Direction, StreamFrames
+            from pytgcalls.exceptions import NotInCallError
+            from pytgcalls.types import ChatUpdate, Device, Direction, Frame, StreamFrames
+
+            self._not_in_call_exc = NotInCallError
+            self._device_enum = Device
+            self._frame_cls = Frame
 
             call_py = PyTgCalls(self._relay)
 
@@ -237,12 +290,28 @@ class PyTgCallsP2PDriver:
                 cb = self._on_audio_frame
                 if cb is None or not update.frames:
                     return
+                raw = update.frames[0].frame
+                if not raw:
+                    return
+                chat_id = int(update.chat_id)
+                raw_len = len(raw)
+                # Fast-path exact 10 ms (960 B) frames or exact multiples without bytearray churn
+                if not self._rx_audio_buf:
+                    if raw_len == VOIP_AUDIO_FRAME_BYTES:
+                        await cb(chat_id, raw if isinstance(raw, bytes) else bytes(raw))
+                        return
+                    if raw_len > VOIP_AUDIO_FRAME_BYTES and (raw_len % VOIP_AUDIO_FRAME_BYTES) == 0:
+                        is_bytes = isinstance(raw, bytes)
+                        for off in range(0, raw_len, VOIP_AUDIO_FRAME_BYTES):
+                            chunk = raw[off : off + VOIP_AUDIO_FRAME_BYTES]
+                            await cb(chat_id, chunk if is_bytes else bytes(chunk))
+                        return
                 # P2P call has a single remote peer; slice into exact 10 ms (960 B) frames
-                self._rx_audio_buf.extend(update.frames[0].frame)
+                self._rx_audio_buf.extend(raw)
                 while len(self._rx_audio_buf) >= VOIP_AUDIO_FRAME_BYTES:
                     chunk = bytes(self._rx_audio_buf[:VOIP_AUDIO_FRAME_BYTES])
                     del self._rx_audio_buf[:VOIP_AUDIO_FRAME_BYTES]
-                    await cb(int(update.chat_id), chunk)
+                    await cb(chat_id, chunk)
 
             @call_py.on_update(filters.stream_frame(Direction.INCOMING, Device.CAMERA))
             async def _on_cam_frames(_: Any, update: StreamFrames) -> None:
@@ -291,8 +360,7 @@ class PyTgCallsP2PDriver:
         from pytgcalls.types.raw import AudioParameters, VideoParameters
 
         call_py = await self.ensure_started()
-        self._tx_audio_buf.clear()
-        self._rx_audio_buf.clear()
+        self.clear_buffers()
 
         vw = int(video_width) if int(video_width) > 0 else self._default_profile.long_side
         vh = int(video_height) if int(video_height) > 0 else self._default_profile.short_side
@@ -339,46 +407,81 @@ class PyTgCallsP2PDriver:
     async def send_audio(self, user_id: int, pcm_bytes: bytes) -> None:
         if not self._started or self._pytg is None or not pcm_bytes:
             return
-        from pytgcalls.exceptions import NotInCallError
-        from pytgcalls.types import Device
+        not_in_call = self._not_in_call_exc
+        device_enum = self._device_enum
+        if not_in_call is None or device_enum is None:
+            from pytgcalls.exceptions import NotInCallError
+            from pytgcalls.types import Device
+
+            not_in_call = self._not_in_call_exc = NotInCallError
+            device_enum = self._device_enum = Device
+
+        uid = int(user_id)
+        mic = device_enum.MICROPHONE
+        pytg = self._pytg
+        pcm_len = len(pcm_bytes)
+
+        if not self._tx_audio_buf:
+            if pcm_len == VOIP_AUDIO_FRAME_BYTES:
+                try:
+                    await pytg.send_frame(uid, mic, pcm_bytes if isinstance(pcm_bytes, bytes) else bytes(pcm_bytes))
+                except not_in_call:
+                    self._tx_audio_buf.clear()
+                return
+            if pcm_len > VOIP_AUDIO_FRAME_BYTES and (pcm_len % VOIP_AUDIO_FRAME_BYTES) == 0:
+                is_bytes = isinstance(pcm_bytes, bytes)
+                for off in range(0, pcm_len, VOIP_AUDIO_FRAME_BYTES):
+                    chunk = pcm_bytes[off : off + VOIP_AUDIO_FRAME_BYTES]
+                    try:
+                        await pytg.send_frame(uid, mic, chunk if is_bytes else bytes(chunk))
+                    except not_in_call:
+                        self._tx_audio_buf.clear()
+                        return
+                return
 
         self._tx_audio_buf.extend(pcm_bytes)
         while len(self._tx_audio_buf) >= VOIP_AUDIO_FRAME_BYTES:
             chunk = bytes(self._tx_audio_buf[:VOIP_AUDIO_FRAME_BYTES])
             del self._tx_audio_buf[:VOIP_AUDIO_FRAME_BYTES]
             try:
-                await self._pytg.send_frame(int(user_id), Device.MICROPHONE, chunk)
-            except NotInCallError:
+                await pytg.send_frame(uid, mic, chunk)
+            except not_in_call:
                 self._tx_audio_buf.clear()
                 return
 
     async def send_video(self, user_id: int, width: int, height: int, i420_bytes: bytes) -> None:
         if not self._started or self._pytg is None or not i420_bytes:
             return
-        from pytgcalls.exceptions import NotInCallError
-        from pytgcalls.types import Device, Frame
+        not_in_call = self._not_in_call_exc
+        device_enum = self._device_enum
+        frame_cls = self._frame_cls
+        if not_in_call is None or device_enum is None or frame_cls is None:
+            from pytgcalls.exceptions import NotInCallError
+            from pytgcalls.types import Device, Frame
+
+            not_in_call = self._not_in_call_exc = NotInCallError
+            device_enum = self._device_enum = Device
+            frame_cls = self._frame_cls = Frame
 
         try:
             await self._pytg.send_frame(
                 int(user_id),
-                Device.CAMERA,
+                device_enum.CAMERA,
                 i420_bytes,
-                Frame.Info(width=int(width), height=int(height)),
+                frame_cls.Info(width=int(width), height=int(height)),
             )
-        except NotInCallError:
+        except not_in_call:
             return
 
     async def leave(self, user_id: int) -> None:
         if not self._started or self._pytg is None:
             return
-        self._tx_audio_buf.clear()
-        self._rx_audio_buf.clear()
+        self.clear_buffers()
         with contextlib.suppress(Exception):
             await self._pytg.leave_call(int(user_id))
 
     async def close(self) -> None:
-        self._tx_audio_buf.clear()
-        self._rx_audio_buf.clear()
+        self.clear_buffers()
 
 
 @dataclass
@@ -407,6 +510,12 @@ class BridgedCallSession:
     worker_task: asyncio.Task[None] | None = None
     media_ws: aiohttp.ClientWebSocketResponse | None = None
     closing: bool = False
+    last_ul_video_ts: float | None = None
+    shm_mm: mmap.mmap | None = None
+    shm_slot_size: int = 0
+    shm_dl_slots: tuple[int, ...] = ()
+    shm_ul_slots: tuple[int, ...] = ()
+    shm_ul_seq: int = 0
 
 
 class CallBridgeManager:
@@ -429,6 +538,7 @@ class CallBridgeManager:
         self._session: BridgedCallSession | None = None
         self._lock = asyncio.Lock()
         self._relay_me_cache: Any = None
+        self._raw_call_handler_relay: Any = None
         if self._driver is not None:
             self._bind_driver(self._driver)
 
@@ -453,15 +563,74 @@ class CallBridgeManager:
     def active_session(self) -> BridgedCallSession | None:
         return self._session
 
+    def _ensure_raw_call_handler(self) -> None:
+        """Idempotently attach a lightweight Telethon raw UpdatePhoneCall handler to `relay`."""
+        relay = self.core.relay
+        if relay is None or not hasattr(relay, "add_event_handler"):
+            return
+        if self._raw_call_handler_relay is relay:
+            return
+        old_relay = self._raw_call_handler_relay
+        if old_relay is not None and hasattr(old_relay, "remove_event_handler"):
+            with contextlib.suppress(Exception):
+                old_relay.remove_event_handler(self._on_raw_phone_call_update)
+        relay.add_event_handler(self._on_raw_phone_call_update, events.Raw(types=types.UpdatePhoneCall))
+        self._raw_call_handler_relay = relay
+
+    async def _on_raw_phone_call_update(self, update: Any) -> None:
+        """Handle incoming Telegram phone calls while PyTgCalls is still lazily unloaded."""
+        if self._driver is not None and not (
+            isinstance(self._driver, PyTgCallsP2PDriver) and not self._driver._started
+        ):
+            return
+        pc = getattr(update, "phone_call", None)
+        if not isinstance(pc, types.PhoneCallRequested):
+            return
+
+        caller_id = int(getattr(pc, "admin_id", 0) or 0)
+        owner = int(self.core.store.owner or 0)
+        sess = self._session
+
+        relay = self.core.relay
+        if relay is not None and callable(relay):
+            with contextlib.suppress(Exception):
+                await relay(
+                    functions.phone.DiscardCallRequest(
+                        peer=types.InputPhoneCall(
+                            id=int(getattr(pc, "id", 0) or 0),
+                            access_hash=int(getattr(pc, "access_hash", 0) or 0),
+                        ),
+                        duration=0,
+                        reason=types.PhoneCallDiscardReasonBusy(),
+                        connection_id=0,
+                    )
+                )
+
+        if (
+            sess is not None
+            and sess.wx_state == "ringing_in"
+            and sess.tg_state != "connected"
+            and owner
+            and caller_id == owner
+        ):
+            await self._on_tg_incoming_call(caller_id)
+            return
+
+        if owner and caller_id == owner and self.core.bot is not None:
+            with contextlib.suppress(Exception):
+                await self.core.bot.send_message(
+                    owner,
+                    "💡 当前没有待接听的微信来电。\n如需主动呼叫微信好友，请在好友会话中发送 <code>/call</code>（语音）或 <code>/vcall</code>（视频）。",
+                    parse_mode="html",
+                )
+
     async def ensure_driver_ready(self) -> None:
-        """Start PyTgCalls listener on the relay account if authorized and sync mutual contacts."""
+        """Sync mutual contacts and attach lightweight raw call listener without eagerly loading PyTgCalls."""
         if not self.core.relay_ready or self.core.relay is None:
             return
-        drv = self._get_or_create_driver()
-        if isinstance(drv, PyTgCallsP2PDriver):
-            with contextlib.suppress(Exception):
-                await drv.ensure_started()
         await self.sync_mutual_call_contacts()
+        if self._driver is None or (isinstance(self._driver, PyTgCallsP2PDriver) and not self._driver._started):
+            self._ensure_raw_call_handler()
 
     async def get_relay_summary(self) -> str:
         """Human-readable auxiliary relay account status line for `/status`."""
@@ -696,6 +865,76 @@ class CallBridgeManager:
             with contextlib.suppress(Exception):
                 await ws.send_bytes(frame)
 
+    @staticmethod
+    def _close_session_shm(sess: BridgedCallSession) -> None:
+        mm = sess.shm_mm
+        sess.shm_mm = None
+        sess.shm_slot_size = 0
+        sess.shm_dl_slots = ()
+        sess.shm_ul_slots = ()
+        sess.shm_ul_seq = 0
+        if mm is not None:
+            with contextlib.suppress(Exception):
+                mm.close()
+
+    async def _maybe_attach_shm(
+        self,
+        sess: BridgedCallSession,
+        ws: aiohttp.ClientWebSocketResponse,
+        shm_meta: Any,
+    ) -> None:
+        if not isinstance(shm_meta, dict) or sess.shm_mm is not None:
+            return
+        shm_path = str(shm_meta.get("path") or "").strip()
+        try:
+            slot_size = int(shm_meta.get("slot_size") or 0)
+        except (TypeError, ValueError):
+            return
+        dl_raw = shm_meta.get("dl_slots")
+        ul_raw = shm_meta.get("ul_slots")
+        if (
+            not shm_path
+            or slot_size <= 0
+            or not isinstance(dl_raw, list)
+            or not isinstance(ul_raw, list)
+            or not dl_raw
+            or not ul_raw
+        ):
+            return
+        try:
+            dl_slots = tuple(int(s) for s in dl_raw)
+            ul_slots = tuple(int(s) for s in ul_raw)
+        except (TypeError, ValueError):
+            return
+        all_slots = dl_slots + ul_slots
+        if any(s < 0 for s in all_slots) or (set(dl_slots) & set(ul_slots)):
+            return
+        total_slots = max(all_slots) + 1
+        map_size = slot_size * total_slots
+        if not os.path.isfile(shm_path):
+            return
+
+        fd: int | None = None
+        try:
+            fd = os.open(shm_path, os.O_RDWR)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < map_size:
+                return
+            mm = mmap.mmap(fd, map_size, access=mmap.ACCESS_WRITE)
+            sess.shm_mm = mm
+            sess.shm_slot_size = slot_size
+            sess.shm_dl_slots = dl_slots
+            sess.shm_ul_slots = ul_slots
+            sess.shm_ul_seq = 0
+            await ws.send_json({"type": "media.shm_ack"})
+        except Exception:
+            log.debug("VoIP SHM attach failed (%s); keeping WS video framing", shm_path, exc_info=True)
+            self._close_session_shm(sess)
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     async def _on_tg_video_frame(
         self,
         chat_id: int,
@@ -711,13 +950,53 @@ class CallBridgeManager:
             or sess.media != "video"
             or not sess.virtual_cam_ready
             or int(chat_id) != sess.owner_id
+            or width <= 0
+            or height <= 0
+            or not i420_bytes
         ):
             return
         ws = sess.media_ws
-        if ws is not None and not ws.closed:
-            frame = pack_voip_frame(VOIP_KIND_VIDEO, width, height, i420_bytes, rotation=rotation)
+        if ws is None or ws.closed:
+            return
+
+        # Rate-limit uplink Telegram camera frames to the active target FPS
+        now = time.monotonic()
+        target_fps = max(5, int(sess.video_fps or self.video_profile.fps))
+        if sess.last_ul_video_ts is not None and (now - sess.last_ul_video_ts) < (0.92 / target_fps):
+            return
+
+        # Drop uplink video frames under socket backpressure to keep audio low-latency & RAM bounded
+        writer = getattr(ws, "_writer", None)
+        transport = getattr(writer, "transport", None) if writer is not None else getattr(ws, "transport", None)
+        get_buf_size = getattr(transport, "get_write_buffer_size", None) if transport is not None else None
+        if callable(get_buf_size):
             with contextlib.suppress(Exception):
-                await ws.send_bytes(frame)
+                if int(get_buf_size()) > max(len(i420_bytes) * 2, 262144):
+                    return
+
+        frame: bytes | None = None
+        frame_len = len(i420_bytes)
+        mm = sess.shm_mm
+        slot_size = sess.shm_slot_size
+        ul_slots = sess.shm_ul_slots
+        if mm is not None and ul_slots and 0 < frame_len <= slot_size:
+            slot_idx = ul_slots[sess.shm_ul_seq % len(ul_slots)]
+            offset = slot_size * slot_idx
+            with contextlib.suppress(ValueError, BufferError, OSError):
+                if offset >= 0 and offset + frame_len <= len(mm):
+                    mm[offset : offset + frame_len] = i420_bytes
+                    sess.shm_ul_seq += 1
+                    ptr = VOIP_SHM_PTR_STRUCT.pack(offset, frame_len)
+                    frame = pack_voip_frame(VOIP_KIND_VIDEO_SHM, width, height, ptr, rotation=rotation)
+
+        if frame is None:
+            if sess.closing:
+                return
+            frame = pack_voip_frame(VOIP_KIND_VIDEO, width, height, i420_bytes, rotation=rotation)
+
+        sess.last_ul_video_ts = now
+        with contextlib.suppress(Exception):
+            await ws.send_bytes(frame)
 
     async def _on_tg_remote_hangup(self, chat_id: int, _status_name: str) -> None:
         sess = self._session
@@ -800,6 +1079,7 @@ class CallBridgeManager:
                                     sess.video_height = int(vmeta["height"])
                                 if int(vmeta.get("fps") or 0) > 0:
                                     sess.video_fps = int(vmeta["fps"])
+                                await self._maybe_attach_shm(sess, ws, meta.get("shm"))
                     elif msg.type == aiohttp.WSMsgType.BINARY:
                         try:
                             kind, p1, p2, _rot, payload = unpack_voip_frame(msg.data)
@@ -811,6 +1091,23 @@ class CallBridgeManager:
                             if (p1, p2) != (sess.video_width, sess.video_height):
                                 sess.video_width, sess.video_height = p1, p2
                             await drv.send_video(sess.owner_id, p1, p2, payload)
+                        elif kind == VOIP_KIND_VIDEO_SHM and sess.media == "video":
+                            mm = sess.shm_mm
+                            if mm is None:
+                                continue
+                            offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack(payload)
+                            expected = (p1 * p2 * 3) // 2
+                            if p1 <= 0 or p2 <= 0 or frame_len != expected or offset < 0 or frame_len <= 0:
+                                continue
+                            try:
+                                if offset + frame_len > len(mm):
+                                    continue
+                                raw_i420 = bytes(mm[offset : offset + frame_len])
+                            except (ValueError, BufferError, OSError):
+                                continue
+                            if (p1, p2) != (sess.video_width, sess.video_height):
+                                sess.video_width, sess.video_height = p1, p2
+                            await drv.send_video(sess.owner_id, p1, p2, raw_i420)
                     elif msg.type in (
                         aiohttp.WSMsgType.CLOSE,
                         aiohttp.WSMsgType.CLOSING,
@@ -826,6 +1123,12 @@ class CallBridgeManager:
         finally:
             if sess.media_ws is not None:
                 sess.media_ws = None
+            self._close_session_shm(sess)
+            clear_fn = getattr(drv, "clear_buffers", None)
+            if callable(clear_fn):
+                with contextlib.suppress(Exception):
+                    clear_fn()
+            _reclaim_call_memory()
 
     async def _bridge_inbound_worker(self, sess: BridgedCallSession) -> None:
         drv = self._get_or_create_driver()
@@ -994,6 +1297,8 @@ class CallBridgeManager:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
+        self._close_session_shm(sess)
+
         if hangup_tg and self._driver is not None and sess.owner_id:
             with contextlib.suppress(Exception):
                 await self._driver.leave(sess.owner_id)
@@ -1022,6 +1327,13 @@ class CallBridgeManager:
         if not detail and elapsed and elapsed > 0:
             detail = f"通话时长：<code>{_format_mmss(elapsed)}</code>"
         await self._send_or_update_card(sess, headline=headline, detail=detail, ended=True)
+
+        if self._driver is not None:
+            clear_fn = getattr(self._driver, "clear_buffers", None)
+            if callable(clear_fn):
+                with contextlib.suppress(Exception):
+                    clear_fn()
+        _reclaim_call_memory()
 
     # --- SSE event handlers from wechatd -----------------------------------
 
@@ -1159,7 +1471,7 @@ class CallBridgeManager:
         owner = int(self.core.store.owner or 0)
         if not owner:
             return {"ok": False, "message": "⚠️ 桥接尚未绑定主人账号。"}
-        if not self.core.relay_ready or self._get_or_create_driver() is None:
+        if not self.core.relay_ready or (self._driver is None and self.core.relay is None):
             return {
                 "ok": False,
                 "message": (
@@ -1326,5 +1638,10 @@ class CallBridgeManager:
                 hangup_wx=False,
                 hangup_tg=True,
             )
+        old_relay = self._raw_call_handler_relay
+        self._raw_call_handler_relay = None
+        if old_relay is not None and hasattr(old_relay, "remove_event_handler"):
+            with contextlib.suppress(Exception):
+                old_relay.remove_event_handler(self._on_raw_phone_call_update)
         if self._driver is not None:
             await self._driver.close()
