@@ -589,6 +589,7 @@ class WeChatdServer:
         raw_timeout = body.get("timeout")
         wait_timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else 120.0
 
+        t_start = time.monotonic()
         trig = await self._ui_queue.trigger_media_download(
             thread_id=thread_id,
             msg_uid=msg_uid,
@@ -600,42 +601,120 @@ class WeChatdServer:
         if not callable(wait_fn):
             return _error_response("db_not_ready", "DBWatcher does not support media landing polling", 503)
 
-        wait_kw: dict[str, Any] = {
-            "msg_uid": effective_uid,
-            "svr_id": svr_id,
-            "timeout": wait_timeout,
-        }
+        already_ready = bool(trig.get("already_ready", False))
+        ui_triggered = bool(trig.get("triggered", False))
+        baseline_size = int(trig.get("baseline_size") or 0)
+        trigger_method = str(
+            trig.get("trigger_method")
+            or ("already_ready" if already_ready else ("context_menu_button" if ui_triggered else "none"))
+        )
+        button_clicked = bool(trig["button_clicked"]) if "button_clicked" in trig else ui_triggered
+        immediate_changed = bool(trig.get("immediate_file_changed", False))
+        confirmed_download_start = button_clicked or immediate_changed
+
+        accepts_require_original = False
+        accepts_min_better = False
         try:
             sig_params = inspect.signature(wait_fn).parameters
             accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
-            if accepts_var_kw or "require_original" in sig_params:
-                wait_kw["require_original"] = bool(trig.get("triggered"))
-            if accepts_var_kw or "min_better_than_size" in sig_params:
-                wait_kw["min_better_than_size"] = int(trig.get("baseline_size") or 0)
+            accepts_require_original = accepts_var_kw or "require_original" in sig_params
+            accepts_min_better = accepts_var_kw or "min_better_than_size" in sig_params
         except (TypeError, ValueError):
             pass
 
-        info = await wait_fn(thread_id, **wait_kw)
+        def _make_wait_kw(t_sec: float, *, req_orig: bool) -> dict[str, Any]:
+            kw: dict[str, Any] = {
+                "msg_uid": effective_uid,
+                "svr_id": svr_id,
+                "timeout": max(0.0, float(t_sec)),
+            }
+            if accepts_require_original:
+                kw["require_original"] = req_orig
+            if accepts_min_better:
+                kw["min_better_than_size"] = baseline_size
+            return kw
+
+        download_started = confirmed_download_start
+        untriggered_reason = ""
+
+        if already_ready:
+            info = await wait_fn(thread_id, **_make_wait_kw(0.0, req_orig=False))
+        elif confirmed_download_start:
+            info = await wait_fn(thread_id, **_make_wait_kw(wait_timeout, req_orig=True))
+        else:
+            # No explicit download/"查看原图" button was matched: probe briefly (<=2.0s) for disk activity
+            # before committing to a long 45-120s wait so untriggered clicks never hang for two minutes!
+            probe_timeout = min(wait_timeout, 2.0)
+            info = await wait_fn(thread_id, **_make_wait_kw(probe_timeout, req_orig=True))
+            landed_size = int((info or {}).get("size") or 0)
+            landed_orig = bool((info or {}).get("is_original", False))
+            file_grew = landed_size > baseline_size
+            if landed_orig or file_grew:
+                download_started = True
+                if not landed_orig and wait_timeout > probe_timeout:
+                    rem_timeout = max(0.5, wait_timeout - (time.monotonic() - t_start))
+                    info = await wait_fn(thread_id, **_make_wait_kw(rem_timeout, req_orig=True))
+            else:
+                untriggered_reason = (
+                    "original_button_not_found"
+                    if bool(trig.get("preview_opened", False))
+                    else "preview_not_opened"
+                )
+                elapsed_ms = int((time.monotonic() - t_start) * 1000)
+                logger.warning(
+                    "Media original download not triggered: method=%s reason=%s baseline_size=%d final_size=%d elapsed_ms=%d",
+                    trigger_method,
+                    untriggered_reason,
+                    baseline_size,
+                    landed_size,
+                    elapsed_ms,
+                )
+                if info is None:
+                    return _error_response(
+                        "media_download_ui_failed",
+                        "未能在微信界面触发原文件下载（未找到下载/查看原图按钮且本地无新文件写入）",
+                        422,
+                    )
+
         if info is None:
             return _error_response(
                 "media_download_timeout",
                 "等待微信下载原文件落盘超时，请稍后重试或在手机微信查看",
                 504,
             )
-        return web.json_response(
-            {
-                "ok": True,
-                "status": "ready",
-                "msg_uid": effective_uid,
-                "triggered": bool(trig.get("triggered")),
-                "filename": str(info.get("filename") or ""),
-                "mime": str(info.get("mime") or "application/octet-stream"),
-                "size": int(info.get("size") or 0),
-                "declared_size": int(info.get("declared_size") or 0),
-                "quality": str(info.get("quality") or "original"),
-                "is_original": bool(info.get("is_original", True)),
-            }
+
+        final_size = int(info.get("size") or 0)
+        final_is_orig = bool(info.get("is_original", True))
+        final_quality = str(info.get("quality") or ("original" if final_is_orig else "attach"))
+        effective_triggered = bool(ui_triggered and (download_started or final_is_orig or final_size > baseline_size))
+        logger.info(
+            "Media fetch finished: method=%s triggered=%s is_original=%s quality=%s baseline_size=%d final_size=%d declared_size=%d elapsed_ms=%d",
+            trigger_method,
+            effective_triggered,
+            final_is_orig,
+            final_quality,
+            baseline_size,
+            final_size,
+            int(info.get("declared_size") or 0),
+            int((time.monotonic() - t_start) * 1000),
         )
+        resp_payload: dict[str, Any] = {
+            "ok": True,
+            "status": "ready" if (final_is_orig or effective_triggered or already_ready) else "partial",
+            "msg_uid": effective_uid,
+            "triggered": effective_triggered,
+            "download_started": download_started,
+            "trigger_method": trigger_method,
+            "filename": str(info.get("filename") or ""),
+            "mime": str(info.get("mime") or "application/octet-stream"),
+            "size": final_size,
+            "declared_size": int(info.get("declared_size") or 0),
+            "quality": final_quality,
+            "is_original": final_is_orig,
+        }
+        if untriggered_reason and not final_is_orig:
+            resp_payload["untriggered_reason"] = untriggered_reason
+        return web.json_response(resp_payload)
 
     async def _handle_history_item_media(self, request: web.Request) -> web.StreamResponse:
         msg_uid = request.match_info["msg_uid"]

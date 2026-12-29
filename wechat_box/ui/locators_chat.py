@@ -564,12 +564,36 @@ def _is_main_chat_top_window(node: AtspiNode) -> bool:
     return node.width >= 650 and node.height >= 480
 
 
-def is_media_preview_window_open(root: AtspiNode | None) -> bool:
-    """Return True iff a separate media preview/viewer window or dialog (not the main chat window) is open."""
+def _is_window_active_or_focused(node: AtspiNode) -> bool:
+    """Return True if top-level window `node` or any visible descendant holds `active` or `focused` state."""
+    if not node.is_visible:
+        return False
+    if "active" in node.states or "focused" in node.states:
+        return True
+    for desc in node.iter_descendants(include_self=False):
+        if desc.is_visible and ("focused" in desc.states or "active" in desc.states):
+            return True
+    return False
+
+
+def _has_main_workspace_markers(node: AtspiNode) -> bool:
+    """Return True if `node` contains main chat workspace controls (Chats/Messages lists, search, or composer)."""
+    for desc in node.iter_descendants(include_self=False):
+        if not desc.is_visible:
+            continue
+        if desc.role in {"list", "table", "scroll pane", "panel"} and desc.name.strip().lower() in _BACKGROUND_MAIN_LIST_NAMES:
+            return True
+        if (desc.role in _INPUT_ROLES or "editable" in desc.states) and desc.has_bounds:
+            return True
+    return False
+
+
+def find_media_preview_window(root: AtspiNode | None) -> AtspiNode | None:
+    """Return the active standalone media preview/viewer window (never main chat, Moments, or VoIP), or None."""
     if root is None:
-        return False
+        return None
     if detect_exit_confirm_dialog(root) or detect_file_chooser_dialog(root):
-        return False
+        return None
 
     top_candidates: list[AtspiNode] = []
     if root.role == "application":
@@ -583,34 +607,138 @@ def is_media_preview_window_open(root: AtspiNode | None) -> bool:
     elif root.is_visible and root.role in {"frame", "window", "dialog"}:
         top_candidates = [root]
 
-    main_windows = [w for w in top_candidates if _is_main_chat_top_window(w)]
+    voip_ids = _collect_voip_excluded_ids(root)
+    non_voip_tops = [w for w in top_candidates if id(w) not in voip_ids]
+    main_windows = [w for w in non_voip_tops if _is_main_chat_top_window(w)]
     main_primary: AtspiNode | None = None
     if main_windows:
-        main_primary = max(main_windows, key=lambda w: (w.width * w.height) if w.has_bounds else 0)
+        main_primary = max(
+            main_windows,
+            key=lambda w: (
+                1 if _has_main_workspace_markers(w) else 0,
+                (w.width * w.height) if w.has_bounds else 0,
+            ),
+        )
 
-    voip_ids = _collect_voip_excluded_ids(root)
-    for win in top_candidates:
-        if win is main_primary or id(win) in voip_ids:
+    any_top_active = any(_is_window_active_or_focused(w) for w in non_voip_tops)
+    for win in non_voip_tops:
+        if win is main_primary:
             continue
         wname_l = win.name.strip().lower()
         if wname_l in _MOMENTS_WINDOW_NAMES or any(k in wname_l for k in _VOIP_WINDOW_HINTS):
             continue
+        if any_top_active and not _is_window_active_or_focused(win):
+            continue
         if any(h in wname_l for h in _PREVIEW_WINDOW_NAME_HINTS):
-            return True
+            return win
         for desc in win.iter_descendants(include_self=False):
             if not desc.is_visible:
                 continue
             lbl = desc.display_text.strip().lower()
             if lbl and any(lbl == ctl or ctl in lbl for ctl in _PREVIEW_CONTROL_LABELS):
-                return True
-        if win.role in {"frame", "window"} and "active" in win.states and main_primary is not None:
-            return True
+                return win
+        if win.role in {"frame", "window"} and _is_window_active_or_focused(win) and main_primary is not None:
+            return win
 
-    return False
+    return None
+
+
+def is_media_preview_window_open(root: AtspiNode | None) -> bool:
+    """Return True iff an active/focused separate media preview/viewer window is open."""
+    return find_media_preview_window(root) is not None
+
+
+_PREVIEW_ORIGINAL_PRIMARY_HINTS: tuple[str, ...] = (
+    "查看原图",
+    "view full image",
+    "full image",
+    "original image",
+    "原图",
+)
+_PREVIEW_ORIGINAL_SECONDARY_HINTS: tuple[str, ...] = (
+    "下载",
+    "download",
+)
+_PREVIEW_BUTTON_PREFERRED_ROLES: frozenset[str] = frozenset(
+    {"push button", "button", "toggle button", "tool button", "menu item", "icon", "link"}
+)
+_PREVIEW_BUTTON_FALLBACK_ROLES: frozenset[str] = frozenset({"label", "list item", "panel", "filler"})
+
+
+def find_media_preview_original_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate the '查看原图' (e.g. '查看原图 (1.1M)') or '下载' control strictly inside the open preview window."""
+    preview_win = find_media_preview_window(root)
+    if preview_win is None:
+        return None
+
+    scored: list[tuple[int, AtspiNode]] = []
+    for node in preview_win.iter_descendants(include_self=False):
+        if not node.is_visible:
+            continue
+        if node.role not in _PREVIEW_BUTTON_PREFERRED_ROLES and node.role not in _PREVIEW_BUTTON_FALLBACK_ROLES:
+            continue
+        if node.role in {"panel", "filler"}:
+            if not node.has_bounds or node.width > 320 or node.height > 72:
+                continue
+        txt_l = node.display_text.strip().lower()
+        name_l = node.name.strip().lower()
+        combined = f"{name_l} {txt_l}".strip()
+        if not combined:
+            continue
+        first_line = combined.splitlines()[0].strip()
+        if first_line in _WINDOW_CONTROL_LABELS or "另存为" in combined or "save as" in combined:
+            continue
+
+        tier_score = 0
+        if any(txt_l == h or name_l == h for h in _PREVIEW_ORIGINAL_PRIMARY_HINTS):
+            tier_score = 300
+        elif any(h in combined for h in _PREVIEW_ORIGINAL_PRIMARY_HINTS):
+            tier_score = 240
+        elif any(txt_l == h or name_l == h for h in _PREVIEW_ORIGINAL_SECONDARY_HINTS):
+            tier_score = 160
+        elif any(h in combined for h in _PREVIEW_ORIGINAL_SECONDARY_HINTS):
+            tier_score = 120
+
+        if tier_score <= 0:
+            continue
+        if node.role in _PREVIEW_BUTTON_PREFERRED_ROLES:
+            tier_score += 30
+        if node.has_bounds:
+            tier_score += 10
+        scored.append((tier_score, node))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1]
+
+
+def inspect_media_preview_controls(root: AtspiNode | None) -> list[str]:
+    """Return a bounded, sanitized list of short UI control labels inside the open media preview window."""
+    preview_win = find_media_preview_window(root)
+    if preview_win is None:
+        return []
+    labels: list[str] = []
+    for node in preview_win.iter_descendants(include_self=False):
+        if not node.is_visible:
+            continue
+        if node.role not in {"push button", "button", "toggle button", "tool button", "menu item", "icon"}:
+            continue
+        lbl = node.display_text.splitlines()[0].strip() if node.display_text else ""
+        if not lbl or len(lbl) > 24 or lbl in labels:
+            continue
+        labels.append(lbl)
+        if len(labels) >= 12:
+            break
+    return labels
 
 
 def classify_ui_window_context(root: AtspiNode | None) -> str:
-    """Return a sanitized non-PII window/overlay classification label for Escape guards & audit logs."""
+    """Return a sanitized non-PII window/overlay classification label for Escape guards & audit logs.
+
+    Prioritizes active/focused top-level windows so an inactive background Moments (`朋友圈`) or stale
+    viewer window never overrides the currently focused main chat window.
+    """
     if root is None:
         return "unknown"
     if detect_exit_confirm_dialog(root):
@@ -621,19 +749,35 @@ def classify_ui_window_context(root: AtspiNode | None) -> str:
         return "context_menu"
     if is_media_preview_window_open(root):
         return "media_preview_window"
-    voip_ids = _collect_voip_excluded_ids(root)
-    for node in root.iter_descendants(include_self=False):
-        if id(node) in voip_ids:
-            continue
-        if node.is_visible and node.role in {"dialog", "alert"}:
-            return "modal_dialog"
-    if is_search_overlay_active(root):
-        return "search_overlay"
 
+    voip_ids = _collect_voip_excluded_ids(root)
     top_nodes = root.children if root.role == "application" else [root]
-    for node in top_nodes:
-        if not node.is_visible:
-            continue
+    visible_top_windows = [
+        n
+        for n in top_nodes
+        if n.is_visible and n.role in {"frame", "window", "dialog", "alert"} and id(n) not in voip_ids
+    ]
+    any_top_active = any(_is_window_active_or_focused(w) for w in visible_top_windows)
+
+    search_scopes = (
+        [w for w in visible_top_windows if _is_window_active_or_focused(w)]
+        if any_top_active
+        else visible_top_windows or [root]
+    )
+    for scope in search_scopes:
+        if scope.role in {"dialog", "alert"}:
+            return "modal_dialog"
+        for node in scope.iter_descendants(include_self=False):
+            if id(node) in voip_ids:
+                continue
+            if node.is_visible and node.role in {"dialog", "alert"}:
+                return "modal_dialog"
+
+    for scope in search_scopes:
+        if is_search_overlay_active(scope):
+            return "search_overlay"
+
+    for node in search_scopes:
         if node.role in {"frame", "window"} and node.name.strip().lower() in _MOMENTS_WINDOW_NAMES:
             return "moments_window"
     return "main_window"
@@ -1120,6 +1264,170 @@ def find_voice_button(root: AtspiNode) -> AtspiNode | None:
     return best
 
 
+def _resolve_main_workspace_frame(root: AtspiNode) -> AtspiNode:
+    """Return the primary main chat window inside `root` when `root` is an `application`, else `root`."""
+    if root.role == "application":
+        voip_ids = _collect_voip_excluded_ids(root)
+        mains = [
+            c
+            for c in root.children
+            if c.is_visible and id(c) not in voip_ids and _is_main_chat_top_window(c)
+        ]
+        if mains:
+            return max(
+                mains,
+                key=lambda w: (
+                    1 if _has_main_workspace_markers(w) else 0,
+                    (w.width * w.height) if w.has_bounds else 0,
+                ),
+            )
+    return root
+
+
+def detect_messages_viewport_bounds(root: AtspiNode) -> tuple[int, int, int, int]:
+    """Dynamically determine `(pane_left, pane_top, pane_right, pane_bottom)` of the active message list."""
+    main_win = _resolve_main_workspace_frame(root)
+    win_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    win_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    win_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    win_h = main_win.height if main_win.has_bounds else (root.height if root.has_bounds else 800)
+
+    voip_ids = _collect_voip_excluded_ids(root)
+    best_msg_box: AtspiNode | None = None
+    for node in main_win.iter_descendants():
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+            continue
+        if node.role not in {"list", "panel", "scroll pane", "table"}:
+            continue
+        if node.name.strip().lower() in {"messages", "消息", "消息列表", "chat messages"}:
+            if node.width >= 200 and node.height >= 120 and node.x >= win_x + 180:
+                if best_msg_box is None or (node.width * node.height) > (best_msg_box.width * best_msg_box.height):
+                    best_msg_box = node
+
+    if best_msg_box is not None:
+        return (best_msg_box.x, best_msg_box.y, best_msg_box.right, best_msg_box.bottom)
+
+    pane_left = _detect_chat_pane_min_x(main_win, win_x, win_w)
+    pane_top = win_y + 80
+    pane_right = win_x + win_w
+    min_lower_y = win_y + int(win_h * 0.45)
+    limit_ys: list[int] = []
+
+    for node in main_win.iter_descendants():
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+            continue
+        if (
+            node.role in {"push button", "button", "toggle button", "icon"}
+            and node.x >= pane_left - 8
+            and node.y >= min_lower_y
+            and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
+        ):
+            limit_ys.append(node.y - 2)
+
+    input_box = find_chat_input_box(main_win)
+    if input_box is not None and input_box.has_bounds and input_box.y >= min_lower_y:
+        limit_ys.append(input_box.y - 2)
+
+    pane_bottom = min(limit_ys) if limit_ys else (win_y + int(win_h * 0.825))
+    pane_bottom = max(pane_top + 120, pane_bottom)
+    return (pane_left, pane_top, pane_right, pane_bottom)
+
+
+_SYSTEM_ROW_TEXT_RE = re.compile(r"^(?:\d{1,2}:\d{2}|昨天\s*\d{1,2}:\d{2}|星期.\s*\d{1,2}:\d{2})$")
+_SYSTEM_ROW_KEYWORDS: tuple[str, ...] = (
+    "撤回了一条消息",
+    "recalled a message",
+    "拍了拍",
+    "以下为新消息",
+    "以上是打招呼的内容",
+)
+
+
+def list_chat_message_rows(root: AtspiNode) -> list[AtspiNode]:
+    """Return top-to-bottom full-width `list item` message rows inside WeChat's `消息` (`Messages`) list."""
+    main_win = _resolve_main_workspace_frame(root)
+    pane_left, pane_top, pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
+    pane_w = max(200, pane_right - pane_left)
+    voip_ids = _collect_voip_excluded_ids(root)
+
+    msg_containers = [
+        n
+        for n in main_win.iter_descendants()
+        if n.is_visible
+        and n.has_bounds
+        and id(n) not in voip_ids
+        and n.role in {"list", "table", "scroll pane", "panel"}
+        and n.name.strip().lower() in {"messages", "消息", "消息列表", "chat messages"}
+        and n.width >= 200
+    ]
+    search_scopes = msg_containers if msg_containers else [main_win]
+
+    raw_rows: list[AtspiNode] = []
+    seen_ids: set[int] = set()
+    for scope in search_scopes:
+        for node in scope.iter_descendants(include_self=False):
+            if id(node) in seen_ids or id(node) in voip_ids or not node.is_visible or not node.has_bounds:
+                continue
+            if node.role not in {"list item", "table cell", "tree item"}:
+                continue
+            if node.x < pane_left - 6 or node.right > pane_right + 12:
+                continue
+            if node.bottom <= pane_top + 12 or node.y >= pane_bottom - 4:
+                continue
+            if node.y < pane_top - 48 or node.bottom > pane_bottom + 48:
+                continue
+            if node.width < int(pane_w * 0.72) or node.height < 36:
+                continue
+            txt = node.display_text.strip()
+            if txt:
+                txt_l = txt.lower()
+                if _SYSTEM_ROW_TEXT_RE.match(txt) or (
+                    node.height <= 44 and any(k in txt_l for k in _SYSTEM_ROW_KEYWORDS)
+                ):
+                    continue
+            seen_ids.add(id(node))
+            raw_rows.append(node)
+
+    raw_rows.sort(key=lambda r: (r.y, r.center[1]))
+    deduped: list[AtspiNode] = []
+    for row in raw_rows:
+        if deduped and abs(row.y - deduped[-1].y) < 10 and abs(row.bottom - deduped[-1].bottom) < 10:
+            continue
+        deduped.append(row)
+    return deduped
+
+
+def compute_row_bubble_anchor(
+    row_bounds: tuple[int, int, int, int],
+    *,
+    is_outbound: bool,
+    is_group: bool = False,
+    pane_bounds: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int]:
+    """Compute a safe click coordinate inside an incoming (left) or outgoing (right) full-width message row."""
+    rx, ry, rw, rh = row_bounds
+    if pane_bounds is not None:
+        p_left, p_top, p_right, p_bottom = pane_bounds
+        eff_left = max(rx, p_left)
+        eff_right = min(rx + rw, p_right)
+        vis_top = max(ry, p_top)
+        vis_bot = min(ry + rh, p_bottom)
+    else:
+        eff_left, eff_right = rx, rx + rw
+        vis_top, vis_bot = ry, ry + rh
+
+    if not is_outbound:
+        ax = min(eff_right - 24, eff_left + 98)
+    else:
+        ax = max(eff_left + 24, eff_right - 98)
+
+    top_pad = 24 if (is_group or rh >= 80) else 10
+    bot_pad = 10
+    ideal_y = ry + top_pad + max(8, (rh - top_pad - bot_pad) // 2)
+    ay = max(vis_top + 8, min(vis_bot - 8, ideal_y))
+    return (ax, ay)
+
+
 def find_payment_bubble(
     root: AtspiNode,
     *,
@@ -1139,14 +1447,16 @@ def find_payment_bubble(
 
     generic_hints = ("转账", "待你收款", "收款") if kind == "transfer" else ("红包", "微信红包", "恭喜发财")
     scored: list[tuple[int, int, AtspiNode]] = []
+    main_win = _resolve_main_workspace_frame(root)
+    pane_left, pane_top, _pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
     voip_ids = _collect_voip_excluded_ids(root)
 
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
             continue
-        if node.x < 300 or node.y < 85 or node.bottom > 625:
+        if node.x < pane_left - 4 or node.y < pane_top - 4 or node.bottom > pane_bottom + 6:
             continue
         combined = f"{node.name} {node.text}".strip().lower()
         if not combined:
@@ -1214,19 +1524,22 @@ def find_outgoing_message_bubble(
     hint_text: str = "",
     outbound_offset: int = 0,
 ) -> AtspiNode | None:
-    """Locate a self-sent (right-aligned) message bubble in the active chat viewport."""
+    """Locate a self-sent (right-aligned) narrow message bubble in the active chat viewport."""
     clean_hint = (hint_text or "").strip().lower()
-    root_x = root.x if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    pane_left, pane_top, pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
+    pane_w = max(200, pane_right - pane_left)
     right_threshold_center = root_x + int(root_w * 0.56)
     right_threshold_edge = root_x + int(root_w * 0.66)
-    avatar_col_x = root_x + root_w - 75
+    avatar_col_x = pane_right - 75
 
     text_matches: list[tuple[int, int, AtspiNode]] = []
     right_bubbles: list[AtspiNode] = []
     voip_ids = _collect_voip_excluded_ids(root)
 
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
@@ -1238,11 +1551,12 @@ def find_outgoing_message_bubble(
             and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
         ):
             continue
-        if node.x < root_x + 320 or node.y < 85 or node.bottom > 630:
+        if node.x < pane_left - 4 or node.y < pane_top - 4 or node.bottom > pane_bottom + 6:
             continue
         if node.width < 20 or node.height < 18:
             continue
-        if node.width >= int(root_w * 0.60) and node.height >= 260:
+        # Exclude full-width QListView `list item` rows & outer message containers from narrow side bubbles
+        if node.width >= int(pane_w * 0.75):
             continue
         if node.x >= avatar_col_x and node.width <= 56 and node.height <= 56:
             continue
@@ -1312,16 +1626,18 @@ def find_voice_message_bubble(
     if is_outbound:
         return find_outgoing_message_bubble(root, hint_text="", outbound_offset=side_offset)
 
-    root_x = root.x if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    left_min_x = root_x + 320
-    left_avatar_max_x = root_x + 375
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    pane_left, pane_top, pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
+    pane_w = max(200, pane_right - pane_left)
+    left_avatar_max_x = pane_left + 74
     right_threshold_center = root_x + int(root_w * 0.56)
     right_threshold_edge = root_x + int(root_w * 0.66)
 
     left_bubbles: list[AtspiNode] = []
     voip_ids = _collect_voip_excluded_ids(root)
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
@@ -1333,11 +1649,11 @@ def find_voice_message_bubble(
             and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
         ):
             continue
-        if node.x < left_min_x or node.y < 85 or node.bottom > 630:
+        if node.x < pane_left - 4 or node.y < pane_top - 4 or node.bottom > pane_bottom + 6:
             continue
         if node.width < 20 or node.height < 18:
             continue
-        if node.width >= int(root_w * 0.60) and node.height >= 260:
+        if node.width >= int(pane_w * 0.75):
             continue
         if node.x < left_avatar_max_x and node.width <= 56 and node.height <= 56:
             continue
@@ -1435,15 +1751,17 @@ def find_chat_message_bubble(
     side_offset: int = 0,
     hint_text: str = "",
 ) -> AtspiNode | None:
-    """Locate an incoming (left) or outgoing (right) message bubble by text hint or side-relative offset."""
+    """Locate an incoming (left) or outgoing (right) narrow message bubble by text hint or side-relative offset."""
     if is_outbound:
         return find_outgoing_message_bubble(root, hint_text=hint_text, outbound_offset=side_offset)
 
     clean_hint = (hint_text or "").strip().lower()
-    root_x = root.x if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    left_min_x = root_x + 320
-    left_avatar_max_x = root_x + 375
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    pane_left, pane_top, pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
+    pane_w = max(200, pane_right - pane_left)
+    left_avatar_max_x = pane_left + 74
     right_threshold_center = root_x + int(root_w * 0.56)
     right_threshold_edge = root_x + int(root_w * 0.66)
 
@@ -1451,7 +1769,7 @@ def find_chat_message_bubble(
     left_bubbles: list[AtspiNode] = []
     voip_ids = _collect_voip_excluded_ids(root)
 
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
@@ -1463,11 +1781,12 @@ def find_chat_message_bubble(
             and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
         ):
             continue
-        if node.x < left_min_x or node.y < 85 or node.bottom > 630:
+        if node.x < pane_left - 4 or node.y < pane_top - 4 or node.bottom > pane_bottom + 6:
             continue
         if node.width < 20 or node.height < 18:
             continue
-        if node.width >= int(root_w * 0.60) and node.height >= 260:
+        # Exclude full-width QListView `list item` rows & outer message containers from narrow side bubbles
+        if node.width >= int(pane_w * 0.75):
             continue
         if node.x < left_avatar_max_x and node.width <= 56 and node.height <= 56:
             continue
@@ -1736,10 +2055,12 @@ def inspect_friend_accept_dialog(root: AtspiNode | None) -> dict[str, AtspiNode 
 __all__ = [
     "_WINDOW_CONTROL_LABELS",
     "classify_ui_window_context",
+    "compute_row_bubble_anchor",
     "detect_exit_confirm_dialog",
     "detect_file_chooser_dialog",
     "detect_login_state",
     "detect_logout_reason",
+    "detect_messages_viewport_bounds",
     "find_chat_input_box",
     "find_chat_message_bubble",
     "find_contacts_nav_button",
@@ -1747,6 +2068,8 @@ __all__ = [
     "find_context_menu_revoke_item",
     "find_friend_request_accept_button",
     "find_logout_notice_dismiss_button",
+    "find_media_preview_original_button",
+    "find_media_preview_window",
     "find_mention_popup_candidates",
     "find_message_avatar_coords",
     "find_new_friends_entry",
@@ -1760,10 +2083,12 @@ __all__ = [
     "find_voice_button",
     "find_voice_message_bubble",
     "inspect_friend_accept_dialog",
+    "inspect_media_preview_controls",
     "inspect_payment_modal",
     "inspect_voice_context_menu",
     "is_context_menu_open",
     "is_media_preview_window_open",
     "is_search_overlay_active",
+    "list_chat_message_rows",
     "read_active_chat_title",
 ]

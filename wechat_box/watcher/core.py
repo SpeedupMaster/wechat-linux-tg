@@ -43,6 +43,7 @@ _IN_CREATE = 0x00000100
 _IN_WATCH_MASK = _IN_MODIFY | _IN_CLOSE_WRITE | _IN_MOVED_TO | _IN_CREATE
 
 _MEDIA_MSG_TYPES = frozenset({"image", "voice", "video", "file", "sticker"})
+_RUNTIME_NEW_TABLE_HISTORY_GRACE_SEC = 5
 
 
 class _LinuxInotifyWatcher:
@@ -138,6 +139,7 @@ class DBWatcher:
         ensure_dat_aes_key_fn: Callable[[], bytes | None] | None = None,
         self_wxid: str = "",
         self_nickname: str = "",
+        started_at_unix: int | None = None,
     ) -> None:
         self.pool = pool
         self.event_db_path = Path(event_db_path)
@@ -186,6 +188,10 @@ class DBWatcher:
         self._table_cols_cache: dict[tuple[str, str], set[str]] = {}
         self._db_sigs: dict[str, tuple[int, int, int, int]] = {}
         self._tail_row_states: dict[tuple[str, str], dict[int, tuple[str, str, str]]] = {}
+        self._started_at_unix: int = int(time.time()) if started_at_unix is None else int(started_at_unix)
+        self._initial_watermark_done: bool = bool(self.bootstrap_from_zero)
+        self._fmsg_initial_watermark_done: bool = bool(self.bootstrap_from_zero)
+        self._pending_svr_ids: set[tuple[str, str]] = set()
 
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -249,6 +255,10 @@ class DBWatcher:
                 self._table_cols_cache.clear()
                 self._db_sigs.clear()
                 self._last_fs_sig.clear()
+                self._pending_svr_ids.clear()
+                self._started_at_unix = int(time.time())
+                self._initial_watermark_done = bool(self.bootstrap_from_zero)
+                self._fmsg_initial_watermark_done = bool(self.bootstrap_from_zero)
                 self._inspector.clear_caches()
                 self._event_store.reset_account_state()
 
@@ -684,12 +694,14 @@ class DBWatcher:
             msg_dbs = self._list_message_dbs()
             emitted = 0
             any_db_readable = False
+            any_msg_db_readable = False
             incoming_ts_by_thread: dict[str, int] = {}
 
             for db_rel in msg_dbs:
                 curr_sig = self._db_file_signature(db_rel)
                 if not force and curr_sig is not None and self._db_sigs.get(db_rel) == curr_sig:
                     any_db_readable = True
+                    any_msg_db_readable = True
                     continue
 
                 try:
@@ -698,6 +710,7 @@ class DBWatcher:
                         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
                     )
                     any_db_readable = True
+                    any_msg_db_readable = True
                 except Exception as exc:
                     logger.debug("Skipping unreadable message DB %s: %s", db_rel, exc)
                     continue
@@ -714,9 +727,10 @@ class DBWatcher:
                         thread_id = name_map.get(table_name.lower(), "")
 
                     cursor = self._get_cursor(db_rel, table_name)
+                    is_runtime_new_table = False
 
                     if cursor is None:
-                        if not self.bootstrap_from_zero:
+                        if not self.bootstrap_from_zero and not self._initial_watermark_done:
                             max_rows = self.pool.query(
                                 db_rel,
                                 f'SELECT COALESCE(MAX(local_id), 0) AS max_id FROM "{table_name}"',
@@ -724,9 +738,22 @@ class DBWatcher:
                             max_id = int(max_rows[0]["max_id"]) if max_rows else 0
                             self._set_cursor(db_rel, table_name, max_id)
                             self._seed_tail_window(db_rel, table_name, thread_id, name_map)
+                            logger.info(
+                                "DBWatcher table cursor initialized: db=%s table=%s phase=startup_high_watermark cursor=%d",
+                                db_rel,
+                                table_name,
+                                max_id,
+                            )
                             continue
                         cursor = 0
+                        is_runtime_new_table = not self.bootstrap_from_zero
                         self._set_cursor(db_rel, table_name, 0)
+                        logger.info(
+                            "DBWatcher discovered new message table: db=%s table=%s phase=%s initial_cursor=0",
+                            db_rel,
+                            table_name,
+                            "runtime_new_table" if is_runtime_new_table else "bootstrap_zero",
+                        )
                     else:
                         emitted += self._check_tail_mutations(
                             db_rel,
@@ -746,6 +773,11 @@ class DBWatcher:
                         continue
 
                     max_seen = cursor
+                    table_emitted = 0
+                    skipped_history = 0
+                    skipped_dup = 0
+                    history_cutoff_ts = self._started_at_unix - _RUNTIME_NEW_TABLE_HISTORY_GRACE_SEC
+
                     for raw_row in new_rows:
                         row_local_id = int(raw_row.get("local_id", 0))
                         if row_local_id > max_seen:
@@ -776,14 +808,28 @@ class DBWatcher:
                         event_type = parsed["event_type"]
                         data = parsed["data"]
                         media_hints = parsed["media_hints"]
+                        row_svr_id = str(data.get("svr_id") or "").strip()
                         self._record_tail_state(
                             db_rel,
                             table_name,
                             row_local_id,
                             event_type,
                             str(data.get("msg_type") or ""),
-                            str(data.get("svr_id") or ""),
+                            row_svr_id,
                         )
+
+                        if is_runtime_new_table:
+                            raw_ctime = int(
+                                data.get("create_time")
+                                or raw_row.get("create_time")
+                                or raw_row.get("CreateTime")
+                                or 0
+                            )
+                            if raw_ctime > 10_000_000_000:
+                                raw_ctime //= 1000
+                            if 0 < raw_ctime < history_cutoff_ts:
+                                skipped_history += 1
+                                continue
 
                         if event_type == "message.ignored":
                             continue
@@ -791,9 +837,19 @@ class DBWatcher:
                         if event_type == "friend_request.created":
                             if self._record_and_emit_friend_request(data):
                                 emitted += 1
+                                table_emitted += 1
                             continue
 
                         if event_type == "message.created":
+                            if row_svr_id and row_svr_id != "0":
+                                svr_pair = (effective_thread, row_svr_id)
+                                if (
+                                    svr_pair in self._pending_svr_ids
+                                    or self._event_store.has_emitted_message_svr_id(effective_thread, row_svr_id)
+                                ):
+                                    skipped_dup += 1
+                                    continue
+
                             data["is_muted"] = bool(
                                 (self._contacts_cache.get(effective_thread) or {}).get("is_muted")
                                 or self._session_mutes.get(effective_thread, False)
@@ -807,6 +863,8 @@ class DBWatcher:
 
                         if event_type == "message.created" and data.get("msg_type") in _MEDIA_MSG_TYPES:
                             self._enrich_sticker_cdn_meta(data, media_hints)
+                            if row_svr_id and row_svr_id != "0":
+                                self._pending_svr_ids.add((effective_thread, row_svr_id))
                             dispatched_now = self._handle_media_message(
                                 data,
                                 media_hints,
@@ -814,14 +872,30 @@ class DBWatcher:
                             )
                             if dispatched_now:
                                 emitted += 1
+                                table_emitted += 1
                         else:
                             self.emit_event(event_type, data)
                             emitted += 1
+                            table_emitted += 1
 
                     self._set_cursor(db_rel, table_name, max_seen)
+                    if is_runtime_new_table or skipped_dup > 0:
+                        logger.info(
+                            "DBWatcher message table scan complete: db=%s table=%s cursor=%d rows=%d emitted=%d skipped_history=%d skipped_dup=%d",
+                            db_rel,
+                            table_name,
+                            max_seen,
+                            len(new_rows),
+                            table_emitted,
+                            skipped_history,
+                            skipped_dup,
+                        )
 
                 if curr_sig is not None:
                     self._db_sigs[db_rel] = curr_sig
+
+            if any_msg_db_readable and not self._initial_watermark_done:
+                self._initial_watermark_done = True
 
             emitted += self._poll_fmessage_table(force=force)
 
@@ -870,14 +944,16 @@ class DBWatcher:
             return 0
 
         emitted = 0
+        history_cutoff_ts = self._started_at_unix - _RUNTIME_NEW_TABLE_HISTORY_GRACE_SEC
         for tname in ("fmessage_msginfo", "FMessageMsgInfo"):
             if tname not in tables:
                 continue
             cursor_key = f"__fmsg__:{tname}"
             cursor = self._get_cursor(contact_db, cursor_key)
+            is_runtime_new_fmsg = False
             try:
                 if cursor is None:
-                    if not self.bootstrap_from_zero:
+                    if not self.bootstrap_from_zero and not self._fmsg_initial_watermark_done:
                         max_rows = self.pool.query(
                             contact_db,
                             f'SELECT COALESCE(MAX(rowid), 0) AS max_id FROM "{tname}"',
@@ -886,6 +962,7 @@ class DBWatcher:
                         self._set_cursor(contact_db, cursor_key, max_id)
                         continue
                     cursor = 0
+                    is_runtime_new_fmsg = not self.bootstrap_from_zero
                     self._set_cursor(contact_db, cursor_key, 0)
 
                 rows = self.pool.query(
@@ -905,6 +982,11 @@ class DBWatcher:
                 is_sender_val = row.get("is_sender", row.get("isSender", 0))
                 if is_sender_val is not None and int(is_sender_val or 0) != 0:
                     continue
+                ctime = int(row.get("create_time", row.get("createTime", 0)) or 0)
+                if ctime > 10_000_000_000:
+                    ctime //= 1000
+                if is_runtime_new_fmsg and 0 < ctime < history_cutoff_ts:
+                    continue
                 raw_msg = row.get("msg_content", row.get("msgContent", row.get("content", "")))
                 dec_msg = decompress_wcdb_field(raw_msg)
                 xml_str = (
@@ -915,7 +997,6 @@ class DBWatcher:
                 if not xml_str:
                     continue
                 talker = str(row.get("talker") or row.get("username") or "").strip()
-                ctime = int(row.get("create_time", row.get("createTime", 0)) or 0)
                 fr = parse_friend_request_xml(
                     xml_str,
                     local_id=rid,
@@ -927,6 +1008,7 @@ class DBWatcher:
             if max_seen > int(cursor):
                 self._set_cursor(contact_db, cursor_key, max_seen)
 
+        self._fmsg_initial_watermark_done = True
         if curr_sig is not None:
             self._db_sigs[fmsg_sig_key] = curr_sig
         return emitted
@@ -1201,7 +1283,13 @@ class DBWatcher:
                     media["cdn_url"] = cand_url
         data["media"] = media
         self._record_media_index(data, full_path, thumb_path)
-        self.emit_event("message.created", data)
+        try:
+            self.emit_event("message.created", data)
+        finally:
+            tid_s = str(data.get("thread_id") or "").strip()
+            svr_s = str(data.get("svr_id") or "").strip()
+            if tid_s and svr_s:
+                self._pending_svr_ids.discard((tid_s, svr_s))
 
     def _schedule_media_wait(self, data: dict[str, Any], media_hints: dict[str, Any]) -> None:
         loop = self._loop
@@ -1280,10 +1368,22 @@ class DBWatcher:
     def resolve_media(self, msg_uid: str, tier: str = "full") -> dict[str, Any] | None:
         """Resolve local file metadata for `GET /v1/media/{msg_uid}?tier=thumb|full`."""
         row = self._event_store.get_media_index_row(msg_uid)
+        if row is None and ":" in (msg_uid or ""):
+            tid_guess = msg_uid.rpartition(":")[0].strip()
+            if tid_guess:
+                self.get_message_item(tid_guess, msg_uid=msg_uid, force_refresh=True)
+                row = self._event_store.get_media_index_row(msg_uid)
         if row is None:
             return None
 
         thread_id, local_id, msg_type, full_s, thumb_s, filename, mime, is_dat, meta_json = row
+        if tier == "full" and (not full_s or not Path(full_s).is_file()):
+            # Re-probe disk in case WeChat landed `msg/attach/.../<id>.dat` after the initial 3s event window
+            self.get_message_item(str(thread_id), msg_uid=msg_uid, force_refresh=True)
+            refreshed = self._event_store.get_media_index_row(msg_uid)
+            if refreshed is not None:
+                thread_id, local_id, msg_type, full_s, thumb_s, filename, mime, is_dat, meta_json = refreshed
+
         chosen_s = thumb_s if tier == "thumb" and thumb_s else full_s
         if tier == "thumb" and not chosen_s:
             chosen_s = full_s

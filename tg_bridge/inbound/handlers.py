@@ -1352,6 +1352,8 @@ class InboundHandlersMixin:
         is_original_confirmed = bool(media.get("is_original", True)) if available else False
 
         try:
+            auto_fetch_attempted = False
+            auto_fetch_succeeded = False
             # Automatically trigger WeChat native "查看原图" for incoming images when original HD file hasn't landed yet
             if (
                 msg_type == "image"
@@ -1360,6 +1362,7 @@ class InboundHandlersMixin:
                 and (not available or (has_original_flag and not is_original_confirmed))
                 and callable(getattr(self.wechat, "fetch_media", None))
             ):
+                auto_fetch_attempted = True
                 try:
                     auto_fetch_res = await self.wechat.fetch_media(
                         msg_uid,
@@ -1368,6 +1371,7 @@ class InboundHandlersMixin:
                         timeout=45.0,
                     )
                     if isinstance(auto_fetch_res, dict) and auto_fetch_res.get("ok", True):
+                        auto_fetch_succeeded = True
                         msg_uid = str(auto_fetch_res.get("msg_uid") or msg_uid)
                         available = True
                         has_original_flag = True
@@ -1385,7 +1389,12 @@ class InboundHandlersMixin:
                 except Exception as exc:
                     log.debug("Auto-fetch original image skipped for %s: %s", msg_uid, exc)
 
-            if msg_uid and available:
+            # Even if initial SSE reported `available=False` and UI auto-fetch failed (e.g. 422),
+            # WeChat may have landed `msg/attach/.../<id>.dat` asynchronously in the meantime—probe `tier="full"` first!
+            if msg_uid and (available or (msg_type == "image" and auto_fetch_attempted)):
+                if not available and not auto_fetch_succeeded:
+                    has_original_flag = True
+                    is_original_confirmed = False
                 if (
                     declared_size > STREAM_MEDIA_THRESHOLD_BYTES
                     and callable(getattr(self.wechat, "download_media_to_file", None))

@@ -39,10 +39,12 @@ from wechat_box.ui.atspi_driver import (
 from wechat_box.ui.locators_chat import (
     _WINDOW_CONTROL_LABELS,
     classify_ui_window_context,
+    compute_row_bubble_anchor,
     detect_exit_confirm_dialog,
     detect_file_chooser_dialog,
     detect_login_state,
     detect_logout_reason,
+    detect_messages_viewport_bounds,
     find_chat_input_box,
     find_chat_message_bubble,
     find_contacts_nav_button,
@@ -50,6 +52,8 @@ from wechat_box.ui.locators_chat import (
     find_context_menu_revoke_item,
     find_friend_request_accept_button,
     find_logout_notice_dismiss_button,
+    find_media_preview_original_button,
+    find_media_preview_window,
     find_mention_popup_candidates,
     find_message_avatar_coords,
     find_new_friends_entry,
@@ -63,8 +67,11 @@ from wechat_box.ui.locators_chat import (
     find_voice_button,
     find_voice_message_bubble,
     inspect_friend_accept_dialog,
+    inspect_media_preview_controls,
     inspect_payment_modal,
     inspect_voice_context_menu,
+    is_context_menu_open,
+    list_chat_message_rows,
     read_active_chat_title,
 )
 from wechat_box.ui.locators_moments import (
@@ -81,12 +88,14 @@ from wechat_box.ui.locators_voip import find_voip_dial_button, inspect_voip_wind
 from wechat_box.ui.models import AtspiNode, titles_match
 from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
+    find_media_bubble_pillow,
     find_orange_payment_bubble_pillow,
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
     find_voice_bubble_pillow,
     find_voip_action_buttons_pillow,
     match_template_pillow,
+    refine_bubble_point_in_rows_pillow,
 )
 from wechat_box.x11_input import JitterConfig, micro_jitter
 
@@ -985,29 +994,121 @@ class UIQueue:
             else:
                 await self._x11.type_text(" ")
 
-    async def _locate_chat_bubble_coords(
+    async def _locate_chat_bubble_with_diag(
         self,
         root: AtspiNode,
         *,
         is_outbound: bool,
         side_offset: int,
+        total_offset: int = 0,
         hint_text: str = "",
-    ) -> tuple[AtspiNode | None, tuple[int, int] | None]:
+        msg_type: str = "",
+        is_group: bool = False,
+    ) -> tuple[AtspiNode | None, tuple[int, int] | None, str, tuple[int, int, int, int]]:
+        viewport = detect_messages_viewport_bounds(root)
+        rows = list_chat_message_rows(root)
         bubble = find_chat_message_bubble(
             root,
             is_outbound=is_outbound,
             side_offset=side_offset,
             hint_text=hint_text,
         )
-        coords: tuple[int, int] | None = bubble.center if (bubble is not None and bubble.has_bounds) else None
-        if coords is None:
+        if bubble is not None and bubble.has_bounds and rows:
+            newer_full_rows = sum(1 for r in rows if r.y >= bubble.bottom - 4)
+            if newer_full_rows > max(0, int(total_offset)):
+                # Narrow AT-SPI text node belongs to an older row above a delegate-painted media row
+                bubble = None
+
+        if bubble is not None and bubble.has_bounds:
+            return bubble, bubble.center, "atspi_bubble", viewport
+
+        screen: bytes | None = None
+        if rows:
             screen = await self._x11.capture_screen_png()
+            if screen:
+                refined = await asyncio.to_thread(
+                    refine_bubble_point_in_rows_pillow,
+                    screen,
+                    [r.bounds for r in rows],
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    total_offset=total_offset,
+                    pane_bounds=viewport,
+                )
+                if refined is not None:
+                    row_idx, pt = refined
+                    return rows[row_idx], pt, "atspi_row_pillow", viewport
+
+            pos = len(rows) - 1 - max(0, int(total_offset))
+            if 0 <= pos < len(rows):
+                target_row = rows[pos]
+                anchor_pt = compute_row_bubble_anchor(
+                    target_row.bounds,
+                    is_outbound=is_outbound,
+                    is_group=is_group,
+                    pane_bounds=viewport,
+                )
+                return target_row, anchor_pt, "atspi_row_anchor", viewport
+
+        if screen is None:
+            screen = await self._x11.capture_screen_png()
+        if screen:
+            norm_mtype = (msg_type or "").strip().lower()
+            is_visual_media = norm_mtype in {"image", "video", "file", "sticker"}
+            if is_visual_media:
+                media_pt = await asyncio.to_thread(
+                    find_media_bubble_pillow,
+                    screen,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    viewport=viewport,
+                )
+                if media_pt is not None:
+                    return None, media_pt, "pillow_media", viewport
+
             coords = await asyncio.to_thread(
                 find_chat_bubble_pillow,
                 screen,
                 is_outbound=is_outbound,
                 side_offset=side_offset,
+                viewport=viewport,
             )
+            if coords is not None:
+                return None, coords, "pillow_bubble", viewport
+
+            if not is_visual_media:
+                media_pt = await asyncio.to_thread(
+                    find_media_bubble_pillow,
+                    screen,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    viewport=viewport,
+                )
+                if media_pt is not None:
+                    return None, media_pt, "pillow_media", viewport
+
+        return None, None, "none", viewport
+
+    async def _locate_chat_bubble_coords(
+        self,
+        root: AtspiNode,
+        *,
+        is_outbound: bool,
+        side_offset: int,
+        total_offset: int = 0,
+        hint_text: str = "",
+        msg_type: str = "",
+        is_group: bool = False,
+    ) -> tuple[AtspiNode | None, tuple[int, int] | None]:
+        bubble, coords, _kind, _vp = await self._locate_chat_bubble_with_diag(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            total_offset=total_offset,
+            hint_text=hint_text,
+            msg_type=msg_type,
+            is_group=is_group,
+        )
         return bubble, coords
 
     async def _revoke_in_active_chat(
@@ -1288,19 +1389,24 @@ class UIQueue:
 
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("text") or meta.get("filename") or "").strip()
-        bubble, coords = await self._locate_chat_bubble_coords(
+        bubble, coords, _loc_kind, vp = await self._locate_chat_bubble_with_diag(
             root,
             is_outbound=is_outbound,
             side_offset=side_offset,
+            total_offset=total_offset,
             hint_text=hint,
+            msg_type=str(meta.get("msg_type") or ""),
+            is_group=thread_id.endswith("@chatroom"),
         )
         if coords is None:
             return False
 
+        pane_w = max(200, vp[2] - vp[0])
+        narrow_bubble = bubble if (bubble is not None and bubble.has_bounds and bubble.width < int(pane_w * 0.72)) else None
         voip_bounds = await self._get_active_voip_bounds()
         if voip_bounds is not None:
-            if bubble is not None and bubble.has_bounds:
-                safe_pt = pick_unoccluded_click_point(bubble.bounds, voip_bounds)
+            if narrow_bubble is not None and narrow_bubble.has_bounds:
+                safe_pt = pick_unoccluded_click_point(narrow_bubble.bounds, voip_bounds)
             elif not is_point_occluded(coords, voip_bounds):
                 safe_pt = coords
             else:
@@ -2987,8 +3093,12 @@ class UIQueue:
                     "ok": True,
                     "triggered": False,
                     "already_ready": True,
+                    "button_clicked": False,
+                    "preview_opened": False,
+                    "trigger_method": "already_ready",
                     "msg_uid": str(existing.get("msg_uid") or clean_uid),
                     "baseline_size": int(existing.get("size") or 0),
+                    "baseline_quality": str(existing.get("quality") or "original"),
                 }
 
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
@@ -3014,6 +3124,7 @@ class UIQueue:
         inspect_fn: Any,
     ) -> dict[str, Any]:
         baseline_size = 0
+        baseline_quality = "none"
         if callable(wait_land_fn):
             existing = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
             if existing is not None:
@@ -3022,10 +3133,15 @@ class UIQueue:
                         "ok": True,
                         "triggered": False,
                         "already_ready": True,
+                        "button_clicked": False,
+                        "preview_opened": False,
+                        "trigger_method": "already_ready",
                         "msg_uid": str(existing.get("msg_uid") or clean_uid),
                         "baseline_size": int(existing.get("size") or 0),
+                        "baseline_quality": str(existing.get("quality") or "original"),
                     }
                 baseline_size = int(existing.get("size") or 0)
+                baseline_quality = str(existing.get("quality") or "unknown")
 
         meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
         if meta is None:
@@ -3043,64 +3159,200 @@ class UIQueue:
         if target is None:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
 
+        msg_type = str(meta.get("msg_type") or "").strip().lower()
+        local_id = int(meta.get("local_id") or 0)
+        is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
+
         root = await self._ensure_active_chat(target, include_messages=True)
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("filename") or meta.get("text") or "").strip()
-        _bubble, coords = await self._locate_chat_bubble_coords(
+        _bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
             root,
             is_outbound=is_outbound,
             side_offset=side_offset,
+            total_offset=total_offset,
             hint_text=hint,
+            msg_type=msg_type,
+            is_group=is_group,
         )
         if coords is None:
+            logger.warning(
+                "Media download locate failed: local_id=%d msg_type=%s viewport=%s side_offset=%d total_offset=%d",
+                local_id,
+                msg_type or "unknown",
+                viewport,
+                side_offset,
+                total_offset,
+            )
             raise UIQueueError(
                 "media_download_ui_failed",
                 "未能在当前聊天可视区定位到该媒体消息气泡",
             )
 
-        coords = await self._resolve_safe_node_or_point_coords(_bubble, coords)
+        pane_w = max(200, viewport[2] - viewport[0])
+        narrow_bubble = (
+            _bubble
+            if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
+            else None
+        )
+        coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
         assert coords is not None
-        try:
-            await self._x11.click(coords[0], coords[1], button=3)
-            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
-            menu_root = await self._get_root()
-            dl_item = find_context_menu_item(
-                menu_root,
-                ("下载", "接收文件", "接收", "查看原图", "download", "receive"),
-            )
-            if dl_item is not None and await self._click_node_or_coords(dl_item):
-                await self._settle(min(self._switch_settle_sec, 0.15))
-            else:
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_media_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
-                await self._x11.click(coords[0], coords[1], button=1)
-                await self._settle(min(self._switch_settle_sec, 0.2))
+        logger.info(
+            "Media download target located: local_id=%d msg_type=%s locator=%s viewport=%s bubble_bounds=%s click_coords=%s side_offset=%d total_offset=%d baseline_size=%d baseline_quality=%s",
+            local_id,
+            msg_type or "unknown",
+            locator_kind,
+            viewport,
+            _bubble.bounds if (_bubble is not None and _bubble.has_bounds) else None,
+            coords,
+            side_offset,
+            total_offset,
+            baseline_size,
+            baseline_quality,
+        )
+
+        button_clicked = False
+        preview_opened = False
+        trigger_method = "bubble_click_only"
+        matched_control = ""
+        preview_controls: list[str] = []
+
+        async def _open_preview_and_click_original() -> None:
+            nonlocal button_clicked, preview_opened, trigger_method, matched_control, preview_controls
+            await self._x11.click(coords[0], coords[1], button=1)
+            wait_budget = max(0.60, self._switch_settle_sec * 2.5) if self._switch_settle_sec > 0 else 0.0
+            poll_step = min(0.08, max(0.01, self._switch_settle_sec)) if self._switch_settle_sec > 0 else 0.0
+            deadline = time.monotonic() + wait_budget
+
+            if poll_step > 0:
+                await self._settle(min(wait_budget, max(0.12, min(self._switch_settle_sec, 0.22))))
+
+            preview_root: AtspiNode | None = None
+            orig_btn: AtspiNode | None = None
+            while True:
                 preview_root = await self._get_root()
                 self._guard_no_exit_confirm(preview_root)
-                orig_btn = find_context_menu_item(preview_root, ("查看原图", "下载", "view full image"))
-                if orig_btn is not None:
-                    await self._click_node_or_coords(orig_btn)
-                    await self._settle(min(self._switch_settle_sec, 0.15))
-                if str(meta.get("msg_type") or "") in {"image", "video"}:
+                preview_win = find_media_preview_window(preview_root)
+                if preview_win is not None:
+                    preview_opened = True
+                    orig_btn = find_media_preview_original_button(preview_root)
+                    if orig_btn is not None:
+                        break
+                rem = deadline - time.monotonic()
+                if rem <= 0 or poll_step <= 0:
+                    break
+                await asyncio.sleep(min(poll_step, rem))
+
+            if preview_opened:
+                preview_controls = inspect_media_preview_controls(preview_root)
+                if orig_btn is None:
+                    orig_btn = find_media_preview_original_button(preview_root)
+                if orig_btn is not None and await self._click_node_or_coords(orig_btn):
+                    button_clicked = True
+                    trigger_method = "preview_original_button"
+                    matched_control = (
+                        orig_btn.display_text.splitlines()[0].strip()
+                        if orig_btn.display_text
+                        else orig_btn.role
+                    )[:32]
+                    await self._settle(
+                        min(max(self._switch_settle_sec, 0.30), 0.45) if self._switch_settle_sec > 0 else 0.0
+                    )
+                else:
+                    trigger_method = "preview_opened_no_button"
+
+                if msg_type in {"image", "video"}:
                     with contextlib.suppress(Exception):
                         await self._dismiss_overlay_escape(
                             reason="close_media_preview_window",
                             allowed_contexts=frozenset({"media_preview_window"}),
                             refresh_root=True,
                         )
+
+        async def _try_context_menu_download(labels: tuple[str, ...], *, settle_after_dismiss: bool) -> bool:
+            nonlocal button_clicked, trigger_method, matched_control
+            await self._x11.click(coords[0], coords[1], button=3)
+            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+            menu_root = await self._get_root()
+            self._guard_no_exit_confirm(menu_root)
+            dl_item = find_context_menu_item(menu_root, labels) if is_context_menu_open(menu_root) else None
+            if dl_item is not None and await self._click_node_or_coords(dl_item):
+                button_clicked = True
+                trigger_method = "context_menu_button"
+                matched_control = (
+                    dl_item.display_text.splitlines()[0].strip()
+                    if dl_item.display_text
+                    else dl_item.role
+                )[:32]
+                await self._settle(min(self._switch_settle_sec, 0.15))
+                return True
+            dismissed = False
+            with contextlib.suppress(Exception):
+                dismissed = await self._dismiss_overlay_escape(
+                    reason="close_media_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
+            if dismissed and settle_after_dismiss and self._switch_settle_sec > 0:
+                await self._settle(min(max(self._switch_settle_sec, 0.10), 0.16))
+            return False
+
+        try:
+            if msg_type == "image":
+                # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
+                await _open_preview_and_click_original()
+                if not preview_opened and not button_clicked:
+                    await _try_context_menu_download(
+                        ("查看原图", "下载", "view full image", "original image", "download"),
+                        settle_after_dismiss=False,
+                    )
+            else:
+                if not await _try_context_menu_download(
+                    ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
+                    settle_after_dismiss=True,
+                ):
+                    await _open_preview_and_click_original()
         finally:
             await self._park_cursor_if_voip_active()
+
+        after_size = baseline_size
+        immediate_file_changed = False
+        if callable(wait_land_fn):
+            after_hit = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
+            if after_hit is not None:
+                after_size = int(after_hit.get("size") or 0)
+                if after_size > baseline_size or (
+                    bool(after_hit.get("is_original", False)) and baseline_quality != "original"
+                ):
+                    immediate_file_changed = True
+
+        logger.info(
+            "Media download UI action complete: local_id=%d msg_type=%s method=%s preview_opened=%s preview_controls=%s button_clicked=%s matched=%r baseline_size=%d immediate_after_size=%d",
+            local_id,
+            msg_type or "unknown",
+            trigger_method,
+            preview_opened,
+            preview_controls,
+            button_clicked,
+            matched_control,
+            baseline_size,
+            after_size,
+        )
 
         return {
             "ok": True,
             "triggered": True,
             "already_ready": False,
+            "button_clicked": button_clicked,
+            "preview_opened": preview_opened,
+            "trigger_method": trigger_method,
+            "matched_control": matched_control,
+            "immediate_file_changed": immediate_file_changed,
+            "click_coords": list(coords),
+            "locator": locator_kind,
             "msg_uid": str(meta.get("msg_uid") or clean_uid),
             "baseline_size": baseline_size,
+            "baseline_quality": baseline_quality,
         }
 
     async def pat_message(
@@ -3156,16 +3408,25 @@ class UIQueue:
 
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("text") or meta.get("filename") or "").strip()
-        bubble, b_coords = await self._locate_chat_bubble_coords(
+        bubble, b_coords, _loc_kind, vp = await self._locate_chat_bubble_with_diag(
             root,
             is_outbound=is_outbound,
             side_offset=side_offset,
+            total_offset=total_offset,
             hint_text=hint,
+            msg_type=str(meta.get("msg_type") or ""),
+            is_group=bool(target.get("is_group")) or clean_tid.endswith("@chatroom"),
+        )
+        pane_w = max(200, vp[2] - vp[0])
+        narrow_bubble = (
+            bubble
+            if (bubble is not None and bubble.has_bounds and bubble.width < int(pane_w * 0.72))
+            else None
         )
 
         _av_node, av_coords = find_message_avatar_coords(
             root,
-            bubble_node=bubble,
+            bubble_node=narrow_bubble,
             bubble_coords=b_coords,
             is_outbound=is_outbound,
             sender_name=str(meta.get("sender_name") or ""),

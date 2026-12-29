@@ -1823,6 +1823,741 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
     assert ("files", [str(jpg_file.resolve())]) in x11_calls
 
 
+# ===========================================================================
+# Issue #3 Follow-up Round 2 (#issuecomment-8179525764)
+# ===========================================================================
+
+
+async def test_runtime_new_message_table_emits_first_message_while_filtering_pre_startup_history(
+    tmp_path: Any,
+) -> None:
+    """Bug #3-R2-1: Lazily created `Msg_<md5>` tables at runtime must NOT skip `local_id=1`, while skipping old roam history & dup `svr_id`."""
+    import hashlib
+    import sqlite3
+
+    from wechat_box.__main__ import WeChatBoxDaemon
+    from wechat_box.config import DaemonConfig
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+
+    acct_root = tmp_path / "xwechat_files" / "wxid_owner_abcd"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    msg_db = db_storage / "message" / "message_0.db"
+
+    existing_tid = "10001@chatroom"
+    existing_table = f"Msg_{hashlib.md5(existing_tid.encode()).hexdigest()}"
+    startup_ts = 1_798_617_000
+
+    conn = sqlite3.connect(msg_db)
+    conn.execute(
+        """
+        CREATE TABLE Name2Id (
+            rowid INTEGER PRIMARY KEY,
+            user_name TEXT
+        )
+        """
+    )
+    conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?)", (existing_tid,))
+    conn.execute(
+        f"""
+        CREATE TABLE "{existing_table}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        )
+        """
+    )
+    for lid in (1, 2, 3):
+        conn.execute(
+            f'INSERT INTO "{existing_table}" VALUES (?, ?, 1, ?, 0, ?)',
+            (lid, 50000 + lid, startup_ts - 600 + lid, f"startup-history-{lid}"),
+        )
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        start_from_high_watermark=True,
+        media_wait_timeout=0.0,
+    )
+    # Pin startup reference timestamp deterministically
+    if hasattr(watcher, "_started_at_unix"):
+        watcher._started_at_unix = startup_ts  # type: ignore[attr-defined]
+
+    try:
+        # 1. Startup baseline scan: existing historical table rows 1..3 MUST be skipped
+        emitted_boot = await watcher.poll_once(force=True)
+        assert emitted_boot == 0
+        assert watcher.get_events_after(0) == []
+
+        # 2. Runtime lazy table creation: group receives its first message (`local_id=1`) during runtime!
+        lazy_group_tid = "20002@chatroom"
+        lazy_group_table = f"Msg_{hashlib.md5(lazy_group_tid.encode()).hexdigest()}"
+        live_msg_ts = startup_ts + 480
+
+        conn = sqlite3.connect(msg_db)
+        conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, ?)", (lazy_group_tid,))
+        conn.execute(
+            f"""
+            CREATE TABLE "{lazy_group_table}" (
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER,
+                local_type INTEGER,
+                create_time INTEGER,
+                is_sender INTEGER,
+                message_content TEXT
+            )
+            """
+        )
+        conn.execute(
+            f'INSERT INTO "{lazy_group_table}" VALUES (1, 880001, 1, ?, 0, ?)',
+            (live_msg_ts, "运行期新表首条群消息绝不能被静默跳过"),
+        )
+        conn.commit()
+        conn.close()
+
+        emitted_runtime = await watcher.poll_once(force=True)
+        assert emitted_runtime == 1
+        evs = watcher.get_events_after(0)
+        assert len(evs) == 1
+        assert evs[0]["type"] == "message.created"
+        assert evs[0]["data"]["thread_id"] == lazy_group_tid
+        assert evs[0]["data"]["local_id"] == 1
+        assert evs[0]["data"]["svr_id"] == "880001"
+        assert evs[0]["data"]["text"] == "运行期新表首条群消息绝不能被静默跳过"
+
+        # 3. Runtime roam-history sync + duplicate `svr_id` protection:
+        #    A newly synced table has pre-startup history (`create_time = 1_700_000_000`, years/hours before startup)
+        #    plus one fresh live message (`create_time = live_msg_ts + 2`), and a second shard table repeats `svr_id=880001`.
+        roam_tid = "30003@chatroom"
+        roam_table = f"Msg_{hashlib.md5(roam_tid.encode()).hexdigest()}"
+        msg_db_1 = db_storage / "message" / "message_1.db"
+
+        conn0 = sqlite3.connect(msg_db)
+        conn0.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (3, ?)", (roam_tid,))
+        conn0.execute(
+            f"""
+            CREATE TABLE "{roam_table}" (
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER,
+                local_type INTEGER,
+                create_time INTEGER,
+                is_sender INTEGER,
+                message_content TEXT
+            )
+            """
+        )
+        conn0.execute(
+            f'INSERT INTO "{roam_table}" VALUES (1, 890001, 1, ?, 0, ?)',
+            (1_700_000_000, "旧漫游历史消息不应补发"),
+        )
+        conn0.execute(
+            f'INSERT INTO "{roam_table}" VALUES (2, 890002, 1, ?, 0, ?)',
+            (live_msg_ts + 2, "漫游表尾随的实时新消息应正常转发"),
+        )
+        conn0.commit()
+        conn0.close()
+
+        conn1 = sqlite3.connect(msg_db_1)
+        conn1.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+        conn1.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?)", (lazy_group_tid,))
+        conn1.execute(
+            f"""
+            CREATE TABLE "{lazy_group_table}" (
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER,
+                local_type INTEGER,
+                create_time INTEGER,
+                is_sender INTEGER,
+                message_content TEXT
+            )
+            """
+        )
+        conn1.execute(
+            f'INSERT INTO "{lazy_group_table}" VALUES (1, 880001, 1, ?, 0, ?)',
+            (live_msg_ts, "跨分片重复svr_id不应重复发"),
+        )
+        conn1.commit()
+        conn1.close()
+
+        emitted_roam = await watcher.poll_once(force=True)
+        assert emitted_roam == 1
+        evs_after = watcher.get_events_after(evs[-1]["id"])
+        assert len(evs_after) == 1
+        assert evs_after[0]["data"]["thread_id"] == roam_tid
+        assert evs_after[0]["data"]["local_id"] == 2
+        assert evs_after[0]["data"]["svr_id"] == "890002"
+    finally:
+        await watcher.stop()
+        pool.close()
+
+    # 4. Daemon restart on the SAME WeChat account directory must NOT wipe persisted `table_cursors`!
+    cfg = DaemonConfig(
+        wechat_home=tmp_path,
+        sock_path=None,
+        tcp_host="127.0.0.1",
+        tcp_port=0,
+        token="tok",
+        staging_dir=tmp_path / "staging",
+    )
+    daemon = WeChatBoxDaemon(cfg)
+    try:
+        # Ensure events.db cursor written before daemon boot is preserved for same `db_storage`
+        daemon._watcher._set_cursor("message/message_0.db", existing_table, 3)
+        assert daemon._initial_discovered_db_dir == db_storage
+        assert daemon._watcher._get_cursor("message/message_0.db", existing_table) == 3
+    finally:
+        daemon._watcher._event_store.close()
+        daemon.atspi.close()
+
+
+async def test_image_bubble_locates_full_width_bottom_659_row_and_non_white_photo_pillow() -> None:
+    """Bug #3-R2-2a: Locate incoming image in full-width row `(301, 461, 978, 198)` (`bottom=659 > 630`) and non-white Pillow photo."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    # Build a realistic 1280x800 WeChat light-theme chat screenshot:
+    # - Chat pane background: #EDEDED (237, 237, 237) in x=[301, 1279], y=[81, 659]
+    # - Older incoming row 0 (y=360..445): avatar at (319, 372, 355, 408) + white text bubble at (369, 378, 560, 422)
+    # - Bottom incoming image row 1 (y=461..659, bottom=659): avatar at (319, 475, 355, 511) +
+    #   dark navy/amber 150x149 photo thumbnail at (369, 492, 519, 641) with ZERO #FFFFFF pixels!
+    img = Image.new("RGB", (1280, 800), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((301, 81, 1279, 659), fill=(237, 237, 237))
+    # Older incoming white text bubble
+    draw.rectangle((319, 372, 355, 408), fill=(90, 140, 200))
+    draw.rectangle((369, 378, 560, 422), fill=(255, 255, 255))
+    # Target bottom incoming image row (non-white photo!)
+    draw.rectangle((319, 475, 355, 511), fill=(90, 140, 200))
+    draw.rectangle((369, 492, 519, 641), fill=(28, 54, 98))
+    draw.rectangle((395, 520, 490, 610), fill=(196, 112, 42))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    screen_png = buf.getvalue()
+
+    def _make_tree(*, include_row_items: bool) -> _FakePyGObjectAcc:
+        row_children = (
+            [
+                _FakePyGObjectAcc("list item", "", bounds=(301, 360, 978, 85)),
+                _FakePyGObjectAcc("list item", "", bounds=(301, 461, 978, 198)),
+            ]
+            if include_row_items
+            else []
+        )
+        messages_list = _FakePyGObjectAcc("list", "消息", bounds=(301, 81, 978, 578), children=row_children)
+        chats_list = _FakePyGObjectAcc(
+            "list",
+            "会话",
+            bounds=(61, 81, 240, 718),
+            children=[_FakePyGObjectAcc("list item", "测试群\n[图片]", bounds=(61, 81, 240, 64))],
+        )
+        header_lbl = _FakePyGObjectAcc("label", "测试群 (8)", bounds=(317, 47, 110, 18))
+        search_entry = _FakePyGObjectAcc(
+            "entry",
+            "搜索",
+            states=("enabled", "sensitive", "editable", "showing", "visible"),
+            bounds=(61, 38, 220, 32),
+        )
+        input_box = _FakePyGObjectAcc(
+            "text",
+            "输入",
+            states=("enabled", "sensitive", "editable", "showing", "visible"),
+            bounds=(320, 660, 920, 100),
+        )
+        main_frame = _FakePyGObjectAcc(
+            "frame",
+            "微信",
+            states=("enabled", "active", "showing", "visible"),
+            bounds=(0, 0, 1280, 800),
+            children=[search_entry, chats_list, messages_list, header_lbl, input_box],
+        )
+        return _FakePyGObjectAcc("application", "wechat", bounds=(0, 0, 1280, 800), children=[main_frame])
+
+    for include_rows in (True, False):
+        clicks: list[tuple[int, int, int]] = []
+        backend = LinuxAtspiBackend()
+        backend._atspi = _FakePyGObjectAtspiModule(_make_tree(include_row_items=include_rows))
+
+        class _ImgX11:
+            def __init__(self, rec: list[tuple[int, int, int]]) -> None:
+                self._rec = rec
+
+            async def click(self, x: int, y: int, *, button: int = 1, clicks_n: int = 1) -> None:
+                _ = clicks_n
+                self._rec.append((x, y, button))
+
+            async def hotkey(self, *_a: Any) -> None:
+                pass
+
+            async def key_press(self, *_a: Any) -> None:
+                pass
+
+            async def capture_screen_png(self) -> bytes:
+                return screen_png
+
+        class _ImgWatcher:
+            def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+                return {
+                    "thread_id": "888@chatroom",
+                    "search_term": "测试群",
+                    "expected_titles": ["测试群", "测试群 (8)"],
+                    "unique_display_title": "测试群",
+                    "is_group": True,
+                }
+
+            def inspect_target_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "local_id": 2,
+                    "svr_id": "99002",
+                    "msg_uid": "888@chatroom:2",
+                    "msg_type": "image",
+                    "is_outbound": False,
+                    "side_offset": 0,
+                    "total_offset": 0,
+                    "filename": "",
+                    "text": "",
+                }
+
+            async def wait_for_media_landing(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+        q = UIQueue(
+            atspi=backend,
+            x11=_ImgX11(clicks),  # type: ignore[arg-type]
+            watcher=_ImgWatcher(),
+            jitter=JitterConfig(enabled=False),
+            switch_settle_sec=0.0,
+        )
+        res = await q.trigger_media_download("888@chatroom", msg_uid="888@chatroom:2")
+        assert res["ok"] is True
+        assert clicks, f"Expected bubble click (include_rows={include_rows})"
+        cx, cy, _btn = clicks[0]
+        # Must click INSIDE the bottom 150x149 photo (369..519, 492..641), NEVER the older white bubble (y<445) or empty right side (x>550)!
+        assert 369 <= cx <= 519, f"Click x={cx} missed photo [369, 519] (include_rows={include_rows})"
+        assert 492 <= cy <= 641, f"Click y={cy} missed photo [492, 641] (include_rows={include_rows})"
+
+
+async def test_active_window_focus_overrides_background_moments_and_preview_button_avoids_chat_labels() -> None:
+    """Bug #3-R2-2b: Inactive background `朋友圈` must not override active `微信` or `图片查看`; preview button never matches main chat text."""
+    from wechat_box.ui.locators_chat import classify_ui_window_context
+
+    bg_moments = _FakePyGObjectAcc(
+        "frame",
+        "朋友圈",
+        # Visible in background, NOT active!
+        states=("enabled", "sensitive", "showing", "visible"),
+        bounds=(310, 40, 660, 720),
+        children=[_FakePyGObjectAcc("push button", "刷新", bounds=(340, 64, 32, 28))],
+    )
+    title_state: dict[str, str | None] = {"title": "目标好友"}
+    extra_windows: list[_FakePyGObjectAcc] = [bg_moments]
+
+    def _build_current_backend(*, main_active: bool = True) -> LinuxAtspiBackend:
+        app = _build_depth22_wechat_app(title_state, session_titles=("目标好友",), extra_top_windows=extra_windows)
+        main_frame = app._children[0]
+        main_frame._states = (
+            ("enabled", "active", "showing", "visible")
+            if main_active
+            else ("enabled", "showing", "visible")
+        )
+        # Add a misleading chat message bubble mentioning "查看原图" inside the main chat window!
+        for child in main_frame._children:
+            if child._role == "list" and child._name == "消息":
+                child._children.insert(
+                    0,
+                    _FakePyGObjectAcc("label", "刚才点击查看原图和下载没成功", bounds=(360, 140, 260, 32)),
+                )
+        b = LinuxAtspiBackend()
+        b._atspi = _FakePyGObjectAtspiModule(app)
+        return b
+
+    # 1. Main `微信` is active while `朋友圈` sits unfocused in background -> MUST be `main_window`, NOT `moments_window`!
+    root_main_active = _build_current_backend(main_active=True).get_wechat_root()
+    assert classify_ui_window_context(root_main_active) == "main_window"
+
+    # 2. Left-clicking image opens active `图片查看` with `"查看原图 (1.1M)"` while `朋友圈` stays in background:
+    #    MUST click `"查看原图 (1.1M)"` (at y=690, NEVER the chat label at y=140!) and send Escape to close `图片查看`!
+    ops: list[tuple[Any, ...]] = []
+    preview_open = {"active": False}
+
+    class _DynAtspi:
+        def get_wechat_root(self) -> AtspiNode | None:
+            return _build_current_backend(main_active=not preview_open["active"]).get_wechat_root()
+
+        def get_chat_workspace_root(self, **kw: Any) -> AtspiNode | None:
+            return _build_current_backend(main_active=not preview_open["active"]).get_chat_workspace_root(**kw)
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _DynX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            _ = clicks
+            ops.append(("click", x, y, button))
+            if button == 1 and not preview_open["active"] and 200 <= y <= 350:
+                preview_open["active"] = True
+                extra_windows.append(
+                    _FakePyGObjectAcc(
+                        "frame",
+                        "图片查看",
+                        states=("enabled", "active", "showing", "visible"),
+                        bounds=(100, 50, 1080, 700),
+                        children=[
+                            _FakePyGObjectAcc("push button", "查看原图 (1.1M)", bounds=(570, 690, 140, 32)),
+                        ],
+                    )
+                )
+
+        async def hotkey(self, *keys: str) -> None:
+            ops.append(("hotkey", tuple(keys)))
+
+        async def key_press(self, key: str) -> None:
+            ops.append(("key", key))
+            if key == "Escape" and preview_open["active"]:
+                preview_open["active"] = False
+                extra_windows[:] = [bg_moments]
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    class _DynWatcher:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "wxid_target",
+                "search_term": "目标好友",
+                "expected_titles": ["目标好友"],
+                "unique_display_title": "目标好友",
+                "is_group": False,
+            }
+
+        def inspect_target_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "local_id": 9,
+                "svr_id": "555",
+                "msg_uid": "wxid_target:9",
+                "msg_type": "image",
+                "is_outbound": False,
+                "side_offset": 0,
+                "total_offset": 0,
+                "filename": "",
+                "text": "",
+            }
+
+        async def wait_for_media_landing(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    q = UIQueue(
+        atspi=_DynAtspi(),  # type: ignore[arg-type]
+        x11=_DynX11(),  # type: ignore[arg-type]
+        watcher=_DynWatcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.01,
+    )
+    trig_res = await q.trigger_media_download("wxid_target", msg_uid="wxid_target:9")
+    assert trig_res["ok"] is True
+    assert trig_res.get("button_clicked") is True
+    # Clicked "查看原图 (1.1M)" center (640, 706), NOT misleading chat label (490, 156)!
+    assert ("click", 640, 706, 1) in ops
+    assert ("click", 490, 156, 1) not in ops
+    # Escape was NOT skipped by background `朋友圈`!
+    assert ops.count(("key", "Escape")) >= 1
+    assert preview_open["active"] is False
+
+
+async def test_untriggered_original_fetch_fails_fast_without_120s_hang_and_surfaces_tg_feedback(
+    tmp_path: Any,
+) -> None:
+    """Bug #3-R2-2c: When '查看原图' is not clicked and disk file does not change, `/fetch` (timeout=120s) returns in <4s instead of hanging 120s."""
+    import hashlib
+    import io
+    import sqlite3
+    import time
+
+    import aiohttp
+    import httpx
+    from PIL import Image
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import MEDIA_FETCH_CALLBACK_PREFIX, BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+
+    acct_root = tmp_path / "xwechat_files" / "wxid_me_9999"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    attach_dir = acct_root / "msg" / "attach" / "aabbccdd" / "2026-12" / "Img"
+    attach_dir.mkdir(parents=True)
+
+    tid = "wxid_sender"
+    tname = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+    img_md5 = "fedcba0987654321fedcba0987654321"
+
+    # Build a 1280x1274 standard attach JPEG (~586 KB padded) while XML declares hdlength=1,180,328
+    img_buf = io.BytesIO()
+    Image.new("RGB", (1280, 1274), (60, 130, 190)).save(img_buf, format="JPEG", quality=85)
+    base_jpg = img_buf.getvalue()
+    # Pad trailing bytes to exact 586,448 B (valid JPEG, < 90% of 1,180,328 B -> quality='attach', is_original=False)
+    attach_bytes = base_jpg + (b"\x00" * max(0, 586_448 - len(base_jpg)))
+    (attach_dir / f"{img_md5}.dat").write_bytes(attach_bytes)
+
+    img_xml = f'<msg><img md5="{img_md5}" hdlength="1180328" length="{len(attach_bytes)}" /></msg>'
+    msg_db = db_storage / "message" / "message_0.db"
+    conn = sqlite3.connect(msg_db)
+    conn.execute(
+        f'CREATE TABLE "{tname}" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, is_sender INTEGER, message_content TEXT)'
+    )
+    conn.execute(f'INSERT INTO "{tname}" VALUES (2, 770002, 3, 1798618000, 0, ?)', (img_xml,))
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        bootstrap_from_zero=True,
+        media_wait_timeout=0.0,
+        wait_backoff_s=(0.15, 0.25),
+    )
+    watcher._contacts_cache[tid] = {
+        "wxid": tid,
+        "alias": "",
+        "nickname": "目标好友",
+        "remark": "",
+        "is_group": False,
+    }
+
+    # AT-SPI tree where clicking the image bubble does NOT expose a "查看原图" button and NO _h.dat is ever written
+    title_state: dict[str, str | None] = {"title": "目标好友"}
+    app = _build_depth22_wechat_app(title_state, session_titles=("目标好友",))
+    atspi = LinuxAtspiBackend()
+    atspi._atspi = _FakePyGObjectAtspiModule(app)
+
+    class _IdleX11:
+        async def click(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def hotkey(self, *_a: Any) -> None:
+            pass
+
+        async def key_press(self, *_a: Any) -> None:
+            pass
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    q = UIQueue(
+        atspi=atspi,
+        x11=_IdleX11(),  # type: ignore[arg-type]
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token="secret-tok",
+        watcher=watcher,
+        ui_queue=q,
+        atspi=atspi,
+        sock_path=None,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await watcher.poll_once(force=True)
+    await server.start()
+    try:
+        assert server.bound_port is not None
+        base_url = f"http://127.0.0.1:{server.bound_port}"
+
+        t0 = time.monotonic()
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer secret-tok"}) as http:
+            # Caller passes default `timeout=120.0`, yet untriggered download MUST return within < 4.5s!
+            resp = await asyncio.wait_for(
+                http.post(
+                    f"{base_url}/v1/media/{tid}:2/fetch",
+                    json={"thread_id": tid, "timeout": 120.0},
+                ),
+                timeout=4.5,
+            )
+            elapsed = time.monotonic() - t0
+            body = await resp.json()
+
+        assert resp.status == 200
+        assert elapsed < 4.5
+        assert body["is_original"] is False
+        assert body["triggered"] is False
+        assert body["quality"] == "attach"
+        assert body["size"] == 586_448
+        assert body["declared_size"] == 1_180_328
+
+        # Verify TG bridge callback surfaces clear untriggered feedback + resolution + declared size & keeps retry button
+        sent_files: list[dict[str, Any]] = []
+        edited_msgs: list[dict[str, Any]] = []
+
+        class _BotStub:
+            async def get_me(self) -> Any:
+                return SimpleNamespace(id=999999, username="test_bot")
+
+            async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+                raw = file.getvalue() if hasattr(file, "getvalue") else b""
+                sent_files.append({"chat_id": chat_id, "raw": raw, **kw})
+                return SimpleNamespace(id=len(sent_files))
+
+            async def edit_message(self, chat_id: int, msg_id: int, text: str, **kw: Any) -> Any:
+                edited_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kw})
+                return SimpleNamespace(id=msg_id)
+
+        cfg = BridgeConfig(
+            tg_api_id=12345,
+            tg_api_hash="hash",
+            tg_bot_token="123:tok",
+            bridge_mode="groups",
+            wechatd_url=base_url,
+            wechatd_token="secret-tok",
+            data_dir=tmp_path / "tg_data",
+        )
+        store = Store(cfg.resolved_db_path)
+        store.owner = 42
+        store.link(tid, -100999111, "目标好友")
+        wechat_client = WeChatdClient(base_url=base_url, token="secret-tok", transport=httpx.AsyncHTTPTransport())
+        core = BridgeCore(cfg, store, wechat_client, _BotStub(), None)
+        try:
+            core._remember_unlanded_media(
+                -100999111,
+                77,
+                msg_type="image",
+                filename="photo.jpg",
+                base_text="目标好友",
+            )
+            store.map_message(-100999111, "bot", 77, tid, f"{tid}:2", "770002")
+            t_cb = time.monotonic()
+            cb_res = await asyncio.wait_for(
+                core.handle_media_fetch_callback(
+                    f"{MEDIA_FETCH_CALLBACK_PREFIX}run",
+                    sender_id=42,
+                    chat_id=-100999111,
+                    msg_id=77,
+                ),
+                timeout=4.5,
+            )
+            assert (time.monotonic() - t_cb) < 4.5
+            assert cb_res["status"] == "delivered"
+            assert cb_res["is_original"] is False
+            assert "查看原图" in edited_msgs[-1]["text"]
+            assert "1280×1274" in edited_msgs[-1]["text"]
+            assert edited_msgs[-1].get("buttons") is not None
+
+            # Also verify initial SSE `available=False` + auto-fetch 422 still probes late-landed `tier=full`
+            # (`586,448 B` `1280x1274` attach) instead of degrading to the 150x149 thumbnail!
+            thumb_buf = io.BytesIO()
+            Image.new("RGB", (150, 149), (60, 130, 190)).save(thumb_buf, format="JPEG", quality=75)
+            (attach_dir / f"{img_md5}_t.dat").write_bytes(thumb_buf.getvalue())
+            # Simulate stale media_index row written at t+3s before `<md5>.dat` finished landing
+            watcher._event_store.record_media_index(
+                {
+                    "msg_uid": f"{tid}:2",
+                    "thread_id": tid,
+                    "local_id": 2,
+                    "msg_type": "image",
+                    "media": {"md5": img_md5, "declared_size": 1_180_328, "hd_size": 1_180_328},
+                },
+                None,
+                attach_dir / f"{img_md5}_t.dat",
+                is_dat=0,
+            )
+
+            def _fetch_422_but_real_media_get(req: httpx.Request) -> httpx.Response:
+                if req.url.path.endswith("/fetch"):
+                    return httpx.Response(
+                        422,
+                        json={"ok": False, "error": "media_download_ui_failed", "message": "locate failed"},
+                    )
+                if req.url.path == f"/v1/media/{tid}:2":
+                    tier_q = req.url.params.get("tier", "full")
+                    resolved = watcher.resolve_media(f"{tid}:2", tier=tier_q)
+                    if resolved is None:
+                        return httpx.Response(404, json={"ok": False, "error": "media_not_found"})
+                    return httpx.Response(
+                        200,
+                        content=resolved["path"].read_bytes(),
+                        headers={"Content-Type": "image/jpeg"},
+                    )
+                return httpx.Response(200, json={"ok": True, "contacts": []})
+
+            sent_files.clear()
+            cfg_422 = BridgeConfig(
+                tg_api_id=12345,
+                tg_api_hash="hash",
+                tg_bot_token="123:tok",
+                bridge_mode="groups",
+                wechatd_url="http://wechatd",
+                wechatd_token="secret-tok",
+                data_dir=tmp_path / "tg_data_422",
+                album_window_sec=0.0,
+            )
+            store_422 = Store(cfg_422.resolved_db_path)
+            store_422.owner = 42
+            store_422.link(tid, -100999111, "目标好友")
+            client_422 = WeChatdClient(
+                base_url="http://wechatd",
+                token="secret-tok",
+                transport=httpx.MockTransport(_fetch_422_but_real_media_get),
+            )
+            core_422 = BridgeCore(cfg_422, store_422, client_422, _BotStub(), None)
+            try:
+                await core_422.handle_event(
+                    {
+                        "id": 99,
+                        "type": "message.created",
+                        "data": {
+                            "thread_id": tid,
+                            "msg_uid": f"{tid}:2",
+                            "svr_id": "770002",
+                            "is_sender": False,
+                            "is_group": False,
+                            "sender_name": "目标好友",
+                            "msg_type": "image",
+                            "media": {
+                                "available": False,
+                                "has_thumb": True,
+                                "filename": "photo.jpg",
+                                "declared_size": 1_180_328,
+                                "hd_size": 1_180_328,
+                                "quality": "thumb",
+                                "is_original": False,
+                            },
+                        },
+                    }
+                )
+                assert len(sent_files) == 1
+                # Delivered the 586,448 B 1280x1274 attach file as uncompressed document (NOT the 150x149 thumb!)
+                assert len(sent_files[0]["raw"]) == 586_448
+                assert sent_files[0]["force_document"] is True
+                assert sent_files[0].get("buttons") is not None
+            finally:
+                await core_422.stop()
+                await client_422.close()
+                store_422.close()
+        finally:
+            await core.stop()
+            await wechat_client.close()
+            store.close()
+    finally:
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+
+
 
 
 

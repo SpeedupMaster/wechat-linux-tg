@@ -877,15 +877,21 @@ class ActionsMixin:
         self._media_fetch_inflight.add(msg_key)
         tmp_dir: str | None = None
         try:
-            if callable(edit_fn) and base_text:
+            if callable(edit_fn):
+                progress_line = (
+                    f"{base_text}\n⏳ <i>正在微信中触发原文件下载，请稍候…</i>".strip()
+                    if base_text
+                    else "⏳ <i>正在微信中触发原文件下载，请稍候…</i>"
+                )
                 with contextlib.suppress(Exception):
-                    await edit_fn(chat_id, msg_id, base_text, buttons=busy_buttons, parse_mode="html")
+                    await edit_fn(chat_id, msg_id, progress_line, buttons=busy_buttons, parse_mode="html")
 
             raw_bytes: bytes | None = None
             dl_mime = ""
             streamed_path: Path | None = None
             is_original = True
             declared_size = 0
+            untriggered_reason = ""
             try:
                 fetch_res = await self.wechat.fetch_media(
                     msg_uid or f"{thread_id}:0",
@@ -898,6 +904,7 @@ class ActionsMixin:
                 fetched_size = int(fetch_res.get("size") or 0)
                 declared_size = int(fetch_res.get("declared_size") or 0)
                 is_original = bool(fetch_res.get("is_original", True))
+                untriggered_reason = str(fetch_res.get("untriggered_reason") or "").strip()
                 if (
                     fetched_size > STREAM_MEDIA_THRESHOLD_BYTES
                     and callable(getattr(self.wechat, "download_media_to_file", None))
@@ -1001,7 +1008,14 @@ class ActionsMixin:
                 self._unlanded_media_meta.pop(msg_key, None)
                 return {"status": "delivered", "is_original": True, "filename": fname, "toast": "✅ 原文件已回传"}
 
-            partial_tag = f"已回传当前可用版本（{detail_s}）" if detail_s else "已回传当前可用版本"
+            if untriggered_reason == "original_button_not_found":
+                reason_prefix = "未在微信预览窗定位到「查看原图」按钮，"
+            elif untriggered_reason == "preview_not_opened":
+                reason_prefix = "未能打开微信图片预览窗触发「查看原图」，"
+            else:
+                reason_prefix = ""
+            base_partial = f"已回传当前可用版本（{detail_s}）" if detail_s else "已回传当前可用版本"
+            partial_tag = f"{reason_prefix}{base_partial}"
             if callable(edit_fn):
                 partial_line = (
                     f"{base_text}\n⚠️ <b>{escape_html(partial_tag)}</b>".strip()

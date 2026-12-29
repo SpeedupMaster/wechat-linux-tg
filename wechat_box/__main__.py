@@ -134,7 +134,9 @@ class WeChatBoxDaemon:
         from wechat_box.sqlcipher_pool import SQLCipherPool
 
         self._event_db_path.parent.mkdir(parents=True, exist_ok=True)
-        initial_db_dir = discover_db_storage_dir(self.config.wechat_home) or (
+        discovered_db_dir = discover_db_storage_dir(self.config.wechat_home)
+        self._initial_discovered_db_dir: Path | None = discovered_db_dir
+        initial_db_dir = discovered_db_dir or (
             self.config.wechat_home / "xwechat_files"
         )
         initial_dat_aes_key = parse_v4_aes_key(os.environ.get("WECHAT_DAT_AES_KEY", ""))
@@ -224,7 +226,7 @@ class WeChatBoxDaemon:
 
         loop = asyncio.get_running_loop()
         known_keys: dict[str, str] = {}
-        active_db_dir: Path | None = None
+        active_db_dir: Path | None = self._initial_discovered_db_dir
         base_interval = max(0.2, float(self.config.key_poll_interval))
         max_interval = max(base_interval, 120.0)
         poll_interval = base_interval

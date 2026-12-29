@@ -7,6 +7,7 @@ import logging
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ class EventStore:
         self.conn = self._init_db(self.event_db_path)
 
         self._cursor_cache: dict[tuple[str, str], int] = {}
+        self._emitted_svr_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._last_event_id: int = 0
         self._emits_since_prune: int = 0
         self._writes_since_maintenance: int = 0
@@ -95,6 +97,31 @@ class EventStore:
         conn.commit()
         return conn
 
+    @staticmethod
+    def _extract_message_svr_key(event_type: str, data: dict[str, Any]) -> tuple[str, str] | None:
+        if event_type != "message.created":
+            return None
+        tid = str(data.get("thread_id") or "").strip()
+        svr = str(data.get("svr_id") or "").strip()
+        if not tid or not svr or svr == "0":
+            return None
+        return (tid, svr)
+
+    def _remember_svr_key_unlocked(self, key: tuple[str, str]) -> None:
+        self._emitted_svr_ids[key] = None
+        self._emitted_svr_ids.move_to_end(key)
+        while len(self._emitted_svr_ids) > self.max_events:
+            self._emitted_svr_ids.popitem(last=False)
+
+    def has_emitted_message_svr_id(self, thread_id: str, svr_id: str) -> bool:
+        """Return True if a `message.created` event for `(thread_id, svr_id)` has already been emitted."""
+        tid = (thread_id or "").strip()
+        svr = (svr_id or "").strip()
+        if not tid or not svr or svr == "0":
+            return False
+        with self.lock:
+            return (tid, svr) in self._emitted_svr_ids
+
     def _warm_caches(self) -> None:
         with self.lock:
             row = self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
@@ -106,6 +133,19 @@ class EventStore:
                 (str(db_rel), str(tname)): int(lid)
                 for db_rel, tname, lid in cursor_rows
             }
+            self._emitted_svr_ids.clear()
+            ev_rows = self.conn.execute(
+                "SELECT data_json FROM events WHERE type = 'message.created' ORDER BY id ASC"
+            ).fetchall()
+            for (raw_json,) in ev_rows:
+                try:
+                    parsed = json.loads(raw_json)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    svr_key = self._extract_message_svr_key("message.created", parsed)
+                    if svr_key is not None:
+                        self._remember_svr_key_unlocked(svr_key)
 
     def close(self) -> None:
         with self.lock:
@@ -121,6 +161,7 @@ class EventStore:
     def insert_event(self, event_type: str, data: dict[str, Any]) -> int:
         ts = int(time.time())
         payload_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        svr_key = self._extract_message_svr_key(event_type, data)
         with self.lock:
             cur = self.conn.execute(
                 "INSERT INTO events(type, timestamp, data_json) VALUES (?, ?, ?)",
@@ -129,6 +170,8 @@ class EventStore:
             event_id = int(cur.lastrowid or 0)
             if event_id > self._last_event_id:
                 self._last_event_id = event_id
+            if svr_key is not None:
+                self._remember_svr_key_unlocked(svr_key)
             self._emits_since_prune += 1
             self._writes_since_maintenance += 1
 
@@ -383,6 +426,7 @@ class EventStore:
         """Clear per-account cursors and media_index when switching WeChat accounts."""
         with self.lock:
             self._cursor_cache.clear()
+            self._emitted_svr_ids.clear()
             self.conn.execute("DELETE FROM media_index")
             self.conn.execute("DELETE FROM table_cursors")
             self.conn.commit()

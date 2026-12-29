@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Sequence
 
 from PIL import Image, ImageChops
 
@@ -94,14 +95,25 @@ def find_outgoing_bubble_pillow(
     screen_png: bytes,
     *,
     outbound_offset: int = 0,
+    viewport: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int] | None:
     """Pure-Pillow fallback locating the N-th from bottom WeChat green (#95EC69) self-sent bubble."""
+    if not screen_png:
+        return None
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     w, h = img.size
-    left = max(0, int(w * 0.48))
-    right = min(w, int(w * 0.92))
-    top = max(0, int(h * 0.11))
-    bottom = min(h, int(h * 0.79))
+    if viewport is not None:
+        vp_l, vp_t, vp_r, vp_b = viewport
+        vp_w = max(200, vp_r - vp_l)
+        left = max(0, min(w - 1, vp_l + int(vp_w * 0.25)))
+        right = max(left + 1, min(w, vp_r - 50))
+        top = max(0, min(h - 1, vp_t))
+        bottom = max(top + 1, min(h, vp_b))
+    else:
+        left = max(0, int(w * 0.48))
+        right = min(w, int(w * 0.92))
+        top = max(0, int(h * 0.10))
+        bottom = min(h, int(h * 0.825))
     raw = img.tobytes()
 
     step = 3
@@ -150,17 +162,28 @@ def find_voice_bubble_pillow(
     *,
     is_outbound: bool,
     side_offset: int = 0,
+    viewport: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int] | None:
     """Pure-Pillow fallback locating the N-th from bottom incoming white (#FFFFFF) or outgoing green bubble."""
+    if not screen_png:
+        return None
     if is_outbound:
-        return find_outgoing_bubble_pillow(screen_png, outbound_offset=side_offset)
+        return find_outgoing_bubble_pillow(screen_png, outbound_offset=side_offset, viewport=viewport)
 
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     w, h = img.size
-    left = max(0, int(w * 0.29))
-    right = min(w, int(w * 0.62))
-    top = max(0, int(h * 0.11))
-    bottom = min(h, int(h * 0.79))
+    if viewport is not None:
+        vp_l, vp_t, vp_r, vp_b = viewport
+        vp_w = max(200, vp_r - vp_l)
+        left = max(0, min(w - 1, vp_l + 60))
+        right = max(left + 1, min(w, vp_l + int(vp_w * 0.56)))
+        top = max(0, min(h - 1, vp_t))
+        bottom = max(top + 1, min(h, vp_b))
+    else:
+        left = max(0, int(w * 0.29))
+        right = min(w, int(w * 0.62))
+        top = max(0, int(h * 0.10))
+        bottom = min(h, int(h * 0.825))
     raw = img.tobytes()
 
     step = 3
@@ -230,9 +253,300 @@ def find_chat_bubble_pillow(
     *,
     is_outbound: bool,
     side_offset: int = 0,
+    viewport: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int] | None:
     """Pure-Pillow fallback locating incoming white (#FFFFFF) or outgoing green (#95EC69) message bubbles."""
-    return find_voice_bubble_pillow(screen_png, is_outbound=is_outbound, side_offset=side_offset)
+    return find_voice_bubble_pillow(
+        screen_png,
+        is_outbound=is_outbound,
+        side_offset=side_offset,
+        viewport=viewport,
+    )
+
+
+def _estimate_chat_bg_rgb(
+    raw: bytes,
+    w: int,
+    h: int,
+    pane: tuple[int, int, int, int],
+) -> tuple[int, int, int]:
+    """Estimate flat WeChat chat pane background RGB (light #EDEDED/#F5F5F5 or dark #191919) via quantized mode."""
+    p_left = max(0, min(w - 1, pane[0]))
+    p_top = max(0, min(h - 1, pane[1]))
+    p_right = max(p_left + 1, min(w, pane[2]))
+    p_bottom = max(p_top + 1, min(h, pane[3]))
+
+    x0 = min(p_right - 1, p_left + 64)
+    x1 = max(x0 + 1, p_right - 64)
+    y0 = min(p_bottom - 1, p_top + 6)
+    y1 = max(y0 + 1, p_bottom - 6)
+
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    step_x = max(4, (x1 - x0) // 32)
+    step_y = max(4, (y1 - y0) // 36)
+    gutter_start = x0 + ((x1 - x0) // 2)
+
+    for y in range(y0, y1, step_y):
+        row_off = y * w * 3
+        for x in range(x0, x1, step_x):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            key = (r >> 2, g >> 2, b >> 2)
+            weight = 2 if x >= gutter_start else 1
+            acc = buckets.get(key)
+            if acc is None:
+                buckets[key] = [weight, r * weight, g * weight, b * weight]
+            else:
+                acc[0] += weight
+                acc[1] += r * weight
+                acc[2] += g * weight
+                acc[3] += b * weight
+
+    if not buckets:
+        return (237, 237, 237)
+    best = max(buckets.values(), key=lambda item: item[0])
+    cnt = max(1, best[0])
+    return (best[1] // cnt, best[2] // cnt, best[3] // cnt)
+
+
+def _count_fg_pixels_in_box(
+    raw: bytes,
+    w: int,
+    h: int,
+    box: tuple[int, int, int, int],
+    bg: tuple[int, int, int],
+    *,
+    diff_thresh: int = 12,
+    step: int = 2,
+) -> int:
+    x0 = max(0, min(w - 1, box[0]))
+    y0 = max(0, min(h - 1, box[1]))
+    x1 = max(x0 + 1, min(w, box[2]))
+    y1 = max(y0 + 1, min(h, box[3]))
+    bg_r, bg_g, bg_b = bg
+    hits = 0
+    for y in range(y0, y1, step):
+        row_off = y * w * 3
+        for x in range(x0, x1, step):
+            idx = row_off + x * 3
+            if (
+                abs(raw[idx] - bg_r) >= diff_thresh
+                or abs(raw[idx + 1] - bg_g) >= diff_thresh
+                or abs(raw[idx + 2] - bg_b) >= diff_thresh
+            ):
+                hits += 1
+    return hits
+
+
+def refine_bubble_point_in_rows_pillow(
+    screen_png: bytes,
+    row_bounds_list: Sequence[tuple[int, int, int, int]],
+    *,
+    is_outbound: bool,
+    side_offset: int = 0,
+    total_offset: int = 0,
+    pane_bounds: tuple[int, int, int, int] | None = None,
+) -> tuple[int, tuple[int, int]] | None:
+    """Classify full-width AT-SPI message rows by avatar side and refine the exact bubble/photo center `(row_idx, (cx, cy))`."""
+    if not screen_png or not row_bounds_list:
+        return None
+    try:
+        img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    except Exception:
+        return None
+    w, h = img.size
+    raw = img.tobytes()
+
+    if pane_bounds is not None:
+        pane = pane_bounds
+    else:
+        min_rx = min(r[0] for r in row_bounds_list)
+        min_ry = min(r[1] for r in row_bounds_list)
+        max_rr = max(r[0] + r[2] for r in row_bounds_list)
+        max_rb = max(r[1] + r[3] for r in row_bounds_list)
+        pane = (min_rx, min_ry, max_rr, max_rb)
+
+    bg = _estimate_chat_bg_rgb(raw, w, h, pane)
+    p_left, p_top, p_right, p_bottom = pane
+    p_w = max(200, p_right - p_left)
+
+    classified: list[tuple[int, tuple[int, int, int, int], str]] = []
+    for idx, rb in enumerate(row_bounds_list):
+        rx, ry, rw, rh = rb
+        eff_l = max(rx, p_left)
+        eff_r = min(rx + rw, p_right)
+        av_y0 = max(p_top, ry + 4)
+        av_y1 = min(p_bottom, ry + min(rh - 4, 72))
+        if av_y1 <= av_y0 + 8:
+            continue
+        left_av = _count_fg_pixels_in_box(raw, w, h, (eff_l + 10, av_y0, eff_l + 60, av_y1), bg)
+        right_av = _count_fg_pixels_in_box(raw, w, h, (eff_r - 60, av_y0, eff_r - 10, av_y1), bg)
+        if left_av >= 14 and right_av < 14:
+            side = "left"
+        elif right_av >= 14 and left_av < 14:
+            side = "right"
+        else:
+            side = "unknown"
+        classified.append((idx, rb, side))
+
+    want_side = "right" if is_outbound else "left"
+    side_matches = [(idx, rb) for idx, rb, side in classified if side == want_side]
+    chosen_pair: tuple[int, tuple[int, int, int, int]] | None = None
+    if side_matches:
+        pos = len(side_matches) - 1 - max(0, int(side_offset))
+        if 0 <= pos < len(side_matches):
+            chosen_pair = side_matches[pos]
+    if chosen_pair is None:
+        user_rows = [(idx, rb) for idx, rb, side in classified if side in {"left", "right"}]
+        pool = user_rows if user_rows else [(idx, rb) for idx, rb in enumerate(row_bounds_list)]
+        pos = len(pool) - 1 - max(0, int(total_offset))
+        if 0 <= pos < len(pool):
+            chosen_pair = pool[pos]
+    if chosen_pair is None:
+        return None
+
+    row_idx, (rx, ry, rw, rh) = chosen_pair
+    eff_l = max(rx, p_left)
+    eff_r = min(rx + rw, p_right)
+    top_inset = 22 if (not is_outbound and rh >= 76) else 6
+    scan_y0 = max(0, p_top, ry + top_inset)
+    scan_y1 = min(h, p_bottom, ry + rh - 6)
+    if not is_outbound:
+        scan_x0 = max(0, eff_l + 64)
+        scan_x1 = min(w, eff_l + int(p_w * 0.56))
+    else:
+        scan_x0 = max(0, eff_r - int(p_w * 0.56))
+        scan_x1 = min(w, eff_r - 64)
+
+    if scan_x1 <= scan_x0 + 20 or scan_y1 <= scan_y0 + 14:
+        return None
+
+    bg_r, bg_g, bg_b = bg
+    fg_rows: list[tuple[int, int, int]] = []
+    for y in range(scan_y0, scan_y1, 2):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(scan_x0, scan_x1, 2):
+            idx_px = row_off + x * 3
+            if (
+                abs(raw[idx_px] - bg_r) >= 12
+                or abs(raw[idx_px + 1] - bg_g) >= 12
+                or abs(raw[idx_px + 2] - bg_b) >= 12
+            ):
+                xs.append(x)
+        if len(xs) >= 8 and (xs[-1] - xs[0]) >= 32:
+            fg_rows.append((y, xs[0], xs[-1]))
+
+    if len(fg_rows) < 6:
+        return None
+
+    min_x = min(item[1] for item in fg_rows)
+    max_x = max(item[2] for item in fg_rows)
+    mid_y = (fg_rows[0][0] + fg_rows[-1][0]) // 2
+    return (row_idx, ((min_x + max_x) // 2, mid_y))
+
+
+def find_media_bubble_pillow(
+    screen_png: bytes,
+    *,
+    is_outbound: bool,
+    side_offset: int = 0,
+    viewport: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int] | None:
+    """Pure-Pillow background-difference locator for ANY incoming/outgoing bubble (including non-white photos & videos)."""
+    if not screen_png:
+        return None
+    try:
+        img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    except Exception:
+        return None
+    w, h = img.size
+    pane = viewport if viewport is not None else (int(w * 0.235), int(h * 0.10), w, int(h * 0.825))
+    p_left = max(0, min(w - 1, pane[0]))
+    p_top = max(0, min(h - 1, pane[1]))
+    p_right = max(p_left + 1, min(w, pane[2]))
+    p_bottom = max(p_top + 1, min(h, pane[3]))
+    p_w = max(200, p_right - p_left)
+
+    raw = img.tobytes()
+    bg_r, bg_g, bg_b = _estimate_chat_bg_rgb(raw, w, h, (p_left, p_top, p_right, p_bottom))
+
+    if not is_outbound:
+        scan_x0 = max(0, p_left + 64)
+        scan_x1 = min(w, p_left + int(p_w * 0.54))
+    else:
+        scan_x0 = max(0, p_right - int(p_w * 0.54))
+        scan_x1 = min(w, p_right - 64)
+
+    if scan_x1 <= scan_x0 + 36:
+        return None
+
+    step = 2
+    max_gap = 28
+    matching_rows: list[tuple[int, int, int]] = []
+    for y in range(p_top + 4, p_bottom - 2, step):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(scan_x0, scan_x1, step):
+            idx_px = row_off + x * 3
+            if (
+                abs(raw[idx_px] - bg_r) >= 12
+                or abs(raw[idx_px + 1] - bg_g) >= 12
+                or abs(raw[idx_px + 2] - bg_b) >= 12
+            ):
+                xs.append(x)
+        if len(xs) < 10:
+            continue
+
+        segments: list[tuple[int, int]] = []
+        seg_start = xs[0]
+        seg_prev = xs[0]
+        for x in xs[1:]:
+            if x - seg_prev <= max_gap:
+                seg_prev = x
+            else:
+                if (seg_prev - seg_start) >= 40:
+                    segments.append((seg_start, seg_prev))
+                seg_start = x
+                seg_prev = x
+        if (seg_prev - seg_start) >= 40:
+            segments.append((seg_start, seg_prev))
+
+        anchored = [
+            seg
+            for seg in segments
+            if (seg[0] <= p_left + 120 if not is_outbound else seg[1] >= p_right - 120)
+        ]
+        if anchored:
+            best_seg = max(anchored, key=lambda seg: seg[1] - seg[0])
+            matching_rows.append((y, best_seg[0], best_seg[1]))
+
+    if len(matching_rows) < 8:
+        return None
+
+    clusters: list[list[tuple[int, int, int]]] = []
+    cur: list[tuple[int, int, int]] = [matching_rows[0]]
+    for row_info in matching_rows[1:]:
+        if row_info[0] - cur[-1][0] <= step * 3:
+            cur.append(row_info)
+        else:
+            clusters.append(cur)
+            cur = [row_info]
+    clusters.append(cur)
+
+    # Minimum height 32px filters out ~14px group sender nickname headers above incoming bubbles
+    valid = [c for c in clusters if (c[-1][0] - c[0][0]) >= 32]
+    if not valid:
+        return None
+
+    idx = len(valid) - 1 - max(0, int(side_offset))
+    if not (0 <= idx < len(valid)):
+        return None
+    chosen = valid[idx]
+    mid_y = (chosen[0][0] + chosen[-1][0]) // 2
+    min_x = min(r[1] for r in chosen)
+    max_x = max(r[2] for r in chosen)
+    return ((min_x + max_x) // 2, mid_y)
 
 
 def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:
@@ -374,10 +688,12 @@ def find_voip_action_buttons_pillow(
 
 __all__ = [
     "find_chat_bubble_pillow",
+    "find_media_bubble_pillow",
     "find_orange_payment_bubble_pillow",
     "find_outgoing_bubble_pillow",
     "find_payment_modal_button_pillow",
     "find_voice_bubble_pillow",
     "find_voip_action_buttons_pillow",
     "match_template_pillow",
+    "refine_bubble_point_in_rows_pillow",
 ]
