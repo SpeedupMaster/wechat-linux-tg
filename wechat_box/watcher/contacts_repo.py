@@ -618,10 +618,13 @@ class ContactsRepository:
             self._on_ready()
         self.infer_self_identity()
 
-        if was_synced and prev_contacts:
+        if was_synced:
             for wxid, entry in contacts.items():
                 old = prev_contacts.get(wxid)
-                if old is not None and (
+                if old is None:
+                    if entry.get("remark") or entry.get("nickname") or entry.get("alias"):
+                        self._emit_event("contact.updated", entry)
+                elif (
                     old.get("remark") != entry.get("remark")
                     or old.get("nickname") != entry.get("nickname")
                     or old.get("alias") != entry.get("alias")
@@ -664,10 +667,133 @@ class ContactsRepository:
         self.refresh_contacts_if_needed(force=True)
         return sorted(self.contacts_cache.values(), key=lambda c: c["wxid"])
 
-    def resolve_contact_target(self, thread_id: str) -> dict[str, Any] | None:
-        self.refresh_contacts_if_needed(force=False)
+    def _extract_raw_group_members(
+        self,
+        room_id: str,
+        *,
+        contact_db: str | None = None,
+        ctables: set[str] | None = None,
+    ) -> list[tuple[str, str, str]]:
+        """Read `(wxid, raw_display_name, raw_nickname)` rows for `room_id`, preserving first-seen `wxid` order."""
+        resolved_db = contact_db if contact_db is not None else self.find_contact_db()
+        if resolved_db is None:
+            return []
+
+        order: list[str] = []
+        by_wxid: dict[str, tuple[str, str]] = {}
+
+        def _record(wxid: str, raw_disp: str, raw_nick: str) -> None:
+            clean_id = wxid.strip()
+            if not clean_id:
+                return
+            d_val = raw_disp.strip()
+            n_val = raw_nick.strip()
+            if clean_id not in by_wxid:
+                order.append(clean_id)
+                by_wxid[clean_id] = (d_val, n_val)
+            else:
+                prev_d, prev_n = by_wxid[clean_id]
+                by_wxid[clean_id] = (prev_d or d_val, prev_n or n_val)
+
+        try:
+            tables = (
+                ctables
+                if ctables is not None
+                else {
+                    str(r["name"])
+                    for r in self.pool.query(
+                        resolved_db, "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                    if r.get("name")
+                }
+            )
+            if "chatroom_member" in tables:
+                rows = self.pool.query(
+                    resolved_db,
+                    "SELECT * FROM chatroom_member WHERE room_id = ?",
+                    (room_id,),
+                )
+                for row in rows:
+                    wxid = str(row.get("wxid") or row.get("username") or "").strip()
+                    if not wxid:
+                        continue
+                    _record(
+                        wxid,
+                        str(row.get("display_name") or ""),
+                        str(row.get("nickname") or ""),
+                    )
+            if not order and "chat_room" in tables:
+                rows = self.pool.query(
+                    resolved_db,
+                    "SELECT * FROM chat_room WHERE username = ?",
+                    (room_id,),
+                )
+                if rows:
+                    r = rows[0]
+                    raw_list = r.get("member_list") or r.get("members") or ""
+                    disp_list = str(r.get("display_name_list") or "")
+                    wxids: list[str] = []
+                    disp_names: list[str] = []
+                    if isinstance(raw_list, str) and raw_list:
+                        wxids = [x.strip() for x in raw_list.split(";") if x.strip()]
+                        disp_names = disp_list.split(";") if disp_list else []
+                    elif r.get("ext_buffer"):
+                        ext_raw = decompress_wcdb_field(r["ext_buffer"])
+                        if isinstance(ext_raw, bytes):
+                            strs = extract_protobuf_strings(ext_raw)
+                            wxids = [s for s in strs if s.startswith("wxid_") or "@" not in s and len(s) >= 4]
+                    for idx, wxid in enumerate(wxids):
+                        d_name = disp_names[idx].strip() if idx < len(disp_names) else ""
+                        _record(wxid, d_name, "")
+        except Exception as exc:
+            logger.debug("Raw group member query failed for %s: %s", room_id, exc)
+            return []
+
+        return [(w, by_wxid[w][0], by_wxid[w][1]) for w in order]
+
+    def _synthesize_unnamed_group_title(
+        self,
+        room_id: str,
+        *,
+        contact_db: str | None = None,
+        ctables: set[str] | None = None,
+    ) -> tuple[str, int, str]:
+        """Synthesize `(temp_title, total_member_count, error_reason)` for an unnamed `@chatroom`."""
+        self.infer_self_identity()
+        self_wxid = (self._get_self_wxid() or "").strip()
+        if not self_wxid:
+            return ("", 0, "missing_self_identity")
+
+        raw_members = self._extract_raw_group_members(room_id, contact_db=contact_db, ctables=ctables)
+        dedup_count = len(raw_members)
+        room_contact = self.contacts_cache.get(room_id) or {}
+        declared_count = int(room_contact.get("member_count") or 0)
+        if declared_count > 0 and dedup_count != declared_count:
+            return ("", dedup_count, "member_count_mismatch")
+        if dedup_count <= 0:
+            return ("", 0, "incomplete_member_names")
+
+        names: list[str] = []
+        for m_wxid, raw_disp, raw_nick in raw_members:
+            if m_wxid == self_wxid:
+                continue
+            c = self.contacts_cache.get(m_wxid) or {}
+            c_remark = str(c.get("remark") or "").strip()
+            c_nick = str(c.get("nickname") or "").strip()
+            eff = (raw_disp or c_remark or raw_nick or c_nick).strip()
+            if not eff:
+                return ("", dedup_count, "incomplete_member_names")
+            names.append(eff)
+
+        if not names:
+            return ("", dedup_count, "incomplete_member_names")
+
+        return ("、".join(names), dedup_count, "")
+
+    def resolve_contact_target(self, thread_id: str, *, force_refresh: bool = False) -> dict[str, Any] | None:
+        self.refresh_contacts_if_needed(force=force_refresh)
         contact = self.contacts_cache.get(thread_id)
-        if contact is None:
+        if contact is None and not force_refresh:
             self.refresh_contacts_if_needed(force=True)
             contact = self.contacts_cache.get(thread_id)
         if contact is None:
@@ -678,6 +804,110 @@ class ContactsRepository:
         remark = contact["remark"]
         nickname = contact["nickname"]
         is_group = bool(contact["is_group"])
+
+        if is_group and not remark and not nickname and not alias:
+            contact_db = self.find_contact_db()
+            ctables: set[str] | None = None
+            if contact_db is not None:
+                try:
+                    ctables = {
+                        str(r["name"])
+                        for r in self.pool.query(
+                            contact_db, "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                        if r.get("name")
+                    }
+                except Exception:
+                    ctables = None
+
+            temp_title, member_count, err_reason = self._synthesize_unnamed_group_title(
+                thread_id,
+                contact_db=contact_db,
+                ctables=ctables,
+            )
+            if err_reason:
+                return {
+                    "thread_id": thread_id,
+                    "search_term": "",
+                    "expected_titles": [],
+                    "is_group": True,
+                    "unique_display_title": "",
+                    "is_temporary_title": True,
+                    "expected_member_count": member_count or None,
+                    "require_member_count": True,
+                    "ambiguous_reason": err_reason,
+                }
+
+            same_title_diff_count_group = False
+            for other in all_contacts:
+                other_id = other["wxid"]
+                if other_id == thread_id:
+                    continue
+                o_rem = other["remark"]
+                o_nick = other["nickname"]
+                o_alias = other["alias"]
+                o_is_group = bool(other["is_group"])
+                if o_is_group and not o_rem and not o_nick and not o_alias:
+                    o_title, o_count, o_err = self._synthesize_unnamed_group_title(
+                        other_id,
+                        contact_db=contact_db,
+                        ctables=ctables,
+                    )
+                    if not o_err and o_title == temp_title:
+                        if o_count <= 0 or o_count == member_count:
+                            return {
+                                "thread_id": thread_id,
+                                "search_term": "",
+                                "expected_titles": [],
+                                "is_group": True,
+                                "unique_display_title": "",
+                                "is_temporary_title": True,
+                                "expected_member_count": member_count,
+                                "require_member_count": True,
+                                "ambiguous_reason": "duplicate_temporary_title",
+                            }
+                        same_title_diff_count_group = True
+                else:
+                    o_primary = o_rem or o_nick
+                    if o_primary == temp_title or o_rem == temp_title or o_nick == temp_title:
+                        if not o_is_group:
+                            return {
+                                "thread_id": thread_id,
+                                "search_term": "",
+                                "expected_titles": [],
+                                "is_group": True,
+                                "unique_display_title": "",
+                                "is_temporary_title": True,
+                                "expected_member_count": member_count,
+                                "require_member_count": True,
+                                "ambiguous_reason": "duplicate_temporary_title",
+                            }
+                        o_mcount = int(other.get("member_count") or 0)
+                        if o_mcount <= 0 or o_mcount == member_count:
+                            return {
+                                "thread_id": thread_id,
+                                "search_term": "",
+                                "expected_titles": [],
+                                "is_group": True,
+                                "unique_display_title": "",
+                                "is_temporary_title": True,
+                                "expected_member_count": member_count,
+                                "require_member_count": True,
+                                "ambiguous_reason": "duplicate_temporary_title",
+                            }
+                        same_title_diff_count_group = True
+
+            return {
+                "thread_id": thread_id,
+                "search_term": temp_title,
+                "expected_titles": [temp_title],
+                "is_group": True,
+                "unique_display_title": "" if same_title_diff_count_group else temp_title,
+                "is_temporary_title": True,
+                "expected_member_count": member_count,
+                "require_member_count": same_title_diff_count_group,
+                "ambiguous_reason": "",
+            }
 
         alias_counts: dict[str, int] = {}
         remark_counts: dict[str, int] = {}
