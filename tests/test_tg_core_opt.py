@@ -804,3 +804,128 @@ async def test_client_token_cache_echo_race_ssrf_config_and_avatar_hash(tmp_path
         await core.stop()
         await wechat.close()
         store.close()
+
+
+async def test_album_flush_inflight_preserves_fifo_order_before_trailing_text(tmp_path: Path) -> None:
+    """A trailing text message arriving while `flush_album` is downloading media must NOT overtake the album."""
+    png = _make_png_bytes((100, 180, 90))
+    download_started = asyncio.Event()
+
+    async def slow_wx_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/v1/media/"):
+            download_started.set()
+            await asyncio.sleep(0.15)
+            return httpx.Response(200, content=png, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "fifo_album.db")
+    store.owner = 42
+    store.link("wxid_fifo", -100701, "FifoFriend")
+
+    delivery_order: list[str] = []
+
+    class OrderedBot(FakeBot):
+        async def send_file(self, chat_id: int, file_arg: Any, **kw: Any) -> Any:
+            delivery_order.append("album")
+            return await super().send_file(chat_id, file_arg, **kw)
+
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> Any:
+            delivery_order.append(f"text:{text}")
+            return await super().send_message(chat_id, text, **kw)
+
+    bot = OrderedBot()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(slow_wx_handler))
+    core = BridgeCore(_make_config(tmp_path, album_window_sec=0.03), store, wechat, bot, FakeUser())
+
+    try:
+        for idx in (1, 2):
+            await core._dispatcher.submit(
+                {
+                    "id": idx,
+                    "type": "message.created",
+                    "data": {
+                        "thread_id": "wxid_fifo",
+                        "msg_uid": f"m_{idx}",
+                        "svr_id": f"s_{idx}",
+                        "msg_type": "image",
+                        "media": {"available": True, "filename": f"p{idx}.png"},
+                    },
+                }
+            )
+
+        # Wait until background delayed flush has popped _album_buffers and started downloading media
+        await asyncio.wait_for(download_started.wait(), timeout=2.0)
+        assert "wxid_fifo" not in core._album_buffers
+
+        # Now submit trailing text message on the same thread while album download is still in flight
+        await core._dispatcher.submit(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "wxid_fifo",
+                    "msg_uid": "m_3",
+                    "svr_id": "s_3",
+                    "msg_type": "text",
+                    "text": "上面两张图请查收",
+                },
+            }
+        )
+        await core._dispatcher.drain()
+        await core.wait_background_tasks(timeout=2.0)
+
+        assert delivery_order[0] == "album"
+        assert len(delivery_order) == 2 and "上面两张图请查收" in delivery_order[1]
+        assert store.get_wechatd_cursor() == 3
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_dispatcher_unhandled_retryable_error_enqueues_outbox_before_advancing_cursor(tmp_path: Path) -> None:
+    """Retryable errors escaping `handle_event` into `SSEDispatcher` must enqueue into `tg_outbox`, never drop."""
+    store = Store(tmp_path / "disp_retry.db")
+    store.owner = 42
+    bot = FakeBot()
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True})),
+    )
+    core = BridgeCore(_make_config(tmp_path), store, wechat, bot, FakeUser())
+
+    try:
+        ev = {
+            "id": 11,
+            "type": "message.created",
+            "data": {
+                "thread_id": "wxid_retry",
+                "msg_uid": "m_retry_11",
+                "svr_id": "s_retry_11",
+                "msg_type": "text",
+                "text": "不能丢失的消息",
+            },
+        }
+
+        async def _escaping_transient(_event: dict[str, Any], *, from_outbox: bool = False) -> None:
+            _ = from_outbox
+            raise TimedOutError(request=None, message="RPC timed out after TopicDeleted retry")
+
+        with patch.object(core, "handle_event", side_effect=_escaping_transient):
+            await core._dispatcher.submit(ev)
+            await core._dispatcher.drain()
+
+        assert store.outbox_has_session("wxid_retry") is True
+        assert store.get_wechatd_cursor() == 11
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+def test_chunk_html_utf16_omits_whitespace_only_tag_chunks() -> None:
+    """Trailing whitespace inside open HTML tags must not produce an empty tag-only chunk."""
+    chunks = chunk_html_utf16("<b>" + ("甲" * 10) + "   </b>", max_units=10)
+    assert chunks == ["<b>" + ("甲" * 10) + "</b>"]
+

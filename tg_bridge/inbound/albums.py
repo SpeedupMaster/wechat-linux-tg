@@ -158,6 +158,25 @@ class InboundAlbumMixin:
                     log.exception("Failed delivering unlanded album item %s in %s", item.get("msg_uid"), thread_id)
 
     async def flush_album(self, thread_id: str) -> None:
+        lock = self._album_flush_locks.get(thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._album_flush_locks[thread_id] = lock
+        self._album_flush_refs[thread_id] = self._album_flush_refs.get(thread_id, 0) + 1
+
+        try:
+            async with lock:
+                await self._flush_album_locked(thread_id)
+        finally:
+            rem = self._album_flush_refs.get(thread_id, 1) - 1
+            if rem <= 0:
+                self._album_flush_refs.pop(thread_id, None)
+                if self._album_flush_locks.get(thread_id) is lock and not lock.locked():
+                    self._album_flush_locks.pop(thread_id, None)
+            else:
+                self._album_flush_refs[thread_id] = rem
+
+    async def _flush_album_locked(self, thread_id: str) -> None:
         buf = self._album_buffers.pop(thread_id, None)
         if buf is None or not buf.items:
             return

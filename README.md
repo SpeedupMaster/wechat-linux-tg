@@ -3,7 +3,7 @@
 [![Build & Publish GHCR Images](https://github.com/SpeedupMaster/wechat-linux-tg/actions/workflows/image.yml/badge.svg)](https://github.com/SpeedupMaster/wechat-linux-tg/actions/workflows/image.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform linux/amd64 | linux/arm64](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20linux%2Farm64-2496ED?logo=docker&logoColor=white)](./compose.yaml)
-[![Memory < 950 MiB](https://img.shields.io/badge/RAM-%3C%20950%20MiB-2EA043)](./compose.yaml)
+[![Stability First · Zero Injection](https://img.shields.io/badge/RAM_Caps-2048M_%2B_768M-2EA043)](./compose.yaml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 面向 `2 GiB+` `linux/amd64` / `linux/arm64` VPS 的**官方原版 Linux 微信 4.x ↔ Telegram MTProto** 独立双向桥接服务。
@@ -21,9 +21,9 @@
 - **纯只读密钥恢复**：仅以 `O_RDONLY` 只读扫描 `/proc/<pid>/mem` 恢复 SQLCipher 4 密钥（Tier 1 Salt-XOR 混淆字面量反推 + Tier 2 `CodecContext` 堆结构对齐扫描），所有候选密钥均经 **Page 1 `HMAC-SHA512` 密码学验真**后以 `0600` 权限缓存。
 - **网卡层透明代理**：如需为微信单独配置代理（`WECHAT_PROXY`），仅在 `wechat-box` 独立网络命名空间（`wx_net`）的虚拟网卡层通过 `hev-socks5-tunnel`（`tun2socks`）接管路由，微信进程空间 100% 纯净零感知，且不影响 `tg-bridge` 直连 Telegram。
 
-### 2. 2 GiB VPS 极简内存预算（`< 950 MiB`）
+### 2. 轻量无桌面膨胀与稳定性优先隔离
 - **去重型桌面与视觉模型**：彻底剔除 XFCE4、Selkies WebRTC 及 PyTorch / YOLO / OCR 等高内存依赖，精简为 `Xtigervnc (1280×800×24) + Openbox (无边框固定几何) + AT-SPI2 + noVNC`。
-- **双容器硬限额隔离**：`wechat-box` 内存上限 `700 MiB`，`tg-bridge` 内存上限 `250 MiB`（Pillow 渲染引擎按需懒加载，内置阅读器未配置时零端口/零内存占用）。
+- **双容器安全限额与僵尸回收**：`wechat-box` 默认内存上限 `2048 MiB`（`shm_size: 1024 MiB`，彻底避免内置 WebEngine / VoIP 共享内存撞线 OOM），`tg-bridge` 默认内存上限 `768 MiB`，双容器均启用 `init: true` 自动回收孤儿与僵尸子进程（Pillow 渲染引擎按需懒加载，内置阅读器未配置时零端口/零内存占用）。
 - **最小暴露面**：双容器仅通过共享卷上的 Unix Domain Socket（`/run/wxbridge/wechatd.sock`）与一次性生成的 32 字节 Bearer Token（`0600`）通信；应急 `noVNC` 严格仅绑定宿主机 `127.0.0.1:6080`，杜绝公网裸奔。
 
 ### 3. 防发错群双重闭环核验
@@ -46,7 +46,7 @@
        ┌──────────────────────────┴──────────────────────────┐
        ▼                                                     ▼
 ┌─────────────────────────────────────┐     ┌─────────────────────────────────────┐
-│ wechat-box (wx_net · 上限 700 MiB)  │     │ tg-bridge (tg_net · 上限 250 MiB)   │
+│ wechat-box (wx_net · 上限 2048 MiB) │     │ tg-bridge (tg_net · 上限 768 MiB)   │
 │                                     │     │                                     │
 │ • 官方 Linux 微信 4.x (/opt/wechat) │     │ • Telethon MTProto (User+Bot+Relay) │
 │ • Xtigervnc + Openbox + AT-SPI2     │     │ • PyTgCalls 单聊原生 1v1 电话桥接   │

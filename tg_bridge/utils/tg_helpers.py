@@ -117,7 +117,8 @@ def chunk_html_utf16(rendered_html: str, *, max_units: int = 3800) -> list[str]:
         body = "".join(buf)
         if open_stack:
             body += _close_tags_str(open_stack)
-        if body.strip() or utf16_len_of_html(body) > 0:
+        visible = html.unescape(_HTML_TAG_STRIP_RE.sub("", body))
+        if visible.strip() or (not chunks and visible):
             chunks.append(body)
         buf.clear()
         cur_units = 0

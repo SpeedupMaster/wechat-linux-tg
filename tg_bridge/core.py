@@ -216,8 +216,10 @@ class BridgeCore(
         self._handled_tg_msgs: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._handled_tg_msgs_cap = 2000
 
-        # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer)
+        # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer) & per-thread flush locks
         self._album_buffers: dict[str, _AlbumBuffer] = {}
+        self._album_flush_locks: dict[str, asyncio.Lock] = {}
+        self._album_flush_refs: dict[str, int] = {}
 
         # Outgoing Telegram media album aggregation buffers ((tg_chat, tg_topic) -> _TgOutAlbumBuffer)
         self._tg_out_albums: dict[tuple[int, int], _TgOutAlbumBuffer] = {}
@@ -546,8 +548,8 @@ class BridgeCore(
             await self._enqueue_album_item(thread_id, tg_chat, tg_topic, data, ev_id=ev_id)
             return
 
-        # Flush any pending album for this thread before sending a non-album message to keep ordering
-        if thread_id in self._album_buffers:
+        # Flush or await any pending/in-flight album for this thread before sending a non-album message to keep FIFO
+        if thread_id in self._album_buffers or thread_id in self._album_flush_locks:
             await self.flush_album(thread_id)
 
         try:

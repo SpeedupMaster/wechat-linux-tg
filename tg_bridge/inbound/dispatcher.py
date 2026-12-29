@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from typing import TYPE_CHECKING, Any
+
+from telethon.errors import FloodWaitError
 
 from ..formatting import escape_html
 from ..utils.tg_helpers import is_topic_deleted_error, is_transient_error
@@ -141,6 +144,7 @@ class SSEDispatcher:
 
     async def _run_single(self, event: dict[str, Any], *, use_semaphore: bool) -> None:
         ev_id = event.get("id") if isinstance(event.get("id"), int) else None
+        allow_complete = True
         try:
             if use_semaphore:
                 async with self._sem:
@@ -148,14 +152,35 @@ class SSEDispatcher:
             else:
                 await self.core.handle_event(event)
         except asyncio.CancelledError:
+            allow_complete = False
             raise
         except Exception as exc:
             if is_transient_error(exc) or is_topic_deleted_error(exc):
-                log.warning("Event %s raised unhandled retryable error: %s", ev_id, exc)
+                try:
+                    ev_type = str(event.get("type") or "message.created")
+                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                    thread_id = str(data.get("thread_id") or data.get("momentId") or ev_type or "default")
+                    msg_uid = str(data.get("msg_uid") or data.get("svr_id") or data.get("id") or "")
+                    dedupe = f"{ev_type}:{thread_id}:{msg_uid}" if msg_uid else ""
+                    delay = float(getattr(exc, "seconds", 5.0)) if isinstance(exc, FloodWaitError) else 5.0
+                    self.core.store.enqueue_outbox(
+                        session_key=thread_id,
+                        kind=ev_type,
+                        payload=event,
+                        dedupe_key=dedupe,
+                        next_retry_at=time.time() + max(1.0, delay),
+                        last_error=str(exc),
+                        max_items=self.core.config.outbox_max_items,
+                    )
+                    log.warning("Event %s raised retryable error; enqueued into tg_outbox: %s", ev_id, exc)
+                except Exception:
+                    allow_complete = False
+                    raise
             else:
                 await self._handle_poison_pill(event, exc)
         finally:
-            self._complete_if_not_deferred(ev_id)
+            if allow_complete:
+                self._complete_if_not_deferred(ev_id)
 
     async def _handle_poison_pill(self, event: dict[str, Any], exc: BaseException) -> None:
         """Dead-letter guard: log error and attempt plain-text degraded fallback notice without wedging SSE."""

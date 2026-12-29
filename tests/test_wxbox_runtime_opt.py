@@ -828,3 +828,46 @@ def test_openbox_secondary_window_rules_and_entrypoint_force_copy() -> None:
         assert rule.findtext("ob:maximized", namespaces=ns) == "no"
         assert rule.findtext("ob:position/ob:x", namespaces=ns) == "center"
         assert rule.findtext("ob:position/ob:y", namespaces=ns) == "center"
+
+
+async def test_support_daemon_crash_loop_applies_exponential_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated support daemon crashes must double restart backoff up to 30s until the daemon stays alive."""
+    sup = ProcessSupervisor(SupervisorConfig(restart_backoff_sec=1.0))
+    spawned: list[SimpleNamespace] = []
+    keep_alive = False
+
+    async def _fake_spawn_exec(*cmd: str, **_kw: Any) -> Any:
+        proc = SimpleNamespace(
+            pid=5000 + len(spawned),
+            returncode=None if keep_alive else 1,
+            terminate=lambda: None,
+            kill=lambda: None,
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr("shutil.which", lambda _exe: "/usr/bin/openbox")
+    monkeypatch.setattr("asyncio.create_subprocess_exec", _fake_spawn_exec)
+
+    await sup._spawn_support("openbox", ["openbox"], env={})
+    assert sup._support_backoff["openbox"] == 1.0
+
+    # Crash #1 respawn -> backoff advances from 1.0 -> 2.0
+    sup._support_next_retry["openbox"] = 0.0
+    await sup._supervise_support_daemons_once()
+    assert sup._support_backoff["openbox"] == 2.0
+
+    # Crash #2 respawn -> backoff advances from 2.0 -> 4.0
+    sup._support_next_retry["openbox"] = 0.0
+    await sup._supervise_support_daemons_once()
+    assert sup._support_backoff["openbox"] == 4.0
+
+    # Next respawn stays alive -> subsequent check resets backoff back to 1.0
+    keep_alive = True
+    sup._support_next_retry["openbox"] = 0.0
+    await sup._supervise_support_daemons_once()
+    await sup._supervise_support_daemons_once()
+    assert sup._support_backoff["openbox"] == 1.0
+

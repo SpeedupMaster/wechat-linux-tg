@@ -817,6 +817,7 @@ class ProcessSupervisor:
                 continue
             cmd, env = spec
             backoff = self._support_backoff.get(name, self.config.restart_backoff_sec)
+            next_backoff = min(backoff * 2.0, 30.0)
             logger.warning("Support daemon %s exited (rc=%s); restarting", name, proc.returncode)
             try:
                 if name == "pulseaudio" and self._pulse_env is not None:
@@ -825,11 +826,10 @@ class ProcessSupervisor:
                     await self._spawn_support(name, cmd, env=env)
                     if name == "xvnc":
                         await self._wait_for_x11_ready()
-                self._support_backoff[name] = self.config.restart_backoff_sec
-                self._support_next_retry[name] = time.monotonic() + self.config.restart_backoff_sec
+                self._support_backoff[name] = next_backoff
+                self._support_next_retry[name] = time.monotonic() + backoff
             except Exception:
                 logger.exception("Failed to restart support daemon %s", name)
-                next_backoff = min(backoff * 2.0, 30.0)
                 self._support_backoff[name] = next_backoff
                 self._support_next_retry[name] = time.monotonic() + next_backoff
 
@@ -837,16 +837,18 @@ class ProcessSupervisor:
             if self._tun_manager.is_running:
                 self._tun_backoff = self.config.restart_backoff_sec
             elif now >= self._tun_next_retry:
+                cur_tun_backoff = self._tun_backoff
+                next_tun_backoff = min(cur_tun_backoff * 2.0, 30.0)
                 logger.warning("tun2socks daemon exited; restarting")
                 try:
                     await self._tun_manager.stop()
                     await self._tun_manager.start()
-                    self._tun_backoff = self.config.restart_backoff_sec
-                    self._tun_next_retry = time.monotonic() + self.config.restart_backoff_sec
+                    self._tun_backoff = next_tun_backoff
+                    self._tun_next_retry = time.monotonic() + cur_tun_backoff
                 except Exception:
                     logger.exception("Failed to restart tun2socks daemon")
-                    self._tun_backoff = min(self._tun_backoff * 2.0, 30.0)
-                    self._tun_next_retry = time.monotonic() + self._tun_backoff
+                    self._tun_backoff = next_tun_backoff
+                    self._tun_next_retry = time.monotonic() + next_tun_backoff
 
     async def _wechat_watchdog(self) -> None:
         backoff = self.config.restart_backoff_sec
