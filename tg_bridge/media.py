@@ -71,6 +71,27 @@ async def _run_subprocess(cmd: list[str], stdin_bytes: bytes | None = None, *, t
     return stdout
 
 
+def _write_temp_file(path: Path, data: bytes) -> None:
+    path.write_bytes(data)
+
+
+def _read_if_file(path: Path) -> bytes | None:
+    if not path.is_file():
+        return None
+    return path.read_bytes()
+
+
+def _write_wxgf_partitions(tmp_dir: Path, partitions: list[bytes]) -> tuple[list[Path], Path]:
+    part_paths: list[Path] = []
+    for idx, part in enumerate(partitions[:2]):
+        ext = ".mp4" if len(part) >= 8 and part[4:8] == b"ftyp" else ".hevc"
+        p = tmp_dir / f"part_{idx}{ext}"
+        p.write_bytes(part)
+        part_paths.append(p)
+    primary = max(part_paths, key=lambda p: p.stat().st_size)
+    return part_paths, primary
+
+
 def _decode_silk_via_pilk(clean_silk: bytes, pilk_module: Any) -> bytes:
     with tempfile.TemporaryDirectory(prefix="wxbridge_silk_") as tmp:
         tmp_dir = Path(tmp)
@@ -109,15 +130,19 @@ async def _decode_silk_to_pcm(
 
     decoder_path = shutil.which(silk_decoder_bin)
     if decoder_path:
-        with tempfile.TemporaryDirectory(prefix="wxbridge_silk_cli_") as tmp:
-            tmp_dir = Path(tmp)
+        tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_silk_cli_")
+        try:
+            tmp_dir = Path(tmp.name)
             in_path = tmp_dir / "in.silk"
             out_path = tmp_dir / "out.pcm"
-            in_path.write_bytes(clean_silk)
+            await asyncio.to_thread(_write_temp_file, in_path, clean_silk)
             await _run_subprocess([decoder_path, str(in_path), str(out_path), "-Fs_API", str(SILK_SAMPLE_RATE)])
-            if not out_path.is_file():
+            pcm = await asyncio.to_thread(_read_if_file, out_path)
+            if pcm is None:
                 raise MediaConversionError("silk_decoder did not produce PCM output")
-            return out_path.read_bytes()
+            return pcm
+        finally:
+            await asyncio.to_thread(tmp.cleanup)
 
     raise MediaConversionError("Neither `pilk` Python package nor `silk_decoder` binary is installed")
 
@@ -182,11 +207,12 @@ async def animated_to_webm_sticker(
     if data[:4] == b"\x1a\x45\xdf\xa3" and len(data) <= max_bytes:
         return data, "video/webm"
 
-    with tempfile.TemporaryDirectory(prefix="wxbridge_sticker_") as tmp:
-        tmp_dir = Path(tmp)
+    tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_sticker_")
+    try:
+        tmp_dir = Path(tmp.name)
         in_path = tmp_dir / "in.gif"
         out_path = tmp_dir / "out.webm"
-        in_path.write_bytes(data)
+        await asyncio.to_thread(_write_temp_file, in_path, data)
 
         vf = (
             "scale=w='if(gte(iw,ih),min(512,iw),-2)':"
@@ -223,10 +249,11 @@ async def animated_to_webm_sticker(
                 await _run_subprocess(cmd, timeout=25.0)
             except MediaConversionError:
                 return data, "image/gif"
-            if out_path.is_file():
-                webm = out_path.read_bytes()
-                if webm and len(webm) <= max_bytes:
-                    return webm, "video/webm"
+            webm = await asyncio.to_thread(_read_if_file, out_path)
+            if webm and len(webm) <= max_bytes:
+                return webm, "video/webm"
+    finally:
+        await asyncio.to_thread(tmp.cleanup)
 
     return data, "image/gif"
 
@@ -323,7 +350,8 @@ async def tg_voice_to_wav_segments(
         "pipe:1",
     ]
     wav_bytes = await _run_subprocess(cmd, stdin_bytes=ogg_bytes, timeout=30.0)
-    return pad_and_slice_wav_bytes(
+    return await asyncio.to_thread(
+        pad_and_slice_wav_bytes,
         wav_bytes,
         min_duration_sec=min_duration_sec,
         pad_target_sec=pad_target_sec,
@@ -344,11 +372,12 @@ async def tg_voice_to_audio_file(
     if fmt_clean not in ("m4a", "mp3"):
         raise ValueError(f"Unsupported voice output format: {fmt!r}")
 
-    with tempfile.TemporaryDirectory(prefix="wxbridge_voice_") as tmp:
-        tmp_dir = Path(tmp)
+    tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_voice_")
+    try:
+        tmp_dir = Path(tmp.name)
         in_path = tmp_dir / "voice.ogg"
         out_path = tmp_dir / f"voice.{fmt_clean}"
-        in_path.write_bytes(ogg_bytes)
+        await asyncio.to_thread(_write_temp_file, in_path, ogg_bytes)
 
         if fmt_clean == "m4a":
             cmd = [
@@ -383,9 +412,12 @@ async def tg_voice_to_audio_file(
                 str(out_path),
             ]
         await _run_subprocess(cmd, timeout=25.0)
-        if not out_path.is_file():
+        audio_bytes = await asyncio.to_thread(_read_if_file, out_path)
+        if audio_bytes is None:
             raise MediaConversionError(f"ffmpeg did not write {out_path.name}")
-        return out_path.read_bytes(), f"voice.{fmt_clean}"
+        return audio_bytes, f"voice.{fmt_clean}"
+    finally:
+        await asyncio.to_thread(tmp.cleanup)
 
 
 async def tg_sticker_to_png_or_gif(
@@ -407,11 +439,12 @@ async def tg_sticker_to_png_or_gif(
         return data, "sticker.gif", "sticker"
 
     if "webm" in mime_l or data[:4] == b"\x1a\x45\xdf\xa3":
-        with tempfile.TemporaryDirectory(prefix="wxbridge_webm2gif_") as tmp:
-            tmp_dir = Path(tmp)
+        tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_webm2gif_")
+        try:
+            tmp_dir = Path(tmp.name)
             in_path = tmp_dir / "in.webm"
             out_path = tmp_dir / "out.gif"
-            in_path.write_bytes(data)
+            await asyncio.to_thread(_write_temp_file, in_path, data)
             cmd = [
                 ffmpeg_bin,
                 "-y",
@@ -427,9 +460,12 @@ async def tg_sticker_to_png_or_gif(
                 str(out_path),
             ]
             await _run_subprocess(cmd, timeout=25.0)
-            if not out_path.is_file():
+            gif_bytes = await asyncio.to_thread(_read_if_file, out_path)
+            if gif_bytes is None:
                 raise MediaConversionError("ffmpeg failed to convert WebM sticker to GIF")
-            return out_path.read_bytes(), "sticker.gif", "sticker"
+            return gif_bytes, "sticker.gif", "sticker"
+        finally:
+            await asyncio.to_thread(tmp.cleanup)
 
     # Static or animated WebP / PNG / JPEG via Pillow
     def _convert_image() -> tuple[bytes, str, str]:
@@ -526,9 +562,15 @@ def is_static_image_document(
         or data.startswith(b"BM")
         or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
     )
-    if not is_magic_static and mime_l not in ("image/jpeg", "image/png", "image/webp", "image/bmp"):
+    if not is_magic_static:
         return False
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        # Fast-path WebP RIFF chunk header check before invoking Pillow:
+        # VP8X animation flag is bit 0x02 at byte 20; VP8 / VP8L are always static.
+        if len(data) >= 21 and data[12:16] == b"VP8X":
+            return not bool(data[20] & 0x02)
+        if len(data) >= 16 and data[12:16] in (b"VP8 ", b"VP8L"):
+            return True
         try:
             with Image.open(io.BytesIO(data)) as img:
                 if getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1:
@@ -590,14 +632,10 @@ async def wxgf_to_sticker(
     """Decode a WeChat `wxgf` animated/static sticker into Telegram VP9 `.webm` or `.webp`."""
     partitions = extract_wxgf_partitions(data)
 
-    with tempfile.TemporaryDirectory(prefix="wxbridge_wxgf_") as tmp:
-        tmp_dir = Path(tmp)
-        part_paths: list[Path] = []
-        for idx, part in enumerate(partitions[:2]):
-            ext = ".mp4" if len(part) >= 8 and part[4:8] == b"ftyp" else ".hevc"
-            p = tmp_dir / f"part_{idx}{ext}"
-            p.write_bytes(part)
-            part_paths.append(p)
+    tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_wxgf_")
+    try:
+        tmp_dir = Path(tmp.name)
+        part_paths, primary = await asyncio.to_thread(_write_wxgf_partitions, tmp_dir, partitions)
 
         out_webm = tmp_dir / "out.webm"
         scale_expr = (
@@ -640,15 +678,13 @@ async def wxgf_to_sticker(
                 ]
                 try:
                     await _run_subprocess(cmd_alpha, timeout=25.0)
-                    if out_webm.is_file():
-                        webm_bytes = out_webm.read_bytes()
-                        if webm_bytes and len(webm_bytes) <= max_bytes:
-                            return webm_bytes, "video/webm"
+                    webm_bytes = await asyncio.to_thread(_read_if_file, out_webm)
+                    if webm_bytes and len(webm_bytes) <= max_bytes:
+                        return webm_bytes, "video/webm"
                 except MediaConversionError:
                     continue
 
         # Single-stream transcode (pick largest partition as primary color stream)
-        primary = max(part_paths, key=lambda p: p.stat().st_size)
         for bitrate in ("240k", "140k"):
             cmd_single = [
                 ffmpeg_bin,
@@ -677,10 +713,9 @@ async def wxgf_to_sticker(
             ]
             try:
                 await _run_subprocess(cmd_single, timeout=25.0)
-                if out_webm.is_file():
-                    webm_bytes = out_webm.read_bytes()
-                    if webm_bytes and len(webm_bytes) <= max_bytes:
-                        return webm_bytes, "video/webm"
+                webm_bytes = await asyncio.to_thread(_read_if_file, out_webm)
+                if webm_bytes and len(webm_bytes) <= max_bytes:
+                    return webm_bytes, "video/webm"
             except MediaConversionError:
                 break
 
@@ -699,10 +734,13 @@ async def wxgf_to_sticker(
             str(out_png),
         ]
         await _run_subprocess(cmd_png, timeout=20.0)
-        if not out_png.is_file() or out_png.stat().st_size == 0:
+        png_bytes = await asyncio.to_thread(_read_if_file, out_png)
+        if not png_bytes:
             raise MediaConversionError("ffmpeg could not decode WXGF sticker stream")
-        webp = normalize_static_sticker_webp(out_png.read_bytes())
+        webp = await asyncio.to_thread(normalize_static_sticker_webp, png_bytes)
         return webp, "image/webp"
+    finally:
+        await asyncio.to_thread(tmp.cleanup)
 
 
 def transcode_wxgf_to_png_or_gif(

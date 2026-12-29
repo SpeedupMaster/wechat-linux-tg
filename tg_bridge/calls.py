@@ -14,14 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ctypes
-import gc
 import logging
 import mmap
 import os
 import stat
 import struct
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -58,30 +55,6 @@ VOIP_AUDIO_FRAME_BYTES = (VOIP_AUDIO_SAMPLE_RATE // 100) * VOIP_AUDIO_CHANNELS *
 VOIP_VIDEO_WIDTH = 640
 VOIP_VIDEO_HEIGHT = 360
 VOIP_VIDEO_FPS = 15
-
-_LIBC_MALLOC_TRIM: Any = None
-_LIBC_TRIM_CHECKED = False
-
-
-def _reclaim_call_memory() -> None:
-    """Trigger GC and best-effort glibc `malloc_trim(0)` after VoIP call teardown."""
-    global _LIBC_MALLOC_TRIM, _LIBC_TRIM_CHECKED
-    with contextlib.suppress(Exception):
-        gc.collect()
-    if sys.platform != "linux":
-        return
-    if not _LIBC_TRIM_CHECKED:
-        _LIBC_TRIM_CHECKED = True
-        with contextlib.suppress(Exception):
-            libc = ctypes.CDLL("libc.so.6")
-            trim_fn = getattr(libc, "malloc_trim", None)
-            if trim_fn is not None:
-                trim_fn.argtypes = [ctypes.c_size_t]
-                trim_fn.restype = ctypes.c_int
-                _LIBC_MALLOC_TRIM = trim_fn
-    if _LIBC_MALLOC_TRIM is not None:
-        with contextlib.suppress(Exception):
-            _LIBC_MALLOC_TRIM(0)
 
 
 @dataclass(frozen=True)
@@ -684,7 +657,7 @@ class CallBridgeManager:
         if relay is None or not self.core.relay_ready or not callable(relay):
             return
 
-        with contextlib.suppress(Exception):
+        try:
             relay_me = self._relay_me_cache or await asyncio.wait_for(relay.get_me(), timeout=3.0)
             self._relay_me_cache = relay_me
             owner_me = None
@@ -748,6 +721,8 @@ class CallBridgeManager:
                         ),
                         timeout=2.0,
                     )
+        except Exception:
+            log.debug("Failed to sync mutual call contacts", exc_info=True)
 
     def _render_call_card(
         self,
@@ -1128,7 +1103,6 @@ class CallBridgeManager:
             if callable(clear_fn):
                 with contextlib.suppress(Exception):
                     clear_fn()
-            _reclaim_call_memory()
 
     async def _bridge_inbound_worker(self, sess: BridgedCallSession) -> None:
         drv = self._get_or_create_driver()
@@ -1333,7 +1307,6 @@ class CallBridgeManager:
             if callable(clear_fn):
                 with contextlib.suppress(Exception):
                     clear_fn()
-        _reclaim_call_memory()
 
     # --- SSE event handlers from wechatd -----------------------------------
 

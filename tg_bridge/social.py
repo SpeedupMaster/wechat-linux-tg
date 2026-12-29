@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlu
 import httpx
 
 from .store import Store
+from .webapp.net import _resolve_public_url, validate_public_url
 
 log = logging.getLogger(__name__)
 
@@ -421,7 +422,7 @@ class SocialLinkFetcher:
         stop_when: Any = None,
         fetch_body: bool = False,
     ) -> tuple[str, str]:
-        """Follow up to `MAX_REDIRECT_HOPS` redirects strictly within `allowed_hosts`."""
+        """Follow up to `MAX_REDIRECT_HOPS` redirects strictly within `allowed_hosts` with SSRF & byte-cap guards."""
         http = self._ensure_http()
         cur = start_url
         for _ in range(MAX_REDIRECT_HOPS + 1):
@@ -429,23 +430,59 @@ class SocialLinkFetcher:
             host = _safe_host(parts)
             if parts.scheme.lower() not in ("http", "https") or not host or not on_host(host, *allowed_hosts):
                 raise ValueError(f"Disallowed redirect host: {host!r}")
+            if self._external_http:
+                _, ssrf_err, _ = validate_public_url(cur)
+            else:
+                _, ssrf_err, _ = await _resolve_public_url(cur, via_proxy=bool(self.article_proxy))
+            if ssrf_err:
+                raise ValueError(f"SSRF-blocked URL: {ssrf_err}")
             if callable(stop_when) and stop_when(cur) and not fetch_body:
                 return cur, ""
 
-            resp = await http.get(cur, headers={"User-Agent": MOBILE_IOS_UA})
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = (resp.headers.get("Location") or "").strip()
-                if not loc:
-                    break
-                cur = urljoin(cur, loc)
-                if callable(stop_when) and stop_when(cur) and not fetch_body:
-                    return cur, ""
-                continue
+            async with http.stream(
+                "GET",
+                cur,
+                headers={"User-Agent": MOBILE_IOS_UA},
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = (resp.headers.get("Location") or "").strip()
+                    if not loc:
+                        break
+                    cur = urljoin(cur, loc)
+                    if callable(stop_when) and stop_when(cur) and not fetch_body:
+                        next_parts = urlsplit(cur)
+                        next_host = _safe_host(next_parts)
+                        if (
+                            next_parts.scheme.lower() not in ("http", "https")
+                            or not next_host
+                            or not on_host(next_host, *allowed_hosts)
+                        ):
+                            raise ValueError(f"Disallowed redirect host: {next_host!r}")
+                        return cur, ""
+                    continue
 
-            if resp.status_code >= 400:
-                return cur, ""
-            body = resp.text[:MAX_NOTE_HTML_BYTES] if fetch_body else ""
-            return str(resp.url or cur), body
+                if resp.status_code >= 400:
+                    return cur, ""
+                final_url = str(resp.url or cur)
+                if not fetch_body:
+                    return final_url, ""
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    remain = MAX_NOTE_HTML_BYTES - len(buf)
+                    if remain <= 0:
+                        break
+                    buf.extend(chunk[:remain])
+                    if len(buf) >= MAX_NOTE_HTML_BYTES:
+                        break
+                charset = resp.charset_encoding or "utf-8"
+                try:
+                    body = buf.decode(charset, errors="replace")
+                except LookupError:
+                    body = buf.decode("utf-8", errors="replace")
+                return final_url, body
 
         return cur, ""
 

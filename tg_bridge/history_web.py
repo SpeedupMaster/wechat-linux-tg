@@ -31,17 +31,15 @@ from aiohttp import web
 from .client import WeChatdError
 from .emojis import convert_wechat_emojis
 from .media import transcode_wxgf_to_png_or_gif
-from .moments import (
-    _fetch_public_bytes,
-    _safe_http_url,
-    is_group_wxid,
+from .social import clean_tracking_url
+from .webapp.auth import (
     make_stable_handoff_ticket,
     read_json_payload,
     render_miniapp_shell,
     verify_handoff_ticket,
     verify_init_data,
 )
-from .social import clean_tracking_url
+from .webapp.net import _fetch_public_bytes, _safe_http_url, stream_public_http
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -94,6 +92,11 @@ _KIND_LABELS_ZH: dict[str, str] = {
     "channels_live": "视频号直播",
     "sticker": "动画表情",
 }
+
+
+def _is_group_wxid(wxid: str) -> bool:
+    s = (wxid or "").strip().lower()
+    return s.endswith(("@chatroom", "@im.chatroom"))
 
 
 def load_history_html_bytes() -> bytes:
@@ -295,6 +298,7 @@ class HistoryWebController:
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._media_cache: OrderedDict[tuple[str, str, str], tuple[bytes, str, float]] = OrderedDict()
         self._media_cache_bytes = 0
+        self._build_inflight: dict[str, asyncio.Task[tuple[dict[str, Any] | None, Exception | None]]] = {}
 
     @property
     def bot_token(self) -> str:
@@ -311,6 +315,12 @@ class HistoryWebController:
             app.router.add_get(f"{p}/history/{{hid}}/item/{{item_id}}/media", self.handle_item_media)
 
     async def close(self) -> None:
+        tasks = list(self._build_inflight.values())
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._build_inflight.clear()
         self._avatar_cache.clear()
         self._media_cache.clear()
         self._media_cache_bytes = 0
@@ -390,16 +400,16 @@ class HistoryWebController:
         tok = self.bot_token or "local-dev-token"
         return make_stable_handoff_ticket(f"h:{hid}", tok, incoming)
 
-    def _register_ext_avatar(self, raw_url: str) -> str:
+    def _register_ext_avatar(self, raw_url: str, *, key: str | None = None) -> str:
         clean = _safe_http_url(raw_url)
         if not clean:
             return ""
-        key = "u_" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
-        self._ext_avatar_urls[key] = clean
-        self._ext_avatar_urls.move_to_end(key)
+        slot = key or ("u_" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16])
+        self._ext_avatar_urls[slot] = clean
+        self._ext_avatar_urls.move_to_end(slot)
         while len(self._ext_avatar_urls) > 512:
             self._ext_avatar_urls.popitem(last=False)
-        return key
+        return slot
 
     def _remember_allowed(
         self,
@@ -435,7 +445,7 @@ class HistoryWebController:
 
         group_member_avatars: dict[str, str] = {}
         group_candidates: dict[str, list[str]] = {}
-        if is_group_wxid(wx_thread):
+        if _is_group_wxid(wx_thread):
             members = await self.core.get_group_members(wx_thread)
             for m in members:
                 mid = str(m.get("wxid") or "").strip()
@@ -560,7 +570,7 @@ class HistoryWebController:
         q_ticket = quote(ticket, safe="")
 
         def _format_sender(sender_raw: str, sender_id: str) -> str:
-            if not sender_raw or not sender_id or sender_id == self_id or is_group_wxid(sender_id):
+            if not sender_raw or not sender_id or sender_id == self_id or _is_group_wxid(sender_id):
                 return sender_raw
             rem = remark_map.get(sender_id, "")
             if rem and rem != sender_raw and rem not in sender_raw:
@@ -581,12 +591,12 @@ class HistoryWebController:
 
                 raw_xml_avatar = str(it.get("avatar_url") or "").strip()
                 avatar_url = ""
-                if sender_id and not is_group_wxid(sender_id) and _AVATAR_KEY_RE.fullmatch(sender_id):
+                if sender_id and not _is_group_wxid(sender_id) and _AVATAR_KEY_RE.fullmatch(sender_id):
                     allowed_avatars.add(sender_id)
                     if raw_xml_avatar.startswith(("http://", "https://")):
-                        self._ext_avatar_urls[f"fb:{sender_id}"] = raw_xml_avatar
+                        self._register_ext_avatar(raw_xml_avatar, key=f"fb:{sender_id}")
                     elif sender_id in group_avatars:
-                        self._ext_avatar_urls[f"fb:{sender_id}"] = group_avatars[sender_id]
+                        self._register_ext_avatar(group_avatars[sender_id], key=f"fb:{sender_id}")
                     avatar_url = (
                         f"{self.prefix}/history/{quote(hid)}/avatar/{quote(sender_id, safe='')}?ticket={q_ticket}"
                     )
@@ -766,13 +776,18 @@ class HistoryWebController:
         if not clean:
             return None
         if self.core.link_http_client is not None:
-            try:
-                resp = await self.core.link_http_client.get(clean, timeout=10.0)
-                if resp.status_code < 400 and resp.content and len(resp.content) <= 6 * 1024 * 1024:
-                    ct = resp.headers.get("content-type", "")
-                    return resp.content, _sniff_image_mime(resp.content, ct)
-            except Exception:
+            got = await stream_public_http(
+                clean,
+                http_client=self.core.link_http_client,
+                max_bytes=6 * 1024 * 1024,
+                timeout=10.0,
+                abort_on_overflow=True,
+            )
+            if got is None:
                 return None
+            raw_b, ct, _, _ = got
+            if raw_b:
+                return raw_b, _sniff_image_mime(raw_b, ct)
             return None
         try:
             raw, ct, _ = await _fetch_public_bytes(
@@ -840,6 +855,42 @@ class HistoryWebController:
             return web.Response(status=404, text="not found")
         return _cached_binary_response(request, got[0], got[1], cache_control="private, max-age=300")
 
+    async def _ensure_allowed_loaded(
+        self,
+        hid: str,
+        record: dict[str, Any],
+        ticket: str,
+    ) -> tuple[set[str], dict[str, dict[str, str]]] | None:
+        allowed = self._allowed.get(hid)
+        if allowed is not None:
+            return allowed
+        task = self._build_inflight.get(hid)
+        if task is None:
+            async def _run() -> tuple[dict[str, Any] | None, Exception | None]:
+                try:
+                    return await self._build_payload(record, ticket), None
+                except Exception as exc:
+                    return None, exc
+
+            task = asyncio.create_task(_run())
+            self._build_inflight[hid] = task
+
+            def _on_done(
+                t: asyncio.Task[tuple[dict[str, Any] | None, Exception | None]],
+                key: str = hid,
+            ) -> None:
+                if self._build_inflight.get(key) is t:
+                    self._build_inflight.pop(key, None)
+                if not t.cancelled():
+                    with contextlib.suppress(BaseException):
+                        t.exception()
+
+            task.add_done_callback(_on_done)
+        _, err = await asyncio.shield(task)
+        if err is not None:
+            raise err
+        return self._allowed.get(hid)
+
     async def handle_item_media(self, request: web.Request) -> web.StreamResponse:
         hid = request.match_info.get("hid", "")
         item_id = request.match_info.get("item_id", "")
@@ -854,10 +905,7 @@ class HistoryWebController:
         if record is None:
             return web.json_response({"error": "聊天记录不存在"}, status=404, headers={"Cache-Control": "no-store"})
 
-        allowed = self._allowed.get(hid)
-        if allowed is None:
-            await self._build_payload(record, ticket)
-            allowed = self._allowed.get(hid)
+        allowed = await self._ensure_allowed_loaded(hid, record, ticket)
         meta = allowed[1].get(item_id) if allowed is not None else None
         if meta is None:
             return web.json_response({"error": "无权访问该附件"}, status=403, headers={"Cache-Control": "no-store"})

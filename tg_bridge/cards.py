@@ -503,7 +503,7 @@ def _font_paths() -> tuple[str | None, str | None, str | None, bool]:
     return reg, bold, emoji, has_cjk
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=64)
 def _load_font(path: str | None, size: int, *, index: int | None = None) -> Any:
     _ensure_pil()
     if path:

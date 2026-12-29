@@ -26,7 +26,6 @@ from aiohttp import web
 from .emojis import convert_wechat_emojis
 from .formatting import render_chat_history_html
 from .history_web import HistoryWebController
-from .moments import MOMENTS_PREFIX, MomentsWebController
 from .social import (
     SocialLinkFetcher,
     bili_embed_url,
@@ -39,6 +38,7 @@ from .social import (
     is_xhs_note_url,
 )
 from .store import Store
+from .webapp import MOMENTS_PREFIX, MomentsWebController
 
 if TYPE_CHECKING:
     from .core import BridgeCore

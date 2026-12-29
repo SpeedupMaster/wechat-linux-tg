@@ -1,6 +1,7 @@
 """Rich message formatting, WeChat emoji mapping, link cards/covers, Venue builder, and offline 49/19 HTML export."""
 from __future__ import annotations
 
+import asyncio
 import html
 import io
 import re
@@ -17,6 +18,7 @@ from .emojis import (
     convert_wechat_emojis,
 )
 from .store import Store
+from .webapp.net import stream_public_http
 
 __all__ = [
     "WECHAT_EMOJI_MAP",
@@ -219,12 +221,20 @@ def format_link_card(
     return "\n".join(lines), btn_label, (url or None)
 
 
+def _convert_webp_to_jpeg(raw: bytes) -> bytes:
+    with Image.open(io.BytesIO(raw)) as img:
+        out = io.BytesIO()
+        img.convert("RGB").save(out, format="JPEG", quality=90)
+        return out.getvalue()
+
+
 async def enrich_link_metadata(
     url: str,
     store: Store | None = None,
     http_client: httpx.AsyncClient | None = None,
     *,
     timeout: float = 5.0,
+    max_bytes: int = 128 * 1024,
 ) -> dict[str, Any] | None:
     """Optionally fetch lightweight OpenGraph metadata (including `og:image`) and cache in `article_cache`."""
     if not url or not url.startswith(("http://", "https://")):
@@ -234,41 +244,44 @@ async def enrich_link_metadata(
         if cached:
             return cached
 
-    close_client = http_client is None
-    client = http_client or httpx.AsyncClient(follow_redirects=True, timeout=timeout)
-    try:
-        resp = await client.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
-        )
-        if resp.status_code >= 400:
-            return None
-        body = resp.text[:65536]
-        og_title = _OG_TITLE_RE.search(body)
-        og_desc = _OG_DESC_RE.search(body)
-        og_img = _OG_IMAGE_RE.search(body)
-        raw_title = og_title.group(1) if og_title else ""
-        if not raw_title:
-            t_match = _TITLE_RE.search(body)
-            raw_title = t_match.group(1) if t_match else ""
-        data = {
-            "url": str(resp.url),
-            "title": html.unescape(raw_title).strip(),
-            "description": html.unescape(og_desc.group(1)).strip() if og_desc else "",
-            "account": "",
-            "author": "",
-            "published": 0,
-            "cover": html.unescape(og_img.group(1)).strip() if og_img else "",
-            "content": "",
-        }
-        if store is not None and (data["title"] or data["description"] or data["cover"]):
-            store.save_cached_article(url, data)
-        return data
-    except Exception:
+    got = await stream_public_http(
+        url,
+        http_client=http_client,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+        abort_on_overflow=False,
+    )
+    if got is None:
         return None
-    finally:
-        if close_client:
-            await client.aclose()
+    raw_bytes, ct, charset, final_url = got
+    if ct and not (ct.startswith("text/") or "html" in ct or "xml" in ct or "xhtml" in ct):
+        return None
+    try:
+        body = raw_bytes.decode(charset or "utf-8", errors="replace")[:65536]
+    except LookupError:
+        body = raw_bytes.decode("utf-8", errors="replace")[:65536]
+
+    og_title = _OG_TITLE_RE.search(body)
+    og_desc = _OG_DESC_RE.search(body)
+    og_img = _OG_IMAGE_RE.search(body)
+    raw_title = og_title.group(1) if og_title else ""
+    if not raw_title:
+        t_match = _TITLE_RE.search(body)
+        raw_title = t_match.group(1) if t_match else ""
+    data = {
+        "url": final_url,
+        "title": html.unescape(raw_title).strip(),
+        "description": html.unescape(og_desc.group(1)).strip() if og_desc else "",
+        "account": "",
+        "author": "",
+        "published": 0,
+        "cover": html.unescape(og_img.group(1)).strip() if og_img else "",
+        "content": "",
+    }
+    if store is not None and (data["title"] or data["description"] or data["cover"]):
+        store.save_cached_article(url, data)
+    return data
 
 
 async def fetch_link_cover_photo(
@@ -286,37 +299,33 @@ async def fetch_link_cover_photo(
     if not raw_url.startswith(("http://", "https://")):
         return None
 
-    close_client = http_client is None
-    client = http_client or httpx.AsyncClient(follow_redirects=True, timeout=timeout)
-    try:
-        resp = await client.get(
-            raw_url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
-            follow_redirects=True,
-        )
-        if resp.status_code >= 400:
-            return None
-        raw = resp.content
-        if not raw or len(raw) > max_bytes:
-            return None
+    got = await stream_public_http(
+        raw_url,
+        http_client=http_client,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+        abort_on_overflow=True,
+    )
+    if got is None:
+        return None
+    raw, _, _, _ = got
+    if not raw or len(raw) > max_bytes:
+        return None
 
-        if raw.startswith(b"\xff\xd8\xff"):
-            return raw, "cover.jpg"
-        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-            return raw, "cover.png"
-        if raw[:6] in (b"GIF87a", b"GIF89a"):
-            return raw, "cover.gif"
-        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-            with Image.open(io.BytesIO(raw)) as img:
-                out = io.BytesIO()
-                img.convert("RGB").save(out, format="JPEG", quality=90)
-                return out.getvalue(), "cover.jpg"
-        return None
-    except Exception:
-        return None
-    finally:
-        if close_client:
-            await client.aclose()
+    if raw.startswith(b"\xff\xd8\xff"):
+        return raw, "cover.jpg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw, "cover.png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return raw, "cover.gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        try:
+            jpg = await asyncio.to_thread(_convert_webp_to_jpeg, raw)
+            return jpg, "cover.jpg"
+        except Exception:
+            return None
+    return None
 
 
 # --- 49/19 combined chat history ------------------------------------------
