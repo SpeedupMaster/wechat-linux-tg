@@ -52,112 +52,6 @@
       <skip_taskbar>no</skip_taskbar>
     </application>
 
-    <!-- Prevent standalone 1-on-1 WeChat VoIP windows from maximizing to 1280x800 (saves Qt/X11/x11grab CPU and preserves portrait aspect) -->
-    <application class="wechat*" title="*通话*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*通話*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*VoIP*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*Voice Call*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*Video Call*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*语音聊天*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*来电*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-    <application class="wechat*" title="*Incoming*">
-      <decor>no</decor>
-      <maximized>no</maximized>
-      <size>
-        <width>default</width>
-        <height>default</height>
-      </size>
-      <position force="yes">
-        <x>center</x>
-        <y>center</y>
-      </position>
-      <focus>yes</focus>
-    </application>
-
     <!-- Prevent standalone secondary WeChat windows (Moments, image/video viewers) from maximizing over the main chat window -->
     <application class="wechat*" title="*朋友圈*">
       <decor>no</decor>
@@ -218,6 +112,134 @@
       <position force="yes">
         <x>center</x>
         <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+
+    <!-- Pin standalone 1-on-1 WeChat VoIP windows in the above layer docked top-right (-8, 8) so main chat UI never covers x11grab video -->
+    <application class="wechat*" title="*通话*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*通話*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*VoIP*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Voice Call*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Video Call*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*语音聊天*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*视频聊天*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*来电*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Incoming*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
       </position>
       <focus>yes</focus>
     </application>

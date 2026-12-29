@@ -1659,6 +1659,9 @@ class VoipManager:
         self._vcam_feeder_factory = vcam_feeder_factory
 
         self._current: VoipCall | None = None
+        bind_mgr = getattr(self._ui_queue, "set_voip_manager", None)
+        if callable(bind_mgr):
+            bind_mgr(self)
         self._active_ws: web.WebSocketResponse | None = None
         self._vcam_feeder: VirtualCamFeeder | None = None
         self._stop_event = asyncio.Event()
@@ -1794,6 +1797,31 @@ class VoipManager:
     @property
     def current_call(self) -> VoipCall | None:
         return self._current
+
+    def get_active_window_bounds(self) -> tuple[int, int, int, int] | None:
+        """Return the live X11 `(x, y, w, h)` bounds of an active VoIP window if mapped (`>=64x64`)."""
+        call = self._current
+        if call is None:
+            return None
+        wb = call.window_bounds
+        if wb[2] < 64 or wb[3] < 64:
+            return None
+        return wb
+
+    def notify_window_relocated(self, new_bounds: tuple[int, int, int, int]) -> None:
+        """Immediately synchronize `window_bounds` & `content_bounds` when X11 docks/slides the VoIP window."""
+        call = self._current
+        if call is None or len(new_bounds) < 4 or new_bounds[2] < 64 or new_bounds[3] < 64:
+            return
+        nx, ny, nw, nh = int(new_bounds[0]), int(new_bounds[1]), int(new_bounds[2]), int(new_bounds[3])
+        ox, oy, ow, oh = call.window_bounds
+        cb = call.content_bounds
+        if cb[2] == ow and cb[3] > 0 and nw == ow and nh == oh:
+            top_crop = max(0, cb[1] - oy)
+            call.content_bounds = (nx, ny + top_crop, nw, max(64, nh - top_crop))
+        else:
+            call.content_bounds = (nx, ny, nw, nh)
+        call.window_bounds = (nx, ny, nw, nh)
 
     def get_snapshot(self) -> dict[str, Any]:
         return {
@@ -2005,8 +2033,7 @@ class VoipManager:
                     call.connected_at = now
                 changed = True
             if (
-                call.state == "connected"
-                and call.media == "video"
+                call.state in {"connected", "dialing_out"}
                 and not call.window_configured
                 and call.window_bounds[2] >= 64
                 and call.window_bounds[3] >= 64
@@ -2016,27 +2043,37 @@ class VoipManager:
                 cfg_win_fn = getattr(x11, "configure_voip_window", None)
                 if callable(cfg_win_fn):
                     sw, sh = self._screen_size
-                    bw, bh = call.window_bounds[2], call.window_bounds[3]
-                    tw, th = (
-                        (min(sw, self._video_profile.short_side), min(sh, self._video_profile.long_side))
-                        if self._auto_orientation
-                        else (min(sw, self._video_profile.long_side), min(sh, self._video_profile.short_side))
-                    )
-                    is_accidentally_maximized = (
-                        self._auto_orientation and sw > sh and bw >= (sw - 24) and bh >= (sh - 24)
-                    )
-                    is_undersized = bw < (tw - 16) or bh < (th - 16)
-                    if is_accidentally_maximized or is_undersized:
+                    bx, _by, bw, bh = call.window_bounds
+                    is_max = bw >= (sw - 24) and bh >= (sh - 24)
+                    if call.media == "video":
+                        tw, th = (
+                            (min(sw, self._video_profile.short_side), min(sh, self._video_profile.long_side))
+                            if self._auto_orientation
+                            else (min(sw, self._video_profile.long_side), min(sh, self._video_profile.short_side))
+                        )
+                        is_accidentally_maximized = self._auto_orientation and sw > sh and is_max
+                        is_undersized = bw < (tw - 16) or bh < (th - 16)
+                        need_resize = is_accidentally_maximized or is_undersized
+                        req_w = tw if need_resize else bw
+                        req_h = th if need_resize else bh
+                    else:
+                        need_resize = is_max
+                        req_w = min(sw, 360) if need_resize else bw
+                        req_h = min(sh, 560) if need_resize else bh
+
+                    not_docked_right = (sw - req_w) >= 64 and bx < max(8, sw - req_w - 32)
+                    if need_resize or not_docked_right:
                         with contextlib.suppress(Exception):
-                            resized = await cfg_win_fn(call.window_bounds, tw, th)
+                            resized = await cfg_win_fn(call.window_bounds, req_w, req_h)
                             if (
                                 isinstance(resized, tuple)
                                 and len(resized) == 4
                                 and resized[2] >= 64
                                 and resized[3] >= 64
                             ):
-                                call.window_bounds = resized
-                                call.content_bounds = resized
+                                self.notify_window_relocated(resized)
+                                if need_resize:
+                                    call.content_bounds = resized
                                 new_portrait = resized[3] > resized[2]
                                 changed = True
             if snap.media != call.media and call.state == "connected":

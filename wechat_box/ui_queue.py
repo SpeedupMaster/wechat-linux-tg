@@ -10,6 +10,8 @@ from wechat_box.ui.queue import (
     UIQueueError,
     _crop_png_region,
     _is_static_image_to_png,
+    is_point_occluded,
+    pick_unoccluded_click_point,
     serialized_ui_op,
 )
 
@@ -21,5 +23,7 @@ __all__ = [
     "UIQueueError",
     "_crop_png_region",
     "_is_static_image_to_png",
+    "is_point_occluded",
+    "pick_unoccluded_click_point",
     "serialized_ui_op",
 ]

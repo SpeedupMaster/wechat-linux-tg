@@ -500,7 +500,9 @@ class LinuxAtspiBackend:
                     c_name_l = c_name.strip().lower()
                     if c_role in {"frame", "window"} and c_name_l in _NON_VOIP_WINDOW_NAMES:
                         continue
-                    if c_role in {"frame", "window"} and any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS):
+                    if c_role in {"frame", "window", "dialog", "alert"} and any(
+                        k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS
+                    ):
                         continue
                     snapped_children.append(
                         self._snapshot_workspace(
@@ -513,6 +515,13 @@ class LinuxAtspiBackend:
                             include_chats_list=include_chats_list,
                         )
                     )
+
+                if len(snapped_children) >= 2:
+                    from wechat_box.ui.locators_chat import _find_voip_subtrees
+
+                    voip_roots = {id(n) for n in _find_voip_subtrees(AtspiNode(role=app_role, children=snapped_children))}
+                    if voip_roots:
+                        snapped_children = [c for c in snapped_children if id(c) not in voip_roots]
 
                 return AtspiNode(
                     role=app_role,

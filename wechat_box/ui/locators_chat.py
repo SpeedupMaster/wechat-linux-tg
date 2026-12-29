@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -257,6 +258,33 @@ _RED_PACKET_ACTION_LABELS: tuple[str, ...] = (
 )
 
 _REVOKE_MENU_LABELS: tuple[str, ...] = ("撤回", "revoke", "recall")
+_COMPOSER_TOOLBAR_BUTTON_LABELS: frozenset[str] = frozenset(
+    {
+        "语音聊天",
+        "视频聊天",
+        "语音通话",
+        "视频通话",
+        "按住说话",
+        "发送语音",
+        "表情",
+        "发送文件",
+        "截图",
+        "聊天记录",
+        "发送",
+        "发送(s)",
+        "voice call",
+        "audio call",
+        "video call",
+        "hold to talk",
+        "emoji",
+        "stickers",
+        "send file",
+        "screenshot",
+        "chat history",
+        "send",
+        "send(s)",
+    }
+)
 _VOICE_TRANSCRIBE_MENU_LABELS: tuple[str, ...] = (
     "转文字",
     "语音转文字",
@@ -309,12 +337,123 @@ _VOIP_WINDOW_HINTS: tuple[str, ...] = (
     "voip",
     "语音通话",
     "视频通话",
+    "语音聊天",
+    "视频聊天",
     "通话窗口",
     "来电",
     "voice call",
     "video call",
     "通话",
 )
+_VOIP_TIMER_TEXT_RE = re.compile(r"^(?:\d{1,2}:)?\d{2}:\d{2}$")
+_VOIP_STRICT_STATUS_HINTS: tuple[str, ...] = (
+    "邀请你语音通话",
+    "邀请你视频通话",
+    "邀请你进行语音通话",
+    "邀请你进行视频通话",
+    "发来语音通话",
+    "发来视频通话",
+    "正在等待对方接受邀请",
+    "等待对方接受邀请",
+    "等待对方接听",
+    "正在呼叫",
+    "invited you to a voice call",
+    "invited you to a video call",
+    "incoming voice call",
+    "incoming video call",
+)
+_VOIP_STRICT_BUTTON_LABELS: frozenset[str] = frozenset(
+    {
+        "挂断",
+        "拒接",
+        "静音",
+        "取消静音",
+        "切到语音",
+        "切换语音",
+        "切换到语音",
+        "切换语音通话",
+        "切换到语音通话",
+        "开启摄像头",
+        "关闭摄像头",
+        "语音接听",
+        "视频接听",
+        "取消通话",
+        "结束通话",
+        "离开通话",
+        "hang up",
+        "hangup",
+        "end call",
+        "decline",
+        "mute",
+        "unmute",
+        "switch to voice",
+    }
+)
+
+
+def _is_standalone_voip_window(node: AtspiNode) -> bool:
+    """Return True iff `node` is a standalone VoIP window/dialog separate from the main chat workspace."""
+    if not node.is_visible or node.role not in {"frame", "window", "dialog", "alert"}:
+        return False
+    # Any window containing an editable text/search input (main chat, friend remark, file chooser) is NOT VoIP.
+    for desc in node.iter_descendants(include_self=True):
+        if desc.is_visible and (desc.role in _INPUT_ROLES or "editable" in desc.states):
+            return False
+
+    texts = _collect_visible_texts(node)
+    if (
+        _contains_any(texts, _EXIT_CONFIRM_KEYWORDS)
+        or _contains_any(texts, _SIGNED_OUT_KEYWORDS)
+        or _contains_any(texts, _KICKED_LOGOUT_KEYWORDS)
+        or _contains_any(texts, _PAYMENT_UNSUPPORTED_KEYWORDS)
+        or _contains_any(texts, _PAYMENT_ALREADY_DONE_KEYWORDS)
+    ):
+        return False
+
+    nl = f"{node.name} {node.text}".strip().lower()
+    if any(k in nl for k in _VOIP_WINDOW_HINTS):
+        return True
+    if any(_VOIP_TIMER_TEXT_RE.match(t.strip()) for t in texts):
+        return True
+    if _contains_any(texts, _VOIP_STRICT_STATUS_HINTS):
+        return True
+    for desc in node.iter_descendants(include_self=False):
+        if not desc.is_visible:
+            continue
+        if desc.role in {"push button", "button", "toggle button"}:
+            if desc.display_text.strip().lower() in _VOIP_STRICT_BUTTON_LABELS:
+                return True
+    return False
+
+
+def _find_voip_subtrees(root: AtspiNode | None) -> list[AtspiNode]:
+    """Return all standalone VoIP top-level/child window containers inside `root`."""
+    if root is None:
+        return []
+    found: list[AtspiNode] = []
+    seen_ids: set[int] = set()
+    for node in root.iter_descendants(include_self=False):
+        if id(node) in seen_ids or not node.is_visible:
+            continue
+        if node.role not in {"frame", "window", "dialog", "alert"}:
+            continue
+        if _is_standalone_voip_window(node):
+            found.append(node)
+            for desc in node.iter_descendants(include_self=True):
+                seen_ids.add(id(desc))
+    return found
+
+
+def _collect_voip_excluded_ids(root: AtspiNode | None) -> frozenset[int]:
+    """Collect Python object IDs of all nodes belonging to standalone VoIP call windows."""
+    subtrees = _find_voip_subtrees(root)
+    if not subtrees:
+        return frozenset()
+    excluded: set[int] = set()
+    for sub in subtrees:
+        for desc in sub.iter_descendants(include_self=True):
+            excluded.add(id(desc))
+    return frozenset(excluded)
 _PREVIEW_WINDOW_NAME_HINTS: tuple[str, ...] = (
     "图片查看",
     "视频播放",
@@ -449,8 +588,9 @@ def is_media_preview_window_open(root: AtspiNode | None) -> bool:
     if main_windows:
         main_primary = max(main_windows, key=lambda w: (w.width * w.height) if w.has_bounds else 0)
 
+    voip_ids = _collect_voip_excluded_ids(root)
     for win in top_candidates:
-        if win is main_primary:
+        if win is main_primary or id(win) in voip_ids:
             continue
         wname_l = win.name.strip().lower()
         if wname_l in _MOMENTS_WINDOW_NAMES or any(k in wname_l for k in _VOIP_WINDOW_HINTS):
@@ -481,7 +621,10 @@ def classify_ui_window_context(root: AtspiNode | None) -> str:
         return "context_menu"
     if is_media_preview_window_open(root):
         return "media_preview_window"
+    voip_ids = _collect_voip_excluded_ids(root)
     for node in root.iter_descendants(include_self=False):
+        if id(node) in voip_ids:
+            continue
         if node.is_visible and node.role in {"dialog", "alert"}:
             return "modal_dialog"
     if is_search_overlay_active(root):
@@ -820,9 +963,10 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
     min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
     messages_y = _detect_messages_top_y(root, root_x, root_y)
     max_header_y = (messages_y - 1) if messages_y is not None else (root_y + 80)
+    voip_ids = _collect_voip_excluded_ids(root)
 
     for node in root.iter_descendants():
-        if not node.is_visible:
+        if not node.is_visible or id(node) in voip_ids:
             continue
         name_l = node.name.lower()
         if any(k in name_l for k in ("chat_title", "chat-title", "chat title", "聊天标题", "会话标题")):
@@ -831,7 +975,7 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
                 if title and title.lower() not in {"chat_title", "chat-title", "chat title", "聊天标题", "会话标题"}:
                     return title
             for child in node.iter_descendants(include_self=False):
-                if not child.is_visible or not child.has_bounds:
+                if not child.is_visible or not child.has_bounds or id(child) in voip_ids:
                     continue
                 if child.x < min_right_x or child.y > max_header_y:
                     continue
@@ -847,7 +991,7 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
 
     scored: list[tuple[int, int, str]] = []
     for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if node.role not in {"label", "heading", "static", "text", "push button"}:
             continue
@@ -942,8 +1086,9 @@ def find_send_button(root: AtspiNode) -> AtspiNode | None:
     """Locate the '发送' / 'Send' push button in the right chat pane."""
     send_labels = {"发送", "发送(s)", "send", "send(s)"}
     best: AtspiNode | None = None
+    voip_ids = _collect_voip_excluded_ids(root)
     for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if node.role not in {"push button", "button"}:
             continue
@@ -956,8 +1101,9 @@ def find_send_button(root: AtspiNode) -> AtspiNode | None:
 def find_voice_button(root: AtspiNode) -> AtspiNode | None:
     """Locate WeChat 4.1.13+ hold-to-talk voice message button in the composer pane."""
     best: AtspiNode | None = None
+    voip_ids = _collect_voip_excluded_ids(root)
     for node in root.iter_descendants():
-        if not node.is_visible:
+        if not node.is_visible or id(node) in voip_ids:
             continue
         if node.role not in {"push button", "button", "toggle button", "icon", "label"}:
             continue
@@ -993,9 +1139,10 @@ def find_payment_bubble(
 
     generic_hints = ("转账", "待你收款", "收款") if kind == "transfer" else ("红包", "微信红包", "恭喜发财")
     scored: list[tuple[int, int, AtspiNode]] = []
+    voip_ids = _collect_voip_excluded_ids(root)
 
     for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
             continue
@@ -1020,10 +1167,14 @@ def inspect_payment_modal(root: AtspiNode | None, *, kind: str) -> dict[str, Any
     if root is None:
         return {"state": "unknown", "message": "", "button": None}
 
+    voip_ids = _collect_voip_excluded_ids(root)
     dialogs = [
         n
         for n in root.iter_descendants(include_self=False)
-        if n.is_visible and n.role in {"dialog", "alert", "frame", "window"} and n is not root
+        if n.is_visible
+        and id(n) not in voip_ids
+        and n.role in {"dialog", "alert", "frame", "window"}
+        and n is not root
     ]
     search_roots = dialogs if dialogs else [root]
     texts: list[str] = []
@@ -1073,13 +1224,19 @@ def find_outgoing_message_bubble(
 
     text_matches: list[tuple[int, int, AtspiNode]] = []
     right_bubbles: list[AtspiNode] = []
+    voip_ids = _collect_voip_excluded_ids(root)
 
     for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
             continue
         if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if (
+            node.role in {"push button", "button", "toggle button", "icon"}
+            and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
+        ):
             continue
         if node.x < root_x + 320 or node.y < 85 or node.bottom > 630:
             continue
@@ -1163,12 +1320,18 @@ def find_voice_message_bubble(
     right_threshold_edge = root_x + int(root_w * 0.66)
 
     left_bubbles: list[AtspiNode] = []
+    voip_ids = _collect_voip_excluded_ids(root)
     for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
             continue
         if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if (
+            node.role in {"push button", "button", "toggle button", "icon"}
+            and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
+        ):
             continue
         if node.x < left_min_x or node.y < 85 or node.bottom > 630:
             continue
@@ -1286,13 +1449,19 @@ def find_chat_message_bubble(
 
     text_matches: list[tuple[int, int, AtspiNode]] = []
     left_bubbles: list[AtspiNode] = []
+    voip_ids = _collect_voip_excluded_ids(root)
 
     for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if "editable" in node.states:
             continue
         if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if (
+            node.role in {"push button", "button", "toggle button", "icon"}
+            and node.display_text.strip().lower() in _COMPOSER_TOOLBAR_BUTTON_LABELS
+        ):
             continue
         if node.x < left_min_x or node.y < 85 or node.bottom > 630:
             continue
@@ -1351,8 +1520,9 @@ def find_message_avatar_coords(
 
     if ref_y >= 80:
         scored: list[tuple[int, AtspiNode]] = []
+        voip_ids = _collect_voip_excluded_ids(root)
         for node in root.iter_descendants():
-            if not node.is_visible or not node.has_bounds:
+            if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
                 continue
             if node is bubble_node:
                 continue
@@ -1526,10 +1696,14 @@ def inspect_friend_accept_dialog(root: AtspiNode | None) -> dict[str, AtspiNode 
     if root is None:
         return {"remark_input": None, "confirm_button": None}
 
+    voip_ids = _collect_voip_excluded_ids(root)
     dialogs = [
         n
         for n in root.iter_descendants(include_self=False)
-        if n.is_visible and n.role in {"dialog", "alert", "frame", "window"} and n is not root
+        if n.is_visible
+        and id(n) not in voip_ids
+        and n.role in {"dialog", "alert", "frame", "window"}
+        and n is not root
     ]
     search_roots = dialogs if dialogs else [root]
 

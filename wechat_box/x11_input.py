@@ -827,31 +827,27 @@ class LinuxX11Backend:
         if not used_xtest:
             await self._run_cmd(["xdotool", "mousemove", "--sync", str(cx), str(cy)])
 
-    async def configure_voip_window(
+    async def _find_voip_x11_window(
         self,
         bounds: tuple[int, int, int, int],
-        target_width: int,
-        target_height: int,
-    ) -> tuple[int, int, int, int] | None:
-        """Unmaximize and resize a standalone WeChat VoIP window to portrait/target dimensions via `xdotool`."""
+    ) -> tuple[str, tuple[int, int, int, int]] | None:
+        """Locate the standalone X11 VoIP window ID matching `bounds` (never returning the sole main window)."""
         if not shutil.which("xdotool"):
             return None
-        vp_w, vp_h = self._effective_viewport()
-        tw = max(128, min(vp_w, int(target_width) - (int(target_width) % 2)))
-        th = max(128, min(vp_h, int(target_height) - (int(target_height) % 2)))
-        tx = max(0, (vp_w - tw) // 2)
-        ty = max(0, (vp_h - th) // 2)
         try:
             raw_ids = await self._run_cmd(["xdotool", "search", "--onlyvisible", "--class", "wechat"])
         except Exception:
             return None
         wids = [line.strip() for line in raw_ids.decode(errors="ignore").splitlines() if line.strip().isdigit()]
         if len(wids) < 2:
-            # Never resize when only the single main WeChat chat window is mapped!
+            # Never resize or move when only the single main WeChat chat window is mapped!
             return None
 
+        vp_w, vp_h = self._effective_viewport()
         bx, by, bw, bh = bounds
+        bounds_is_fullscreen = bw >= (vp_w - 24) and bh >= (vp_h - 24)
         best_wid: str | None = None
+        best_geom: tuple[int, int, int, int] = bounds
         best_dist = 10**9
         for wid in wids:
             try:
@@ -868,13 +864,37 @@ class LinuxX11Backend:
             ww, wh = kv.get("WIDTH", 0), kv.get("HEIGHT", 0)
             if ww < 64 or wh < 64:
                 continue
+            win_is_fullscreen = wx <= 8 and wy <= 8 and ww >= (vp_w - 24) and wh >= (vp_h - 24)
+            if win_is_fullscreen and not bounds_is_fullscreen:
+                continue
             dist = abs(wx - bx) + abs(wy - by) + abs(ww - bw) + abs(wh - bh)
             if dist <= best_dist:
                 best_dist = dist
                 best_wid = wid
+                best_geom = (wx, wy, ww, wh)
 
         if best_wid is None:
             return None
+        return best_wid, best_geom
+
+    async def configure_voip_window(
+        self,
+        bounds: tuple[int, int, int, int],
+        target_width: int,
+        target_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Unmaximize, pin ABOVE, and dock a standalone WeChat VoIP window to top-right via `xdotool`."""
+        found = await self._find_voip_x11_window(bounds)
+        if found is None:
+            return None
+        best_wid, _ = found
+        vp_w, vp_h = self._effective_viewport()
+        tw = max(128, min(vp_w, int(target_width) - (int(target_width) % 2)))
+        th = max(128, min(vp_h, int(target_height) - (int(target_height) % 2)))
+        margin_x = 8 if (vp_w - tw) >= 16 else 0
+        margin_y = 8 if (vp_h - th) >= 16 else 0
+        tx = max(0, vp_w - tw - margin_x)
+        ty = max(0, min(margin_y, vp_h - th))
         try:
             await self._run_cmd(
                 [
@@ -884,6 +904,8 @@ class LinuxX11Backend:
                     "MAXIMIZED_VERT",
                     "--remove",
                     "MAXIMIZED_HORZ",
+                    "--add",
+                    "ABOVE",
                     best_wid,
                     "windowsize",
                     best_wid,
@@ -893,9 +915,74 @@ class LinuxX11Backend:
                     best_wid,
                     str(tx),
                     str(ty),
+                    "windowraise",
+                    best_wid,
                 ]
             )
             return (tx, ty, tw, th)
+        except Exception:
+            return None
+
+    async def relocate_voip_window(
+        self,
+        bounds: tuple[int, int, int, int],
+        avoid_bounds: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int] | None:
+        """Slide an active standalone VoIP window to an alternative corner away from `avoid_bounds` while keeping ABOVE."""
+        found = await self._find_voip_x11_window(bounds)
+        if found is None:
+            return None
+        best_wid, (_wx, _wy, ww, wh) = found
+        vp_w, vp_h = self._effective_viewport()
+        eff_w = ww if ww >= 64 else max(128, int(bounds[2]))
+        eff_h = wh if wh >= 64 else max(128, int(bounds[3]))
+        margin_x = 8 if (vp_w - eff_w) >= 16 else 0
+        margin_y = 8 if (vp_h - eff_h) >= 16 else 0
+        left_x = margin_x
+        right_x = max(0, vp_w - eff_w - margin_x)
+        top_y = margin_y
+        bot_y = max(0, vp_h - eff_h - margin_y)
+
+        ax, ay, aw, ah = avoid_bounds
+        avoid_cx = ax + (aw // 2)
+        if avoid_cx >= (vp_w // 2):
+            corners = [(left_x, top_y), (left_x, bot_y), (right_x, bot_y), (right_x, top_y)]
+        else:
+            corners = [(right_x, top_y), (right_x, bot_y), (left_x, bot_y), (left_x, top_y)]
+
+        pad = 6
+        al, at, ar, ab = ax - pad, ay - pad, ax + aw + pad, ay + ah + pad
+        chosen_xy = corners[0]
+        best_overlap = 10**12
+        for cx, cy in corners:
+            ov_w = max(0, min(cx + eff_w, ar) - max(cx, al))
+            ov_h = max(0, min(cy + eff_h, ab) - max(cy, at))
+            overlap = ov_w * ov_h
+            if overlap == 0:
+                chosen_xy = (cx, cy)
+                break
+            if overlap < best_overlap:
+                best_overlap = overlap
+                chosen_xy = (cx, cy)
+
+        nx, ny = chosen_xy
+        try:
+            await self._run_cmd(
+                [
+                    "xdotool",
+                    "windowstate",
+                    "--add",
+                    "ABOVE",
+                    best_wid,
+                    "windowmove",
+                    best_wid,
+                    str(nx),
+                    str(ny),
+                    "windowraise",
+                    best_wid,
+                ]
+            )
+            return (nx, ny, eff_w, eff_h)
         except Exception:
             return None
 

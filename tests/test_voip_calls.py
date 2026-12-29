@@ -1185,10 +1185,11 @@ def test_voip_240p_eco_profile_ffmpeg_vf_and_infra_guards() -> None:
         rule = voip_rules[expected_title]
         assert rule.findtext("ob:decor", namespaces=ns) == "no"
         assert rule.findtext("ob:maximized", namespaces=ns) == "no"
+        assert rule.findtext("ob:layer", namespaces=ns) == "above"
         assert rule.findtext("ob:size/ob:width", namespaces=ns) == "default"
         assert rule.findtext("ob:size/ob:height", namespaces=ns) == "default"
-        assert rule.findtext("ob:position/ob:x", namespaces=ns) == "center"
-        assert rule.findtext("ob:position/ob:y", namespaces=ns) == "center"
+        assert rule.findtext("ob:position/ob:x", namespaces=ns) == "-8"
+        assert rule.findtext("ob:position/ob:y", namespaces=ns) == "8"
 
 
 async def test_shallow_atspi_voip_polling_and_adaptive_interval() -> None:
