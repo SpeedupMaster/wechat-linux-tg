@@ -838,18 +838,25 @@ async def test_media_silk_webm_voice_and_sticker() -> None:
         assert "libopus" in mock_sub.call_args[0][0]
 
     # animated_to_webm_sticker: mocked ffmpeg writing a valid small WebM
+    gif_frames = [Image.new("RGBA", (32, 32), (20, 120, 220, 255)), Image.new("RGBA", (32, 32), (220, 80, 40, 255))]
+    gif_buf = io.BytesIO()
+    gif_frames[0].save(gif_buf, format="GIF", save_all=True, append_images=gif_frames[1:], duration=80, loop=0)
+    valid_gif_bytes = gif_buf.getvalue()
+
     async def fake_webm_sub(cmd: list[str], stdin_bytes: bytes | None = None, *, timeout: float = 30.0) -> bytes:
         Path(cmd[-1]).write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 100)
         return b""
 
     with patch("tg_bridge.media._run_subprocess", side_effect=fake_webm_sub):
-        webm, mime = await animated_to_webm_sticker(b"GIF89a_fake")
+        webm, mime = await animated_to_webm_sticker(valid_gif_bytes)
         assert mime == "video/webm" and webm.startswith(b"\x1a\x45\xdf\xa3")
 
-    # animated_to_webm_sticker fallback to GIF when ffmpeg fails
+    # animated_to_webm_sticker fallback to GIF when ffmpeg fails (only for valid decodable GIF; corrupt raises)
     with patch("tg_bridge.media._run_subprocess", side_effect=MediaConversionError("no ffmpeg")):
-        fb, mime = await animated_to_webm_sticker(b"GIF89a_fake")
-        assert mime == "image/gif" and fb == b"GIF89a_fake"
+        fb, mime = await animated_to_webm_sticker(valid_gif_bytes)
+        assert mime == "image/gif" and fb == valid_gif_bytes
+        with pytest.raises(MediaConversionError):
+            await animated_to_webm_sticker(b"GIF89a_fake")
 
     # tg_voice_to_audio_file (.m4a)
     async def fake_m4a_sub(cmd: list[str], stdin_bytes: bytes | None = None, *, timeout: float = 30.0) -> bytes:

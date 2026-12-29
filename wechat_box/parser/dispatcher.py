@@ -318,13 +318,23 @@ def parse_wcdb_message(
         md5 = (attrib.get("md5", "") or media_hints["md5"]).lower()
         if md5 and not media_hints["md5"]:
             media_hints["md5"] = md5
-        cdn_url = html.unescape(attrib.get("cdnurl") or attrib.get("thumburl") or "").strip()
+        raw_cdn = html.unescape(attrib.get("cdnurl") or "").strip()
+        raw_thumb = html.unescape(attrib.get("thumburl") or "").strip()
+        cdn_url = raw_cdn or raw_thumb
+        raw_encrypt = html.unescape(attrib.get("encrypturl") or "").strip()
+        raw_extern = html.unescape(attrib.get("externurl") or "").strip()
+        raw_extern_md5 = (attrib.get("externmd5") or "").strip().lower()
+        raw_aes = (attrib.get("aeskey") or "").strip()
         if cdn_url:
             media_hints["cdn_url"] = cdn_url
-        if attrib.get("encrypturl"):
-            media_hints["encrypt_url"] = html.unescape(attrib["encrypturl"]).strip()
-        if attrib.get("aeskey"):
-            media_hints["aes_key"] = attrib["aeskey"].strip()
+        if raw_thumb:
+            media_hints["thumb_url"] = raw_thumb
+        if raw_encrypt:
+            media_hints["encrypt_url"] = raw_encrypt
+        if raw_extern:
+            media_hints["extern_url"] = raw_extern
+        if raw_aes:
+            media_hints["aes_key"] = raw_aes
         media = {
             "available": False,
             "has_thumb": False,
@@ -338,10 +348,16 @@ def parse_wcdb_message(
         }
         if cdn_url.startswith(("http://", "https://")):
             media["cdn_url"] = cdn_url
-        if attrib.get("encrypturl"):
-            media["encrypt_url"] = html.unescape(attrib["encrypturl"]).strip()
-        if attrib.get("aeskey"):
-            media["aes_key"] = attrib["aeskey"].strip()
+        if raw_thumb.startswith(("http://", "https://")):
+            media["thumb_url"] = raw_thumb
+        if raw_encrypt:
+            media["encrypt_url"] = raw_encrypt
+        if raw_extern:
+            media["extern_url"] = raw_extern
+        if raw_extern_md5:
+            media["extern_md5"] = raw_extern_md5
+        if raw_aes:
+            media["aes_key"] = raw_aes
         if attrib.get("productid"):
             media["product_id"] = attrib["productid"]
         payload = _base_payload(

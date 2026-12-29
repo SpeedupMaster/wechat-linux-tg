@@ -297,20 +297,16 @@ class ContactsRepository:
                 md5 = str(row.get("md5") or row.get("MD5") or "").strip().lower()
                 if not md5:
                     continue
-                cdn_url = str(
-                    row.get("cdn_url")
-                    or row.get("cdnUrl")
-                    or row.get("extern_url")
-                    or row.get("externUrl")
-                    or ""
-                ).strip()
+                cdn_url = str(row.get("cdn_url") or row.get("cdnUrl") or "").strip()
+                extern_url = str(row.get("extern_url") or row.get("externUrl") or "").strip()
                 thumb_url = str(row.get("thumb_url") or row.get("thumbUrl") or "").strip()
                 encrypt_url = str(row.get("encrypt_url") or row.get("encryptUrl") or "").strip()
                 aes_key = str(row.get("aes_key") or row.get("aesKey") or "").strip()
-                if cdn_url or thumb_url or encrypt_url:
+                if cdn_url or extern_url or thumb_url or encrypt_url:
                     prev = cache.get(md5, {})
                     cache[md5] = {
                         "cdn_url": cdn_url or prev.get("cdn_url", ""),
+                        "extern_url": extern_url or prev.get("extern_url", ""),
                         "thumb_url": thumb_url or prev.get("thumb_url", ""),
                         "encrypt_url": encrypt_url or prev.get("encrypt_url", ""),
                         "aes_key": aes_key or prev.get("aes_key", ""),
@@ -347,6 +343,9 @@ class ContactsRepository:
         if cand_url.startswith(("http://", "https://")) and not media.get("cdn_url"):
             media["cdn_url"] = cand_url
             media_hints.setdefault("cdn_url", cand_url)
+        if emo.get("extern_url") and not media.get("extern_url"):
+            media["extern_url"] = emo["extern_url"]
+            media_hints.setdefault("extern_url", emo["extern_url"])
         if emo.get("thumb_url") and not media.get("thumb_url"):
             media["thumb_url"] = emo["thumb_url"]
         if emo.get("encrypt_url") and not media.get("encrypt_url"):

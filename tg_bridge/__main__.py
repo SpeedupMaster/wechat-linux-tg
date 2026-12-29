@@ -34,10 +34,14 @@ log = logging.getLogger("tg_bridge")
 
 
 def _configure_logging(level: str) -> None:
+    resolved = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
+        level=resolved,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+    if resolved >= logging.INFO:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 async def run_bridge(config: BridgeConfig) -> None:

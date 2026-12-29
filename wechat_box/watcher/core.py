@@ -1273,15 +1273,16 @@ class DBWatcher:
                         magic_mime = detect_media_mime(fh.read(16))
                     if magic_mime != "application/octet-stream":
                         media["mime"] = magic_mime
+                    elif msg_type == "sticker":
+                        media["mime"] = "application/octet-stream"
+                        media["is_original"] = False
+                        if media.get("quality") == "original":
+                            media["quality"] = "preview"
             except OSError:
                 pass
-        elif msg_type == "sticker" and not media.get("cdn_url"):
-            emo = self.lookup_emoticon(str(media.get("md5") or ""))
-            if emo:
-                cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
-                if cand_url.startswith(("http://", "https://")):
-                    media["cdn_url"] = cand_url
         data["media"] = media
+        if msg_type == "sticker":
+            self._enrich_sticker_cdn_meta(data, {"md5": media.get("md5") or ""})
         self._record_media_index(data, full_path, thumb_path)
         try:
             self.emit_event("message.created", data)

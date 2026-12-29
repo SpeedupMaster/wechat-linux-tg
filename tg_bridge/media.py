@@ -5,11 +5,13 @@ import asyncio
 import contextlib
 import io
 import shutil
+import struct
 import tempfile
 import wave
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from PIL import Image
 
 SILK_MAGIC = b"#!SILK_V3"
@@ -193,33 +195,233 @@ async def silk_to_opus(
     return ogg_bytes, duration_sec
 
 
+_STICKER_WEBM_SCALE_EXPR = (
+    "scale=w='if(gte(iw,ih),512,-2)':"
+    "h='if(gte(iw,ih),-2,512)':flags=lanczos,"
+    "fps=min(30\\,source_fps)"
+)
+
+
+def sniff_sticker_format(data: bytes) -> str | None:
+    """Detect actual sticker container format strictly from magic bytes (never preset MIME)."""
+    if not data:
+        return None
+    if len(data) >= 5 and data[:4] == b"wxgf" and 4 <= data[4] <= 128:
+        return "wxgf"
+    if len(data) >= 9 and data[1:5] == b"wxgf" and 4 <= data[5] <= 128:
+        return "wxgf"
+    if len(data) >= 4 and data[:4] == b"\x1a\x45\xdf\xa3":
+        return "webm"
+    if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(data) >= 4 and data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if len(data) >= 14 and data[:2] == b"BM" and data[6:10] == b"\x00\x00\x00\x00":
+        return "bmp"
+    return None
+
+
+def _parse_emoticon_aes_key(raw: str | bytes | None) -> bytes | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw if len(raw) == 16 else None
+    text = raw.strip()
+    if len(text) == 32:
+        with contextlib.suppress(ValueError):
+            return bytes.fromhex(text)
+    if len(text) == 16:
+        with contextlib.suppress(UnicodeEncodeError):
+            return text.encode("ascii")
+    return None
+
+
+def decrypt_wechat_emoticon_aes(data: bytes, aes_key: str | bytes | None) -> bytes | None:
+    """Decrypt WeChat AES-128 encrypted emoticon payloads (`CBC(key, iv=key)` / `CBC(0)` / `ECB`),
+    returning plaintext bytes only when decrypted magic matches a known sticker container format.
+    """
+    if not data:
+        return None
+    if sniff_sticker_format(data) is not None:
+        return data[1:] if (len(data) >= 9 and data[1:5] == b"wxgf") else data
+    key = _parse_emoticon_aes_key(aes_key)
+    if key is None or len(data) < 16 or (len(data) % 16) != 0:
+        return None
+
+    for mode in (modes.CBC(key), modes.CBC(b"\x00" * 16), modes.ECB()):
+        dec_head = Cipher(algorithms.AES(key), mode).decryptor()
+        head16 = dec_head.update(data[:16]) + dec_head.finalize()
+        if sniff_sticker_format(head16) is None:
+            continue
+        dec_full = Cipher(algorithms.AES(key), mode).decryptor()
+        plain = dec_full.update(data) + dec_full.finalize()
+        pad = plain[-1]
+        if 1 <= pad <= 16 and plain[-pad:] == bytes([pad]) * pad:
+            plain = plain[:-pad]
+        if sniff_sticker_format(plain) is not None:
+            return plain[1:] if (len(plain) >= 9 and plain[1:5] == b"wxgf") else plain
+    return None
+
+
+def probe_sticker_image(data: bytes) -> tuple[str, int, int, int] | None:
+    """Verify raster/animated image decodability via Pillow and return `(format_lower, width, height, n_frames)`."""
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            fmt = (img.format or "").strip().lower()
+            w, h = img.size
+            if not fmt or w <= 0 or h <= 0:
+                return None
+            is_anim = bool(getattr(img, "is_animated", False))
+            raw_frames = int(getattr(img, "n_frames", 1) or 1) if is_anim else 1
+            img.load()
+            return fmt, int(w), int(h), max(1, raw_frames)
+    except Exception:
+        return None
+
+
+def is_valid_decodable_gif(data: bytes) -> bool:
+    """Return True only if `data` has a valid GIF87a/GIF89a header AND frame 0 decodes cleanly in Pillow."""
+    if len(data) < 16 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        return False
+    info = probe_sticker_image(data)
+    return info is not None and info[0] == "gif"
+
+
+def _animated_webp_to_gif_bytes(data: bytes) -> bytes:
+    """Convert multi-frame animated WebP into GIF bytes so FFmpeg builds without WebP ANIM demuxer succeed."""
+    with Image.open(io.BytesIO(data)) as img:
+        n_frames = max(1, int(getattr(img, "n_frames", 1) or 1))
+        frames: list[Image.Image] = []
+        durations: list[int] = []
+        for idx in range(n_frames):
+            img.seek(idx)
+            frames.append(img.convert("RGBA"))
+            durations.append(max(20, int(img.info.get("duration", 66) or 66)))
+        out = io.BytesIO()
+        frames[0].save(
+            out,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=durations,
+            loop=0,
+            disposal=2,
+        )
+        return out.getvalue()
+
+
+def _read_ebml_vint(buf: bytes, pos: int, *, keep_marker: bool) -> tuple[int, int] | None:
+    if pos >= len(buf):
+        return None
+    b0 = buf[pos]
+    if b0 == 0:
+        return None
+    mask = 0x80
+    length = 1
+    while length <= 8 and not (b0 & mask):
+        mask >>= 1
+        length += 1
+    if length > 8 or (keep_marker and length > 4) or (pos + length) > len(buf):
+        return None
+    val = b0 if keep_marker else (b0 & (mask - 1))
+    for i in range(1, length):
+        val = (val << 8) | buf[pos + i]
+    if not keep_marker and val == ((1 << (7 * length)) - 1):
+        return -1, pos + length
+    return val, pos + length
+
+
+def probe_webm_video_meta(data: bytes) -> tuple[int, int, float]:
+    """Parse `(width, height, duration_sec)` directly from Matroska/WebM EBML `Info` & `Tracks` headers."""
+    if len(data) < 16 or data[:4] != b"\x1a\x45\xdf\xa3":
+        return 512, 512, 1.0
+
+    master_ids = frozenset({0x18538067, 0x1549A966, 0x1654AE6B, 0xAE, 0xE0})
+    limit = min(len(data), 16384)
+    pos = 0
+    width = 0
+    height = 0
+    ts_scale = 1_000_000
+    raw_dur = 0.0
+
+    while pos < limit:
+        id_res = _read_ebml_vint(data, pos, keep_marker=True)
+        if id_res is None:
+            break
+        elem_id, pos_after_id = id_res
+        if elem_id == 0x1F43B675:  # Cluster -> all track/info headers precede first Cluster
+            break
+        sz_res = _read_ebml_vint(data, pos_after_id, keep_marker=False)
+        if sz_res is None:
+            break
+        elem_sz, payload_pos = sz_res
+        if elem_id in master_ids:
+            pos = payload_pos
+            continue
+        if elem_sz < 0 or (payload_pos + elem_sz) > len(data):
+            break
+        payload = data[payload_pos : payload_pos + elem_sz]
+        if elem_id == 0x2AD7B1 and 1 <= elem_sz <= 8:
+            ts_scale = int.from_bytes(payload, "big") or 1_000_000
+        elif elem_id == 0x4489:
+            if elem_sz == 4:
+                raw_dur = float(struct.unpack(">f", payload)[0])
+            elif elem_sz == 8:
+                raw_dur = float(struct.unpack(">d", payload)[0])
+        elif elem_id == 0xB0 and 1 <= elem_sz <= 4:
+            width = int.from_bytes(payload, "big")
+        elif elem_id == 0xBA and 1 <= elem_sz <= 4:
+            height = int.from_bytes(payload, "big")
+        pos = payload_pos + elem_sz
+
+    dur_sec = round(max(0.1, min(3.0, (raw_dur * ts_scale) / 1_000_000_000.0)), 2) if raw_dur > 0 else 1.0
+    return (width if width > 0 else 512, height if height > 0 else 512, dur_sec)
+
+
 async def animated_to_webm_sticker(
     data: bytes,
     *,
     ffmpeg_bin: str = "ffmpeg",
     max_bytes: int = WEBM_MAX_BYTES,
 ) -> tuple[bytes, str]:
-    """Convert animated GIF/WebP sticker to Telegram VP9 WebM sticker (`<=512px`, `<=3s`, `<=256KiB`).
+    """Convert animated GIF/WebP sticker to Telegram VP9 WebM sticker (`max(w,h)==512px`, `<=3s`, `<=256KiB`).
 
-    Falls back to `(data, "image/gif")` if transcoding fails or exceeds size constraints.
+    Falls back to `(gif_bytes, "image/gif")` ONLY when input is a verified Pillow-decodable GIF;
+    otherwise raises `MediaConversionError` so corrupt/opaque cache bytes are never labeled as GIF.
     """
     if not data:
         raise MediaConversionError("Empty animated sticker bytes")
     if data[:4] == b"\x1a\x45\xdf\xa3" and len(data) <= max_bytes:
         return data, "video/webm"
 
+    fmt = sniff_sticker_format(data)
+    if fmt not in ("gif", "webp", "webm"):
+        raise MediaConversionError("Animated sticker payload is not a valid GIF/WebP/WebM container")
+
+    ffmpeg_input = data
+    gif_fallback_candidate: bytes | None = data if fmt == "gif" else None
+    if fmt == "webp":
+        try:
+            ffmpeg_input = await asyncio.to_thread(_animated_webp_to_gif_bytes, data)
+            gif_fallback_candidate = ffmpeg_input
+            fmt = "gif"
+        except Exception as exc:
+            raise MediaConversionError(f"Invalid animated WebP sticker payload: {exc}") from exc
+
+    in_ext = ".webm" if fmt == "webm" else ".gif"
     tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_sticker_")
     try:
         tmp_dir = Path(tmp.name)
-        in_path = tmp_dir / "in.gif"
+        in_path = tmp_dir / f"in{in_ext}"
         out_path = tmp_dir / "out.webm"
-        await asyncio.to_thread(_write_temp_file, in_path, data)
+        await asyncio.to_thread(_write_temp_file, in_path, ffmpeg_input)
 
-        vf = (
-            "scale=w='if(gte(iw,ih),min(512,iw),-2)':"
-            "h='if(gte(iw,ih),-2,min(512,ih))':flags=lanczos,"
-            "fps=min(30\\,source_fps)"
-        )
         for bitrate in ("260k", "140k"):
             cmd = [
                 ffmpeg_bin,
@@ -233,7 +435,7 @@ async def animated_to_webm_sticker(
                 "3.0",
                 "-an",
                 "-vf",
-                vf,
+                _STICKER_WEBM_SCALE_EXPR,
                 "-c:v",
                 "libvpx-vp9",
                 "-pix_fmt",
@@ -249,14 +451,18 @@ async def animated_to_webm_sticker(
             try:
                 await _run_subprocess(cmd, timeout=25.0)
             except MediaConversionError:
-                return data, "image/gif"
+                break
             webm = await asyncio.to_thread(_read_if_file, out_path)
             if webm and len(webm) <= max_bytes:
                 return webm, "video/webm"
     finally:
         await asyncio.to_thread(tmp.cleanup)
 
-    return data, "image/gif"
+    if gif_fallback_candidate is not None and await asyncio.to_thread(
+        is_valid_decodable_gif, gif_fallback_candidate
+    ):
+        return gif_fallback_candidate, "image/gif"
+    raise MediaConversionError("Sticker WebM transcoding failed and payload is not a valid decodable GIF")
 
 
 def pad_and_slice_wav_bytes(
@@ -677,11 +883,7 @@ async def wxgf_to_sticker(
         part_paths, primary = await asyncio.to_thread(_write_wxgf_partitions, tmp_dir, partitions)
 
         out_webm = tmp_dir / "out.webm"
-        scale_expr = (
-            "scale=w='if(gte(iw,ih),min(512,iw),-2)':"
-            "h='if(gte(iw,ih),-2,min(512,ih))':flags=lanczos,"
-            "fps=min(30\\,source_fps)"
-        )
+        scale_expr = _STICKER_WEBM_SCALE_EXPR
 
         # If two partitions exist (alpha mask + color stream), attempt alphamerge first
         if len(part_paths) == 2:

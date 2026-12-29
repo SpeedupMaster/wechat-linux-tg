@@ -62,9 +62,14 @@ from ..forwards import extract_tg_media_uid, extract_tg_msg_date
 from ..media import (
     MediaConversionError,
     animated_to_webm_sticker,
+    decrypt_wechat_emoticon_aes,
     format_human_bytes,
     normalize_image_bytes_and_filename,
+    normalize_static_sticker_webp,
     probe_image_dimensions,
+    probe_sticker_image,
+    probe_webm_video_meta,
+    sniff_sticker_format,
 )
 from ..social import (
     clean_tracking_url,
@@ -194,6 +199,8 @@ async def _handle_sticker(core: BridgeCore, ctx: InboundMessageContext) -> None:
         tg_chat=ctx.tg_chat,
         send_kw=ctx.send_kw,
         mentioned_me=ctx.mentioned_me,
+        quote=ctx.quote,
+        quote_mapped=ctx.quote_mapped,
     )
 
 
@@ -1750,6 +1757,124 @@ class InboundHandlersMixin:
         except Exception:
             return None
 
+    async def _normalize_sticker_candidate(
+        self,
+        raw: bytes,
+        *,
+        preset_mime: str = "",
+        aes_key: str = "",
+        source_label: str = "local_cache",
+        md5_prefix: str = "",
+    ) -> tuple[bytes, str, str] | None:
+        """Validate/decrypt raw sticker bytes by magic header & decode check, returning `(bytes, mime, filename)`."""
+        import tg_bridge.core as _core_mod
+
+        if not raw:
+            return None
+
+        payload = raw
+        fmt = sniff_sticker_format(payload)
+        if fmt is None and aes_key:
+            decrypted = await asyncio.to_thread(decrypt_wechat_emoticon_aes, payload, aes_key)
+            if decrypted is not None:
+                payload = decrypted
+                fmt = sniff_sticker_format(payload)
+                log.info(
+                    "Decrypted WeChat emoticon payload: source=%s md5=%s format=%s size=%d",
+                    source_label,
+                    md5_prefix or "-",
+                    fmt or "unknown",
+                    len(payload),
+                )
+
+        if fmt is None:
+            log.warning(
+                "Rejected invalid sticker payload (unrecognized magic): source=%s md5=%s size=%d preset_mime=%s",
+                source_label,
+                md5_prefix or "-",
+                len(raw),
+                preset_mime or "-",
+            )
+            return None
+
+        if fmt == "wxgf":
+            wxgf_raw = payload[1:] if (len(payload) >= 9 and payload[1:5] == b"wxgf") else payload
+            try:
+                out_bytes, out_mime = await _core_mod.wxgf_to_sticker(wxgf_raw, ffmpeg_bin=self.ffmpeg_bin)
+                out_name = "sticker.webm" if out_mime == "video/webm" else "sticker.webp"
+                return out_bytes, out_mime, out_name
+            except MediaConversionError as exc:
+                log.warning(
+                    "WXGF sticker transcode failed: source=%s md5=%s size=%d err=%s",
+                    source_label,
+                    md5_prefix or "-",
+                    len(wxgf_raw),
+                    exc,
+                )
+                return None
+
+        if fmt == "webm":
+            if len(payload) <= 256 * 1024:
+                return payload, "video/webm", "sticker.webm"
+            try:
+                out_bytes, out_mime = await animated_to_webm_sticker(payload, ffmpeg_bin=self.ffmpeg_bin)
+                if out_mime == "video/webm":
+                    return out_bytes, "video/webm", "sticker.webm"
+            except MediaConversionError as exc:
+                log.warning(
+                    "Oversized WebM sticker re-encode failed: source=%s md5=%s size=%d err=%s",
+                    source_label,
+                    md5_prefix or "-",
+                    len(payload),
+                    exc,
+                )
+            return None
+
+        img_info = await asyncio.to_thread(probe_sticker_image, payload)
+        if img_info is None:
+            log.warning(
+                "Rejected corrupted sticker image (Pillow decode failed): source=%s md5=%s format=%s size=%d",
+                source_label,
+                md5_prefix or "-",
+                fmt,
+                len(payload),
+            )
+            return None
+
+        _pil_fmt, width, height, n_frames = img_info
+        if fmt in ("gif", "webp") and n_frames > 1:
+            try:
+                out_bytes, out_mime = await animated_to_webm_sticker(payload, ffmpeg_bin=self.ffmpeg_bin)
+                out_name = "sticker.webm" if out_mime == "video/webm" else "sticker.gif"
+                return out_bytes, out_mime, out_name
+            except MediaConversionError as exc:
+                log.warning(
+                    "Animated sticker WebM transcode failed: source=%s md5=%s format=%s size=%d err=%s",
+                    source_label,
+                    md5_prefix or "-",
+                    fmt,
+                    len(payload),
+                    exc,
+                )
+                return None
+
+        if fmt == "webp" and max(width, height) <= 512 and len(payload) <= 512 * 1024:
+            return payload, "image/webp", "sticker.webp"
+
+        try:
+            webp_bytes = await asyncio.to_thread(normalize_static_sticker_webp, payload)
+            return webp_bytes, "image/webp", "sticker.webp"
+        except MediaConversionError as exc:
+            log.warning(
+                "Static sticker WebP normalization failed: source=%s md5=%s format=%s size=%d err=%s",
+                source_label,
+                md5_prefix or "-",
+                fmt,
+                len(payload),
+                exc,
+            )
+            return None
+
     async def _deliver_sticker(
         self,
         *,
@@ -1758,105 +1883,171 @@ class InboundHandlersMixin:
         tg_chat: int,
         send_kw: dict[str, Any],
         mentioned_me: bool = False,
+        quote: dict[str, Any] | None = None,
+        quote_mapped: bool = False,
     ) -> None:
-        import tg_bridge.core as _core_mod
-
         msg_uid = str(data.get("msg_uid") or "")
         svr_id = str(data.get("svr_id") or "")
         is_sender = bool(data.get("is_sender"))
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
-        media = data.get("media") if isinstance(data.get("media"), dict) else {}
-        cdn_url = str(media.get("cdn_url") or "").strip()
+        media = dict(data.get("media")) if isinstance(data.get("media"), dict) else {}
+        md5_prefix = str(media.get("md5") or "").strip().lower()[:8]
+
         hdr = format_sender_header(
             sender_name,
             is_group=is_group,
             is_sender=is_sender,
             mentioned_me=mentioned_me,
         ).rstrip("\n")
+        quote_html = format_quote_blockquote(quote).rstrip("\n") if (quote and not quote_mapped) else ""
+        pre_header_html = "\n".join(p for p in (hdr, quote_html) if p)
 
-        raw: bytes | None = None
-        mime = ""
-        tried_cdn = False
+        resolved_sticker: tuple[bytes, str, str] | None = None
+        attempted_download_or_decode = False
+
+        # 1. Local WeChat media cache (validated by magic bytes / AES decrypt / Pillow & FFmpeg decode)
+        aes_key = str(media.get("aes_key") or "").strip()
         if msg_uid:
+            local_raw: bytes | None = None
+            local_mime = str(media.get("mime") or "")
             with contextlib.suppress(WeChatdError):
-                raw, mime = await self.wechat.download_media(msg_uid, tier="full")
-        if not raw and cdn_url:
-            tried_cdn = True
-            raw = await self._download_sticker_cdn(cdn_url)
-            mime = ""
-        if not raw:
-            text = f"{hdr + chr(10) if hdr else ''}🙂 [表情]"
+                local_raw, dl_mime = await self.wechat.download_media(msg_uid, tier="full")
+                if dl_mime:
+                    local_mime = dl_mime
+            if local_raw:
+                attempted_download_or_decode = True
+                resolved_sticker = await self._normalize_sticker_candidate(
+                    local_raw,
+                    preset_mime=local_mime,
+                    aes_key=aes_key,
+                    source_label="local_cache",
+                    md5_prefix=md5_prefix,
+                )
+
+        # Enrich CDN/AES metadata on-demand if local cache was missing or undecodable and URLs were omitted
+        if (
+            resolved_sticker is None
+            and msg_uid
+            and thread_id
+            and not any(media.get(k) for k in ("cdn_url", "extern_url", "encrypt_url", "thumb_url"))
+            and callable(getattr(self.wechat, "get_message_item", None))
+        ):
+            with contextlib.suppress(Exception):
+                fresh_item = await self.wechat.get_message_item(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+                fresh_media = fresh_item.get("media") if isinstance(fresh_item, dict) else None
+                if isinstance(fresh_media, dict):
+                    for k in ("cdn_url", "extern_url", "encrypt_url", "thumb_url", "aes_key"):
+                        if fresh_media.get(k) and not media.get(k):
+                            media[k] = fresh_media[k]
+                    aes_key = str(media.get("aes_key") or aes_key).strip()
+
+        # 2. Multi-tier CDN fallback (`cdn_url` -> `extern_url` -> `encrypt_url` -> `thumb_url`)
+        if resolved_sticker is None:
+            seen_urls: set[str] = set()
+            for url_field in ("cdn_url", "extern_url", "encrypt_url", "thumb_url"):
+                cand_url = str(media.get(url_field) or "").strip()
+                if not cand_url or cand_url in seen_urls:
+                    continue
+                seen_urls.add(cand_url)
+                attempted_download_or_decode = True
+                cdn_host = (urlparse(cand_url).hostname or "unknown").lower()
+                cdn_raw = await self._download_sticker_cdn(cand_url)
+                if not cdn_raw:
+                    log.warning(
+                        "Sticker CDN fallback download empty/failed: field=%s host=%s md5=%s",
+                        url_field,
+                        cdn_host,
+                        md5_prefix or "-",
+                    )
+                    continue
+                resolved_sticker = await self._normalize_sticker_candidate(
+                    cdn_raw,
+                    preset_mime="",
+                    aes_key=aes_key,
+                    source_label=f"cdn:{url_field}",
+                    md5_prefix=md5_prefix,
+                )
+                if resolved_sticker is not None:
+                    log.info(
+                        "Sticker CDN fallback succeeded: field=%s host=%s md5=%s in_size=%d out_mime=%s out_size=%d",
+                        url_field,
+                        cdn_host,
+                        md5_prefix or "-",
+                        len(cdn_raw),
+                        resolved_sticker[1],
+                        len(resolved_sticker[0]),
+                    )
+                    break
+
+        if resolved_sticker is None:
+            fallback_tag = "🙂 [动态表情，下载失败]" if attempted_download_or_decode else "🙂 [表情]"
+            text = f"{pre_header_html + chr(10) if pre_header_html else ''}{fallback_tag}"
             sent = await send_html_chunked(self.bot, tg_chat, text, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
             return
 
-        buf: io.BytesIO | None = None
-        cached_bytes: bytes = raw
-        cached_mime: str = mime
+        cached_bytes, cached_mime, out_filename = resolved_sticker
+        buf = io.BytesIO(cached_bytes)
+        buf.name = out_filename
 
-        is_wxgf = raw[:4] == b"wxgf" or "wxgf" in mime.lower()
-        if is_wxgf:
-            try:
-                payload, out_mime = await _core_mod.wxgf_to_sticker(raw, ffmpeg_bin=self.ffmpeg_bin)
-                buf = io.BytesIO(payload)
-                buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.webp"
-                cached_bytes, cached_mime = payload, out_mime
-            except MediaConversionError as exc:
-                log.debug("WXGF sticker transcode failed (%s); trying CDN fallback if available", exc)
-                if cdn_url and not tried_cdn:
-                    cdn_raw = await self._download_sticker_cdn(cdn_url)
-                    if cdn_raw:
-                        if cdn_raw[:4] == b"wxgf":
-                            with contextlib.suppress(MediaConversionError):
-                                payload, out_mime = await _core_mod.wxgf_to_sticker(
-                                    cdn_raw, ffmpeg_bin=self.ffmpeg_bin
-                                )
-                                buf = io.BytesIO(payload)
-                                buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.webp"
-                                cached_bytes, cached_mime = payload, out_mime
-                        else:
-                            raw = cdn_raw
-                            mime = ""
-                            is_wxgf = False
-                if buf is None and is_wxgf:
-                    text = f"{hdr + chr(10) if hdr else ''}🙂 [表情]"
-                    sent = await send_html_chunked(self.bot, tg_chat, text, **send_kw)
-                    self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
-                    return
-
-        if buf is None:
-            is_webm = raw[:4] == b"\x1a\x45\xdf\xa3" or "webm" in mime.lower()
-            is_gif = raw[:6] in (b"GIF87a", b"GIF89a") or "gif" in mime.lower()
-            if is_webm:
-                buf = io.BytesIO(raw)
-                buf.name = "sticker.webm"
-                cached_bytes, cached_mime = raw, "video/webm"
-            elif is_gif:
-                payload, out_mime = await animated_to_webm_sticker(raw, ffmpeg_bin=self.ffmpeg_bin)
-                buf = io.BytesIO(payload)
-                buf.name = "sticker.webm" if out_mime == "video/webm" else "sticker.gif"
-                cached_bytes, cached_mime = payload, out_mime
-            elif (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or "webp" in mime.lower():
-                buf = io.BytesIO(raw)
-                buf.name = "sticker.webp"
-                cached_bytes, cached_mime = raw, "image/webp"
-            elif raw.startswith(b"\xff\xd8\xff") or "jpeg" in mime.lower():
-                buf = io.BytesIO(raw)
-                buf.name = "sticker.jpg"
-                cached_bytes, cached_mime = raw, "image/jpeg"
+        is_native_sticker = cached_mime in ("video/webm", "image/webp")
+        if is_native_sticker:
+            sticker_alt = self.config.sticker_pack_emoji or "😊"
+            sticker_attrs: list[Any] = [
+                types.DocumentAttributeSticker(
+                    alt=sticker_alt,
+                    stickerset=types.InputStickerSetEmpty(),
+                ),
+            ]
+            if cached_mime == "video/webm":
+                v_w, v_h, v_dur = probe_webm_video_meta(cached_bytes)
+                sticker_attrs.append(
+                    types.DocumentAttributeVideo(
+                        duration=float(v_dur),
+                        w=int(v_w),
+                        h=int(v_h),
+                        round_message=False,
+                        supports_streaming=True,
+                        nosound=True,
+                    )
+                )
             else:
-                buf = io.BytesIO(raw)
-                buf.name = "sticker.png"
-                cached_bytes, cached_mime = raw, mime or "image/png"
+                dims = await asyncio.to_thread(probe_image_dimensions, cached_bytes)
+                s_w, s_h = dims if dims is not None else (512, 512)
+                sticker_attrs.append(types.DocumentAttributeImageSize(w=int(s_w), h=int(s_h)))
+            sticker_attrs.append(types.DocumentAttributeFilename(file_name=out_filename))
 
-        sent = await send_media_with_safe_caption(
-            self.bot,
-            tg_chat,
-            buf,
-            caption=hdr or None,
-            **send_kw,
-        )
+            sticker_send_kw = {k: v for k, v in send_kw.items() if k != "parse_mode"}
+            # Option A: Telegram native stickers do not render captions; when group/self header (or quote)
+            # is non-empty, send a silent header line first and link the borderless sticker right below it.
+            if pre_header_html:
+                hdr_kw = dict(send_kw)
+                hdr_kw["silent"] = True
+                hdr_sent = await send_html_chunked(self.bot, tg_chat, pre_header_html, **hdr_kw)
+                hdr_msg_id = getattr(hdr_sent, "id", None)
+                if hdr_msg_id is not None:
+                    sticker_send_kw["reply_to"] = int(hdr_msg_id)
+
+            sent = await self.bot.send_file(
+                tg_chat,
+                buf,
+                caption=None,
+                mime_type=cached_mime,
+                attributes=sticker_attrs,
+                nosound_video=(cached_mime == "video/webm"),
+                **sticker_send_kw,
+            )
+        else:
+            # Verified decodable animated GIF fallback (`sticker.gif`)
+            sent = await send_media_with_safe_caption(
+                self.bot,
+                tg_chat,
+                buf,
+                caption=pre_header_html or None,
+                short_header=hdr or None,
+                **send_kw,
+            )
         self._record_tg_msg(
             sent,
             tg_chat=tg_chat,
