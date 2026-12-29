@@ -36,6 +36,7 @@ services:
     volumes:
       - wechat_home:/var/lib/wechat
       - wxbridge_run:/run/wxbridge
+      - wxbridge_shm:/run/wxbridge/shm
       - ./config.toml:/etc/wxbridge/config.toml:ro
     mem_limit: 2048m
     shm_size: 1024m
@@ -87,6 +88,7 @@ services:
     volumes:
       - bridge_data:/app/data
       - wxbridge_run:/run/wxbridge
+      - wxbridge_shm:/run/wxbridge/shm
       - ./config.toml:/etc/wxbridge/config.toml:ro
     mem_limit: 768m
     init: true
@@ -117,3 +119,9 @@ volumes:
   wechat_home:
   bridge_data:
   wxbridge_run:
+  wxbridge_shm:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=128m,mode=0700"

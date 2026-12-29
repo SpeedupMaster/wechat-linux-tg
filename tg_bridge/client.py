@@ -865,6 +865,18 @@ class WeChatdClient:
             body["call_id"] = call_id
         return await self._request_json("POST", "/v1/calls/mute", json_body=body, timeout=15.0)
 
+    async def set_call_camera(self, enabled: bool, *, call_id: str = "") -> dict[str, Any]:
+        """Toggle uplink camera streaming via `POST /v1/calls/camera`."""
+        body: dict[str, Any] = {"enabled": bool(enabled)}
+        if call_id:
+            body["call_id"] = call_id
+        return await self._request_json("POST", "/v1/calls/camera", json_body=body, timeout=15.0)
+
+    async def switch_call_to_voice(self, call_id: str = "") -> dict[str, Any]:
+        """Downgrade an active video call to voice-only via `POST /v1/calls/switch_voice`."""
+        body: dict[str, Any] = {"call_id": call_id} if call_id else {}
+        return await self._request_json("POST", "/v1/calls/switch_voice", json_body=body, timeout=20.0)
+
     @asynccontextmanager
     async def connect_call_media(self, call_id: str) -> AsyncIterator[aiohttp.ClientWebSocketResponse]:
         """Open a full-duplex binary media WebSocket `/v1/calls/{call_id}/media` over UDS or TCP."""

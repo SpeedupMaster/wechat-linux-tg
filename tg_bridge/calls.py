@@ -62,6 +62,8 @@ VOIP_SHM_STALL_RECOVERY_SEC = 1.0
 VOIP_AUDIO_SAMPLE_RATE = 48000
 VOIP_AUDIO_CHANNELS = 1
 VOIP_AUDIO_FRAME_BYTES = (VOIP_AUDIO_SAMPLE_RATE // 100) * VOIP_AUDIO_CHANNELS * 2  # 960 bytes (10 ms)
+VOIP_AUDIO_CHUNK_BYTES = VOIP_AUDIO_FRAME_BYTES * 2  # 1920 bytes (20 ms IPC quantum)
+VOIP_MAX_INLINE_VIDEO_BYTES = (1280 * 720 * 3) // 2  # 1382400 bytes cap when SHM is unattached
 
 VOIP_VIDEO_WIDTH = 640
 VOIP_VIDEO_HEIGHT = 360
@@ -124,6 +126,50 @@ def resolve_voip_video_dimensions(
     else:
         w, h = profile.long_side, profile.short_side
     return (w - (w % 2), h - (h % 2))
+
+
+def downsample_i420_to_fit(
+    width: int,
+    height: int,
+    i420_bytes: bytes | bytearray | memoryview,
+    *,
+    max_bytes: int,
+) -> tuple[int, int, bytes | bytearray | memoryview]:
+    """Halve an oversized planar I420 frame via C-accelerated Pillow box filtering until `<= max_bytes`."""
+    expected_len = (width * height * 3) // 2
+    if max_bytes <= 0 or len(i420_bytes) <= max_bytes or len(i420_bytes) != expected_len:
+        return width, height, i420_bytes
+
+    from PIL import Image
+
+    nw, nh = int(width), int(height)
+    while (nw * nh * 3) // 2 > max_bytes and nw > 64 and nh > 64:
+        nw = max(64, (nw // 2) - ((nw // 2) % 2))
+        nh = max(64, (nh // 2) - ((nh // 2) % 2))
+        if (nw, nh) == (width, height):
+            break
+
+    if (nw, nh) == (width, height):
+        return width, height, i420_bytes
+
+    mv = memoryview(i420_bytes)
+    y_len = width * height
+    uv_w, uv_h = width // 2, height // 2
+    uv_len = uv_w * uv_h
+    nuv_w, nuv_h = nw // 2, nh // 2
+
+    y_img = Image.frombuffer("L", (width, height), mv[:y_len], "raw", "L", 0, 1)
+    u_img = Image.frombuffer("L", (uv_w, uv_h), mv[y_len : y_len + uv_len], "raw", "L", 0, 1)
+    v_img = Image.frombuffer("L", (uv_w, uv_h), mv[y_len + uv_len :], "raw", "L", 0, 1)
+    box = Image.Resampling.BOX
+    out = b"".join(
+        (
+            y_img.resize((nw, nh), box).tobytes(),
+            u_img.resize((nuv_w, nuv_h), box).tobytes(),
+            v_img.resize((nuv_w, nuv_h), box).tobytes(),
+        )
+    )
+    return nw, nh, out
 
 
 def write_shm_slot_v2(
@@ -383,20 +429,29 @@ class PyTgCallsP2PDriver:
                     return
                 chat_id = int(update.chat_id)
                 raw_len = len(raw)
-                # Fast-path exact 10 ms (960 B) frames or exact multiples without bytearray churn
+                # Fast-path exact 20 ms (1920 B) or 10 ms (960 B) frames without extra splitting or bytearray churn
                 if not self._rx_audio_buf:
-                    if raw_len == VOIP_AUDIO_FRAME_BYTES:
+                    if raw_len in (VOIP_AUDIO_FRAME_BYTES, VOIP_AUDIO_CHUNK_BYTES):
                         await cb(chat_id, raw if isinstance(raw, bytes) else bytes(raw))
                         return
-                    if raw_len > VOIP_AUDIO_FRAME_BYTES and (raw_len % VOIP_AUDIO_FRAME_BYTES) == 0:
+                    if raw_len > VOIP_AUDIO_CHUNK_BYTES and (raw_len % VOIP_AUDIO_FRAME_BYTES) == 0:
                         is_bytes = isinstance(raw, bytes)
-                        for off in range(0, raw_len, VOIP_AUDIO_FRAME_BYTES):
-                            chunk = raw[off : off + VOIP_AUDIO_FRAME_BYTES]
+                        off = 0
+                        while off + VOIP_AUDIO_CHUNK_BYTES <= raw_len:
+                            chunk = raw[off : off + VOIP_AUDIO_CHUNK_BYTES]
                             await cb(chat_id, chunk if is_bytes else bytes(chunk))
+                            off += VOIP_AUDIO_CHUNK_BYTES
+                        if off < raw_len:
+                            tail = raw[off:]
+                            await cb(chat_id, tail if is_bytes else bytes(tail))
                         return
-                # P2P call has a single remote peer; slice into exact 10 ms (960 B) frames
+                # P2P call has a single remote peer; prefer 20 ms (1920 B) chunks to halve IPC syscall rate
                 self._rx_audio_buf.extend(raw)
-                while len(self._rx_audio_buf) >= VOIP_AUDIO_FRAME_BYTES:
+                while len(self._rx_audio_buf) >= VOIP_AUDIO_CHUNK_BYTES:
+                    chunk = bytes(self._rx_audio_buf[:VOIP_AUDIO_CHUNK_BYTES])
+                    del self._rx_audio_buf[:VOIP_AUDIO_CHUNK_BYTES]
+                    await cb(chat_id, chunk)
+                if len(self._rx_audio_buf) >= VOIP_AUDIO_FRAME_BYTES:
                     chunk = bytes(self._rx_audio_buf[:VOIP_AUDIO_FRAME_BYTES])
                     del self._rx_audio_buf[:VOIP_AUDIO_FRAME_BYTES]
                     await cb(chat_id, chunk)
@@ -569,6 +624,26 @@ class PyTgCallsP2PDriver:
         with contextlib.suppress(Exception):
             await self._pytg.leave_call(int(user_id))
 
+    async def downgrade_to_voice(self, user_id: int) -> None:
+        """Reconfigure an active Telegram P2P call down to audio-only, stopping mobile camera drain."""
+        if not self._started or self._pytg is None:
+            return
+        from pytgcalls.types import ExternalMedia, MediaStream, RecordStream
+        from pytgcalls.types.raw import AudioParameters
+
+        uid = int(user_id)
+        audio_params = AudioParameters(bitrate=VOIP_AUDIO_SAMPLE_RATE, channels=VOIP_AUDIO_CHANNELS)
+        with contextlib.suppress(Exception):
+            await self._pytg.play(
+                uid,
+                MediaStream(ExternalMedia.AUDIO, audio_parameters=audio_params),
+            )
+        with contextlib.suppress(Exception):
+            await self._pytg.record(
+                uid,
+                RecordStream(audio=True, audio_parameters=audio_params, camera=False),
+            )
+
     async def close(self) -> None:
         self.clear_buffers()
 
@@ -585,6 +660,7 @@ class BridgedCallSession:
     wx_state: str  # "ringing_in" | "dialing_out" | "connected" | "ended"
     tg_state: str = "idle"  # "idle" | "ringing" | "connected" | "ended"
     muted: bool = False
+    camera_enabled: bool = True
     virtual_cam_ready: bool = False
     video_quality: str = "360p"
     video_width: int = 0
@@ -600,6 +676,7 @@ class BridgedCallSession:
     media_ws: aiohttp.ClientWebSocketResponse | None = None
     closing: bool = False
     last_ul_video_ts: float | None = None
+    ul_video_due_offset: float = 0.0
     shm_mm: mmap.mmap | None = None
     shm_slot_size: int = 0
     shm_dl_slots: tuple[int, ...] = ()
@@ -612,6 +689,7 @@ class BridgedCallSession:
     dl_video_task: asyncio.Task[None] | None = None
     wx_revision: int = 0
     pending_mute_sync: bool = False
+    pending_camera_sync: bool = False
     card_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
 
@@ -888,6 +966,8 @@ class CallBridgeManager:
             lines.append(f"画质：<code>{sess.video_width}×{sess.video_height} @ {fps}fps</code>（{qname} · {orient}）")
         if sess.muted and not ended:
             lines.append("麦克风：🔇 已静音")
+        if sess.media == "video" and sess.virtual_cam_ready and not sess.camera_enabled and not ended:
+            lines.append("己方画面：📷 已关闭")
         if detail:
             lines.append(detail)
         text = "\n".join(lines)
@@ -919,6 +999,21 @@ class CallBridgeManager:
                     Button.inline("📴 挂断通话", f"{CALL_CALLBACK_PREFIX}hangup:{cid}"),
                 ]
             )
+            if sess.media == "video":
+                if sess.virtual_cam_ready:
+                    cam_btn = (
+                        Button.inline("📷 关闭画面", f"{CALL_CALLBACK_PREFIX}camoff:{cid}")
+                        if sess.camera_enabled
+                        else Button.inline("📷 开启画面", f"{CALL_CALLBACK_PREFIX}camon:{cid}")
+                    )
+                    rows.append(
+                        [
+                            cam_btn,
+                            Button.inline("📞 切到语音", f"{CALL_CALLBACK_PREFIX}to_voice:{cid}"),
+                        ]
+                    )
+                else:
+                    rows.append([Button.inline("📞 切到语音通话", f"{CALL_CALLBACK_PREFIX}to_voice:{cid}")])
         return text, rows
 
     def register_dial_callback(
@@ -1147,6 +1242,7 @@ class CallBridgeManager:
             sess is None
             or sess.closing
             or sess.media != "video"
+            or not sess.camera_enabled
             or not sess.virtual_cam_ready
             or int(chat_id) != sess.owner_id
             or width <= 0
@@ -1158,17 +1254,43 @@ class CallBridgeManager:
         if ws is None or ws.closed:
             return
 
-        # Rate-limit uplink Telegram camera frames to the active target FPS
+        # Phase-accurate token-bucket rate limiter so 30fps mobile cameras hit 12/15/20/24fps smoothly
         now = time.monotonic()
         target_fps = max(5, int(sess.video_fps or self.video_profile.fps))
-        if sess.last_ul_video_ts is not None and (now - sess.last_ul_video_ts) < (0.92 / target_fps):
+        interval = 1.0 / target_fps
+        early_tol = min(0.45 * interval, 0.022)
+        reset_schedule = (
+            sess.last_ul_video_ts is None
+            or sess.ul_video_due_offset <= 0.0
+            or now < sess.last_ul_video_ts
+            or (now - sess.last_ul_video_ts) >= max(interval * 1.5, 0.25)
+        )
+        due_ts = (sess.last_ul_video_ts + sess.ul_video_due_offset) if sess.last_ul_video_ts is not None else now
+        if not reset_schedule and now < (due_ts - early_tol):
             return
 
-        frame: bytes | None = None
-        frame_len = len(i420_bytes)
         mm = sess.shm_mm
         slot_size = sess.shm_slot_size
         ul_slots = sess.shm_ul_slots
+        if mm is not None and bool(ul_slots):
+            max_fit = (
+                (slot_size - VOIP_SHM_SLOT_HDR_SIZE)
+                if sess.shm_version >= VOIP_SHM_PROTOCOL_VERSION
+                else slot_size
+            )
+        else:
+            max_fit = VOIP_MAX_INLINE_VIDEO_BYTES
+        if max_fit > 0 and len(i420_bytes) > max_fit:
+            width, height, scaled_payload = downsample_i420_to_fit(
+                width,
+                height,
+                i420_bytes,
+                max_bytes=max_fit,
+            )
+            i420_bytes = scaled_payload if isinstance(scaled_payload, bytes) else bytes(scaled_payload)
+
+        frame: bytes | None = None
+        frame_len = len(i420_bytes)
         use_shm_v2 = (
             mm is not None
             and sess.shm_version >= VOIP_SHM_PROTOCOL_VERSION
@@ -1236,7 +1358,12 @@ class CallBridgeManager:
                 return
             frame = pack_voip_frame(VOIP_KIND_VIDEO, width, height, i420_bytes, rotation=rotation)
 
+        if reset_schedule:
+            next_due = now + interval
+        else:
+            next_due = max(now - early_tol, due_ts) + interval
         sess.last_ul_video_ts = now
+        sess.ul_video_due_offset = max(0.001, next_due - now)
         with contextlib.suppress(Exception):
             await ws.send_bytes(frame)
 
@@ -1284,10 +1411,13 @@ class CallBridgeManager:
         vfps = int(data.get("video_fps") or prof.fps)
         if vw <= 0 or vh <= 0:
             raw_b = data.get("window_bounds")
-            if isinstance(raw_b, (list, tuple)) and len(raw_b) >= 4:
+            bw = int(raw_b[2]) if isinstance(raw_b, (list, tuple)) and len(raw_b) >= 4 else 0
+            bh = int(raw_b[3]) if isinstance(raw_b, (list, tuple)) and len(raw_b) >= 4 else 0
+            is_ring_banner = str(data.get("state") or "") == "ringing_in" and (bh < 260 or (bw * bh) < 120_000)
+            if bw >= 64 and bh >= 64 and not is_ring_banner:
                 vw, vh = resolve_voip_video_dimensions(
-                    int(raw_b[2]),
-                    int(raw_b[3]),
+                    bw,
+                    bh,
                     quality=prof,
                     auto_orientation=self.auto_orientation,
                 )
@@ -1482,14 +1612,34 @@ class CallBridgeManager:
                 with contextlib.suppress(Exception):
                     clear_fn()
 
+    async def _prepare_call_leg(self, sess: BridgedCallSession, drv: TgP2PCallDriver) -> None:
+        media_badge = "📹" if sess.media == "video" else "📞"
+        label = f"微信·{sess.peer_name} {media_badge}"
+        ensure_fn = getattr(drv, "ensure_started", None)
+        if callable(ensure_fn):
+            await asyncio.gather(
+                self.sync_mutual_call_contacts(caller_label=label),
+                ensure_fn(),
+            )
+        else:
+            await self.sync_mutual_call_contacts(caller_label=label)
+
+    async def _downgrade_tg_leg_to_voice(self, sess: BridgedCallSession) -> None:
+        if sess.tg_state != "connected" or not sess.owner_id:
+            return
+        drv = self._driver
+        downgrade_fn = getattr(drv, "downgrade_to_voice", None) if drv is not None else None
+        if callable(downgrade_fn):
+            with contextlib.suppress(Exception):
+                await downgrade_fn(sess.owner_id)
+
     async def _bridge_inbound_worker(self, sess: BridgedCallSession) -> None:
         drv = self._get_or_create_driver()
         if drv is None or not sess.owner_id:
             return
 
         sess.tg_state = "ringing"
-        media_badge = "📹" if sess.media == "video" else "📞"
-        await self.sync_mutual_call_contacts(caller_label=f"微信·{sess.peer_name} {media_badge}")
+        await self._prepare_call_leg(sess, drv)
 
         outcome = await drv.connect_p2p(
             sess.owner_id,
@@ -1553,8 +1703,7 @@ class CallBridgeManager:
             return
 
         sess.tg_state = "ringing"
-        media_badge = "📹" if sess.media == "video" else "📞"
-        await self.sync_mutual_call_contacts(caller_label=f"微信·{sess.peer_name} {media_badge}")
+        await self._prepare_call_leg(sess, drv)
 
         outcome = await drv.connect_p2p(
             sess.owner_id,
@@ -1631,6 +1780,20 @@ class CallBridgeManager:
                 log.debug("Failed syncing pre-dial mute state for %s", sess.call_id, exc_info=True)
             finally:
                 sess.pending_mute_sync = False
+
+        if (sess.pending_camera_sync or not sess.camera_enabled) and sess.call_id and not sess.call_id.startswith("pending_"):
+            try:
+                cam_res = await self.core.wechat.set_call_camera(sess.camera_enabled, call_id=sess.call_id)
+                cam_call_obj = (
+                    cam_res.get("call")
+                    if isinstance(cam_res, dict) and isinstance(cam_res.get("call"), dict)
+                    else {}
+                )
+                sess.wx_revision = max(sess.wx_revision, int(cam_call_obj.get("revision") or 0))
+            except Exception:
+                log.debug("Failed syncing pre-dial camera state for %s", sess.call_id, exc_info=True)
+            finally:
+                sess.pending_camera_sync = False
 
         self._schedule_card_update(
             sess,
@@ -1858,6 +2021,8 @@ class CallBridgeManager:
         """Handle `call.updated` SSE event from `wechatd`."""
         call_id = str(data.get("call_id") or "").strip()
         should_update_card = False
+        downgraded_to_voice = False
+        peer_name_resolved = False
         cam_note = ""
 
         async with self._lock:
@@ -1875,12 +2040,22 @@ class CallBridgeManager:
 
             new_state = str(data.get("state") or sess.wx_state)
             sess.wx_state = new_state
+            if not sess.thread_id and data.get("thread_id"):
+                sess.thread_id = str(data["thread_id"]).strip()
             if not sess.pending_mute_sync and "muted" in data:
                 sess.muted = bool(data["muted"])
-            if data.get("peer_name"):
+            if not sess.pending_camera_sync and "camera_enabled" in data:
+                sess.camera_enabled = bool(data["camera_enabled"])
+            if data.get("peer_name") and str(data["peer_name"]) != sess.peer_name:
                 sess.peer_name = str(data["peer_name"])
+                peer_name_resolved = True
+                should_update_card = True
             if data.get("media") in ("voice", "video"):
-                sess.media = str(data["media"])
+                new_media = str(data["media"])
+                if sess.media == "video" and new_media == "voice":
+                    downgraded_to_voice = True
+                    should_update_card = True
+                sess.media = new_media
             if data.get("video_width") and data.get("video_height"):
                 qname, vw, vh, vfps = self._extract_video_spec(data)
                 sess.video_quality, sess.video_width, sess.video_height, sess.video_fps = qname, vw, vh, vfps
@@ -1892,8 +2067,19 @@ class CallBridgeManager:
                 if sess.media == "video" and not sess.virtual_cam_ready:
                     cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
 
+        if peer_name_resolved and not sess.closing:
+            media_badge = "📹" if sess.media == "video" else "📞"
+            with contextlib.suppress(Exception):
+                await self.sync_mutual_call_contacts(caller_label=f"微信·{sess.peer_name} {media_badge}")
+        if downgraded_to_voice and not sess.closing:
+            await self._downgrade_tg_leg_to_voice(sess)
         if should_update_card and not sess.closing:
-            await self._send_or_update_card(sess, headline="微信单聊通话中", detail=cam_note)
+            headline = (
+                "微信单聊通话中"
+                if sess.wx_state == "connected"
+                else ("收到微信单聊来电" if sess.wx_state == "ringing_in" else "正在等待对方接听...")
+            )
+            await self._send_or_update_card(sess, headline=headline, detail=cam_note)
 
     async def on_call_ended(self, data: dict[str, Any]) -> None:
         """Handle `call.ended` SSE event from `wechatd`."""
@@ -2137,6 +2323,56 @@ class CallBridgeManager:
                 headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
             )
             return {"toast": "🔇 已静音麦克风" if target_mute else "🔊 已取消静音", "alert": False}
+
+        if action in {"camoff", "camon"}:
+            if sess.media != "video":
+                return {"toast": "当前为语音通话", "alert": False}
+            target_cam = action == "camon"
+            sess.camera_enabled = target_cam
+            if sess.call_id.startswith("pending_"):
+                sess.pending_camera_sync = True
+            else:
+                sess.pending_camera_sync = True
+                try:
+                    cam_res = await self.core.wechat.set_call_camera(target_cam, call_id=sess.call_id)
+                    cam_obj = (
+                        cam_res.get("call")
+                        if isinstance(cam_res, dict) and isinstance(cam_res.get("call"), dict)
+                        else {}
+                    )
+                    sess.wx_revision = max(sess.wx_revision, int(cam_obj.get("revision") or 0))
+                except Exception:
+                    log.debug("Failed toggling camera on wechatd for %s", sess.call_id, exc_info=True)
+                finally:
+                    sess.pending_camera_sync = False
+            await self._send_or_update_card(
+                sess,
+                headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+            )
+            return {"toast": "📷 已开启己方画面" if target_cam else "📷 已关闭己方画面", "alert": False}
+
+        if action == "to_voice":
+            if sess.media != "video":
+                return {"toast": "当前已是语音通话", "alert": False}
+            if not sess.call_id.startswith("pending_"):
+                try:
+                    sw_res = await self.core.wechat.switch_call_to_voice(sess.call_id)
+                    sw_obj = (
+                        sw_res.get("call")
+                        if isinstance(sw_res, dict) and isinstance(sw_res.get("call"), dict)
+                        else {}
+                    )
+                    sess.wx_revision = max(sess.wx_revision, int(sw_obj.get("revision") or 0))
+                except Exception as exc:
+                    return {"toast": f"⚠️ 切换语音失败：{str(exc)[:120]}", "alert": True}
+            sess.media = "voice"
+            sess.camera_enabled = False
+            await self._downgrade_tg_leg_to_voice(sess)
+            await self._send_or_update_card(
+                sess,
+                headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+            )
+            return {"toast": "📞 已切换为语音通话", "alert": False}
 
         if action == "ring":
             if not self.core.relay_ready:

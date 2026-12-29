@@ -118,6 +118,45 @@
       </position>
       <focus>yes</focus>
     </application>
+    <application class="wechat*" title="*语音聊天*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*来电*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Incoming*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
 
     <!-- Prevent standalone secondary WeChat windows (Moments, image/video viewers) from maximizing over the main chat window -->
     <application class="wechat*" title="*朋友圈*">

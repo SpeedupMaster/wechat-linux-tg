@@ -20,7 +20,9 @@ import mmap
 import os
 import secrets
 import shutil
+import stat
 import struct
+import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -66,8 +68,9 @@ VOIP_SHM_SLOT_HDR_SIZE = VOIP_SHM_SLOT_HDR_STRUCT.size  # 16 bytes
 VOIP_SHM_SEQLOCK_STRUCT = struct.Struct("!Q")  # 8-byte seqlock counter
 VOIP_SHM_CTRL_STRUCT = struct.Struct("!QQ")  # (dl_consumed_seq, ul_consumed_seq) = 16 bytes
 VOIP_SHM_CTRL_SIZE = VOIP_SHM_CTRL_STRUCT.size  # 16 bytes
-VOIP_SHM_MAX_FRAME_BYTES = (1280 * 720 * 3) // 2  # 1382400 bytes (720p I420 max)
-VOIP_SHM_SLOT_SIZE = VOIP_SHM_SLOT_HDR_SIZE + VOIP_SHM_MAX_FRAME_BYTES  # 1382416 bytes
+# 1080p (1920x1080 = 3,110,400 B) covers mobile 4:3 (1280x960 = 1,843,200 B) & 1080p camera frames natively
+VOIP_SHM_MAX_FRAME_BYTES = (1920 * 1080 * 3) // 2  # 3110400 bytes (1080p I420 max)
+VOIP_SHM_SLOT_SIZE = VOIP_SHM_SLOT_HDR_SIZE + VOIP_SHM_MAX_FRAME_BYTES  # 3110416 bytes
 VOIP_SHM_DL_SLOTS: tuple[int, ...] = (0, 1, 2, 3)
 VOIP_SHM_UL_SLOTS: tuple[int, ...] = (4, 5, 6, 7)
 VOIP_SHM_TOTAL_SLOTS = len(VOIP_SHM_DL_SLOTS) + len(VOIP_SHM_UL_SLOTS)  # 8
@@ -236,15 +239,225 @@ def resolve_voip_video_dimensions(
     return (w - (w % 2), h - (h % 2))
 
 
-def _build_downlink_video_vf(in_w: int, in_h: int, out_w: int, out_h: int) -> str:
+def _build_downlink_video_vf(
+    in_w: int,
+    in_h: int,
+    out_w: int,
+    out_h: int,
+    *,
+    fit: str = "pad",
+) -> str:
     """Build minimal FFmpeg `-vf` filtergraph for downlink x11grab scaling (empty string if no-op)."""
     if in_w == out_w and in_h == out_h:
         return ""
     if in_w * out_h == in_h * out_w:
         return f"scale={out_w}:{out_h}:flags=fast_bilinear"
+    mode = normalize_voip_uplink_fit(fit)
+    if mode == "auto":
+        mode = "crop" if (in_h > in_w) == (out_h > out_w) else "pad"
+    if mode == "crop":
+        return (
+            f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"crop={out_w}:{out_h}"
+        )
     return (
         f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
         f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
+    )
+
+
+def resolve_effective_vnc_geometry(
+    vnc_geometry: str,
+    video_quality: str | VoipVideoProfile | None = "360p",
+    *,
+    auto_orientation: bool = True,
+) -> str:
+    """Expand default `1280x800` Xtigervnc height on `480p`/`720p` portrait so 9:16 mobile windows fit natively."""
+    clean = (vnc_geometry or "1280x800").strip().lower()
+    if clean != "1280x800" or not auto_orientation:
+        return vnc_geometry or "1280x800"
+    prof = resolve_voip_video_profile(video_quality)
+    if prof.long_side <= 800:
+        return "1280x800"
+    target_h = prof.long_side + 42
+    target_h += target_h % 2
+    return f"1280x{target_h}"
+
+
+def detect_i420_letterbox_crop(
+    i420: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int] | None:
+    """Detect symmetric flat dark letterbox/pillarbox bars when a remote mobile peer rotates orientation.
+
+    Returns even-aligned `(x, y, w, h)` of the active inner video when symmetric bars flip orientation
+    (e.g. `16:9` landscape inside a `9:16` portrait WeChat window, or `9:16` portrait inside a `4:3`/`16:10`
+    landscape window), or `None` when the frame fills its current orientation or is blank/all-dark.
+    """
+    expected_len = (width * height * 3) // 2
+    if width < 128 or height < 128 or len(i420) != expected_len:
+        return None
+
+    mv = memoryview(i420)
+    y_plane = mv[: width * height]
+
+    x_start = max(4, int(width * 0.08))
+    x_end = max(x_start + 1, int(width * 0.92))
+    x_step = max(1, (x_end - x_start) // 16)
+    xs = tuple(range(x_start, x_end, x_step))
+
+    y_start = max(4, int(height * 0.08))
+    y_end = max(y_start + 1, int(height * 0.92))
+    y_step = max(1, (y_end - y_start) // 16)
+    ys = tuple(range(y_start, y_end, y_step))
+
+    def _is_dark_flat_row(ry: int) -> bool:
+        base = ry * width
+        lo = 255
+        hi = 0
+        for rx in xs:
+            val = y_plane[base + rx]
+            if val > 38:
+                return False
+            if val < lo:
+                lo = val
+            if val > hi:
+                hi = val
+        return (hi - lo) <= 4
+
+    def _is_dark_flat_col(cx: int) -> bool:
+        lo = 255
+        hi = 0
+        for ry in ys:
+            val = y_plane[ry * width + cx]
+            if val > 38:
+                return False
+            if val < lo:
+                lo = val
+            if val > hi:
+                hi = val
+        return (hi - lo) <= 4
+
+    if height > width:
+        # Portrait window: check for top + bottom symmetric letterbox bars around a landscape inner video
+        max_scan = (height // 2) - 32
+        top_bar = 0
+        for ry in range(0, max_scan, 2):
+            if _is_dark_flat_row(ry):
+                top_bar = ry + 2
+            else:
+                break
+        min_bar = int(height * 0.16)
+        if top_bar < min_bar:
+            return None
+        bot_bar = 0
+        for ry in range(height - 1, height - 1 - max_scan, -2):
+            if _is_dark_flat_row(ry):
+                bot_bar = (height - 1 - ry) + 2
+            else:
+                break
+        if bot_bar < min_bar or abs(top_bar - bot_bar) > max(16, int(height * 0.08)):
+            return None
+        top_bar -= top_bar % 2
+        bot_bar -= bot_bar % 2
+        act_h = (height - top_bar - bot_bar) - ((height - top_bar - bot_bar) % 2)
+        if act_h < 64 or width <= int(act_h * 1.15):
+            return None
+        # Confirm active center strip contains real non-dark video (not an all-black placeholder)
+        lo_c, hi_c = 255, 0
+        mid_step = max(2, act_h // 8)
+        for ry in range(top_bar + 4, top_bar + act_h - 4, mid_step):
+            base = ry * width
+            for rx in xs:
+                v = y_plane[base + rx]
+                if v < lo_c:
+                    lo_c = v
+                if v > hi_c:
+                    hi_c = v
+        if hi_c < 48 and (hi_c - lo_c) < 16:
+            return None
+        return (0, top_bar, width, act_h)
+
+    # Landscape window: check for left + right symmetric pillarbox bars around a portrait inner video
+    max_scan_x = (width // 2) - 32
+    left_bar = 0
+    for cx in range(0, max_scan_x, 2):
+        if _is_dark_flat_col(cx):
+            left_bar = cx + 2
+        else:
+            break
+    min_bar_x = int(width * 0.16)
+    if left_bar < min_bar_x:
+        return None
+    right_bar = 0
+    for cx in range(width - 1, width - 1 - max_scan_x, -2):
+        if _is_dark_flat_col(cx):
+            right_bar = (width - 1 - cx) + 2
+        else:
+            break
+    if right_bar < min_bar_x or abs(left_bar - right_bar) > max(16, int(width * 0.08)):
+        return None
+    left_bar -= left_bar % 2
+    right_bar -= right_bar % 2
+    act_w = (width - left_bar - right_bar) - ((width - left_bar - right_bar) % 2)
+    if act_w < 64 or height <= int(act_w * 1.15):
+        return None
+    lo_c, hi_c = 255, 0
+    col_step = max(2, act_w // 8)
+    for cx in range(left_bar + 4, left_bar + act_w - 4, col_step):
+        for ry in ys:
+            v = y_plane[ry * width + cx]
+            if v < lo_c:
+                lo_c = v
+            if v > hi_c:
+                hi_c = v
+    if hi_c < 48 and (hi_c - lo_c) < 16:
+        return None
+    return (left_bar, 0, act_w, height)
+
+
+def crop_i420_planar(
+    i420: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    cx: int,
+    cy: int,
+    cw: int,
+    ch: int,
+) -> bytes:
+    """Crop an even-aligned `(cx, cy, cw, ch)` sub-rectangle from a planar I420 frame."""
+    if cx == 0 and cy == 0 and cw == width and ch == height:
+        return i420 if isinstance(i420, bytes) else bytes(i420)
+    mv = memoryview(i420)
+    y_len = width * height
+    uv_w, uv_h = width // 2, height // 2
+    uv_len = uv_w * uv_h
+    u_off = y_len
+    v_off = y_len + uv_len
+
+    # Fast zero-loop contiguous slice path for full-width vertical letterbox crop (portrait -> landscape)
+    if cx == 0 and cw == width:
+        y_slice = mv[cy * width : (cy + ch) * width]
+        ucy = cy // 2
+        uch = ch // 2
+        u_slice = mv[u_off + ucy * uv_w : u_off + (ucy + uch) * uv_w]
+        v_slice = mv[v_off + ucy * uv_w : v_off + (ucy + uch) * uv_w]
+        return b"".join((y_slice, u_slice, v_slice))
+
+    from PIL import Image
+
+    ucx, ucy = cx // 2, cy // 2
+    ucw, uch = cw // 2, ch // 2
+    y_img = Image.frombuffer("L", (width, height), mv[:y_len], "raw", "L", 0, 1)
+    u_img = Image.frombuffer("L", (uv_w, uv_h), mv[u_off:v_off], "raw", "L", 0, 1)
+    v_img = Image.frombuffer("L", (uv_w, uv_h), mv[v_off:], "raw", "L", 0, 1)
+    return b"".join(
+        (
+            y_img.crop((cx, cy, cx + cw, cy + ch)).tobytes(),
+            u_img.crop((ucx, ucy, ucx + ucw, ucy + uch)).tobytes(),
+            v_img.crop((ucx, ucy, ucx + ucw, ucy + uch)).tobytes(),
+        )
     )
 
 
@@ -488,15 +701,104 @@ def parse_geometry_wh(geometry: str) -> tuple[int, int]:
     return (1280, 800)
 
 
+def resolve_voip_shm_dir(sock_path: Path | str | None) -> Path | None:
+    """Prefer a dedicated RAM `tmpfs` directory (`<sock_dir>/shm`) when mounted, else `<sock_dir>`."""
+    if sock_path is None:
+        return None
+    parent = Path(sock_path).parent
+    shm_sub = parent / "shm"
+    with contextlib.suppress(OSError):
+        if shm_sub.is_dir() and os.access(shm_sub, os.W_OK):
+            return shm_sub
+    return parent
+
+
+# Linux 64-bit (`x86_64` / `aarch64`) V4L2 output ABI constants (`<linux/videodev2.h>`)
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_PIX_FMT_YUV420 = 0x32315559  # v4l2_fourcc('Y', 'U', '1', '2') == planar I420 (yuv420p)
+V4L2_FIELD_NONE = 1
+V4L2_FORMAT_SIZE_LP64 = 208  # 4B type + 4B LP64 pointer-union pad + 200B union fmt
+VIDIOC_S_FMT_LP64 = 0xC0D05605  # _IOWR('V', 5, struct v4l2_format)
+
+
+def pack_v4l2_yuv420_format(width: int, height: int) -> bytearray:
+    """Pack a 64-bit Linux `struct v4l2_format` configuring `YU12` (I420) output on `v4l2loopback`."""
+    w = max(2, int(width) - (int(width) % 2))
+    h = max(2, int(height) - (int(height) % 2))
+    sizeimage = (w * h * 3) // 2
+    buf = bytearray(V4L2_FORMAT_SIZE_LP64)
+    struct.pack_into("<I", buf, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT)
+    struct.pack_into("<IIIIII", buf, 8, w, h, V4L2_PIX_FMT_YUV420, V4L2_FIELD_NONE, w, sizeimage)
+    return buf
+
+
+def open_v4l2_direct_writer(
+    device: str,
+    width: int,
+    height: int,
+    *,
+    open_fn: Callable[[str, int], int] | None = None,
+    fstat_fn: Callable[[int], Any] | None = None,
+    ioctl_fn: Callable[..., Any] | None = None,
+    close_fn: Callable[[int], Any] | None = None,
+) -> int | None:
+    """Open a Linux V4L2 loopback char device and configure `YU12` (`yuv420p`) output directly via `ioctl`.
+
+    Eliminates spawning a dedicated `_writer_proc` `ffmpeg` process and lets `v4l2loopback` stamp
+    monotonic kernel wallclock timestamps on every `write()`. Returns `None` on non-Linux hosts,
+    non-char-device paths, or drivers altering format so callers seamlessly fall back to FFmpeg.
+    """
+    dev = (device or "").strip()
+    if not dev:
+        return None
+    if ioctl_fn is None:
+        if sys.platform != "linux" or struct.calcsize("P") != 8:
+            return None
+        try:
+            import fcntl
+        except ImportError:
+            return None
+        eff_ioctl: Callable[..., Any] = fcntl.ioctl
+    else:
+        eff_ioctl = ioctl_fn
+
+    eff_open = open_fn or os.open
+    eff_fstat = fstat_fn or os.fstat
+    eff_close = close_fn or os.close
+    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+
+    fd: int | None = None
+    try:
+        fd = int(eff_open(dev, flags))
+        st = eff_fstat(fd)
+        if not stat.S_ISCHR(int(st.st_mode)):
+            eff_close(fd)
+            return None
+        w = max(2, int(width) - (int(width) % 2))
+        h = max(2, int(height) - (int(height) % 2))
+        fmt_buf = pack_v4l2_yuv420_format(w, h)
+        eff_ioctl(fd, VIDIOC_S_FMT_LP64, fmt_buf, True)
+        ret_w, ret_h, ret_pixfmt = struct.unpack_from("<III", fmt_buf, 8)
+        if (ret_w, ret_h, ret_pixfmt) != (w, h, V4L2_PIX_FMT_YUV420):
+            eff_close(fd)
+            return None
+        return fd
+    except Exception:
+        if fd is not None:
+            with contextlib.suppress(Exception):
+                eff_close(fd)
+        return None
+
+
 class VirtualCamFeeder:
-    """Persistent V4L2 loopback producer with replaceable input scaler and placeholder fallback.
+    """Persistent V4L2 loopback producer with direct kernel `ioctl`/`write` fast-path and replaceable scaler.
 
     Decouples the long-lived V4L2 output sink from variable Telegram camera geometry:
-    - Persistent writer (`ffmpeg -f rawvideo -s WxH -i pipe:0 -f v4l2 <dev>`): stays alive for
-      the entire video call so WeChat (`v4l2loopback exclusive_caps=1`) always sees a producer.
+    - Direct V4L2 char-device writer (`VIDIOC_S_FMT` + `os.write`), automatically falling back to a
+      persistent wallclock-timestamped `ffmpeg -use_wallclock_as_timestamps 1 ... -f v4l2 <dev>` writer.
     - Replaceable scaler (`ffmpeg -f rawvideo -s in_w x in_h -i pipe:0 -vf ... -f rawvideo pipe:1`):
       only spawned when `(in_w, in_h, rotation) != (W, H, 0)` and replaced independently on
-      rotation or resolution changes without interrupting the V4L2 writer.
+      rotation or resolution changes without interrupting the V4L2 sink.
     - Placeholder frames: pushed at low `placeholder_fps` (default 4 fps) before real frames
       arrive and automatically resumed when no real frame arrives for `stale_timeout_sec` (1.0 s).
     """
@@ -513,6 +815,9 @@ class VirtualCamFeeder:
         placeholder_fps: float = 4.0,
         stale_timeout_sec: float = 1.0,
         scaler_timeout_sec: float = 2.0,
+        direct_v4l2_opener: Callable[[], int | None] | None = None,
+        direct_v4l2_writer: Callable[[int, bytes | memoryview], int] | None = None,
+        direct_v4l2_closer: Callable[[int], Any] | None = None,
     ) -> None:
         self.device = (device or "").strip()
         self.width = max(64, int(width) - (int(width) % 2))
@@ -526,6 +831,12 @@ class VirtualCamFeeder:
 
         self._out_frame_bytes = (self.width * self.height * 3) // 2
         self._placeholder_frame = make_i420_placeholder(self.width, self.height)
+
+        self._direct_opener = direct_v4l2_opener
+        self._direct_writer = direct_v4l2_writer or os.write
+        self._direct_closer = direct_v4l2_closer or os.close
+        self._direct_fd: int | None = None
+        self._direct_disabled = False
 
         self._running = False
         self._task: asyncio.Task[None] | None = None
@@ -560,6 +871,23 @@ class VirtualCamFeeder:
             with contextlib.suppress(Exception):
                 await proc.wait()
 
+    def _close_direct_v4l2(self) -> None:
+        fd = self._direct_fd
+        self._direct_fd = None
+        if fd is not None:
+            with contextlib.suppress(Exception):
+                self._direct_closer(fd)
+
+    def _write_direct_v4l2_sync(self, fd: int, frame_bytes: bytes) -> None:
+        mv = memoryview(frame_bytes)
+        total = len(mv)
+        written = 0
+        while written < total:
+            n = int(self._direct_writer(fd, mv[written:] if written else frame_bytes))
+            if n <= 0:
+                raise OSError("Short/zero write to V4L2 device")
+            written += n
+
     async def _ensure_writer(self, exe: str) -> asyncio.subprocess.Process:
         if self._writer_proc is not None and self._writer_proc.returncode is None:
             return self._writer_proc
@@ -571,6 +899,8 @@ class VirtualCamFeeder:
             "1",
             "-fflags",
             "nobuffer",
+            "-use_wallclock_as_timestamps",
+            "1",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -596,7 +926,27 @@ class VirtualCamFeeder:
         )
         return self._writer_proc
 
-    async def _write_to_writer(self, exe: str, frame_bytes: bytes) -> bool:
+    async def _write_to_writer(self, exe: str | None, frame_bytes: bytes) -> bool:
+        if not self._direct_disabled:
+            if self._direct_fd is None:
+                opener = self._direct_opener or (
+                    lambda: open_v4l2_direct_writer(self.device, self.width, self.height)
+                )
+                fd = await asyncio.to_thread(opener)
+                if fd is not None:
+                    self._direct_fd = fd
+                else:
+                    self._direct_disabled = True
+            if self._direct_fd is not None:
+                try:
+                    await asyncio.to_thread(self._write_direct_v4l2_sync, self._direct_fd, frame_bytes)
+                    return True
+                except OSError:
+                    self._close_direct_v4l2()
+                    self._direct_disabled = True
+
+        if not exe:
+            return False
         try:
             proc = await self._ensure_writer(exe)
             if proc.stdin is None:
@@ -629,6 +979,8 @@ class VirtualCamFeeder:
             "1",
             "-filter_threads",
             "1",
+            "-sws_flags",
+            "fast_bilinear",
             "-fflags",
             "nobuffer",
             "-f",
@@ -660,9 +1012,17 @@ class VirtualCamFeeder:
         self._scaler_spec = spec
         return self._scaler_proc
 
+    async def _drain_and_read_scaled(self, proc: asyncio.subprocess.Process) -> bytes:
+        assert proc.stdin is not None and proc.stdout is not None
+        _, out_bytes = await asyncio.gather(
+            proc.stdin.drain(),
+            proc.stdout.readexactly(self._out_frame_bytes),
+        )
+        return out_bytes
+
     async def _scale_frame(
         self,
-        exe: str,
+        exe: str | None,
         in_w: int,
         in_h: int,
         rotation: int,
@@ -676,25 +1036,17 @@ class VirtualCamFeeder:
                 self._scaler_spec = None
             return i420_bytes if len(i420_bytes) == self._out_frame_bytes else None
 
+        if not exe:
+            return None
         try:
             proc = await self._ensure_scaler(exe, in_w, in_h, rotation, vf)
             if proc.stdin is None or proc.stdout is None:
                 return None
-
-            async def _write_in() -> None:
-                assert proc.stdin is not None
-                proc.stdin.write(i420_bytes)
-                await proc.stdin.drain()
-
-            async def _read_out() -> bytes:
-                assert proc.stdout is not None
-                return await proc.stdout.readexactly(self._out_frame_bytes)
-
-            _, out_bytes = await asyncio.wait_for(
-                asyncio.gather(_write_in(), _read_out()),
+            proc.stdin.write(i420_bytes)
+            return await asyncio.wait_for(
+                self._drain_and_read_scaled(proc),
                 timeout=self.scaler_timeout_sec,
             )
-            return out_bytes
         except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError, TimeoutError, OSError):
             await self._terminate_proc(self._scaler_proc)
             self._scaler_proc = None
@@ -703,7 +1055,7 @@ class VirtualCamFeeder:
 
     async def _loop(self) -> None:
         exe = shutil.which("ffmpeg")
-        if exe is None or not self.device:
+        if not self.device or (exe is None and self._direct_opener is None and sys.platform != "linux"):
             logger.debug("VirtualCamFeeder unavailable (ffmpeg=%s, device=%r)", exe is not None, self.device)
             self._running = False
             return
@@ -713,6 +1065,9 @@ class VirtualCamFeeder:
             # Immediately push one placeholder frame so v4l2loopback advertises a live producer
             if await self._write_to_writer(exe, self._placeholder_frame):
                 self.placeholder_frames_written += 1
+            elif exe is None and self._direct_disabled:
+                self._running = False
+                return
 
             while self._running:
                 now = time.monotonic()
@@ -765,6 +1120,7 @@ class VirtualCamFeeder:
             self._scaler_spec = None
             await self._terminate_proc(self._writer_proc)
             self._writer_proc = None
+            self._close_direct_v4l2()
 
     async def start(self) -> None:
         if self.is_running or not self.device:
@@ -773,6 +1129,7 @@ class VirtualCamFeeder:
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._frame_queue.get_nowait()
         self._last_real_frame_at = None
+        self._direct_disabled = False
         self._running = True
         self._task = asyncio.create_task(self._loop(), name="voip-vcam-feeder")
 
@@ -805,6 +1162,7 @@ class VirtualCamFeeder:
         self._scaler_spec = None
         await self._terminate_proc(self._writer_proc)
         self._writer_proc = None
+        self._close_direct_v4l2()
 
 
 class LinuxVoipMediaBackend:
@@ -820,9 +1178,11 @@ class LinuxVoipMediaBackend:
         v4l2_device_fn: Callable[[], str] | None = None,
         video_quality: str | VoipVideoProfile = "360p",
         auto_orientation: bool = True,
+        downlink_fit: str = "auto",
         uplink_fit: str = "auto",
         uplink_orientation: str = "portrait",
         vcam_feeder: VirtualCamFeeder | None = None,
+        letterbox_check_every: int = 0,
     ) -> None:
         self.display = display
         self.screen_size = parse_geometry_wh(screen_geometry)
@@ -831,8 +1191,10 @@ class LinuxVoipMediaBackend:
         self._v4l2_device_fn = v4l2_device_fn or (lambda: "")
         self.video_profile = resolve_voip_video_profile(video_quality)
         self.auto_orientation = bool(auto_orientation)
+        self.downlink_fit = normalize_voip_uplink_fit(downlink_fit)
         self.uplink_fit = normalize_voip_uplink_fit(uplink_fit)
         self.uplink_orientation = normalize_voip_uplink_orientation(uplink_orientation)
+        self._letterbox_check_every = max(0, int(letterbox_check_every))
 
         self._audio_tx_proc: asyncio.subprocess.Process | None = None
         self._audio_tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=12)
@@ -975,9 +1337,31 @@ class LinuxVoipMediaBackend:
 
         fps = self.video_profile.fps
         check_every = max(5, fps)
+        lb_every = self._letterbox_check_every if self._letterbox_check_every > 0 else check_every
 
         while not self._closed:
-            gx, gy, gw, gh = clamp_x11_grab_region(bounds_fn(), screen_size=self.screen_size)
+            raw_bounds = bounds_fn()
+            if int(raw_bounds[2]) < 64 or int(raw_bounds[3]) < 64:
+                # Outbound/pending call before VoIP window maps: emit clean placeholder instead of root chat desktop!
+                sw, sh = self.screen_size
+                tw, th = (
+                    (min(sw, self.video_profile.short_side), min(sh, self.video_profile.long_side))
+                    if self.auto_orientation
+                    else (min(sw, self.video_profile.long_side), min(sh, self.video_profile.short_side))
+                )
+                ph_w, ph_h = resolve_voip_video_dimensions(
+                    tw,
+                    th,
+                    quality=self.video_profile,
+                    auto_orientation=self.auto_orientation,
+                )
+                yield (ph_w, ph_h, make_i420_placeholder(ph_w, ph_h))
+                if self._closed:
+                    return
+                await asyncio.sleep(0.08)
+                continue
+
+            gx, gy, gw, gh = clamp_x11_grab_region(raw_bounds, screen_size=self.screen_size)
             out_w, out_h = resolve_voip_video_dimensions(
                 gw,
                 gh,
@@ -985,7 +1369,7 @@ class LinuxVoipMediaBackend:
                 auto_orientation=self.auto_orientation,
             )
             frame_bytes = (out_w * out_h * 3) // 2
-            vf = _build_downlink_video_vf(gw, gh, out_w, out_h)
+            vf = _build_downlink_video_vf(gw, gh, out_w, out_h, fit=self.downlink_fit)
             cmd: list[str] = [
                 exe,
                 "-loglevel",
@@ -995,6 +1379,8 @@ class LinuxVoipMediaBackend:
                 "1",
                 "-filter_threads",
                 "1",
+                "-sws_flags",
+                "fast_bilinear",
                 "-fflags",
                 "nobuffer",
                 "-f",
@@ -1030,15 +1416,53 @@ class LinuxVoipMediaBackend:
             self._rx_procs.add(proc)
             reconfigure = False
             frames_in_epoch = 0
+            active_crop: tuple[int, int, int, int] | None = None
+            pending_crop: tuple[int, int, int, int] | None = None
+            pending_hits = 0
+            clear_hits = 0
             try:
                 assert proc.stdout is not None
                 while not self._closed:
                     frame = await proc.stdout.readexactly(frame_bytes)
                     frames_in_epoch += 1
-                    yield (out_w, out_h, frame)
+
+                    if self.auto_orientation and (frames_in_epoch == 1 or frames_in_epoch % lb_every == 0):
+                        cand = detect_i420_letterbox_crop(frame, out_w, out_h)
+                        if cand is not None:
+                            clear_hits = 0
+                            if active_crop is not None and all(
+                                abs(cand[i] - active_crop[i]) <= 8 for i in range(4)
+                            ):
+                                pass
+                            else:
+                                if pending_crop is not None and all(
+                                    abs(cand[i] - pending_crop[i]) <= 8 for i in range(4)
+                                ):
+                                    pending_hits += 1
+                                else:
+                                    pending_crop = cand
+                                    pending_hits = 1
+                                if pending_hits >= 2:
+                                    active_crop = cand
+                        else:
+                            pending_crop = None
+                            pending_hits = 0
+                            if active_crop is not None:
+                                clear_hits += 1
+                                if clear_hits >= 2:
+                                    active_crop = None
+
+                    if active_crop is not None:
+                        cx, cy, cw, ch = active_crop
+                        yield (cw, ch, crop_i420_planar(frame, out_w, out_h, cx, cy, cw, ch))
+                    else:
+                        yield (out_w, out_h, frame)
 
                     if frames_in_epoch % check_every == 0:
-                        nx, ny, nw, nh = clamp_x11_grab_region(bounds_fn(), screen_size=self.screen_size)
+                        next_raw = bounds_fn()
+                        if int(next_raw[2]) < 64 or int(next_raw[3]) < 64:
+                            continue
+                        nx, ny, nw, nh = clamp_x11_grab_region(next_raw, screen_size=self.screen_size)
                         nout_w, nout_h = resolve_voip_video_dimensions(
                             nw,
                             nh,
@@ -1123,13 +1547,22 @@ class VoipCall:
     direction: str  # "inbound" | "outbound"
     state: str  # "ringing_in" | "dialing_out" | "connected"
     muted: bool = False
+    camera_enabled: bool = True
     duration_text: str = ""
     window_bounds: tuple[int, int, int, int] = (0, 0, 1280, 800)
+    content_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    window_configured: bool = False
     revision: int = 1
     started_at: float = field(default_factory=time.monotonic)
     connected_at: float | None = None
     dial_grace_until: float = 0.0
     idle_misses: int = 0
+
+    @property
+    def effective_grab_bounds(self) -> tuple[int, int, int, int]:
+        if self.content_bounds[2] >= 64 and self.content_bounds[3] >= 64:
+            return self.content_bounds
+        return self.window_bounds
 
     def to_dict(
         self,
@@ -1143,13 +1576,30 @@ class VoipCall:
         if self.connected_at is not None:
             duration_sec = max(0, int(round(time.monotonic() - self.connected_at)))
         prof = video_profile or VOIP_VIDEO_PRESETS["360p"]
-        _, _, gw, gh = clamp_x11_grab_region(self.window_bounds, screen_size=screen_size)
-        vw, vh = resolve_voip_video_dimensions(
-            gw,
-            gh,
-            quality=prof,
-            auto_orientation=auto_orientation,
-        )
+        eb = self.effective_grab_bounds
+        sw, sh = max(128, int(screen_size[0])), max(128, int(screen_size[1]))
+        unmapped = eb[2] < 64 or eb[3] < 64
+        ringing_banner = self.state == "ringing_in" and (eb[3] < 260 or (eb[2] * eb[3]) < 120_000)
+        if unmapped or ringing_banner:
+            tw, th = (
+                (min(sw, prof.short_side), min(sh, prof.long_side))
+                if auto_orientation
+                else (min(sw, prof.long_side), min(sh, prof.short_side))
+            )
+            vw, vh = resolve_voip_video_dimensions(
+                tw,
+                th,
+                quality=prof,
+                auto_orientation=auto_orientation,
+            )
+        else:
+            _, _, gw, gh = clamp_x11_grab_region(eb, screen_size=screen_size)
+            vw, vh = resolve_voip_video_dimensions(
+                gw,
+                gh,
+                quality=prof,
+                auto_orientation=auto_orientation,
+            )
         return {
             "call_id": self.call_id,
             "thread_id": self.thread_id,
@@ -1158,6 +1608,7 @@ class VoipCall:
             "direction": self.direction,
             "state": self.state,
             "muted": self.muted,
+            "camera_enabled": self.camera_enabled,
             "duration_text": self.duration_text,
             "duration_sec": duration_sec,
             "window_bounds": list(self.window_bounds),
@@ -1502,6 +1953,7 @@ class VoipManager:
                     direction="inbound",
                     state="ringing_in",
                     window_bounds=snap.window_bounds,
+                    content_bounds=snap.content_bounds,
                 )
                 self._current = call
                 if call.media == "video":
@@ -1523,25 +1975,70 @@ class VoipManager:
             # Update existing tracked call
             call = self._current
             call.idle_misses = 0
-            prev_portrait = call.window_bounds[3] > call.window_bounds[2]
-            new_portrait = snap.window_bounds[3] > snap.window_bounds[2]
+            prev_eb = call.effective_grab_bounds
+            prev_portrait = prev_eb[3] > prev_eb[2]
             call.window_bounds = snap.window_bounds
-            if snap.peer_name and (not call.peer_name or call.peer_name == call.thread_id):
-                call.peer_name = snap.peer_name
-            if not call.thread_id and call.peer_name:
+            call.content_bounds = snap.content_bounds
+            new_eb = call.effective_grab_bounds
+            new_portrait = new_eb[3] > new_eb[2]
+            changed = False
+            if snap.peer_name and (
+                not call.peer_name
+                or call.peer_name == call.thread_id
+                or call.peer_name == "微信好友"
+            ):
+                if call.peer_name != snap.peer_name:
+                    call.peer_name = snap.peer_name
+                    changed = True
+            if not call.thread_id and call.peer_name and call.peer_name != "微信好友":
                 resolved_tid, is_grp = self._resolve_peer_thread_id(call.peer_name)
                 if is_grp:
                     await self._finish_call("group_ignored")
                     return
                 if resolved_tid:
                     call.thread_id = resolved_tid
+                    changed = True
 
-            changed = False
             if snap.state == "connected" and call.state != "connected":
                 call.state = "connected"
                 if call.connected_at is None:
                     call.connected_at = now
                 changed = True
+            if (
+                call.state == "connected"
+                and call.media == "video"
+                and not call.window_configured
+                and call.window_bounds[2] >= 64
+                and call.window_bounds[3] >= 64
+            ):
+                call.window_configured = True
+                x11 = getattr(self._ui_queue, "_x11", None)
+                cfg_win_fn = getattr(x11, "configure_voip_window", None)
+                if callable(cfg_win_fn):
+                    sw, sh = self._screen_size
+                    bw, bh = call.window_bounds[2], call.window_bounds[3]
+                    tw, th = (
+                        (min(sw, self._video_profile.short_side), min(sh, self._video_profile.long_side))
+                        if self._auto_orientation
+                        else (min(sw, self._video_profile.long_side), min(sh, self._video_profile.short_side))
+                    )
+                    is_accidentally_maximized = (
+                        self._auto_orientation and sw > sh and bw >= (sw - 24) and bh >= (sh - 24)
+                    )
+                    is_undersized = bw < (tw - 16) or bh < (th - 16)
+                    if is_accidentally_maximized or is_undersized:
+                        with contextlib.suppress(Exception):
+                            resized = await cfg_win_fn(call.window_bounds, tw, th)
+                            if (
+                                isinstance(resized, tuple)
+                                and len(resized) == 4
+                                and resized[2] >= 64
+                                and resized[3] >= 64
+                            ):
+                                call.window_bounds = resized
+                                call.content_bounds = resized
+                                new_portrait = resized[3] > resized[2]
+                                changed = True
             if snap.media != call.media and call.state == "connected":
                 # E.g. video call switched down to voice-only mid-call
                 call.media = snap.media
@@ -1560,6 +2057,8 @@ class VoipManager:
                 self._emit("call.updated", self._call_dict(call))
 
     def _next_poll_interval(self) -> float:
+        if self._current is not None and self._current.idle_misses > 0:
+            return min(self._poll_interval, 0.18)
         if (
             self._current is not None
             and self._current.state == "connected"
@@ -1621,8 +2120,14 @@ class VoipManager:
             now = time.monotonic()
             win_state = str(res.get("window_state") or "idle")
             init_state = "connected" if win_state == "connected" else "dialing_out"
-            raw_bounds = res.get("window_bounds") or [0, 0, 1280, 800]
+            raw_bounds = res.get("window_bounds") if win_state != "idle" else [0, 0, 0, 0]
+            if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) < 4:
+                raw_bounds = [0, 0, 0, 0]
             bounds = (int(raw_bounds[0]), int(raw_bounds[1]), int(raw_bounds[2]), int(raw_bounds[3]))
+            raw_content = res.get("content_bounds") if win_state != "idle" else [0, 0, 0, 0]
+            if not isinstance(raw_content, (list, tuple)) or len(raw_content) < 4:
+                raw_content = [0, 0, 0, 0]
+            c_bounds = (int(raw_content[0]), int(raw_content[1]), int(raw_content[2]), int(raw_content[3]))
 
             call = VoipCall(
                 call_id=f"wxcall_{secrets.token_hex(6)}",
@@ -1632,6 +2137,7 @@ class VoipManager:
                 direction="outbound",
                 state=init_state,
                 window_bounds=bounds,
+                content_bounds=c_bounds,
                 connected_at=now if init_state == "connected" else None,
                 dial_grace_until=now + self._dial_grace_sec,
             )
@@ -1687,6 +2193,30 @@ class VoipManager:
             target_muted = bool(muted)
             if call.muted != target_muted:
                 call.muted = target_muted
+                call.revision += 1
+                self._emit("call.updated", self._call_dict(call))
+            return {"ok": True, "call": self._call_dict(call)}
+
+    async def set_camera(self, enabled: bool, *, call_id: str | None = None) -> dict[str, Any]:
+        """Enable or disable uplink camera streaming for the active 1-on-1 video call."""
+        async with self._op_lock:
+            call = self._require_matching_call(call_id)
+            target_enabled = bool(enabled)
+            if call.camera_enabled != target_enabled:
+                call.camera_enabled = target_enabled
+                call.revision += 1
+                self._emit("call.updated", self._call_dict(call))
+            return {"ok": True, "call": self._call_dict(call)}
+
+    async def switch_to_voice(self, call_id: str | None = None) -> dict[str, Any]:
+        """Downgrade an active 1-on-1 video call to voice-only by clicking WeChat's '切到语音' button."""
+        async with self._op_lock:
+            call = self._require_matching_call(call_id)
+            if call.media == "video":
+                await self._ui_queue.click_voip_control("switch_voice")
+                await self._stop_vcam_feeder()
+                call.media = "voice"
+                call.camera_enabled = False
                 call.revision += 1
                 self._emit("call.updated", self._call_dict(call))
             return {"ok": True, "call": self._call_dict(call)}
@@ -1772,7 +2302,9 @@ class VoipManager:
             last_sent_at = 0.0
             keepalive_sec = 0.85
             try:
-                async for width, height, i420 in backend.iter_downlink_video(lambda: call.window_bounds):
+                async for width, height, i420 in backend.iter_downlink_video(
+                    lambda: call.effective_grab_bounds
+                ):
                     if stop_local.is_set() or ws.closed or self._current is not call:
                         break
                     if call.media != "video":
@@ -1901,7 +2433,7 @@ class VoipManager:
                     if kind == VOIP_KIND_AUDIO:
                         if not call.muted:
                             await backend.write_uplink_audio(bytes(payload_mv))
-                    elif kind == VOIP_KIND_VIDEO and call.media == "video":
+                    elif kind == VOIP_KIND_VIDEO and call.media == "video" and call.camera_enabled:
                         await backend.write_uplink_video(p1, p2, rot, bytes(payload_mv))
                     elif kind == VOIP_KIND_VIDEO_SHM and shm_mm is not None:
                         if len(payload_mv) == VOIP_SHM_PTR_V2_STRUCT.size:
@@ -1917,7 +2449,7 @@ class VoipManager:
                                     frame_len=frame_len,
                                     allowed_slots=ul_slots_set,
                                 )
-                                if call.media == "video"
+                                if (call.media == "video" and call.camera_enabled)
                                 else None
                             )
                             slot_valid = (
@@ -1930,7 +2462,11 @@ class VoipManager:
                                 write_shm_consumed_seq(shm_mm, shm_ctrl_offset + 8, ul_consumed_seq)
                             if i420_bytes is not None:
                                 await backend.write_uplink_video(p1, p2, rot, i420_bytes)
-                        elif len(payload_mv) == VOIP_SHM_PTR_STRUCT.size and call.media == "video":
+                        elif (
+                            len(payload_mv) == VOIP_SHM_PTR_STRUCT.size
+                            and call.media == "video"
+                            and call.camera_enabled
+                        ):
                             offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack_from(payload_mv, 0)
                             expected_len = (p1 * p2 * 3) // 2
                             if (

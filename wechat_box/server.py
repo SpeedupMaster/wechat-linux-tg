@@ -217,14 +217,14 @@ class WeChatdServer:
         self._supervisor = supervisor
         self.sock_path = Path(sock_path) if sock_path is not None else None
         if voip is None:
-            from wechat_box.voip import VoipManager
+            from wechat_box.voip import VoipManager, resolve_voip_shm_dir
 
             voip = VoipManager(
                 atspi=atspi,
                 ui_queue=ui_queue,
                 watcher=watcher,
                 supervisor=supervisor,
-                shm_dir=self.sock_path.parent if self.sock_path is not None else None,
+                shm_dir=resolve_voip_shm_dir(self.sock_path),
             )
         self._voip = voip
         self.host = host
@@ -277,6 +277,8 @@ class WeChatdServer:
         app.router.add_post("/v1/calls/reject", self._handle_calls_reject)
         app.router.add_post("/v1/calls/hangup", self._handle_calls_hangup)
         app.router.add_post("/v1/calls/mute", self._handle_calls_mute)
+        app.router.add_post("/v1/calls/camera", self._handle_calls_camera)
+        app.router.add_post("/v1/calls/switch_voice", self._handle_calls_switch_voice)
         app.router.add_get("/v1/calls/{call_id}/media", self._handle_calls_media_ws)
         app.router.add_get("/v1/moments", self._handle_moments_list)
         app.router.add_post("/v1/moments", self._handle_moments_publish)
@@ -1256,6 +1258,19 @@ class WeChatdServer:
         call_id = str(body.get("call_id") or "").strip() or None
         muted = bool(body.get("muted", True))
         result = await self._voip.set_mute(muted, call_id=call_id)
+        return web.json_response(result)
+
+    async def _handle_calls_camera(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        call_id = str(body.get("call_id") or "").strip() or None
+        enabled = bool(body.get("enabled", True))
+        result = await self._voip.set_camera(enabled, call_id=call_id)
+        return web.json_response(result)
+
+    async def _handle_calls_switch_voice(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        call_id = str(body.get("call_id") or "").strip() or None
+        result = await self._voip.switch_to_voice(call_id=call_id)
         return web.json_response(result)
 
     async def _handle_calls_media_ws(self, request: web.Request) -> web.StreamResponse:

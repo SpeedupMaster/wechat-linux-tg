@@ -145,11 +145,27 @@ _VOIP_CAMERA_LABELS: tuple[str, ...] = (
     "摄像头",
     "开启摄像头",
     "关闭摄像头",
+    "camera",
+)
+
+_VOIP_SWITCH_VOICE_LABELS: tuple[str, ...] = (
     "切到语音",
+    "切换语音",
+    "切换到语音",
     "切换语音通话",
     "切换到语音通话",
-    "camera",
     "switch to voice",
+)
+
+_VOIP_CSD_TOPBAR_LABELS: tuple[str, ...] = (
+    "最小化",
+    "最大化",
+    "关闭",
+    "浮窗",
+    "缩小",
+    "minimize",
+    "maximize",
+    "close",
 )
 
 _VOIP_TIMER_RE = re.compile(r"^(?:\d{1,2}:)?\d{2}:\d{2}$")
@@ -370,10 +386,20 @@ def inspect_voip_window(root: AtspiNode | None) -> VoipWindowSnapshot:
     hangup_btn: AtspiNode | None = None
     mute_btn: AtspiNode | None = None
     camera_btn: AtspiNode | None = None
+    switch_voice_btn: AtspiNode | None = None
+    top_csd_bottom = 0
 
     for node in container.iter_descendants():
         if not node.is_visible:
             continue
+        if (
+            container.has_bounds
+            and node.has_bounds
+            and bounds[1] <= node.y < (bounds[1] + 48)
+            and 0 < node.height <= 44
+            and _match_voip_button(node, _VOIP_CSD_TOPBAR_LABELS)
+        ):
+            top_csd_bottom = max(top_csd_bottom, node.y + node.height)
         if answer_btn is None and _match_voip_button(node, _VOIP_ANSWER_LABELS):
             answer_btn = node
         if reject_btn is None and _match_voip_button(node, _VOIP_REJECT_LABELS):
@@ -382,8 +408,20 @@ def inspect_voip_window(root: AtspiNode | None) -> VoipWindowSnapshot:
             hangup_btn = node
         if mute_btn is None and _match_voip_button(node, _VOIP_MUTE_LABELS):
             mute_btn = node
+        if switch_voice_btn is None and _match_voip_button(node, _VOIP_SWITCH_VOICE_LABELS):
+            switch_voice_btn = node
         if camera_btn is None and _match_voip_button(node, _VOIP_CAMERA_LABELS):
             camera_btn = node
+
+    if camera_btn is None and switch_voice_btn is not None:
+        camera_btn = switch_voice_btn
+
+    content_bounds = bounds
+    if container.has_bounds and top_csd_bottom > bounds[1] and bounds[3] >= 200:
+        crop_top = min(48, top_csd_bottom - bounds[1])
+        crop_top += crop_top % 2
+        if bounds[3] - crop_top >= 128:
+            content_bounds = (bounds[0], bounds[1] + crop_top, bounds[2], bounds[3] - crop_top)
 
     duration_text = ""
     for t in texts:
@@ -393,7 +431,11 @@ def inspect_voip_window(root: AtspiNode | None) -> VoipWindowSnapshot:
             break
 
     is_group = _contains_any(texts, _VOIP_GROUP_CALL_KEYWORDS)
-    is_video = _contains_any(texts, _VOIP_VIDEO_HINT_KEYWORDS) or camera_btn is not None
+    is_video = (
+        _contains_any(texts, _VOIP_VIDEO_HINT_KEYWORDS)
+        or camera_btn is not None
+        or switch_voice_btn is not None
+    )
     media = "video" if is_video else "voice"
 
     has_incoming_kw = _contains_any(texts, _VOIP_INCOMING_KEYWORDS)
@@ -426,11 +468,13 @@ def inspect_voip_window(root: AtspiNode | None) -> VoipWindowSnapshot:
         peer_name=peer_name,
         duration_text=duration_text,
         window_bounds=bounds,
+        content_bounds=content_bounds,
         answer_button=answer_btn,
         reject_button=reject_btn,
         hangup_button=hangup_btn,
         mute_button=mute_btn,
         camera_button=camera_btn,
+        switch_voice_button=switch_voice_btn,
     )
 
 

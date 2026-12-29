@@ -360,6 +360,22 @@ class _XTestDriver:
                 self._close_locked()
                 return False
 
+    def move_mouse(self, x: int, y: int) -> bool:
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            cx, cy = clamp_viewport_coords(x, y, self._viewport)
+            try:
+                if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
+                    return False
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
     def mouse_down(self, x: int, y: int, *, button: int = 1) -> bool:
         with self._lock:
             handles = self._ensure_open_locked()
@@ -801,6 +817,87 @@ class LinuxX11Backend:
                 ]
             )
         await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
+
+    async def move_mouse(self, x: int, y: int) -> None:
+        """Park the X11 mouse pointer without clicking (e.g. so Qt auto-hides VoIP hover HUD)."""
+        cx, cy = self._clamp_coords(x, y)
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.move_mouse, cx, cy))
+        if not used_xtest:
+            await self._run_cmd(["xdotool", "mousemove", "--sync", str(cx), str(cy)])
+
+    async def configure_voip_window(
+        self,
+        bounds: tuple[int, int, int, int],
+        target_width: int,
+        target_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Unmaximize and resize a standalone WeChat VoIP window to portrait/target dimensions via `xdotool`."""
+        if not shutil.which("xdotool"):
+            return None
+        vp_w, vp_h = self._effective_viewport()
+        tw = max(128, min(vp_w, int(target_width) - (int(target_width) % 2)))
+        th = max(128, min(vp_h, int(target_height) - (int(target_height) % 2)))
+        tx = max(0, (vp_w - tw) // 2)
+        ty = max(0, (vp_h - th) // 2)
+        try:
+            raw_ids = await self._run_cmd(["xdotool", "search", "--onlyvisible", "--class", "wechat"])
+        except Exception:
+            return None
+        wids = [line.strip() for line in raw_ids.decode(errors="ignore").splitlines() if line.strip().isdigit()]
+        if len(wids) < 2:
+            # Never resize when only the single main WeChat chat window is mapped!
+            return None
+
+        bx, by, bw, bh = bounds
+        best_wid: str | None = None
+        best_dist = 10**9
+        for wid in wids:
+            try:
+                g_out = await self._run_cmd(["xdotool", "getwindowgeometry", "--shell", wid])
+            except Exception:
+                continue
+            kv: dict[str, int] = {}
+            for row in g_out.decode(errors="ignore").splitlines():
+                if "=" in row:
+                    k, _, v = row.partition("=")
+                    with contextlib.suppress(ValueError):
+                        kv[k.strip().upper()] = int(v.strip())
+            wx, wy = kv.get("X", -1), kv.get("Y", -1)
+            ww, wh = kv.get("WIDTH", 0), kv.get("HEIGHT", 0)
+            if ww < 64 or wh < 64:
+                continue
+            dist = abs(wx - bx) + abs(wy - by) + abs(ww - bw) + abs(wh - bh)
+            if dist <= best_dist:
+                best_dist = dist
+                best_wid = wid
+
+        if best_wid is None:
+            return None
+        try:
+            await self._run_cmd(
+                [
+                    "xdotool",
+                    "windowstate",
+                    "--remove",
+                    "MAXIMIZED_VERT",
+                    "--remove",
+                    "MAXIMIZED_HORZ",
+                    best_wid,
+                    "windowsize",
+                    best_wid,
+                    str(tw),
+                    str(th),
+                    "windowmove",
+                    best_wid,
+                    str(tx),
+                    str(ty),
+                ]
+            )
+            return (tx, ty, tw, th)
+        except Exception:
+            return None
 
     async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
         cx, cy = self._clamp_coords(x, y)

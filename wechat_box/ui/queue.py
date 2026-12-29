@@ -2033,6 +2033,13 @@ class UIQueue:
         norm_media = "video" if (media or "").strip().lower() == "video" else "voice"
         return await self._dial_voip_call_locked(clean_tid, norm_media=norm_media)
 
+    async def _park_cursor_outside_voip(self) -> None:
+        """Park the X11 mouse pointer on the far-left margin so Qt auto-hides VoIP hover controls."""
+        move_fn = getattr(self._x11, "move_mouse", None)
+        if callable(move_fn):
+            with contextlib.suppress(Exception):
+                await move_fn(2, 400)
+
     @serialized_ui_op
     async def _dial_voip_call_locked(self, clean_tid: str, *, norm_media: str) -> dict[str, Any]:
         target = self._watcher.resolve_contact_target(clean_tid)
@@ -2054,24 +2061,36 @@ class UIQueue:
         if not clicked:
             raise UIQueueError("voip_ui_failed", "未能点击单聊通话发起按钮")
 
+        await self._park_cursor_outside_voip()
         await self._settle(self._switch_settle_sec)
         after_root = await self._get_voip_root()
         snap = inspect_voip_window(after_root)
+        if snap.state == "idle" and self._switch_settle_sec > 0:
+            deadline = time.monotonic() + min(0.45, self._switch_settle_sec * 2.0)
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.075)
+                after_root = await self._get_voip_root()
+                snap = inspect_voip_window(after_root)
+                if snap.state != "idle":
+                    break
         expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
         peer_name = snap.peer_name or (expected_titles[0] if expected_titles else clean_tid)
+        out_bounds = list(snap.window_bounds) if snap.state != "idle" else [0, 0, 0, 0]
+        out_content = list(snap.content_bounds) if snap.state != "idle" else [0, 0, 0, 0]
         return {
             "ok": True,
             "thread_id": clean_tid,
             "media": norm_media,
             "peer_name": peer_name,
             "window_state": snap.state,
-            "window_bounds": list(snap.window_bounds),
+            "window_bounds": out_bounds,
+            "content_bounds": out_content,
         }
 
     async def click_voip_control(self, action: str) -> dict[str, Any]:
         """Click an active/ringing WeChat VoIP window button under the global UI lock."""
         norm_action = (action or "").strip().lower()
-        if norm_action not in {"answer", "reject", "hangup", "mute", "camera"}:
+        if norm_action not in {"answer", "reject", "hangup", "mute", "camera", "switch_voice"}:
             raise UIQueueError("bad_request", f"Unsupported VoIP action: {action!r}")
         return await self._click_voip_control_locked(norm_action)
 
@@ -2091,6 +2110,7 @@ class UIQueue:
             "hangup": snap.hangup_button or snap.reject_button,
             "mute": snap.mute_button,
             "camera": snap.camera_button,
+            "switch_voice": snap.switch_voice_button or snap.camera_button,
         }
         btn_node = node_map.get(norm_action)
         clicked_via = ""
@@ -2113,6 +2133,8 @@ class UIQueue:
                 f"未在微信通话窗口找到可执行「{norm_action}」操作的按钮",
             )
 
+        if norm_action in {"answer", "mute", "camera", "switch_voice"}:
+            await self._park_cursor_outside_voip()
         await self._settle(min(self._switch_settle_sec, 0.15))
         return {"ok": True, "action": norm_action, "via": clicked_via}
 

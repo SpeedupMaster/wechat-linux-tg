@@ -27,7 +27,7 @@ from wechat_box.config import (
 from wechat_box.process import ProcessSupervisor, SupervisorConfig
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
-from wechat_box.voip import VoipManager
+from wechat_box.voip import VoipManager, resolve_effective_vnc_geometry, resolve_voip_shm_dir
 from wechat_box.x11_input import (
     JitterConfig,
     LinuxX11Backend,
@@ -46,10 +46,15 @@ class WeChatBoxDaemon:
         self._stop_event = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[None]] = []
 
+        eff_geometry = resolve_effective_vnc_geometry(
+            config.vnc_geometry,
+            config.voip_video_quality,
+            auto_orientation=config.voip_auto_orientation,
+        )
         self.supervisor = ProcessSupervisor(
             SupervisorConfig(
                 display=config.display,
-                vnc_geometry=config.vnc_geometry,
+                vnc_geometry=eff_geometry,
                 vnc_depth=config.vnc_depth,
                 novnc_host=config.novnc_host,
                 novnc_port=config.novnc_port,
@@ -65,7 +70,7 @@ class WeChatBoxDaemon:
         self.x11 = LinuxX11Backend(
             display=config.display,
             jitter=self.jitter,
-            viewport=parse_geometry_viewport(config.vnc_geometry),
+            viewport=parse_geometry_viewport(eff_geometry),
         )
         self.audio_player = PulseAudioPlayer(sink_name=self.supervisor.config.pulse_sink_name)
 
@@ -103,7 +108,7 @@ class WeChatBoxDaemon:
             auto_orientation=config.voip_auto_orientation,
             uplink_fit=config.voip_uplink_fit,
             uplink_orientation=config.voip_uplink_orientation,
-            shm_dir=config.sock_path.parent if config.sock_path is not None else None,
+            shm_dir=resolve_voip_shm_dir(config.sock_path),
         )
         self.ui_queue.set_voip_active_fn(lambda: self.voip.has_active_call)
 

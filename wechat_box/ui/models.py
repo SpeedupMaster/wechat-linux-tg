@@ -130,11 +130,13 @@ class VoipWindowSnapshot:
     peer_name: str = ""
     duration_text: str = ""
     window_bounds: tuple[int, int, int, int] = (0, 0, 1280, 800)
+    content_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
     answer_button: AtspiNode | None = None
     reject_button: AtspiNode | None = None
     hangup_button: AtspiNode | None = None
     mute_button: AtspiNode | None = None
     camera_button: AtspiNode | None = None
+    switch_voice_button: AtspiNode | None = None
 
 
 def normalize_chat_title(raw_title: str) -> str:
