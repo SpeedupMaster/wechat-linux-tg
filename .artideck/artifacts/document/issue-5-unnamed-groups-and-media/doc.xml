@@ -1,0 +1,256 @@
+<doc>
+  <h1 id="fine-lily">Issue #5 设计文档：未命名微信群外发校验、标题自动同步与原图转发优化</h1>
+  <p id="top-hammer">面向 GitHub Issue #5 的完整工程设计。请在页底选择「批准」或「需修改」并提交，也可直接在任意段落旁评论批注。</p>
+  <h2 id="olive-pearl">一、背景与意图（Intent &amp; Why）</h2>
+  <p id="quick-mirror">在真实 Linux 微信 4.1.13 容器环境中，临时新建群聊与跨设备收发图片暴露出三类体验断点：</p>
+  <ol id="rough-brook">
+    <li id="left-flower"><b>未命名微信群无法从 Telegram 发送消息</b>：群刚建立且未设置正式群名、群备注时，WCDB 中 <code>remark</code>、<code>nickname</code>、<code>alias</code> 均为空，<code>resolve_contact_target()</code> 回退为内部 <code>xxxx@chatroom</code> ID；而微信桌面端实际渲染由群成员名称以中文顿号 <code>、</code> 拼接的临时标题，导致 UI 搜索和顶栏核验以 <code>target_mismatch</code> 中止。</li>
+    <li id="curly-wren"><b>群名及联系人备注变更不会自动同步到 Telegram</b>：<code>wechat_box</code> 已产出 <code>contact.updated</code> 事件（但新入库群在 <code>old is None</code> 时存在漏发），而 <code>tg_bridge</code> 仅更新内存 <code>self._contacts</code>，导致临时群转正或修改好友/群备注后 TG 群/话题长期停留在旧名或 <code>👥 xxxx@chatroom</code>。</li>
+    <li id="pure-swan"><b>分阶段落盘原图过早以普通图发出、跨设备自发图片只发缩略图</b>：Watcher 在普通 <code>.dat</code> 出现时立即结束等待，错过约 1 秒后落盘的 <code>_h.dat</code> 高清原图；同时入站单图与相册写死 <code>not is_sender</code>，把用户在手机等其他设备发送、同步到桌面端且仅落盘 <code>_t.dat</code> 的自发图片排除在主动下载之外。</li>
+  </ol>
+  <h2 id="nice-gem">二、目标、非目标与反目标</h2>
+  <table id="sharp-heron">
+    <tr>
+      <th>
+        <p>类别</p>
+      </th>
+      <th>
+        <p>边界定义</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><b>目标（Goals）</b></p>
+      </td>
+      <td>
+        <p>
+        在不降低防错发安全底线的前提下支持未命名微信群从 TG 外发；补齐新会话入库 <code>contact.updated</code> 并在 TG 侧实现通用的备注/群名自动跟进（含未命名群限时兜底轮询与手动改名保护）；在 <code>[media]</code> 提供独立可控的 <code>original_grace_s</code> 与 <code>auto_fetch_self_images</code> 两个可选策略。
+      </p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><b>非目标（Non-Goals）</b></p>
+      </td>
+      <td>
+        <p>
+        不改变已命名群、私聊、企业微信（<code>@openim</code>）与公众号（<code>gh_*</code>）的 UI 搜索定位路径；不修改 Telegram 新建未命名群时的初始占位标题生成方式（<b>工程默认决策 / Our Call</b>：建群瞬间仍按现有 <code>format_chat_title()</code> 生成 <code>👥 xxxx@chatroom</code>，不在建群热路径额外阻塞请求群成员接口，待正式群名或备注出现后自动同步）；不改变 #3 已落地的 UI 未触发下载快速回退机制。
+      </p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><b>反目标（Anti-Goals）</b></p>
+      </td>
+      <td>
+        <p>
+        严禁对未命名临时群做前缀匹配、子串匹配或成员无序集合匹配；严禁在同成员多群重名、标题被省略号截断、成员名称缺失或群人数不符时强行放行发送；严禁覆盖用户在 Telegram 内手动修改过的群标题或话题标题；严禁把 <code>original_grace_s</code> 叠加到无任何普通图落盘的空等超时上。
+      </p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="west-dune">三、已确认决策（Settled Decisions）</h2>
+  <ul id="navy-swan">
+    <li id="best-yak"><b>[用户确认]</b> 三项需求合并在同一轮实现（未命名群外发定位 + 通用标题自动同步 + 两项图片策略）。</li>
+    <li id="lovely-garden"><b>[用户确认]</b> 标题同步采用<b>方案 B（更通用）</b>：收到 <code>contact.updated</code> 时，对所有未被用户在 TG 手动改过标题的已绑定群组/话题自动同步最新「备注 → 正式群名/昵称」，并对仍处于 <code>@chatroom</code> 占位标题的临时群附带 60 分钟分段兜底轮询。</li>
+    <li id="chief-pillar"><b>[工程默认决策 / Our Call]</b> 新增配置项默认保持关闭以维持 100% 向后兼容：<code>[media] original_grace_s = 0.0</code>、<code>[media] auto_fetch_self_images = false</code>。</li>
+    <li id="steady-wheat"><b>[工程默认决策 / Our Call]</b> 未命名群临时标题仅用于 <code>wechat_box</code> UI 会话定位与顶栏核验，<code>tg_bridge</code> 与 <code>wechat_box</code> 之间的会话绑定主键始终保持原始 <code>xxxx@chatroom</code>。</li>
+    <li id="tough-globe"><b>[工程默认决策 / Our Call]</b> 手动改名保护通过双保险判定：监听 Telegram <code>MessageActionChatEditTitle</code> / <code>MessageActionTopicEdit</code> 服务消息，并在独立群自动改名前比对实时实体标题与本地记录的桥接标题；一旦不一致即标记为 <code>title_custom = 1</code>，仅当用户主动执行 <code>/rename</code>（<code>/title</code>）、<code>/sync</code> 或重新 <code>/bind</code> 时解除锁定。</li>
+    <li id="soft-willow"><b>[工程默认决策 / Our Call]</b> <code>auto_fetch_self_images = true</code> 同时覆盖入站单图（<code>tg_bridge/inbound/handlers.py</code>）与入站相册（<code>tg_bridge/inbound/albums.py</code>），避免手机连发多图时仍退化为缩略图。</li>
+  </ul>
+  <h2 id="witty-pixel">四、系统架构与分模块详细设计</h2>
+  <h3 id="silky-pillar">1. 未命名微信群 UI 定位与严格校验（wechat_box）</h3>
+  <p id="bare-aspen">仅当 <code>is_group == True</code> 且 <code>remark</code>、<code>nickname</code>、<code>alias</code> 均为空字符串时进入临时标题分支；其余会话保持现有 <code>resolve_contact_target()</code> 返回结构不变。</p>
+  <mermaid id="busy-bamboo">flowchart TD
+    A[&quot;resolve_contact_target(room_id)&quot;] --&gt; B{&quot;remark / nickname / alias 均为空?&quot;}
+    B -- &quot;否&quot; --&gt; C[&quot;保持现有正式名称路径&quot;]
+    B -- &quot;是&quot; --&gt; D[&quot;读取 self_wxid 与群成员列表&quot;]
+    D --&gt; E[&quot;按 wxid 保序去重 + 排除 self_wxid + 优先 display_name 拼接&quot;]
+    E --&gt; F{&quot;成员信息完整且在通讯录/未命名群中唯一?&quot;}
+    F -- &quot;否 (重名同人数 / 缺 self_wxid / 成员名未同步)&quot; --&gt; G[&quot;标记 ambiguous_reason，禁止搜索并安全中止&quot;]
+    F -- &quot;是&quot; --&gt; H[&quot;优先左侧会话列表精确唯一命中 find_visible_session_item&quot;]
+    H --&gt; I{&quot;左侧未命中时走 Ctrl+F 精确候选&quot;}
+    I --&gt; J[&quot;右侧顶栏 + 粘贴前二次校验：标题精确一致且群人数 (N) 一致&quot;]
+    J -- &quot;首次失配&quot; --&gt; K[&quot;强制刷新通讯录与群成员重解析一次&quot;]</mermaid>
+  <ul id="firm-horizon">
+    <li id="sour-orchid">
+      <b>临时标题合成规则（<code>wechat_box/watcher/contacts_repo.py</code>）</b>：
+      <ul>
+        <li id="last-lemon">先确保 <code>infer_self_identity()</code> 已执行；若 <code>self_wxid</code> 未知则直接判定信息不足（返回 <code>ambiguous_reason=&quot;missing_self_identity&quot;</code>），不猜测本人位置。</li>
+        <li id="extra-panther">查询 <code>chatroom_member</code>（回退 <code>chat_room</code>），按 <code>wxid</code> <b>保序去重</b>得到总成员数 <code>member_count = len(dedup_members)</code>；若 <code>chat_room.member_count &gt; 0</code> 且与去重人数不一致，判定成员表未同步完成并中止。</li>
+        <li id="big-bloom">过滤掉 <code>wxid == self_wxid</code>，对剩余成员依次取有效名称：优先群内显示名/备注 <code>display_name</code>，其次个人 <code>nickname</code>；若任一成员有效名称为空或仍等于原始 <code>wxid_...</code>（资料尚未同步），或者排除本人后无剩余成员，则判定 <code>ambiguous_reason=&quot;incomplete_member_names&quot;</code>。</li>
+        <li id="short-oak">以中文顿号 <code>、</code> 拼接得到 <code>temp_title = &quot;、&quot;.join(names)</code>。</li>
+      </ul>
+    </li>
+    <li id="happy-lake">
+      <b>通讯录全局碰撞检测</b>：
+      <ul>
+        <li id="rough-lotus">扫描 <code>contacts_cache</code> 中所有其他未命名群（通常仅个位数）合成各自 <code>(other_title, other_count)</code>，同时检查所有已命名会话的 <code>remark</code> / <code>nickname</code>。</li>
+        <li id="final-comet">若存在任一其他未命名群具有相同 <code>(temp_title, member_count)</code>，或存在非群联系人名称等于 <code>temp_title</code>，设置 <code>ambiguous_reason=&quot;duplicate_temporary_title&quot;</code> 并拒绝自动定位（相同成员建了多个未命名群时 UI 顶栏完全一致，必须防错发拦截）。</li>
+        <li id="wooden-petal">仅当没有任何其他会话（无论人数）共享同一 <code>temp_title</code> 时才填入 <code>unique_display_title = temp_title</code>（因为微信左侧会话列表行不带 <code>(N)</code> 人数后缀）；若存在同标题但不同人数的群，置空 <code>unique_display_title</code> 并禁止盲目点击左侧同名行。</li>
+      </ul>
+    </li>
+    <li id="level-robin">
+      <b>UI 切换与人数强校验（<code>wechat_box/ui/models.py</code>、<code>locators_chat.py</code>、<code>queue.py</code>）</b>：
+      <ul>
+        <li id="tame-rain">在 <code>models.py</code> 新增 <code>extract_group_title_count(raw_title: str) -&gt; int | None</code>，并为 <code>titles_match()</code> 增加可选关键字参数 <code>expected_member_count: int | None = None</code>、<code>require_member_count: bool = False</code>（默认 <code>None / False</code>，不影响既有调用）。</li>
+        <li id="sweet-tea">在 <code>locators_chat.py</code> 新增辅助读取右侧顶栏群人数（既支持标题内联 <code>&quot;A、B (6)&quot;</code>，也兼容顶栏紧邻标题的独立 <code>&quot;(6)&quot;</code> 文本节点）。</li>
+        <li id="odd-camel">
+          当 <code>target[&quot;is_temporary_title&quot;] == True</code> 时：
+          <ol>
+            <li id="rural-dew">若 <code>ambiguous_reason</code> 非空，<code>_ensure_active_chat()</code> 直接抛出 <code>UIQueueError(&quot;target_mismatch&quot;, ...)</code>。</li>
+            <li id="icy-bay">若走 <code>Ctrl+F</code> 搜索回退：在 <code>_pick_search_candidate()</code> 中<b>关闭第二轮子串包含匹配</b>（防止 <code>A、B</code> 误命中 <code>A、B、C</code>），且仅在精确匹配候选唯一（<code>len == 1</code>）时点击；若 0 个或多个候选命中，<b>禁止按 <code>Return</code> 盲选首项</b>，直接按 <code>Escape</code> 关闭搜索浮层并报错中止。</li>
+            <li id="deep-berry">切换后顶栏核验与粘贴前 <code>_focus_chat_input()</code> 二次核验均启用群人数比对：顶栏若暴露人数 <code>actual_count</code> 则必须等于 <code>expected_member_count</code>；若存在同拼接名不同人数的群则强制 <code>require_member_count=True</code>；若微信顶栏标题因超长被截断（含 <code>...</code> / <code>…</code> 且与完整 <code>temp_title</code> 不完全相等），精确比对自然不通过并安全中止。</li>
+            <li id="tidy-canyon"><b>单次重解析兜底</b>：若临时群在定位前刚被群成员改了正式群名或刚发生人数变动导致首次 <code>target_mismatch</code>，外层捕获后强制执行一次 <code>refresh_contacts_if_needed(force=True)</code> 重新调用 <code>resolve_contact_target(thread_id)</code>；若新解析出的 <code>expected_titles</code> 或 <code>expected_member_count</code> 发生变化（例如已变成正式群名），用新 target 重试一次定位。</li>
+          </ol>
+        </li>
+      </ul>
+    </li>
+  </ul>
+  <h3 id="soft-coast">2. 联系人/群名与备注通用自动同步（方案 B）及临时群轮询兜底</h3>
+  <mermaid id="rare-bottle">sequenceDiagram
+    participant WCDB as &quot;WCDB contact.db&quot;
+    participant Watcher as &quot;wechat_box ContactsRepo&quot;
+    participant Core as &quot;tg_bridge BridgeCore&quot;
+    participant Store as &quot;bridge.db (threads/topics)&quot;
+    participant TG as &quot;Telegram API&quot;
+
+    WCDB-&gt;&gt;Watcher: 新增群记录或修改 remark / nickname
+    Watcher-&gt;&gt;Core: SSE contact.updated (含首次入库 old is None)
+    Core-&gt;&gt;Store: 查询绑定 &amp; title_custom 标志
+    alt 未绑定 / 目标仍无有效名 / title_custom == 1
+        Core--&gt;&gt;Core: 跳过改名
+    else 新标题 != stored_title 且 TG 侧未被用户手动改名
+        Core-&gt;&gt;TG: _edit_chat_title(tg_chat, new_title, topic_id)
+        Core-&gt;&gt;Store: 更新 stored_title；移出待轮询临时群队列
+    end</mermaid>
+  <ul id="steep-poppy">
+    <li id="azure-birch">
+      <b>补齐 Watcher 首次入库事件（<code>wechat_box/watcher/contacts_repo.py</code>）</b>：
+      <ul>
+        <li id="chill-jar">在 <code>refresh_contacts_if_needed()</code> 中，当 <code>was_synced == True</code> 时，除已有联系人字段变更外，若 <code>old is None</code>（运行期间新加入的群或新添加的好友首次写入 <code>contact.db</code>）且具有非空 <code>remark</code> / <code>nickname</code> / <code>alias</code>，同样发出 <code>contact.updated</code> 事件，消除「首条群消息早于 <code>contact.db</code> 落库导致永久漏发改名事件」的竞态。</li>
+      </ul>
+    </li>
+    <li id="misty-hawk">
+      <b>Store 增量字段与手动改名保护（<code>tg_bridge/store.py</code>、<code>__main__.py</code>、<code>routing.py</code>）</b>：
+      <ul>
+        <li id="royal-hawk">遵循 <code>Store.__init__</code> 现有的 <code>PRAGMA table_info</code> 无损增量迁移模式，为 <code>threads</code> 与 <code>topics</code> 表各增加 <code>title_custom INTEGER NOT NULL DEFAULT 0</code> 列（完全兼容旧版 <code>bridge.db</code>）。</li>
+        <li id="first-robin"><code>BridgeCore</code> 维护内存短期集合 <code>_pending_self_title_edits: dict[tuple[int, int], tuple[str, float]]</code>，在 <code>_edit_chat_title(chat_id, clean_title, topic_id=topic_id)</code> 发起 RPC 前登记 <code>(chat_id, topic_id) -&gt; (clean_title, expiry)</code>。</li>
+        <li id="vast-engine">在 <code>__main__.py</code> 收到 <code>MessageActionChatEditTitle</code> 或 <code>MessageActionTopicEdit</code>（且 <code>action.title</code> 非空）时：若与 <code>_pending_self_title_edits</code> 或当前 <code>stored_title</code> 一致则忽略；否则判定为用户在 Telegram 手动改名，将该绑定的 <code>title_custom</code> 置为 <code>1</code> 并移出待轮询集合。</li>
+        <li id="glad-crane">对于独立群（<code>topic_id == 0</code>），自动改名前额外尝试从客户端实体缓存/<code>get_entity(tg_chat)</code> 读取当前群 <code>entity.title</code>：若非空且与 <code>stored_title</code> 不一致，说明离线期间用户已手动改过 TG 群名，立即标记 <code>title_custom = 1</code> 并跳过覆盖。</li>
+        <li id="west-palm">用户显式执行 <code>/rename</code>（<code>/title</code>）、<code>/sync</code> 或重新绑定（<code>link</code> / <code>link_topic</code>）时，重置 <code>title_custom = 0</code>。解绑或重绑时立即移除旧任务状态。</li>
+      </ul>
+    </li>
+    <li id="purple-book">
+      <b><code>contact.updated</code> 实时同步（方案 B）</b>：
+      <ul>
+        <li id="hard-broom"><code>tg_bridge/core.py</code> 收到 <code>contact.updated</code> 更新 <code>self._contacts[wxid] = data</code> 后，调用 <code>await self._maybe_auto_sync_contact_title(wxid)</code>：</li>
+        <li id="odd-elm">跳过在 <code>skip_threads</code> 中的系统会话，以及尚未绑定任何 TG 群或话题的 <code>wxid</code>。</li>
+        <li id="faint-sail">检查有效名称：对群聊按 <b><code>remark</code> → <code>nickname</code></b>，对私聊/公众号按 <b><code>remark</code> → <code>nickname</code> → <code>alias</code></b>（与 <code>contact_display_name()</code> 一致）。若该会话仍无任何有效名称（即退化回原始 <code>wxid</code> / <code>xxxx@chatroom</code>），绝不把已有正常标题改成内部 ID。</li>
+        <li id="full-sun">用 <code>format_chat_title(wxid, is_group=is_group)</code> 渲染目标标题（截断至 128 字符比对）：若 <code>title_custom == 0</code> 且 <code>new_title != stored_title</code>，加会话路由锁调用 <code>_edit_chat_title()</code> 并写回 <code>store.update_title</code> / <code>update_topic_title</code>。</li>
+      </ul>
+    </li>
+    <li id="gray-rabbit">
+      <b>临时未命名群分段轮询兜底（<code>tg_bridge</code>）</b>：
+      <ul>
+        <li id="able-lemon"><b>入队与重启恢复</b>：无需新建持久化表。服务启动时扫描 <code>store.list_threads()</code> 与 <code>store.list_all_topics()</code>，运行中在 <code>resolve_target()</code> 新建绑定时检查：凡是 <code>wx_thread.endswith(&quot;@chatroom&quot;)</code>、<code>title_custom == 0</code>、当前 <code>stored_title</code> 仍包含原始 <code>wx_thread</code> 占位符且 <code>now - created_at &lt; 3600</code> 秒的项，加入内存字典 <code>_pending_unnamed_groups[room_id]</code>（记录 <code>created_at</code>、<code>next_check_at</code>、<code>fail_attempts</code>）。</li>
+        <li id="prime-yak">
+          <b>分段检查节奏</b>（按距 <code>created_at</code> 的账龄 <code>age</code> 计算下一次间隔）：
+          <ul>
+            <li id="vivid-lagoon"><code>0 ≤ age &lt; 300s</code>（前 5 分钟）：每 <code>15s</code>；</li>
+            <li id="proud-owl"><code>300s ≤ age &lt; 1800s</code>（5～30 分钟）：每 <code>60s</code>；</li>
+            <li id="violet-radar"><code>1800s ≤ age &lt; 3600s</code>（30～60 分钟）：每 <code>300s</code>；</li>
+            <li id="light-sand"><code>age ≥ 3600s</code> 或成功同步正式名称/备注，或被手动改名/解绑：停止轮询并移出字典。</li>
+          </ul>
+        </li>
+        <li id="ready-stream"><b>轻量探测与退避</b>：仅当存在已到期的待更新群时，每轮最多执行<b>一次</b> <code>refresh_contacts()</code> 更新 <code>self._contacts</code>（避免按群逐个刷接口，更不触发全量 <code>/sync</code> 头像/TG RPC）；仅当某待更新群出现了非空 <code>remark</code> 或 <code>nickname</code> 时才对其调用 <code>_maybe_auto_sync_contact_title(room_id)</code>。若 Telegram 改名 RPC 失败（如 <code>FloodWaitError</code> 或瞬时网络错误），按指数退避（<code>min(300, max(flood_wait, 15 * 2**fail_attempts))</code>）推迟该群下次重试时间。</li>
+      </ul>
+    </li>
+  </ul>
+  <h3 id="neat-rock">3. 图片转发优化：原图落盘宽限期与跨设备自发图片主动下载</h3>
+  <table id="raw-cedar">
+    <tr>
+      <th>
+        <p>配置项（<code>[media]</code>）</p>
+      </th>
+      <th>
+        <p>环境变量覆盖</p>
+      </th>
+      <th>
+        <p>默认值</p>
+      </th>
+      <th>
+        <p>作用进程与语义</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><code>original_grace_s</code></p>
+      </td>
+      <td>
+        <p><code>MEDIA_ORIGINAL_GRACE_S</code></p>
+      </td>
+      <td>
+        <p><code>0.0</code></p>
+      </td>
+      <td>
+        <p><code>wechat_box</code>：收到图片且普通 <code>.dat</code>（<code>attach</code>）先落盘但 <code>is_original=false</code> 时，从普通图首次可见起最多额外异步等待该秒数以捕获随后落盘的 <code>_h.dat</code> 高清原图；<code>0</code> 表示关闭。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>auto_fetch_self_images</code></p>
+      </td>
+      <td>
+        <p><code>MEDIA_AUTO_FETCH_SELF_IMAGES</code></p>
+      </td>
+      <td>
+        <p><code>false</code></p>
+      </td>
+      <td>
+        <p><code>tg_bridge</code>：允许对非桥接回显的跨设备自发图片（<code>is_sender=true</code>，单图与相册）在未获原图时复用 <code>wechat.fetch_media()</code> 主动下载逻辑；默认关闭。</p>
+      </td>
+    </tr>
+  </table>
+  <ul id="dim-raven">
+    <li id="vivid-mirror">
+      <b><code>original_grace_s</code> 执行逻辑（<code>wechat_box/watcher/core.py</code>、<code>wechat_box/config.py</code>）</b>：
+      <ul>
+        <li id="usual-cargo">仅对 <code>msg_type == &quot;image&quot;</code> 且 <code>original_grace_s &gt; 0</code> 生效；视频、文件、贴纸及文字消息完全不受影响。</li>
+        <li id="curly-tundra">在 <code>_handle_media_message()</code> 中：若首次扫描已命中文件且 <code>evaluate_landed_media_quality()</code> 判定 <code>is_original == True</code>，<b>零延迟</b>立即发出事件；若仅命中普通 <code>.dat</code>（<code>classify_media_candidate != &quot;preview&quot;</code> 且 <code>is_original == False</code>），不立即 <code>finalize</code>，转入独立异步任务 <code>_wait_for_media_and_emit()</code>（不阻塞主轮询与其他文字消息）。</li>
+        <li id="raw-tree">
+          在 <code>_wait_for_media_and_emit()</code> 中：
+          <ul>
+            <li id="velvet-bone">若尚未出现任何非 <code>preview</code> 文件（例如仅 <code>_t.dat</code> 缩略图），严格沿用原有 <code>base_deadline = start + media_wait_timeout</code>，<b>绝不</b>把 <code>original_grace_s</code> 叠加到空等时间上。</li>
+            <li id="stable-flute">一旦检测到非 <code>preview</code> 文件：若 <code>is_original == True</code> 立即退出循环并发出事件；若 <code>is_original == False</code>，记录首次发现普通图的时间点 <code>first_attach_at</code>，在 <code>first_attach_at + original_grace_s</code> 窗口内以 <code>50ms → 250ms</code> 步进重探磁盘（<code>_h.dat</code> 一旦落盘，<code>media_candidate_rank</code> 的 <code>hd &gt; attach</code> 优先级立即选中原图并提前退出）；窗口到期仍未出现原图则带着当前普通图正常进入后续 <code>tg_bridge</code> 主动下载或降级发送流程。</li>
+          </ul>
+        </li>
+      </ul>
+    </li>
+    <li id="velvet-shore">
+      <b><code>auto_fetch_self_images</code> 执行逻辑与防循环保护（<code>tg_bridge/inbound/handlers.py</code>、<code>albums.py</code>、<code>core.py</code>、<code>config.py</code>）</b>：
+      <ul>
+        <li id="dear-sparrow"><b>两处入站入口同步放开</b>：在 <code>handlers.py</code> 的 <code>_send_media()</code> 与 <code>albums.py</code> 的 <code>_download_album_items_concurrent()</code> 中，将原有的 <code>not is_sender</code> 条件统一替换为 <code>self._should_auto_fetch_image(thread_id, is_sender=is_sender)</code>。</li>
+        <li id="alive-coast">
+          <b>双重回显隔离</b>：
+          <ol>
+            <li id="daily-mirror">第一重（既有）：<code>BridgeCore._handle_message_created()</code> 在进入入站处理器前已执行 <code>_wait_inflight_sends(thread_id)</code> + <code>store.claim_echo(thread_id, svr_id, msg_uid)</code>，桥接从 TG 发往微信的自发消息回显在此直接丢弃。</li>
+            <li id="purple-flint">第二重（新增防御）：<code>BridgeCore</code> 记录每个 <code>thread_id</code> 最近一次由 TG 发起媒体外发完成的时间戳 <code>_recent_tg_media_out[thread_id]</code>；当 <code>is_sender == True</code> 时，若该会话存在未结束的 <code>_inflight_sends</code> 或距最近一次 TG 媒体外发不足 <code>10.0s</code>（兜底极端 <code>svr_id=&quot;0&quot;</code> 未命中回显），<code>_should_auto_fetch_image()</code> 返回 <code>False</code>，确保桥接自身刚发出的图片绝不反过来触发微信 UI 点击。</li>
+          </ol>
+        </li>
+        <li id="coral-beach"><b>UI 侧兼容与快速降级</b>：<code>wechat_box/ui/queue.py</code> 的媒体下载气泡定位已原生传递 <code>is_outbound = bool(meta.get(&quot;is_outbound&quot;))</code> 支持右侧自发气泡；若桌面端预览窗未展示「查看原图」按钮或未触发文件增长，保持现有 #3 快速回退（直接尝试重探 <code>tier=&quot;full&quot;</code> 后回退 <code>tier=&quot;thumb&quot;</code>，不产生长阻塞）。</li>
+      </ul>
+    </li>
+  </ul>
+  <h2 id="chill-meadow">五、留给实现阶段（Builder）的具体细项</h2>
+  <ul id="loud-mango">
+    <li id="azure-pixel">新增单元测试的文件拆分与夹具组织（覆盖：未命名群保序去重/排除本人/同成员多群拦截/子串搜索禁用/顶栏人数核验/单次重解析、<code>contact.updated</code> 首次入库补发与方案 B 自动改名/手动改名锁定/分段轮询退避、<code>original_grace_s</code> 提前命中与空等不叠加、<code>auto_fetch_self_images</code> 单图+相册+回显保护）。</li>
+    <li id="frank-spruce"><code>config.example.toml</code> 中 <code>[media]</code> 新配置项的中文注释排版，以及内部辅助方法命名与日志字段细化。</li>
+  </ul>
+  <alert id="sharp-jar" type="warning">
+    <p><b>已知实机边界提示</b>：① 群成员众多导致微信顶栏将拼接标题以省略号截断时，精确匹配会按设计安全中止外发（避免前缀误发），此时需先在微信内为该群设置群备注或正式群名；② <code>auto_fetch_self_images</code> 依赖 Linux 微信 4.1.13 对右侧自发缩略图气泡打开预览窗后的「查看原图」控件暴露，默认关闭不影响现有部署。</p>
+  </alert>
+  <h2 id="steep-gem">六、设计确认</h2>
+  <p id="idle-basin">请确认本设计文档是否可以进入实现阶段：<ask id="approve"><option value="approve">批准设计，开始按规格实现</option><option value="revise">需要调整（请附评论或在终端说明）</option></ask></p>
+</doc>
+
