@@ -3928,6 +3928,337 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_suppression(tmp_path: Path) -> None:
+    from tg_bridge.calls import BridgedCallSession
+    from tg_bridge.core import VOICE_STT_CALLBACK_PREFIX
+
+    # 1. Config parsing & normalization (TOML template default + boolean/string aliases)
+    cfg_default = load_config(
+        env={"TG_API_ID": "123", "TG_API_HASH": "hash", "TG_BOT_TOKEN": "1:tok"},
+        dotenv_path=None,
+        toml_path=Path("config.example.toml"),
+    )
+    assert cfg_default.voice_stt_auto == "non_muted"
+
+    for raw_val, expected in (
+        ("off", "off"),
+        ("direct", "direct"),
+        ("non_muted", "non_muted"),
+        ("all", "all"),
+        ("true", "all"),
+        ("1", "all"),
+        ("false", "off"),
+        ("0", "off"),
+        ("invalid_mode", "off"),
+    ):
+        c_norm = load_config(
+            env={"TG_API_ID": "123", "TG_API_HASH": "hash", "TG_BOT_TOKEN": "1:tok", "VOICE_STT_AUTO": raw_val},
+            dotenv_path=None,
+            toml_path=tmp_path / "missing.toml",
+        )
+        assert c_norm.voice_stt_auto == expected
+
+    stt_calls: list[dict[str, Any]] = []
+    stt_gate = asyncio.Event()
+    stt_gate.set()
+    stt_entered = asyncio.Event()
+    stt_mock_response: tuple[int, dict[str, Any]] = (
+        200,
+        {"ok": True, "status": "done", "text": "自动转写内容 <OK>"},
+    )
+
+    class _AsyncMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            if req.url.path.startswith("/v1/media/"):
+                return httpx.Response(200, content=b"fake-silk-bytes", headers={"Content-Type": "audio/silk"})
+            if req.url.path == "/v1/voice/transcribe":
+                body = json.loads(req.content.decode("utf-8"))
+                stt_calls.append(body)
+                stt_entered.set()
+                await stt_gate.wait()
+                code, payload = stt_mock_response
+                return httpx.Response(code, json=payload)
+            return httpx.Response(200, json={"ok": True})
+
+    class _ReadTrackUser(FakeUser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.acked_chats: list[int] = []
+
+        async def send_read_acknowledge(self, chat_id: int, **_kw: Any) -> None:
+            self.acked_chats.append(int(chat_id))
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 424242
+    store.link("wxid_bob", -1004101, "Bob")
+    store.link("wxid_other", -1004102, "Other")
+    store.link("unmuted@chatroom", -1004103, "工作群")
+    store.link("muted@chatroom", -1004104, "免打扰水群")
+    store.link("gh_news", -1004105, "新闻公众号")
+
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=_AsyncMockTransport())
+    bot = FakeBot()
+    user = _ReadTrackUser()
+    cfg = _make_config(tmp_path)
+    cfg.voice_stt_auto = "non_muted"
+    cfg.sync_read_to_tg = True
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=user)
+    core._mark_user_authorized()
+
+    async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
+        _ = raw
+        return b"OggS-fake-opus", 4.0
+
+    try:
+        with patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus):
+            # 2. Direct chat incoming voice (`non_muted`) -> delivered immediately with `⏳ 转写中…`,
+            #    suppresses passive `session.read` for `wxid_bob` while preserving unrelated `wxid_other` read sync,
+            #    then edits caption in-place and updates reply snippet!
+            stt_gate.clear()
+            stt_entered.clear()
+            await core.handle_event(
+                {
+                    "id": 10,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:201",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_a201",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 4.0},
+                    },
+                }
+            )
+            sent_direct = bot.sent_files[-1]
+            init_btn = sent_direct["buttons"][0][0]
+            init_cb = (getattr(init_btn, "data", None) or init_btn.type.data).decode("utf-8")
+            assert init_cb == f"{VOICE_STT_CALLBACK_PREFIX}busy"
+
+            await asyncio.wait_for(stt_entered.wait(), timeout=2.0)
+            assert stt_calls[-1]["msg_uid"] == "wxid_bob:201"
+            assert stt_calls[-1].get("suppress_read_sync") is True
+
+            # Tapping while auto-STT is running returns friendly busy toast without duplicate request
+            busy_tap = await core.handle_voice_stt_callback(
+                f"{VOICE_STT_CALLBACK_PREFIX}run",
+                sender_id=424242,
+                chat_id=-1004101,
+                msg_id=sent_direct["id"],
+            )
+            assert busy_tap["status"] == "busy"
+            assert len(stt_calls) == 1
+
+            # Passive session.read on wxid_bob is suppressed; unrelated wxid_other still clears TG unread!
+            await core.handle_event({"id": 11, "type": "session.read", "data": {"thread_id": "wxid_bob"}})
+            await core.handle_event({"id": 12, "type": "session.read", "data": {"thread_id": "wxid_other"}})
+            assert user.acked_chats == [-1004102]
+
+            stt_gate.set()
+            await core.wait_background_tasks(timeout=3.0)
+            assert bot.edited_messages[-1]["msg_id"] == sent_direct["id"]
+            assert bot.edited_messages[-1]["text"] == "<blockquote>📝 自动转写内容 &lt;OK&gt;</blockquote>"
+            assert bot.edited_messages[-1].get("buttons") is None
+            assert core._msg_snippets.get((-1004101, sent_direct["id"])) == ("", "自动转写内容 <OK>")
+
+            # 3. Unmuted group voice (`non_muted`) -> auto-transcribes & preserves bold sender header
+            stt_mock_response = (200, {"ok": True, "status": "done", "text": "群语音纪要"})
+            await core.handle_event(
+                {
+                    "id": 13,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "unmuted@chatroom:202",
+                        "thread_id": "unmuted@chatroom",
+                        "svr_id": "sv_a202",
+                        "is_group": True,
+                        "is_muted": False,
+                        "sender_name": "王五 <B>",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 3.0},
+                    },
+                }
+            )
+            await core.wait_background_tasks(timeout=3.0)
+            assert len(stt_calls) == 2
+            assert "<b>王五 &lt;B&gt;</b>" in bot.edited_messages[-1]["text"]
+            assert "<blockquote>📝 群语音纪要</blockquote>" in bot.edited_messages[-1]["text"]
+
+            # 4. Muted group, self-sent (`is_sender=True`), and OA (`gh_*`) are skipped under `non_muted`
+            for eid, payload in (
+                (
+                    14,
+                    {
+                        "msg_uid": "muted@chatroom:203",
+                        "thread_id": "muted@chatroom",
+                        "svr_id": "sv_a203",
+                        "is_group": True,
+                        "is_muted": True,
+                        "sender_name": "路人",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 3.0},
+                    },
+                ),
+                (
+                    15,
+                    {
+                        "msg_uid": "wxid_bob:204",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_a204",
+                        "is_sender": True,
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 2.0},
+                    },
+                ),
+                (
+                    16,
+                    {
+                        "msg_uid": "gh_news:205",
+                        "thread_id": "gh_news",
+                        "svr_id": "sv_a205",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 5.0},
+                    },
+                ),
+            ):
+                await core.handle_event({"id": eid, "type": "message.created", "data": payload})
+            await core.wait_background_tasks(timeout=2.0)
+            assert len(stt_calls) == 2
+            # Muted group keeps manual `[📝 转文字]` button for on-demand click
+            muted_sent = bot.sent_files[-3]
+            muted_cb = (getattr(muted_sent["buttons"][0][0], "data", None) or muted_sent["buttons"][0][0].type.data).decode("utf-8")
+            assert muted_cb == f"{VOICE_STT_CALLBACK_PREFIX}run"
+
+            # 5. `direct` skips unmuted groups; `all` transcribes muted groups
+            cfg.voice_stt_auto = "direct"
+            await core.handle_event(
+                {
+                    "id": 17,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "unmuted@chatroom:206",
+                        "thread_id": "unmuted@chatroom",
+                        "svr_id": "sv_a206",
+                        "is_group": True,
+                        "is_muted": False,
+                        "sender_name": "王五",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 3.0},
+                    },
+                }
+            )
+            await core.wait_background_tasks(timeout=2.0)
+            assert len(stt_calls) == 2
+
+            cfg.voice_stt_auto = "all"
+            stt_mock_response = (200, {"ok": True, "status": "done", "text": "水群也自动转了"})
+            await core.handle_event(
+                {
+                    "id": 18,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "muted@chatroom:207",
+                        "thread_id": "muted@chatroom",
+                        "svr_id": "sv_a207",
+                        "is_group": True,
+                        "is_muted": True,
+                        "sender_name": "路人",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 3.0},
+                    },
+                }
+            )
+            await core.wait_background_tasks(timeout=3.0)
+            assert len(stt_calls) == 3
+            assert "水群也自动转了" in bot.edited_messages[-1]["text"]
+
+            # 6. Error / `voice_out_of_view` fallback restores manual `[📝 转文字]` button, and >1024 overflow sends silent reply
+            stt_mock_response = (
+                422,
+                {"ok": False, "error": "voice_out_of_view", "message": "该语音消息已被过多新消息滚出当前聊天可视区"},
+            )
+            await core.handle_event(
+                {
+                    "id": 19,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:208",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_a208",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 2.0},
+                    },
+                }
+            )
+            await core.wait_background_tasks(timeout=3.0)
+            fb_edit = bot.edited_messages[-1]
+            assert fb_edit["msg_id"] == bot.sent_files[-1]["id"]
+            fb_cb = (getattr(fb_edit["buttons"][0][0], "data", None) or fb_edit["buttons"][0][0].type.data).decode("utf-8")
+            assert fb_cb == f"{VOICE_STT_CALLBACK_PREFIX}run"
+
+            long_text = "😀" * 530
+            stt_mock_response = (200, {"ok": True, "status": "done", "text": long_text})
+            before_replies = len(bot.sent_messages)
+            await core.handle_event(
+                {
+                    "id": 20,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:209",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_a209",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 55.0},
+                    },
+                }
+            )
+            await core.wait_background_tasks(timeout=3.0)
+            assert bot.edited_messages[-1].get("buttons") is None
+            assert len(bot.sent_messages) == before_replies + 1
+            assert bot.sent_messages[-1]["reply_to"] == bot.sent_files[-1]["id"]
+            assert bot.sent_messages[-1]["silent"] is True
+            assert long_text in bot.sent_messages[-1]["text"]
+
+            # 7. Inbound VoIP `ringing_in` yields politely so call-answer UI is never blocked, then runs once connected
+            core.calls._session = BridgedCallSession(
+                call_id="call_ring_1",
+                thread_id="wxid_bob",
+                peer_name="Bob",
+                media="voice",
+                direction="inbound",
+                wx_state="ringing_in",
+                tg_state="ringing",
+            )
+            stt_mock_response = (200, {"ok": True, "status": "done", "text": "接通电话后立刻补转"})
+            calls_before_ring = len(stt_calls)
+            await core.handle_event(
+                {
+                    "id": 21,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "wxid_bob:210",
+                        "thread_id": "wxid_bob",
+                        "svr_id": "sv_a210",
+                        "msg_type": "voice",
+                        "media": {"available": True, "duration_sec": 3.0},
+                    },
+                }
+            )
+            await asyncio.sleep(0.15)
+            assert len(stt_calls) == calls_before_ring
+            core.calls._session.wx_state = "connected"
+            core.calls._session.tg_state = "connected"
+            await core.wait_background_tasks(timeout=3.0)
+            assert len(stt_calls) == calls_before_ring + 1
+            assert "接通电话后立刻补转" in bot.edited_messages[-1]["text"]
+            core.calls._session = None
+    finally:
+        stt_gate.set()
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
 # ---------------------------------------------------------------------------
 # Native Telegram Forward Recognition, Source Restoration & Multi-Merge Tests
 # ---------------------------------------------------------------------------

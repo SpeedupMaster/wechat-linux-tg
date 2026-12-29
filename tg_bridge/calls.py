@@ -723,6 +723,17 @@ class CallBridgeManager:
         if self._driver is not None:
             self._bind_driver(self._driver)
 
+    def is_inbound_ringing(self) -> bool:
+        """Return True while an unanswered WeChat 1-on-1 incoming call is actively ringing."""
+        sess = self._session
+        return bool(
+            sess is not None
+            and not sess.closing
+            and sess.wx_state == "ringing_in"
+            and sess.tg_state != "connected"
+            and (time.monotonic() - sess.started_at) < self._stale_ringing_sec
+        )
+
     def _bind_driver(self, drv: TgP2PCallDriver) -> None:
         drv.bind_callbacks(
             on_audio_frame=self._on_tg_audio_frame,

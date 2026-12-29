@@ -1282,12 +1282,16 @@ class WeChatdServer:
         svr_id = str(body.get("svr_id") or "").strip()
         raw_timeout = body.get("timeout")
         timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else None
-        result = await self._ui_queue.transcribe_voice(
-            thread_id=thread_id,
-            msg_uid=msg_uid,
-            svr_id=svr_id,
-            timeout=timeout,
-        )
+        suppress_read_sync = bool(body.get("suppress_read_sync", False))
+        call_kw: dict[str, Any] = {
+            "thread_id": thread_id,
+            "msg_uid": msg_uid,
+            "svr_id": svr_id,
+            "timeout": timeout,
+        }
+        if suppress_read_sync:
+            call_kw["suppress_read_sync"] = True
+        result = await self._ui_queue.transcribe_voice(**call_kw)
         return web.json_response(result)
 
     async def _read_optional_json_dict(self, request: web.Request) -> dict[str, Any]:

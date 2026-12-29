@@ -2214,6 +2214,7 @@ class UIQueue:
         msg_uid: str = "",
         svr_id: str = "",
         timeout: float | None = None,
+        suppress_read_sync: bool = False,
     ) -> dict[str, Any]:
         """Trigger official WeChat 4.x native voice-to-text ('转文字') or return cached WCDB Field 5 text."""
         clean_tid = (thread_id or "").strip()
@@ -2259,6 +2260,7 @@ class UIQueue:
             clean_tid,
             clean_svr=clean_svr,
             validate_fn=_validate_or_cached,
+            suppress_read_sync=suppress_read_sync,
         )
         if lock_cached is not None:
             return lock_cached
@@ -2289,6 +2291,7 @@ class UIQueue:
         *,
         clean_svr: str,
         validate_fn: Callable[[], tuple[dict[str, Any], dict[str, Any] | None]],
+        suppress_read_sync: bool = False,
     ) -> tuple[int, str, dict[str, Any] | None]:
         meta, cached_hit = validate_fn()
         if cached_hit is not None:
@@ -2311,34 +2314,37 @@ class UIQueue:
                 "该语音消息已被过多新消息滚出当前聊天可视区，请在手机微信查看",
             )
 
-        root = await self._ensure_active_chat(target, include_messages=True)
+        suppress_fn = getattr(self._watcher, "suppress_session_read", None) if suppress_read_sync else None
+        if callable(suppress_fn):
+            suppress_fn(clean_tid, duration_sec=10.0)
+        try:
+            root = await self._ensure_active_chat(target, include_messages=True)
 
-        bubble_node = find_voice_message_bubble(
-            root,
-            is_outbound=is_outbound,
-            side_offset=side_offset,
-            duration_sec=duration_sec,
-        )
-        coords: tuple[int, int] | None = (
-            bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
-        )
-        if coords is None:
-            screen = await self._x11.capture_screen_png()
-            coords = await asyncio.to_thread(
-                find_voice_bubble_pillow,
-                screen,
+            bubble_node = find_voice_message_bubble(
+                root,
                 is_outbound=is_outbound,
                 side_offset=side_offset,
+                duration_sec=duration_sec,
             )
-        if coords is None:
-            raise UIQueueError(
-                "voice_transcribe_ui_failed",
-                "未能在当前聊天可视区定位到目标语音气泡，请在手机微信查看",
+            coords: tuple[int, int] | None = (
+                bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
             )
+            if coords is None:
+                screen = await self._x11.capture_screen_png()
+                coords = await asyncio.to_thread(
+                    find_voice_bubble_pillow,
+                    screen,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                )
+            if coords is None:
+                raise UIQueueError(
+                    "voice_transcribe_ui_failed",
+                    "未能在当前聊天可视区定位到目标语音气泡，请在手机微信查看",
+                )
 
-        coords = await self._resolve_safe_node_or_point_coords(bubble_node, coords)
-        assert coords is not None
-        try:
+            coords = await self._resolve_safe_node_or_point_coords(bubble_node, coords)
+            assert coords is not None
             await self._x11.click(coords[0], coords[1], button=3)
             await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
 
@@ -2375,6 +2381,8 @@ class UIQueue:
 
             return target_local_id, resolved_svr, None
         finally:
+            if callable(suppress_fn):
+                suppress_fn(clean_tid, duration_sec=5.0)
             await self._park_cursor_if_voip_active()
 
     def set_voip_active_fn(self, fn: Callable[[], bool]) -> None:

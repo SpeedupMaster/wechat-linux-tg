@@ -534,6 +534,7 @@ class CommandRouter:
             f"• Forum 群：<code>{store.forum_chat or '-'}</code> | OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
             f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
+            f"• 语音自动转文字：<code>{self.core.config.voice_stt_auto}</code>\n"
             f"• Outbox 待重试：<code>{outbox_n}</code> | Cursor：<code>{store.get_wechatd_cursor()}</code>"
             f"{drop_line}"
         )

@@ -2022,6 +2022,286 @@ async def test_e2e_incoming_voice_stt_button_and_wcdb_field5_closed_loop(tmp_pat
         pool.close()
 
 
+async def test_e2e_incoming_voice_stt_auto_and_session_read_suppression_closed_loop(tmp_path: Path) -> None:
+    """Real cross-service E2E for `voice_stt_auto`:
+    - Desktop WeChat starts focused on `"Bob"` while `"Alice"` receives an incoming voice note (`local_id=70`)
+      and `session.db` records `unread_count=1` for `"wxid_alice"` and `unread_count=2` for `"wxid_bob"`.
+    - Without any user button click, `BridgeCore(voice_stt_auto="non_muted")` delivers the Opus voice note,
+      automatically calls `POST /v1/voice/transcribe` (`suppress_read_sync=True`), `UIQueue` switches desktop
+      WeChat from `"Bob"` to `"Alice"` (clearing `"wxid_alice"` `unread_count` to `0` in `session.db`),
+      clicks `"转文字"`, waits for Zstd WCDB Field 5 writeback, and edits the TG voice caption in-place.
+    - `DBWatcher` suppresses the passive `session.read` caused by the desktop auto-STT switch so Alice's TG chat
+      keeps its unread badge (zero `send_read_acknowledge` calls for Alice), while a real mobile read on Bob
+      (`unread_count` `2 -> 0`) still emits `session.read` and clears Bob's TG unread badge!
+    """
+    import asyncio
+    import contextlib
+    import sqlite3
+    from unittest.mock import patch
+
+    import zstandard as zstd
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.server import WeChatdServer
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        v = int(val)
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _pb_bytes(fnum: int, payload: bytes) -> bytes:
+        return _pb_varint((fnum << 3) | 2) + _pb_varint(len(payload)) + payload
+
+    def _pb_uint(fnum: int, val: int) -> bytes:
+        return _pb_varint((fnum << 3) | 0) + _pb_varint(val)
+
+    def _zstd_field5(status: int, text: str = "") -> bytes:
+        inner = _pb_uint(1, status)
+        if text:
+            inner += _pb_bytes(2, text.encode("utf-8"))
+        raw_pb = _pb_bytes(1, b"voice_99070.silk") + _pb_bytes(5, inner)
+        return zstd.ZstdCompressor().compress(raw_pb)
+
+    db_storage, media_root, msg_db = _create_e2e_wcdb(tmp_path)
+    c_conn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    c_conn.execute(
+        "INSERT INTO contact VALUES (?, ?, ?, ?, ?, ?)",
+        ("wxid_bob", "bob_alias", "Bob", "Bob Nick", "", ""),
+    )
+    c_conn.commit()
+    c_conn.close()
+
+    (db_storage / "session").mkdir(parents=True, exist_ok=True)
+    session_db = db_storage / "session" / "session.db"
+    s_conn = sqlite3.connect(session_db)
+    s_conn.execute("CREATE TABLE SessionTable (username TEXT PRIMARY KEY, unread_count INTEGER, last_timestamp INTEGER)")
+    s_conn.execute("INSERT INTO SessionTable VALUES ('wxid_alice', 0, 1735000001)")
+    s_conn.execute("INSERT INTO SessionTable VALUES ('wxid_bob', 2, 1735000002)")
+    s_conn.commit()
+    s_conn.close()
+
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    token = "e2e-secret-token-32bytes-hex-auto"
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=media_root,
+        poll_interval=0.02,
+        media_wait_timeout=0.2,
+        bootstrap_from_zero=False,
+    )
+    await watcher.poll_once()
+
+    class _AutoVoiceSttAtspi(_E2EFakeAtspi):
+        def __init__(self) -> None:
+            super().__init__("Bob", switch_to_title="Alice")
+            self.search_candidates = ["Alice"]
+            self.menu_open = False
+
+        def get_wechat_root(self):
+            root = super().get_wechat_root()
+            if self.active_title == "Alice":
+                root.children.append(AtspiNode(role="panel", name='5" 语音', bounds=(400, 380, 150, 42)))
+            if self.menu_open:
+                root.children.append(
+                    AtspiNode(
+                        role="popup menu",
+                        name="",
+                        children=[
+                            AtspiNode(role="menu item", name="播放", bounds=(490, 390, 90, 28)),
+                            AtspiNode(role="menu item", name="转文字", bounds=(490, 420, 90, 28)),
+                        ],
+                    )
+                )
+            return root
+
+        def click_node(self, node) -> bool:
+            if node.role == "list item" and "Alice" in (node.name or ""):
+                self.active_title = "Alice"
+                # Simulate desktop WeChat clearing Alice's unread badge upon opening chat
+                sc = sqlite3.connect(session_db)
+                sc.execute(
+                    "UPDATE SessionTable SET unread_count = 0, last_timestamp = 1735000705 WHERE username = 'wxid_alice'"
+                )
+                sc.commit()
+                sc.close()
+                return True
+            return False
+
+    atspi = _AutoVoiceSttAtspi()
+    x11 = _E2EFakeX11()
+    t_alice = _e2e_msg_table("wxid_alice")
+    bg_tasks: list[asyncio.Task[None]] = []
+
+    async def _simulate_async_cgi_write() -> None:
+        await asyncio.sleep(0.02)
+        c2 = sqlite3.connect(msg_db)
+        c2.execute(
+            f'UPDATE "{t_alice}" SET packed_info_data = ? WHERE local_id = 70',
+            (_zstd_field5(2, "收到语音时自动转文字成功，且未误消TG未读红点！"),),
+        )
+        c2.commit()
+        c2.close()
+
+    orig_click = x11.click
+
+    async def _stt_click(x: int, y: int, button: int = 1, clicks: int = 1) -> None:
+        _ = clicks
+        await orig_click(x, y, button)
+        if button == 3 and (x, y) == (475, 401):
+            atspi.menu_open = True
+        elif button == 1 and (x, y) == (535, 434):
+            atspi.menu_open = False
+            bg_tasks.append(asyncio.create_task(_simulate_async_cgi_write()))
+
+    x11.click = _stt_click  # type: ignore[method-assign]
+
+    ui_queue = UIQueue(
+        atspi,
+        x11,
+        watcher,
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=3.0,
+        switch_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token=token,
+        watcher=watcher,
+        ui_queue=ui_queue,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=staging_dir,
+    )
+
+    await watcher.start()
+    await server.start()
+    assert server.bound_port is not None
+    base_url = f"http://127.0.0.1:{server.bound_port}"
+
+    class _E2EReadTrackUser:
+        def __init__(self) -> None:
+            self.acked_chats: list[int] = []
+
+        def is_connected(self) -> bool:
+            return True
+
+        async def send_read_acknowledge(self, chat_id: int, **_kw: Any) -> None:
+            self.acked_chats.append(int(chat_id))
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 42
+    tg_alice = -1005550088881
+    tg_bob = -1005550088882
+    store.link("wxid_alice", tg_alice, "Alice")
+    store.link("wxid_bob", tg_bob, "Bob")
+    bot = _E2EFakeBot()
+    user = _E2EReadTrackUser()
+    client = WeChatdClient(base_url=base_url, token=token, staging_dir=staging_dir)
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        wechatd_url=base_url,
+        wechatd_token=token,
+        wechatd_staging_dir=str(staging_dir),
+        data_dir=tmp_path,
+        voice_stt_auto="non_muted",
+        sync_read_to_tg=True,
+    )
+    core = BridgeCore(cfg, store, client, bot, user=user)
+    core._mark_user_authorized()
+
+    async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
+        assert raw == b"\x02#!SILK_V3_AUTO_AUDIO"
+        return b"OggS-fake-opus", 5.0
+
+    sse_task: asyncio.Task[Any] | None = None
+    try:
+        with patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus):
+            sse_task = asyncio.create_task(core.run_sse_loop())
+
+            # Alice sends a voice message -> unread_count becomes 1 in session.db
+            silk_file = media_root / "voice_99070.silk"
+            silk_file.write_bytes(b"\x02#!SILK_V3_AUTO_AUDIO")
+            sc = sqlite3.connect(session_db)
+            sc.execute(
+                "UPDATE SessionTable SET unread_count = 1, last_timestamp = 1735000700 WHERE username = 'wxid_alice'"
+            )
+            sc.commit()
+            sc.close()
+
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (70, "99070", 34, 1735000700, 0, ?, ?, NULL)',
+                ('<msg><voicemsg voicelength="5000" length="21" /></msg>', _pb_bytes(1, b"voice_99070.silk")),
+            )
+            conn.commit()
+            conn.close()
+
+            # Wait for automatic transcription to edit the TG voice message caption WITHOUT any user callback!
+            for _ in range(80):
+                if bot.edited_messages and "收到语音时自动转文字成功" in bot.edited_messages[-1]["text"]:
+                    break
+                await asyncio.sleep(0.03)
+
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks)
+
+            assert len(bot.sent_files) == 1
+            assert bot.edited_messages, "Expected automatic voice caption edit without user clicking button"
+            assert bot.edited_messages[-1]["text"] == (
+                "<blockquote>📝 收到语音时自动转文字成功，且未误消TG未读红点！</blockquote>"
+            )
+            assert bot.edited_messages[-1].get("buttons") is None
+
+            # Poll watcher again after desktop WeChat cleared wxid_alice's unread_count to 0 -> Alice TG unread MUST stay intact!
+            # Meanwhile simulate mobile read on Bob (`unread_count` 2 -> 0) -> Bob TG unread MUST be cleared!
+            sc2 = sqlite3.connect(session_db)
+            sc2.execute(
+                "UPDATE SessionTable SET unread_count = 0, last_timestamp = 1735000710 WHERE username = 'wxid_bob'"
+            )
+            sc2.commit()
+            sc2.close()
+            await watcher.poll_once()
+            for _ in range(30):
+                if tg_bob in user.acked_chats:
+                    break
+                await asyncio.sleep(0.03)
+
+            assert tg_alice not in user.acked_chats
+            assert tg_bob in user.acked_chats
+    finally:
+        await core.stop()
+        if sse_task is not None:
+            sse_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await sse_task
+        await client.close()
+        store.close()
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+
 async def test_e2e_tg_native_forward_auto_index_card_restore_and_multi_merge_closed_loop(tmp_path: Path) -> None:
     """Real cross-service E2E over live HTTP/SSE + SQLite WCDB:
     1. Incoming WeChat `49/5` share link (delivered to TG as an 800px Pillow PNG card), text, and `.dat` encrypted

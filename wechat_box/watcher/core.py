@@ -1879,6 +1879,9 @@ class DBWatcher:
     ) -> dict[str, str] | None:
         return await self._inspector.wait_for_voice_transcript(thread_id, local_id, timeout=timeout)
 
+    def suppress_session_read(self, thread_id: str, *, duration_sec: float = 8.0) -> None:
+        self._contacts.suppress_session_read(thread_id, duration_sec=duration_sec)
+
     def get_message_item(
         self,
         thread_id: str,

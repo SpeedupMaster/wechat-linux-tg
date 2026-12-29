@@ -258,6 +258,9 @@ class BridgeCore(
         self._voice_headers: BoundedLRUCache[tuple[int, int], str] = BoundedLRUCache(max_items=500)
         self._voice_headers_cap = 500
         self._stt_inflight: set[tuple[int, int]] = set()
+        self._auto_stt_sem = asyncio.Semaphore(4)
+        self._auto_stt_active_threads: dict[str, int] = {}
+        self._auto_stt_read_suppressed: dict[str, float] = {}
 
         # Remote recall / pat / edit / media-fetch / friend-request state
         self._tg_recalls: set[tuple[str, str]] = set()

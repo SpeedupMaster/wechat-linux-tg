@@ -92,6 +92,7 @@ class BridgeConfig:
     native_voice_out: bool = True
     native_voice_max_sec: float = 120.0
     voice_stt_button: bool = True
+    voice_stt_auto: str = "off"
     auto_revoke_on_delete: bool = True
     recall_notice_ttl_sec: float = 5.0
     moment_notice_ttl_sec: float = 3600.0
@@ -225,6 +226,22 @@ def load_config(
     if sticker_auto not in ("off", "direct", "all"):
         sticker_auto = "off"
 
+    voice_stt_auto_raw = (
+        _get(
+            "VOICE_STT_AUTO",
+            _first_val(br_sec.get("voice_stt_auto"), media_sec.get("voice_stt_auto")),
+            "non_muted",
+        )
+        .strip()
+        .lower()
+    )
+    if voice_stt_auto_raw in ("off", "direct", "non_muted", "all"):
+        voice_stt_auto = voice_stt_auto_raw
+    elif voice_stt_auto_raw in ("1", "true", "yes", "on"):
+        voice_stt_auto = "all"
+    else:
+        voice_stt_auto = "off"
+
     return BridgeConfig(
         tg_api_id=int(raw_api_id),
         tg_api_hash=api_hash,
@@ -312,6 +329,7 @@ def load_config(
             "1",
         ).lower()
         in ("1", "true", "yes", "on"),
+        voice_stt_auto=voice_stt_auto,
         auto_revoke_on_delete=_get(
             "AUTO_REVOKE_ON_DELETE",
             br_sec.get("auto_revoke_on_delete"),

@@ -1618,11 +1618,21 @@ class InboundHandlersMixin:
             mentioned_me=mentioned_me,
         ).rstrip("\n")
 
-        voice_buttons = (
-            [[Button.inline("📝 转文字", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}run")]]
-            if (not presaved_text and self.config.voice_stt_button)
-            else None
+        auto_stt = self._should_auto_transcribe_voice(
+            thread_id=thread_id,
+            data=data,
+            is_group=is_group,
+            is_sender=is_sender,
+            presaved_text=presaved_text,
         )
+        if auto_stt:
+            voice_buttons: list[list[Any]] | None = [
+                [Button.inline("⏳ 转写中…", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}busy")]
+            ]
+        elif not presaved_text and self.config.voice_stt_button:
+            voice_buttons = [[Button.inline("📝 转文字", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}run")]]
+        else:
+            voice_buttons = None
 
         overflow_text = ""
         if presaved_text:
@@ -1663,6 +1673,19 @@ class InboundHandlersMixin:
             if sent_id is not None:
                 if voice_buttons is not None:
                     self._remember_voice_header(tg_chat, int(sent_id), base_line)
+                if auto_stt:
+                    self._stt_inflight.add((int(tg_chat), int(sent_id)))
+                    self._spawn_bg_task(
+                        self._auto_transcribe_voice(
+                            tg_chat=int(tg_chat),
+                            tg_msg_id=int(sent_id),
+                            thread_id=thread_id,
+                            msg_uid=msg_uid,
+                            svr_id=svr_id,
+                            header_html=base_line,
+                        ),
+                        name="auto-voice-stt",
+                    )
                 if overflow_text:
                     await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
             return
@@ -1718,6 +1741,19 @@ class InboundHandlersMixin:
         if sent_id is not None:
             if voice_buttons is not None:
                 self._remember_voice_header(tg_chat, int(sent_id), remembered_hdr)
+            if auto_stt:
+                self._stt_inflight.add((int(tg_chat), int(sent_id)))
+                self._spawn_bg_task(
+                    self._auto_transcribe_voice(
+                        tg_chat=int(tg_chat),
+                        tg_msg_id=int(sent_id),
+                        thread_id=thread_id,
+                        msg_uid=msg_uid,
+                        svr_id=svr_id,
+                        header_html=remembered_hdr,
+                    ),
+                    name="auto-voice-stt",
+                )
             if overflow_text:
                 await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
 

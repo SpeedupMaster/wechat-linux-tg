@@ -111,6 +111,9 @@ sticker_pack_title_prefix = "微信表情"
 sticker_pack_emoji = "😊"
 # 微信语音消息在 Telegram 底部默认附带「📝 转文字」按钮（点击触发官方微信原生右键转文字并监听 WCDB Field 5 回填；已转写语音直接内联展示）
 voice_stt_button = true
+# 收到微信语音消息时趁气泡仍在当前聊天可视区底部自动触发原生「转文字」回填（并自动抑制桌面切窗产生的被动 TG 已读同步）：
+#   "off"（关闭，仅手动点击按钮）、"direct"（仅私聊自动转）、"non_muted"（默认，私聊 + 未免打扰群自动转）、"all"（私聊 + 全部群聊自动转）
+voice_stt_auto = "non_muted"
 # 视频号（49/51 finderFeed）作品使用 ISAAC-64 实时流式解密，在 Telegram 内直出可播放 MP4 视频与多图相册（超限或过期无损回退封面卡）
 channels_video_inline = true
 channels_max_inline_mb = 50

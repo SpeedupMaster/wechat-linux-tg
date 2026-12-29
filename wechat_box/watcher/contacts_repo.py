@@ -50,6 +50,7 @@ class ContactsRepository:
         self.session_timestamps: dict[str, int] = {}
         self.session_mutes: dict[str, bool] = {}
         self.session_initial_synced: bool = False
+        self._suppressed_session_reads: dict[str, float] = {}
 
         self._db_sigs: dict[str, tuple[int, int, int, int]] = {}
 
@@ -64,6 +65,7 @@ class ContactsRepository:
         self.session_timestamps.clear()
         self.session_mutes.clear()
         self.session_initial_synced = False
+        self._suppressed_session_reads.clear()
         self._db_sigs.clear()
 
     # ------------------------------------------------------------------
@@ -208,6 +210,19 @@ class ContactsRepository:
         self._mark_db_sig(sess_db, sig)
         return out, True
 
+    def suppress_session_read(self, thread_id: str, *, duration_sec: float = 8.0) -> None:
+        """Temporarily suppress passive `session.read` emission caused by background desktop UI chat switching."""
+        tid = (thread_id or "").strip()
+        if not tid:
+            return
+        now = time.monotonic()
+        for k in [k for k, exp in self._suppressed_session_reads.items() if exp <= now]:
+            self._suppressed_session_reads.pop(k, None)
+        if duration_sec <= 0:
+            self._suppressed_session_reads.pop(tid, None)
+            return
+        self._suppressed_session_reads[tid] = now + float(duration_sec)
+
     def poll_session_updates(
         self,
         incoming_ts_by_thread: dict[str, int] | None = None,
@@ -246,14 +261,16 @@ class ContactsRepository:
 
             fast_phone_read = bool(inc_ts > 0 and curr_unread == 0 and curr_ts > prev_ts and curr_ts >= inc_ts)
             if (prev_unread > 0 and curr_unread == 0) or fast_phone_read:
-                self._emit_event(
-                    "session.read",
-                    {
-                        "thread_id": wxid,
-                        "timestamp": curr_ts or int(time.time()),
-                    },
-                )
-                emitted += 1
+                suppressed_until = self._suppressed_session_reads.pop(wxid, 0.0)
+                if suppressed_until <= time.monotonic():
+                    self._emit_event(
+                        "session.read",
+                        {
+                            "thread_id": wxid,
+                            "timestamp": curr_ts or int(time.time()),
+                        },
+                    )
+                    emitted += 1
 
             self.session_unreads[wxid] = curr_unread
             self.session_timestamps[wxid] = curr_ts

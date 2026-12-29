@@ -181,6 +181,144 @@ class ActionsMixin:
                 parse_mode="html",
             )
 
+    async def _apply_voice_transcript_result(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int,
+        header_html: str,
+        tr_text: str,
+    ) -> None:
+        msg_key = (int(chat_id), int(msg_id))
+        prev_snip = self._msg_snippets.get(msg_key)
+        self._remember_snippet(int(chat_id), int(msg_id), prev_snip[0] if prev_snip else "", tr_text)
+
+        bq = f"<blockquote>📝 {escape_html(tr_text)}</blockquote>"
+        combined_html = f"{header_html}\n{bq}" if header_html else bq
+        overflowed = utf16_len_of_html(combined_html) > 1024
+        edit_fn = getattr(self.bot, "edit_message", None)
+
+        if not overflowed and callable(edit_fn):
+            try:
+                await edit_fn(chat_id, msg_id, combined_html, buttons=None, parse_mode="html")
+            except Exception as exc:
+                err_u = f"{type(exc).__name__} {exc}".upper()
+                if "CAPTION_TOO_LONG" in err_u or "MEDIACAPTIONTOOLONG" in err_u:
+                    overflowed = True
+                else:
+                    log.warning("Failed to edit voice caption in-place (%s); falling back to silent reply", exc)
+                    overflowed = True
+
+        if overflowed:
+            if callable(edit_fn):
+                with contextlib.suppress(Exception):
+                    await edit_fn(chat_id, msg_id, header_html, buttons=None, parse_mode="html")
+            await self._send_voice_transcript_replies(int(chat_id), int(msg_id), tr_text)
+
+        self._voice_headers.pop(msg_key, None)
+
+    def _should_auto_transcribe_voice(
+        self,
+        *,
+        thread_id: str,
+        data: dict[str, Any],
+        is_group: bool,
+        is_sender: bool,
+        presaved_text: str,
+    ) -> bool:
+        if presaved_text or is_sender or not thread_id or thread_id.startswith("gh_"):
+            return False
+        if not (str(data.get("msg_uid") or "").strip() or str(data.get("svr_id") or "").strip()):
+            return False
+        if not callable(getattr(self.wechat, "transcribe_voice", None)):
+            return False
+        mode = str(getattr(self.config, "voice_stt_auto", "off") or "off").strip().lower()
+        if mode == "all":
+            return True
+        if mode == "direct":
+            return not is_group
+        if mode == "non_muted":
+            return (not is_group) or (not self._is_thread_muted(thread_id, data))
+        return False
+
+    async def _auto_transcribe_voice(
+        self,
+        *,
+        tg_chat: int,
+        tg_msg_id: int,
+        thread_id: str,
+        msg_uid: str,
+        svr_id: str,
+        header_html: str,
+    ) -> None:
+        """Automatically trigger official WeChat native voice-to-text right after delivering a voice note."""
+        import tg_bridge.core as _core_mod
+
+        msg_key = (int(tg_chat), int(tg_msg_id))
+        fallback_buttons = (
+            [[Button.inline("📝 转文字", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}run")]]
+            if self.config.voice_stt_button
+            else None
+        )
+        edit_fn = getattr(self.bot, "edit_message", None)
+        try:
+            # Politely yield while an incoming 1-on-1 VoIP call is actively ringing so answering never waits
+            ring_check = getattr(self.calls, "is_inbound_ringing", None)
+            if callable(ring_check) and ring_check():
+                ring_deadline = time.monotonic() + 5.0
+                while ring_check() and time.monotonic() < ring_deadline and not self._stop_event.is_set():
+                    await asyncio.sleep(0.05)
+
+            if self._stop_event.is_set():
+                return
+
+            async with self._auto_stt_sem:
+                if self._stop_event.is_set():
+                    return
+                self._auto_stt_active_threads[thread_id] = self._auto_stt_active_threads.get(thread_id, 0) + 1
+                try:
+                    try:
+                        res = await self.wechat.transcribe_voice(
+                            thread_id,
+                            msg_uid=msg_uid,
+                            svr_id=svr_id,
+                            suppress_read_sync=True,
+                        )
+                    except TypeError:
+                        res = await self.wechat.transcribe_voice(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+                except WeChatdError as exc:
+                    log.info("Auto voice STT skipped/failed for %s (%s): %s", msg_uid or svr_id, exc.code, exc.message)
+                    res = None
+                except Exception as exc:
+                    log.warning("Auto voice STT error for %s: %s", msg_uid or svr_id, exc)
+                    res = None
+                finally:
+                    rem = self._auto_stt_active_threads.get(thread_id, 1) - 1
+                    if rem <= 0:
+                        self._auto_stt_active_threads.pop(thread_id, None)
+                        self._auto_stt_read_suppressed[thread_id] = time.monotonic() + 1.5
+                    else:
+                        self._auto_stt_active_threads[thread_id] = rem
+
+            tr_text = str(res.get("text") or "").strip() if isinstance(res, dict) else ""
+            status = str(res.get("status") or "") if isinstance(res, dict) else ""
+            if status == "done" and tr_text:
+                await self._apply_voice_transcript_result(
+                    chat_id=tg_chat,
+                    msg_id=tg_msg_id,
+                    header_html=header_html,
+                    tr_text=tr_text,
+                )
+                return
+
+            if callable(edit_fn):
+                with contextlib.suppress(Exception):
+                    await edit_fn(tg_chat, tg_msg_id, header_html, buttons=fallback_buttons, parse_mode="html")
+            if fallback_buttons is None:
+                self._voice_headers.pop(msg_key, None)
+        finally:
+            self._stt_inflight.discard(msg_key)
+
     async def handle_voice_stt_callback(
         self,
         callback_data: str | bytes,
@@ -265,31 +403,12 @@ class ActionsMixin:
                     "alert": False,
                 }
 
-            prev_snip = self._msg_snippets.get(msg_key)
-            self._remember_snippet(int(chat_id), int(msg_id), prev_snip[0] if prev_snip else "", tr_text)
-
-            bq = f"<blockquote>📝 {escape_html(tr_text)}</blockquote>"
-            combined_html = f"{header_html}\n{bq}" if header_html else bq
-            overflowed = utf16_len_of_html(combined_html) > 1024
-
-            if not overflowed and callable(edit_fn):
-                try:
-                    await edit_fn(chat_id, msg_id, combined_html, buttons=None, parse_mode="html")
-                except Exception as exc:
-                    err_u = f"{type(exc).__name__} {exc}".upper()
-                    if "CAPTION_TOO_LONG" in err_u or "MEDIACAPTIONTOOLONG" in err_u:
-                        overflowed = True
-                    else:
-                        log.warning("Failed to edit voice caption in-place (%s); falling back to silent reply", exc)
-                        overflowed = True
-
-            if overflowed:
-                if callable(edit_fn):
-                    with contextlib.suppress(Exception):
-                        await edit_fn(chat_id, msg_id, header_html, buttons=None, parse_mode="html")
-                await self._send_voice_transcript_replies(int(chat_id), int(msg_id), tr_text)
-
-            self._voice_headers.pop(msg_key, None)
+            await self._apply_voice_transcript_result(
+                chat_id=int(chat_id),
+                msg_id=int(msg_id),
+                header_html=header_html,
+                tr_text=tr_text,
+            )
             return {"status": "done", "text": tr_text, "toast": ""}
         finally:
             self._stt_inflight.discard(msg_key)
@@ -768,6 +887,11 @@ class ActionsMixin:
             return
         thread_id = str(data.get("thread_id") or "").strip()
         if not thread_id or self.is_skipped_thread(thread_id):
+            return
+        if self._auto_stt_active_threads.get(thread_id, 0) > 0:
+            return
+        suppressed_until = self._auto_stt_read_suppressed.pop(thread_id, 0.0)
+        if suppressed_until > time.monotonic():
             return
 
         is_oa = thread_id.startswith("gh_")
