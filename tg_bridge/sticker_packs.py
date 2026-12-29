@@ -246,14 +246,25 @@ class StickerPackManager:
         self._transport = transport
         self.max_items_per_pack = max(1, int(max_items_per_pack))
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._lock_refs: dict[tuple[str, str], int] = {}
 
-    def _lock_for(self, kind: str, alias: str) -> asyncio.Lock:
+    def _acquire_lock_entry(self, kind: str, alias: str) -> tuple[tuple[str, str], asyncio.Lock]:
         key = (kind, alias)
         lock = self._locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
             self._locks[key] = lock
-        return lock
+        self._lock_refs[key] = self._lock_refs.get(key, 0) + 1
+        return key, lock
+
+    def _release_lock_entry(self, key: tuple[str, str], lock: asyncio.Lock) -> None:
+        rem = self._lock_refs.get(key, 1) - 1
+        if rem <= 0:
+            self._lock_refs.pop(key, None)
+            if self._locks.get(key) is lock and not lock.locked():
+                self._locks.pop(key, None)
+        else:
+            self._lock_refs[key] = rem
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -339,138 +350,142 @@ class StickerPackManager:
         primary_emoji = emoji_list[0]
         content_hash = hashlib.sha256(raw_bytes).hexdigest()[:32]
 
-        async with self._lock_for(norm_kind, norm_alias):
-            dup = self.store.find_sticker_item_in_alias(norm_kind, norm_alias, content_hash)
-            if dup is not None:
-                return {
-                    "status": "duplicate",
-                    "short_name": dup["short_name"],
-                    "title": dup["title"],
-                    "url": pack_url(dup["short_name"]),
-                    "volume": dup["volume"],
-                    "count": dup["count"],
-                    "emoji": dup["emoji"],
-                }
+        lock_key, lock = self._acquire_lock_entry(norm_kind, norm_alias)
+        try:
+            async with lock:
+                dup = self.store.find_sticker_item_in_alias(norm_kind, norm_alias, content_hash)
+                if dup is not None:
+                    return {
+                        "status": "duplicate",
+                        "short_name": dup["short_name"],
+                        "title": dup["title"],
+                        "url": pack_url(dup["short_name"]),
+                        "volume": dup["volume"],
+                        "count": dup["count"],
+                        "emoji": dup["emoji"],
+                    }
 
-            payload, fname, out_mime, fmt = await prepare_sticker_upload(
-                raw_bytes,
-                mime,
-                ffmpeg_bin=self._ffmpeg_bin,
-            )
+                payload, fname, out_mime, fmt = await prepare_sticker_upload(
+                    raw_bytes,
+                    mime,
+                    ffmpeg_bin=self._ffmpeg_bin,
+                )
 
-            # Try adding to active non-full pack first
-            pack = self.store.get_active_sticker_pack(
-                norm_kind, norm_alias, max_items=self.max_items_per_pack,
-            )
-            if pack is not None:
-                short_name = pack["short_name"]
-                try:
+                # Try adding to active non-full pack first
+                pack = self.store.get_active_sticker_pack(
+                    norm_kind, norm_alias, max_items=self.max_items_per_pack,
+                )
+                if pack is not None:
+                    short_name = pack["short_name"]
+                    try:
+                        input_sticker = {
+                            "sticker": "attach://sticker_0",
+                            "format": fmt,
+                            "emoji_list": emoji_list,
+                        }
+                        await self._api(
+                            "addStickerToSet",
+                            data={
+                                "user_id": int(owner_id),
+                                "name": short_name,
+                                "sticker": input_sticker,
+                            },
+                            files={"sticker_0": (fname, payload, out_mime)},
+                        )
+                        file_id, file_uid = await self._fetch_latest_file_ids(short_name)
+                        new_count = self.store.add_sticker_pack_item(
+                            short_name,
+                            content_hash,
+                            file_id=file_id or content_hash,
+                            file_unique_id=file_uid,
+                            sticker_format=fmt,
+                            emoji=primary_emoji,
+                            max_items=self.max_items_per_pack,
+                        )
+                        return {
+                            "status": "added",
+                            "short_name": short_name,
+                            "title": pack["title"],
+                            "url": pack_url(short_name),
+                            "volume": pack["volume"],
+                            "count": new_count,
+                            "emoji": primary_emoji,
+                        }
+                    except StickerPackError as exc:
+                        if is_auto and (exc.status_code == 429 or exc.retry_after > 0):
+                            log.debug("Skipping auto-collect sticker due to FloodWait (%ss)", exc.retry_after)
+                            return {"status": "skipped", "reason": "flood_wait"}
+                        err_text = str(exc)
+                        if _is_too_much_error(err_text):
+                            self.store.mark_sticker_pack_full(short_name, count=self.max_items_per_pack)
+                            pack = None
+                        elif _is_set_invalid_error(err_text):
+                            self.store.delete_sticker_pack(short_name)
+                            pack = None
+                        else:
+                            raise
+
+                # Create a new pack volume
+                volume = self.store.next_sticker_pack_volume(norm_kind, norm_alias)
+                title = build_sticker_set_title(norm_kind, norm_alias, volume, prefix=title_prefix)
+                nonce = ""
+                for attempt in range(_MAX_OCCUPIED_RETRIES + 1):
+                    short_name = build_sticker_set_short_name(
+                        norm_kind, norm_alias, volume, bot_username, nonce=nonce,
+                    )
                     input_sticker = {
                         "sticker": "attach://sticker_0",
                         "format": fmt,
                         "emoji_list": emoji_list,
                     }
-                    await self._api(
-                        "addStickerToSet",
-                        data={
-                            "user_id": int(owner_id),
-                            "name": short_name,
-                            "sticker": input_sticker,
-                        },
-                        files={"sticker_0": (fname, payload, out_mime)},
-                    )
-                    file_id, file_uid = await self._fetch_latest_file_ids(short_name)
-                    new_count = self.store.add_sticker_pack_item(
-                        short_name,
-                        content_hash,
-                        file_id=file_id or content_hash,
-                        file_unique_id=file_uid,
-                        sticker_format=fmt,
-                        emoji=primary_emoji,
-                        max_items=self.max_items_per_pack,
-                    )
-                    return {
-                        "status": "added",
-                        "short_name": short_name,
-                        "title": pack["title"],
-                        "url": pack_url(short_name),
-                        "volume": pack["volume"],
-                        "count": new_count,
-                        "emoji": primary_emoji,
-                    }
-                except StickerPackError as exc:
-                    if is_auto and (exc.status_code == 429 or exc.retry_after > 0):
-                        log.debug("Skipping auto-collect sticker due to FloodWait (%ss)", exc.retry_after)
-                        return {"status": "skipped", "reason": "flood_wait"}
-                    err_text = str(exc)
-                    if _is_too_much_error(err_text):
-                        self.store.mark_sticker_pack_full(short_name, count=self.max_items_per_pack)
-                        pack = None
-                    elif _is_set_invalid_error(err_text):
-                        self.store.delete_sticker_pack(short_name)
-                        pack = None
-                    else:
+                    try:
+                        await self._api(
+                            "createNewStickerSet",
+                            data={
+                                "user_id": int(owner_id),
+                                "name": short_name,
+                                "title": title,
+                                "stickers": [input_sticker],
+                            },
+                            files={"sticker_0": (fname, payload, out_mime)},
+                        )
+                        break
+                    except StickerPackError as exc:
+                        if is_auto and (exc.status_code == 429 or exc.retry_after > 0):
+                            log.debug("Skipping auto-collect pack create due to FloodWait (%ss)", exc.retry_after)
+                            return {"status": "skipped", "reason": "flood_wait"}
+                        if _is_occupied_error(str(exc)) and attempt < _MAX_OCCUPIED_RETRIES:
+                            nonce = secrets.token_hex(2)
+                            continue
                         raise
 
-            # Create a new pack volume
-            volume = self.store.next_sticker_pack_volume(norm_kind, norm_alias)
-            title = build_sticker_set_title(norm_kind, norm_alias, volume, prefix=title_prefix)
-            nonce = ""
-            for attempt in range(_MAX_OCCUPIED_RETRIES + 1):
-                short_name = build_sticker_set_short_name(
-                    norm_kind, norm_alias, volume, bot_username, nonce=nonce,
+                self.store.upsert_sticker_pack(
+                    short_name,
+                    kind=norm_kind,
+                    alias=norm_alias,
+                    volume=volume,
+                    title=title,
+                    count=0,
+                    is_full=False,
                 )
-                input_sticker = {
-                    "sticker": "attach://sticker_0",
-                    "format": fmt,
-                    "emoji_list": emoji_list,
+                file_id, file_uid = await self._fetch_latest_file_ids(short_name)
+                new_count = self.store.add_sticker_pack_item(
+                    short_name,
+                    content_hash,
+                    file_id=file_id or content_hash,
+                    file_unique_id=file_uid,
+                    sticker_format=fmt,
+                    emoji=primary_emoji,
+                    max_items=self.max_items_per_pack,
+                )
+                return {
+                    "status": "added",
+                    "short_name": short_name,
+                    "title": title,
+                    "url": pack_url(short_name),
+                    "volume": volume,
+                    "count": new_count,
+                    "emoji": primary_emoji,
                 }
-                try:
-                    await self._api(
-                        "createNewStickerSet",
-                        data={
-                            "user_id": int(owner_id),
-                            "name": short_name,
-                            "title": title,
-                            "stickers": [input_sticker],
-                        },
-                        files={"sticker_0": (fname, payload, out_mime)},
-                    )
-                    break
-                except StickerPackError as exc:
-                    if is_auto and (exc.status_code == 429 or exc.retry_after > 0):
-                        log.debug("Skipping auto-collect pack create due to FloodWait (%ss)", exc.retry_after)
-                        return {"status": "skipped", "reason": "flood_wait"}
-                    if _is_occupied_error(str(exc)) and attempt < _MAX_OCCUPIED_RETRIES:
-                        nonce = secrets.token_hex(2)
-                        continue
-                    raise
-
-            self.store.upsert_sticker_pack(
-                short_name,
-                kind=norm_kind,
-                alias=norm_alias,
-                volume=volume,
-                title=title,
-                count=0,
-                is_full=False,
-            )
-            file_id, file_uid = await self._fetch_latest_file_ids(short_name)
-            new_count = self.store.add_sticker_pack_item(
-                short_name,
-                content_hash,
-                file_id=file_id or content_hash,
-                file_unique_id=file_uid,
-                sticker_format=fmt,
-                emoji=primary_emoji,
-                max_items=self.max_items_per_pack,
-            )
-            return {
-                "status": "added",
-                "short_name": short_name,
-                "title": title,
-                "url": pack_url(short_name),
-                "volume": volume,
-                "count": new_count,
-                "emoji": primary_emoji,
-            }
+        finally:
+            self._release_lock_entry(lock_key, lock)

@@ -28,6 +28,7 @@ from .core import (
 from .login import NUMPAD_PREFIX, RELAY_NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .store import Store
 from .tgtransfer import download_file_fast
+from .utils.tg_helpers import extract_topic_and_reply
 
 log = logging.getLogger("tg_bridge")
 
@@ -98,12 +99,16 @@ async def run_bridge(config: BridgeConfig) -> None:
         )
 
     if relay_authorized:
-        with contextlib.suppress(Exception):
+        try:
             await core.calls.ensure_driver_ready()
+        except Exception as exc:
+            log.warning("Relay call driver warmup failed on startup: %s", exc)
 
     # Register scoped `/` command menus for private chat & groups/forums (best-effort)
-    with contextlib.suppress(Exception):
+    try:
         await core.register_bot_commands()
+    except Exception as exc:
+        log.warning("Bot command registration failed on startup: %s", exc)
 
     # Start optional localhost web reader / video embed player / Moments Mini App when WEB_APP_URL is configured
     if core.reader.enabled:
@@ -113,139 +118,187 @@ async def run_bridge(config: BridgeConfig) -> None:
     core.moments.resume_notice_cleanups()
 
     # Pre-warm contacts cache (best-effort)
-    with contextlib.suppress(Exception):
+    try:
         await core.refresh_contacts()
+    except Exception as exc:
+        log.warning("Initial contact cache warmup failed on startup: %s", exc)
+
+    async def _answer_callback(event: Any, toast: str = "", *, alert: bool = False) -> None:
+        with contextlib.suppress(Exception):
+            await event.answer(toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{NUMPAD_PREFIX}"))
     async def _on_login_numpad(event: events.CallbackQuery.Event) -> None:
-        text, buttons = await core.tg_login.handle_callback(event.data, sender_id=event.sender_id)
-        if core.tg_login.session.stage == "done":
-            core.user_authorized = True
-        with contextlib.suppress(Exception):
-            await event.answer()
+        toast = ""
+        text: str | None = None
+        buttons: Any = None
+        try:
+            text, buttons = await core.tg_login.handle_callback(event.data, sender_id=event.sender_id)
+            if core.tg_login.session.stage == "done":
+                core.user_authorized = True
+        except Exception as exc:
+            log.exception("Login numpad callback failed")
+            toast = f"⚠️ 登录操作失败：{str(exc)[:40]}"
+        finally:
+            await _answer_callback(event, toast)
         # In QR stage a separate photo message was sent, so avoid overwriting with text-only edit if QR active
-        if core.tg_login.session.stage != "qr":
+        if text is not None and core.tg_login.session.stage != "qr":
             with contextlib.suppress(Exception):
                 await event.edit(text, buttons=buttons, parse_mode="html")
 
     @bot.on(events.CallbackQuery(pattern=rf"^{RELAY_NUMPAD_PREFIX}"))
     async def _on_relay_login_numpad(event: events.CallbackQuery.Event) -> None:
-        text, buttons = await core.relay_login.handle_callback(event.data, sender_id=event.sender_id)
-        if core.relay_login.session.stage == "done":
-            core.relay_authorized = True
-        with contextlib.suppress(Exception):
-            await event.answer()
-        if core.relay_login.session.stage != "qr":
+        toast = ""
+        text: str | None = None
+        buttons: Any = None
+        try:
+            text, buttons = await core.relay_login.handle_callback(event.data, sender_id=event.sender_id)
+            if core.relay_login.session.stage == "done":
+                core.relay_authorized = True
+        except Exception as exc:
+            log.exception("Relay login numpad callback failed")
+            toast = f"⚠️ 辅助号登录失败：{str(exc)[:40]}"
+        finally:
+            await _answer_callback(event, toast)
+        if text is not None and core.relay_login.session.stage != "qr":
             with contextlib.suppress(Exception):
                 await event.edit(text, buttons=buttons, parse_mode="html")
 
     @bot.on(events.CallbackQuery(pattern=rf"^{CALL_CALLBACK_PREFIX}"))
     async def _on_call_control(event: events.CallbackQuery.Event) -> None:
-        res = await core.calls.handle_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.calls.handle_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("Call control callback failed")
+            toast, alert = f"⚠️ 通话控制失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{PAY_CALLBACK_PREFIX}"))
     async def _on_pay_claim(event: events.CallbackQuery.Event) -> None:
-        res = await core.handle_pay_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.handle_pay_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("Payment claim callback failed")
+            toast, alert = f"⚠️ 收款操作失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{UI_CALLBACK_PREFIX}"))
     async def _on_ui_picker(event: events.CallbackQuery.Event) -> None:
-        res = await core.commands.handle_ui_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.commands.handle_ui_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("UI picker callback failed")
+            toast, alert = f"⚠️ 面板操作失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{WX_AUTH_CALLBACK_PREFIX}"))
     async def _on_wx_auth_control(event: events.CallbackQuery.Event) -> None:
-        res = await core.wx_login.handle_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.wx_login.handle_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("WeChat auth callback failed")
+            toast, alert = f"⚠️ 微信登录控制失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{ALBUM_RETRY_CALLBACK_PREFIX}"))
     async def _on_album_retry(event: events.CallbackQuery.Event) -> None:
-        res = await core.handle_album_retry_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.handle_album_retry_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("Album retry callback failed")
+            toast, alert = f"⚠️ 相册重试失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{VOICE_STT_CALLBACK_PREFIX}"))
     async def _on_voice_stt(event: events.CallbackQuery.Event) -> None:
-        res = await core.handle_voice_stt_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.handle_voice_stt_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("Voice STT callback failed")
+            toast, alert = f"⚠️ 语音转文字失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{MEDIA_FETCH_CALLBACK_PREFIX}"))
     async def _on_media_fetch(event: events.CallbackQuery.Event) -> None:
-        res = await core.handle_media_fetch_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+        toast, alert = "", False
+        try:
+            res = await core.handle_media_fetch_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("Media fetch callback failed")
+            toast, alert = f"⚠️ 媒体回传失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{FRIEND_REQ_CALLBACK_PREFIX}"))
     async def _on_friend_req(event: events.CallbackQuery.Event) -> None:
-        res = await core.handle_friend_request_callback(
-            event.data,
-            sender_id=event.sender_id,
-            chat_id=int(event.chat_id),
-            msg_id=int(event.message_id),
-        )
-        with contextlib.suppress(Exception):
-            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
-
-    def _extract_topic_and_reply(message: Any) -> tuple[int, int | None]:
-        reply_hdr = getattr(message, "reply_to", None)
-        topic_id = 0
-        reply_msg_id: int | None = None
-        if reply_hdr is not None:
-            if getattr(reply_hdr, "forum_topic", False):
-                topic_id = int(
-                    getattr(reply_hdr, "reply_to_top_id", None)
-                    or getattr(reply_hdr, "reply_to_msg_id", 0)
-                    or 0
-                )
-                raw_reply = getattr(reply_hdr, "reply_to_msg_id", None)
-                if raw_reply and int(raw_reply) != topic_id:
-                    reply_msg_id = int(raw_reply)
-            else:
-                raw_reply = getattr(reply_hdr, "reply_to_msg_id", None)
-                if raw_reply:
-                    reply_msg_id = int(raw_reply)
-        return topic_id, reply_msg_id
+        toast, alert = "", False
+        try:
+            res = await core.handle_friend_request_callback(
+                event.data,
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                msg_id=int(event.message_id),
+            )
+            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            log.exception("Friend request callback failed")
+            toast, alert = f"⚠️ 好友申请操作失败：{str(exc)[:40]}", True
+        finally:
+            await _answer_callback(event, toast, alert=alert)
 
     async def _extract_reply_media_for_addsticker(event: Any) -> tuple[bytes | None, str]:
         with contextlib.suppress(Exception):
@@ -258,7 +311,14 @@ async def run_bridge(config: BridgeConfig) -> None:
                 or getattr(replied, "document", None) is not None
             ):
                 mime = str(getattr(getattr(replied, "file", None), "mime_type", "") or "")
-                raw = bytes(await download_file_fast(bot, replied))
+                raw = bytes(
+                    await download_file_fast(
+                        bot,
+                        replied,
+                        workers=config.transfer_parallel_connections,
+                        part_size=config.transfer_part_size_bytes,
+                    )
+                )
                 return raw, mime
         return None, ""
 
@@ -312,7 +372,7 @@ async def run_bridge(config: BridgeConfig) -> None:
 
         is_forwarded = getattr(event.message, "fwd_from", None) is not None
         if not is_forwarded and raw_text.startswith("/") and not raw_text.startswith("//"):
-            topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+            topic_id, reply_msg_id = extract_topic_and_reply(event.message)
             cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
             if not event.is_private and cmd_token in ("/recall", "/revoke"):
                 owner = core.store.owner
@@ -362,7 +422,7 @@ async def run_bridge(config: BridgeConfig) -> None:
         if not is_forwarded and raw_text.startswith("/") and not raw_text.startswith("//"):
             cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
             if cmd_token in ("/recall", "/revoke"):
-                topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+                topic_id, reply_msg_id = extract_topic_and_reply(event.message)
                 await core.handle_recall_command(
                     tg_chat=int(event.chat_id),
                     cmd_msg_id=int(event.message.id),
@@ -371,7 +431,7 @@ async def run_bridge(config: BridgeConfig) -> None:
                     side="user",
                 )
             elif cmd_token == "/pat":
-                topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+                topic_id, reply_msg_id = extract_topic_and_reply(event.message)
                 await core.handle_pat_command(
                     tg_chat=int(event.chat_id),
                     cmd_msg_id=int(event.message.id),
@@ -380,7 +440,7 @@ async def run_bridge(config: BridgeConfig) -> None:
                     side="user",
                 )
             elif cmd_token in ("/moments", "/pyq"):
-                topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+                topic_id, reply_msg_id = extract_topic_and_reply(event.message)
                 parts = raw_text.split(maxsplit=1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
                 await core.moments.handle_command(

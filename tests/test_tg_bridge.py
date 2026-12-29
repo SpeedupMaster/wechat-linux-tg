@@ -2391,6 +2391,7 @@ async def test_sticker_pack_manual_addsticker_volume_rollover_and_auto_collect(t
             }
         )
         first_tg_sticker_id = bot.sent_files[-1]["id"]
+        await core.wait_background_tasks()
         packs = store.list_sticker_packs()
         assert len(packs) == 1
         assert packs[0]["kind"] == "auto" and packs[0]["count"] == 1
@@ -2413,6 +2414,7 @@ async def test_sticker_pack_manual_addsticker_volume_rollover_and_auto_collect(t
             }
         )
         second_tg_sticker_id = bot.sent_files[-1]["id"]
+        await core.wait_background_tasks()
         assert store.list_sticker_packs()[0]["count"] == 1
 
         # 3. Manual `/addsticker 精选 😂` on stk_1 -> creates manual pack + returns inline URL button!
@@ -2480,6 +2482,7 @@ async def test_sticker_pack_manual_addsticker_volume_rollover_and_auto_collect(t
             }
         )
         assert len(bot.sent_files) == 3
+        await core.wait_background_tasks()
     finally:
         await sp_http.aclose()
         await core.stop()

@@ -343,7 +343,7 @@ class TelegramLoginFlow:
         caption, buttons = self.render_prompt()
 
         if self.bot is not None:
-            png_bytes = render_qr_png(str(qr_login.url))
+            png_bytes = await asyncio.to_thread(render_qr_png, str(qr_login.url))
             buf = io.BytesIO(png_bytes)
             buf.name = "tg_qr_login.png"
             sent = await self.bot.send_file(owner_id, buf, caption=caption, buttons=buttons, parse_mode="html")
@@ -393,7 +393,8 @@ class TelegramLoginFlow:
                     await self._cleanup_qr_message()
                     if self.bot is not None:
                         caption, buttons = self.render_prompt()
-                        buf = io.BytesIO(render_qr_png(str(qr_login.url)))
+                        qr_png = await asyncio.to_thread(render_qr_png, str(qr_login.url))
+                        buf = io.BytesIO(qr_png)
                         buf.name = "tg_qr_login.png"
                         sent = await self.bot.send_file(
                             owner_id, buf, caption=caption, buttons=buttons, parse_mode="html",
