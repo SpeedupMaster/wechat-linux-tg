@@ -276,9 +276,12 @@ class BridgeCore(
         self._friend_req_inflight: set[str] = set()
         self._pending_friend_remark: dict[int, tuple[str, int, int]] = {}
         self._recent_tg_pats: dict[str, float] = {}
+        self._pending_self_title_edits: dict[tuple[int, int], tuple[str, float]] = {}
+        self._pending_unnamed_groups: dict[str, dict[str, Any]] = {}
 
         # Per-thread ordered concurrent SSE dispatcher + contiguous cursor watermark
         self._dispatcher = SSEDispatcher(self, max_concurrency=4)
+        self._restore_pending_unnamed_groups()
 
     def _spawn_bg_task(self, coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio.Task[Any]:
         return self._supervisor.create_task(coro, name=name)
@@ -453,6 +456,7 @@ class BridgeCore(
                 wxid = str(data.get("wxid") or "").strip()
                 if wxid:
                     self._contacts[wxid] = data
+                    await self._maybe_auto_sync_contact_title(wxid)
             elif ev_type == "session.read":
                 await self._handle_session_read(data)
             elif ev_type == "friend_request.created":
@@ -487,8 +491,8 @@ class BridgeCore(
                 raise
             if from_outbox:
                 raise
-            thread_id = str(data.get("thread_id") or data.get("momentId") or ev_type or "default")
-            msg_uid = str(data.get("msg_uid") or data.get("svr_id") or data.get("id") or "")
+            thread_id = str(data.get("thread_id") or data.get("wxid") or data.get("momentId") or ev_type or "default")
+            msg_uid = str(data.get("msg_uid") or data.get("svr_id") or data.get("id") or data.get("wxid") or "")
             dedupe = f"{ev_type}:{thread_id}:{msg_uid}" if msg_uid else ""
             delay = float(getattr(exc, "seconds", 5.0)) if isinstance(exc, FloodWaitError) else 5.0
             self.store.enqueue_outbox(
@@ -676,6 +680,21 @@ class BridgeCore(
                 log.exception("Outbox worker iteration failed")
             next_at = self.store.outbox_next_retry_at()
             wait = poll_cap if next_at is None else max(0.5, min(poll_cap, next_at - time.time()))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait)
+
+    async def run_unnamed_group_poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.poll_pending_unnamed_groups_once()
+            except Exception:
+                log.exception("Unnamed group title poll iteration failed")
+            now_ts = time.time()
+            if self._pending_unnamed_groups:
+                earliest = min(float(st["next_check_at"]) for st in self._pending_unnamed_groups.values())
+                wait = max(0.5, min(5.0, earliest - now_ts))
+            else:
+                wait = 5.0
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=wait)
 

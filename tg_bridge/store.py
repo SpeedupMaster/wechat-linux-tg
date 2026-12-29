@@ -35,17 +35,19 @@ WECHATD_CURSOR_KEY = "wechatd_cursor"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS threads (
-    wx_thread  TEXT PRIMARY KEY,
-    tg_chat    INTEGER NOT NULL UNIQUE,
-    title      TEXT,
-    created_at INTEGER NOT NULL
+    wx_thread    TEXT PRIMARY KEY,
+    tg_chat      INTEGER NOT NULL UNIQUE,
+    title        TEXT,
+    created_at   INTEGER NOT NULL,
+    title_custom INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS topics (
-    wx_thread  TEXT PRIMARY KEY,
-    tg_chat    INTEGER NOT NULL,
-    tg_topic   INTEGER NOT NULL,
-    title      TEXT,
-    created_at INTEGER NOT NULL,
+    wx_thread    TEXT PRIMARY KEY,
+    tg_chat      INTEGER NOT NULL,
+    tg_topic     INTEGER NOT NULL,
+    title        TEXT,
+    created_at   INTEGER NOT NULL,
+    title_custom INTEGER NOT NULL DEFAULT 0,
     UNIQUE (tg_chat, tg_topic)
 );
 CREATE TABLE IF NOT EXISTS msgmap (
@@ -215,6 +217,12 @@ class Store:
             self.db.execute("ALTER TABLE red_packets ADD COLUMN claimed_cents INTEGER NOT NULL DEFAULT 0")
         if "inline_msg_json" not in rp_cols:
             self.db.execute("ALTER TABLE red_packets ADD COLUMN inline_msg_json TEXT NOT NULL DEFAULT ''")
+        th_cols = {r[1] for r in self.db.execute("PRAGMA table_info(threads)").fetchall()}
+        if "title_custom" not in th_cols:
+            self.db.execute("ALTER TABLE threads ADD COLUMN title_custom INTEGER NOT NULL DEFAULT 0")
+        tp_cols = {r[1] for r in self.db.execute("PRAGMA table_info(topics)").fetchall()}
+        if "title_custom" not in tp_cols:
+            self.db.execute("ALTER TABLE topics ADD COLUMN title_custom INTEGER NOT NULL DEFAULT 0")
 
         self._cache_seq = 0
         self._closed = False
@@ -501,8 +509,28 @@ class Store:
             )
         ]
 
-    def update_title(self, wx_thread: str, title: str) -> None:
-        self.db.execute("UPDATE threads SET title=? WHERE wx_thread=?", (title, wx_thread))
+    def update_title(self, wx_thread: str, title: str, *, reset_custom: bool = False) -> None:
+        if reset_custom:
+            self.db.execute("UPDATE threads SET title=?, title_custom=0 WHERE wx_thread=?", (title, wx_thread))
+        else:
+            self.db.execute("UPDATE threads SET title=? WHERE wx_thread=?", (title, wx_thread))
+
+    def is_thread_title_custom(self, wx_thread: str) -> bool:
+        row = self.db.execute(
+            "SELECT COALESCE(title_custom, 0) FROM threads WHERE wx_thread=?",
+            (wx_thread,),
+        ).fetchone()
+        return bool(int(row[0])) if row else False
+
+    def set_thread_title_custom(self, wx_thread: str, custom: bool) -> None:
+        self.db.execute(
+            "UPDATE threads SET title_custom=? WHERE wx_thread=?",
+            (1 if custom else 0, wx_thread),
+        )
+
+    def thread_created_at(self, wx_thread: str) -> int | None:
+        row = self.db.execute("SELECT created_at FROM threads WHERE wx_thread=?", (wx_thread,)).fetchone()
+        return int(row[0]) if row else None
 
     def thread_title(self, wx_thread: str) -> str | None:
         row = self.db.execute(
@@ -570,8 +598,28 @@ class Store:
             )
         ]
 
-    def update_topic_title(self, wx_thread: str, title: str) -> None:
-        self.db.execute("UPDATE topics SET title=? WHERE wx_thread=?", (title, wx_thread))
+    def update_topic_title(self, wx_thread: str, title: str, *, reset_custom: bool = False) -> None:
+        if reset_custom:
+            self.db.execute("UPDATE topics SET title=?, title_custom=0 WHERE wx_thread=?", (title, wx_thread))
+        else:
+            self.db.execute("UPDATE topics SET title=? WHERE wx_thread=?", (title, wx_thread))
+
+    def is_topic_title_custom(self, wx_thread: str) -> bool:
+        row = self.db.execute(
+            "SELECT COALESCE(title_custom, 0) FROM topics WHERE wx_thread=?",
+            (wx_thread,),
+        ).fetchone()
+        return bool(int(row[0])) if row else False
+
+    def set_topic_title_custom(self, wx_thread: str, custom: bool) -> None:
+        self.db.execute(
+            "UPDATE topics SET title_custom=? WHERE wx_thread=?",
+            (1 if custom else 0, wx_thread),
+        )
+
+    def topic_created_at(self, wx_thread: str) -> int | None:
+        row = self.db.execute("SELECT created_at FROM topics WHERE wx_thread=?", (wx_thread,)).fetchone()
+        return int(row[0]) if row else None
 
     def topic_title(self, wx_thread: str) -> str | None:
         row = self.db.execute(

@@ -844,9 +844,10 @@ class CommandRouter:
         try:
             await self.core._edit_chat_title(chat_id, new_title, topic_id=topic_id)
             if topic_id > 0 or self.core.store.topic_for_thread(thread_id) is not None:
-                self.core.store.update_topic_title(thread_id, new_title)
+                self.core.store.update_topic_title(thread_id, new_title, reset_custom=True)
             if self.core.store.chat_for_thread(thread_id) is not None:
-                self.core.store.update_title(thread_id, new_title)
+                self.core.store.update_title(thread_id, new_title, reset_custom=True)
+            self.core.on_binding_updated(thread_id)
             return await self._reply(chat_id, f"✅ 标题已同步为：<b>{escape_html(new_title)}</b>", topic_id=topic_id)
         except Exception as exc:
             return await self._reply(chat_id, f"❌ 更新标题失败：<code>{escape_html(str(exc))}</code>", topic_id=topic_id)
@@ -923,15 +924,23 @@ class CommandRouter:
         title = self.core.format_chat_title(wxid, is_group=is_group) if is_group else self.core.contact_display_name(wxid)
         store = self.core.store
         if topic_id > 0 or chat_id in (store.forum_chat, store.oa_forum_chat):
+            prev_thread = store.thread_for_topic(chat_id, topic_id)
+            if prev_thread and prev_thread != wxid:
+                self.core._discard_pending_unnamed_group(prev_thread)
             store.link_topic(wxid, chat_id, topic_id, title)
+            self.core.on_binding_updated(wxid)
             return (
                 f"✅ 已将当前话题 (<code>{chat_id}:{topic_id}</code>) 绑定到 "
                 f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
             )
+        prev_thread = store.thread_for_topic(chat_id, 0) or store.thread_for_chat(chat_id)
+        if prev_thread and prev_thread != wxid:
+            self.core._discard_pending_unnamed_group(prev_thread)
         if self.core.mode == "topics":
             store.link_topic_group(wxid, chat_id, title)
         else:
             store.link(wxid, chat_id, title)
+        self.core.on_binding_updated(wxid)
         return (
             f"✅ 已将当前群组 (<code>{chat_id}</code>) 绑定到 "
             f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
@@ -996,6 +1005,7 @@ class CommandRouter:
         wx_thread = store.thread_for_topic(chat_id, topic_id)
         if wx_thread:
             store.unlink_topic(wx_thread)
+            self.core._discard_pending_unnamed_group(wx_thread)
             return await self._reply(
                 chat_id,
                 f"✅ 已解除话题绑定：<code>{escape_html(wx_thread)}</code>",
@@ -1004,6 +1014,7 @@ class CommandRouter:
         wx_thread = store.thread_for_chat(chat_id)
         if wx_thread:
             store.unlink(wx_thread)
+            self.core._discard_pending_unnamed_group(wx_thread)
             return await self._reply(
                 chat_id,
                 f"✅ 已解除群组绑定：<code>{escape_html(wx_thread)}</code>",

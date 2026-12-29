@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -995,3 +996,352 @@ async def test_original_grace_zero_delay_for_confirmed_original_and_no_extra_wai
     assert emitted[0]["media"]["has_thumb"] is True
     assert elapsed < 0.75, f"Thumb-only wait must not add original_grace_s (2.0s), took {elapsed:.2f}s"
     watcher._event_store.close()
+
+
+# ==============================================================================
+# Task 4: Scheme B general title auto-sync, manual rename lock & staged polling
+# ==============================================================================
+
+
+class _Issue5FakeWeChatd:
+    def __init__(self, contacts_list: list[dict[str, Any]] | None = None) -> None:
+        self.contacts_list: list[dict[str, Any]] = list(contacts_list or [])
+        self.contacts_calls: int = 0
+        self.fetch_calls: list[dict[str, Any]] = []
+        self.full_media: dict[str, tuple[bytes, str]] = {}
+        self.thumb_media: dict[str, tuple[bytes, str]] = {}
+
+    async def contacts(self) -> list[dict[str, Any]]:
+        self.contacts_calls += 1
+        return [dict(c) for c in self.contacts_list]
+
+    async def avatar(self, _wxid: str) -> None:
+        return None
+
+    async def fetch_media(self, msg_uid: str, **kwargs: Any) -> dict[str, Any]:
+        self.fetch_calls.append({"msg_uid": msg_uid, **kwargs})
+        return {"ok": True, "msg_uid": msg_uid, "is_original": True}
+
+    async def download_media(self, msg_uid: str, *, tier: str = "full") -> tuple[bytes, str]:
+        from tg_bridge.client import NotFoundError
+
+        table = self.full_media if tier == "full" else self.thumb_media
+        if msg_uid not in table:
+            raise NotFoundError(404, "not_found", f"{msg_uid} {tier} missing")
+        return table[msg_uid]
+
+
+class _Issue5FakeBot:
+    def __init__(self) -> None:
+        self._msg_seq = 100
+        self._topic_seq = 500
+        self.sent_messages: list[dict[str, Any]] = []
+        self.sent_files: list[dict[str, Any]] = []
+        self.created_topics: list[dict[str, Any]] = []
+        self.edited_titles: list[tuple[int, int, str]] = []
+        self.live_chat_titles: dict[int, str] = {}
+        self.fail_next_title_edit: Exception | None = None
+
+    async def get_me(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(id=999999, username="wxbridge_test_bot")
+
+    async def get_entity(self, chat_id: int) -> Any:
+        from types import SimpleNamespace
+
+        title = self.live_chat_titles.get(int(chat_id), "")
+        return SimpleNamespace(id=int(chat_id), title=title)
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        self._msg_seq += 1
+        self.sent_messages.append({"id": self._msg_seq, "chat_id": chat_id, "text": text, **kwargs})
+        return SimpleNamespace(id=self._msg_seq)
+
+    async def send_file(self, chat_id: int, file: Any, **kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        if isinstance(file, list):
+            msgs = []
+            for _ in file:
+                self._msg_seq += 1
+                msgs.append(SimpleNamespace(id=self._msg_seq))
+            self.sent_files.append({"chat_id": chat_id, "file": file, "is_album": True, **kwargs})
+            return msgs
+        self._msg_seq += 1
+        self.sent_files.append({"id": self._msg_seq, "chat_id": chat_id, "file": file, "is_album": False, **kwargs})
+        return SimpleNamespace(id=self._msg_seq)
+
+    async def create_forum_topic(self, forum_chat: int, *, title: str, icon_color: int) -> int:
+        self._topic_seq += 1
+        self.created_topics.append(
+            {"forum_chat": forum_chat, "topic_id": self._topic_seq, "title": title, "icon_color": icon_color}
+        )
+        return self._topic_seq
+
+    async def edit_forum_topic_title(self, chat_id: int, topic_id: int, title: str) -> None:
+        if self.fail_next_title_edit is not None:
+            exc = self.fail_next_title_edit
+            self.fail_next_title_edit = None
+            raise exc
+        self.edited_titles.append((int(chat_id), int(topic_id), title))
+
+    async def edit_chat_title(self, chat_id: int, title: str) -> None:
+        if self.fail_next_title_edit is not None:
+            exc = self.fail_next_title_edit
+            self.fail_next_title_edit = None
+            raise exc
+        self.edited_titles.append((int(chat_id), 0, title))
+        self.live_chat_titles[int(chat_id)] = title
+
+
+class _Issue5FakeUser:
+    def __init__(self, bot: _Issue5FakeBot) -> None:
+        self._group_seq = -1002000000000
+        self._bot = bot
+
+    def is_connected(self) -> bool:
+        return True
+
+    async def create_bridge_group(self, title: str, *, bot: Any = None) -> int:
+        self._group_seq -= 1
+        self._bot.live_chat_titles[self._group_seq] = title
+        return self._group_seq
+
+
+def _make_issue5_bridge(
+    tmp_path: Path,
+    *,
+    mode: str = "groups",
+    store: Any | None = None,
+    contacts_list: list[dict[str, Any]] | None = None,
+    auto_fetch_self_images: bool = False,
+) -> tuple[Any, Any, _Issue5FakeBot, _Issue5FakeUser, _Issue5FakeWeChatd]:
+    from tg_bridge.config import BridgeConfig
+    from tg_bridge.core import BridgeCore
+    from tg_bridge.store import Store
+
+    cfg_kwargs: dict[str, Any] = {
+        "tg_api_id": 12345,
+        "tg_api_hash": "hash_abc",
+        "tg_bot_token": "12345:TEST_TOKEN",
+        "bridge_mode": mode,
+        "wechatd_url": "http://wechatd",
+        "wechatd_token": "test-token",
+        "data_dir": tmp_path,
+        "album_window_sec": 0.05,
+        "group_create_min_interval_sec": 0.0,
+    }
+    if "auto_fetch_self_images" in BridgeConfig.__dataclass_fields__:
+        cfg_kwargs["auto_fetch_self_images"] = auto_fetch_self_images
+    cfg = BridgeConfig(**cfg_kwargs)
+    st = store if store is not None else Store(tmp_path / f"bridge_{mode}.db")
+    st.owner = 424242
+    if mode == "topics":
+        st.forum_chat = -1009999999
+    bot = _Issue5FakeBot()
+    user = _Issue5FakeUser(bot)
+    wx = _Issue5FakeWeChatd(contacts_list)
+    core = BridgeCore(cfg, st, wx, bot=bot, user=user, user_authorized=True)  # type: ignore[arg-type]
+    return core, st, bot, user, wx
+
+
+@pytest.mark.asyncio
+async def test_title_sync_scheme_b_updates_groups_and_topics_with_remark_priority_and_ignores_unnamed(
+    tmp_path: Path,
+) -> None:
+    # 1. Groups mode: unnamed @chatroom + already-named direct contact
+    core, store, bot, _user, _wx = _make_issue5_bridge(tmp_path, mode="groups")
+    try:
+        core._contacts["wxid_bob"] = {"wxid": "wxid_bob", "nickname": "Bob", "remark": "", "is_group": False}
+        bob_chat, _ = await core.resolve_target("wxid_bob", is_group=False)
+        room_chat, _ = await core.resolve_target("11111@chatroom", is_group=True)
+        assert store.thread_title("11111@chatroom") == "👥 11111@chatroom"
+        assert "11111@chatroom" in core._pending_unnamed_groups
+
+        # Still unnamed contact.updated must NOT rename or drop pending status
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "", "remark": "", "is_group": True},
+            }
+        )
+        assert bot.edited_titles == []
+        assert "11111@chatroom" in core._pending_unnamed_groups
+
+        # Formal group name set -> auto-syncs immediately and exits pending poll queue
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "周末聚餐群", "remark": "", "is_group": True},
+            }
+        )
+        assert (room_chat, 0, "👥 周末聚餐群") in bot.edited_titles
+        assert store.thread_title("11111@chatroom") == "👥 周末聚餐群"
+        assert "11111@chatroom" not in core._pending_unnamed_groups
+
+        # Group remark set -> takes priority over formal group name (remark -> nickname)
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "周末聚餐群", "remark": "置顶聚餐", "is_group": True},
+            }
+        )
+        assert bot.edited_titles[-1] == (room_chat, 0, "👥 置顶聚餐")
+        assert store.thread_title("11111@chatroom") == "👥 置顶聚餐"
+
+        # Scheme B: already-named friend remark change ALSO syncs automatically
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "wxid_bob", "nickname": "Bob", "remark": "老鲍", "is_group": False},
+            }
+        )
+        assert bot.edited_titles[-1] == (bob_chat, 0, "老鲍")
+        assert store.thread_title("wxid_bob") == "老鲍"
+    finally:
+        await core.stop()
+        store.close()
+
+    # 2. Topics mode: forum topic auto-sync
+    core_t, store_t, bot_t, _u_t, _wx_t = _make_issue5_bridge(tmp_path / "topics", mode="topics")
+    try:
+        forum_chat, topic_id = await core_t.resolve_target("22222@chatroom", is_group=True)
+        assert topic_id > 0
+        await core_t.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "22222@chatroom", "nickname": "技术讨论组", "remark": "", "is_group": True},
+            }
+        )
+        assert bot_t.edited_titles == [(forum_chat, topic_id, "👥 技术讨论组")]
+        assert store_t.topic_title("22222@chatroom") == "👥 技术讨论组"
+    finally:
+        await core_t.stop()
+        store_t.close()
+
+
+@pytest.mark.asyncio
+async def test_title_sync_manual_rename_protection_locks_and_unlocks_on_rename_or_rebind(
+    tmp_path: Path,
+) -> None:
+    core, store, bot, _user, wx = _make_issue5_bridge(tmp_path, mode="groups")
+    try:
+        room_chat, _ = await core.resolve_target("11111@chatroom", is_group=True)
+
+        # Bridge-initiated edit echoing back as a Telegram service action must NOT lock title_custom
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "桥接自动群名", "remark": "", "is_group": True},
+            }
+        )
+        assert core.note_telegram_title_edited(room_chat, "👥 桥接自动群名") is False
+        assert store.is_thread_title_custom("11111@chatroom") is False
+
+        # User manually renames TG group in Telegram -> locks title_custom=True
+        assert core.note_telegram_title_edited(room_chat, "我自己手改的TG群名") is True
+        assert store.is_thread_title_custom("11111@chatroom") is True
+        bot.live_chat_titles[room_chat] = "我自己手改的TG群名"
+
+        # Subsequent WeChat rename must NOT overwrite the user's manual TG title
+        bot.edited_titles.clear()
+        wx.contacts_list = [{"wxid": "11111@chatroom", "nickname": "微信新群名2", "remark": "", "is_group": True}]
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "微信新群名2", "remark": "", "is_group": True},
+            }
+        )
+        assert bot.edited_titles == []
+
+        # Explicit /rename command unlocks title_custom and syncs latest WeChat title
+        await core.commands._cmd_rename(chat_id=room_chat, topic_id=0, is_private=False)
+        assert store.is_thread_title_custom("11111@chatroom") is False
+        assert bot.edited_titles[-1] == (room_chat, 0, "👥 微信新群名2")
+
+        # Offline manual rename (entity live title != stored_title without live service event) -> auto-detected & protected
+        bot.edited_titles.clear()
+        bot.live_chat_titles[room_chat] = "离线期间手动改的名"
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "微信新群名3", "remark": "", "is_group": True},
+            }
+        )
+        assert bot.edited_titles == []
+        assert store.is_thread_title_custom("11111@chatroom") is True
+    finally:
+        await core.stop()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_unnamed_poll_staged_schedule_backoff_unbind_cleanup_and_restart_recovery(
+    tmp_path: Path,
+) -> None:
+    from tg_bridge.store import Store
+
+    db_path = tmp_path / "poll_bridge.db"
+    store = Store(db_path)
+    core, store, bot, _user, wx = _make_issue5_bridge(
+        tmp_path,
+        mode="groups",
+        store=store,
+        contacts_list=[{"wxid": "33333@chatroom", "nickname": "", "remark": "", "is_group": True}],
+    )
+    try:
+        t0 = 1_700_000_000.0
+        store.link("33333@chatroom", -1003333333, "👥 33333@chatroom")
+        store.db.execute("UPDATE threads SET created_at=? WHERE wx_thread='33333@chatroom'", (int(t0),))
+        bot.live_chat_titles[-1003333333] = "👥 33333@chatroom"
+        core._register_pending_unnamed_group("33333@chatroom", created_at=t0, now=t0)
+
+        # Before 15s (t0 + 10s): not due yet -> zero /v1/contacts calls
+        assert await core.poll_pending_unnamed_groups_once(now=t0 + 10.0) == 0
+        assert wx.contacts_calls == 0
+
+        # At t0 + 15s (stage 1: 0..5m -> +15s): checks once, still unnamed -> next due at t0 + 30s
+        assert await core.poll_pending_unnamed_groups_once(now=t0 + 15.0) == 0
+        assert wx.contacts_calls == 1
+        assert core._pending_unnamed_groups["33333@chatroom"]["next_check_at"] == pytest.approx(t0 + 30.0)
+
+        # At t0 + 600s (stage 2: 5..30m -> +60s): still unnamed -> next due at t0 + 660s
+        assert await core.poll_pending_unnamed_groups_once(now=t0 + 600.0) == 0
+        assert core._pending_unnamed_groups["33333@chatroom"]["next_check_at"] == pytest.approx(t0 + 660.0)
+
+        # At t0 + 2000s (stage 3: 30..60m -> +300s): group gets formal name, but first TG edit fails -> backoff!
+        wx.contacts_list = [{"wxid": "33333@chatroom", "nickname": "轮询补齐群名", "remark": "", "is_group": True}]
+        bot.fail_next_title_edit = RuntimeError("transient telegram rpc failure")
+        assert await core.poll_pending_unnamed_groups_once(now=t0 + 2000.0) == 0
+        assert "33333@chatroom" in core._pending_unnamed_groups
+        assert core._pending_unnamed_groups["33333@chatroom"]["next_check_at"] == pytest.approx(t0 + 2015.0)
+
+        # Retry at t0 + 2015s succeeds -> updates TG title and stops polling
+        assert await core.poll_pending_unnamed_groups_once(now=t0 + 2015.0) == 1
+        assert (-1003333333, 0, "👥 轮询补齐群名") in bot.edited_titles
+        assert "33333@chatroom" not in core._pending_unnamed_groups
+
+        # Unbind cleanup + startup recovery for unfinished unnamed room (<60m) vs expired (>60m)
+        now_real = time.time()
+        store.link("44444@chatroom", -1004444444, "👥 44444@chatroom")
+        store.db.execute("UPDATE threads SET created_at=? WHERE wx_thread='44444@chatroom'", (int(now_real - 120),))
+        store.link("55555@chatroom", -1005555555, "👥 55555@chatroom")
+        store.db.execute("UPDATE threads SET created_at=? WHERE wx_thread='55555@chatroom'", (int(now_real - 4000),))
+
+        # Restart a new BridgeCore on the same store -> recovers 44444@chatroom (<60m), skips 55555@chatroom (>60m)
+        core2, _, _, _, _ = _make_issue5_bridge(tmp_path, mode="groups", store=store)
+        try:
+            assert "44444@chatroom" in core2._pending_unnamed_groups
+            assert "55555@chatroom" not in core2._pending_unnamed_groups
+
+            # /unlink removes pending room immediately
+            await core2.commands._cmd_unlink(chat_id=-1004444444, topic_id=0, is_private=False)
+            assert "44444@chatroom" not in core2._pending_unnamed_groups
+        finally:
+            await core2.stop()
+    finally:
+        await core.stop()
+        store.close()

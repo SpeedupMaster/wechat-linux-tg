@@ -8,7 +8,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from telethon.errors import ChatNotModifiedError
+from telethon.errors import ChatNotModifiedError, FloodWaitError
 from telethon.tl import functions, types
 
 from .media import normalize_avatar_jpeg
@@ -23,6 +23,24 @@ log = logging.getLogger(__name__)
 TOPIC_COLOR_DIRECT = 0x6FB9F0
 TOPIC_COLOR_GROUP = 0x8EEE98
 TOPIC_COLOR_OFFICIAL = 0xCB86DB
+
+UNNAMED_GROUP_MAX_POLL_AGE_SEC = 3600.0
+
+
+def _is_unnamed_placeholder_title(room_id: str, title: str) -> bool:
+    clean_room = (room_id or "").strip()
+    return bool(clean_room and clean_room.endswith("@chatroom") and clean_room in (title or ""))
+
+
+def _unnamed_group_poll_interval(age_sec: float) -> float | None:
+    age = max(0.0, float(age_sec))
+    if age < 300.0:
+        return 15.0
+    if age < 1800.0:
+        return 60.0
+    if age < UNNAMED_GROUP_MAX_POLL_AGE_SEC:
+        return 300.0
+    return None
 
 
 class RoutingMixin:
@@ -144,6 +162,10 @@ class RoutingMixin:
         if old_av_hash is not None:
             self._avatar_hashes[new_chat] = old_av_hash
 
+        pending_edit = self._pending_self_title_edits.pop((old_chat, 0), None)
+        if pending_edit is not None:
+            self._pending_self_title_edits[(new_chat, 0)] = pending_edit
+
         log.info("Migrated upgraded Telegram group %s -> %s", old_chat, new_chat)
         return True
 
@@ -211,6 +233,8 @@ class RoutingMixin:
                     color = TOPIC_COLOR_OFFICIAL if is_oa else (TOPIC_COLOR_GROUP if is_group else TOPIC_COLOR_DIRECT)
                     topic_id = await self._create_forum_topic(forum_chat, title, icon_color=color)
                     self.store.link_topic(thread_id, forum_chat, topic_id, title)
+                    if _is_unnamed_placeholder_title(thread_id, title):
+                        self._register_pending_unnamed_group(thread_id)
                     return forum_chat, topic_id
 
                 # 3. Groups mode
@@ -220,6 +244,8 @@ class RoutingMixin:
 
                 chat_id = await self._create_bridge_group(thread_id, title)
                 self.store.link(thread_id, chat_id, title)
+                if _is_unnamed_placeholder_title(thread_id, title):
+                    self._register_pending_unnamed_group(thread_id)
                 return chat_id, 0
         finally:
             self._release_route_lock(thread_id, lock)
@@ -503,8 +529,16 @@ class RoutingMixin:
         ok, _reason = await self._sync_chat_avatar_with_reason(chat_id, wx_id, force=force)
         return ok
 
+    def _record_pending_self_title_edit(self, chat_id: int, topic_id: int, clean_title: str) -> None:
+        now_m = time.monotonic()
+        expired = [k for k, (_t, exp) in self._pending_self_title_edits.items() if exp <= now_m]
+        for k in expired:
+            self._pending_self_title_edits.pop(k, None)
+        self._pending_self_title_edits[(int(chat_id), int(topic_id))] = (clean_title, now_m + 15.0)
+
     async def _edit_chat_title(self, chat_id: int, title: str, *, topic_id: int = 0) -> None:
         clean_title = title[:128]
+        self._record_pending_self_title_edit(chat_id, topic_id, clean_title)
         if topic_id > 0:
             helper = getattr(self.bot, "edit_forum_topic_title", None)
             if callable(helper):
@@ -530,6 +564,239 @@ class RoutingMixin:
         else:
             await client(functions.messages.EditChatTitleRequest(chat_id=abs(int(chat_id)), title=clean_title))
 
+    def note_telegram_title_edited(self, chat_id: int, new_title: str, *, topic_id: int = 0) -> bool:
+        """Mark binding `title_custom=True` when a user manually renames a TG group or forum topic."""
+        clean_new = (new_title or "").strip()[:128]
+        if not clean_new:
+            return False
+        key = (int(chat_id), int(topic_id))
+        pending = self._pending_self_title_edits.get(key)
+        if pending is not None and pending[1] > time.monotonic() and pending[0] == clean_new:
+            return False
+
+        if topic_id > 0 or self.store.thread_for_topic(chat_id, 0) is not None:
+            wx_thread = self.store.thread_for_topic(chat_id, topic_id)
+            if wx_thread:
+                stored = (self.store.topic_title(wx_thread) or "").strip()[:128]
+                if clean_new == stored:
+                    return False
+                self.store.set_topic_title_custom(wx_thread, True)
+                self._discard_pending_unnamed_group(wx_thread)
+                return True
+
+        wx_thread = self.store.thread_for_chat(chat_id)
+        if wx_thread:
+            stored = (self.store.thread_title(wx_thread) or "").strip()[:128]
+            if clean_new == stored:
+                return False
+            self.store.set_thread_title_custom(wx_thread, True)
+            self._discard_pending_unnamed_group(wx_thread)
+            return True
+        return False
+
+    async def _check_offline_group_manual_rename(self, chat_id: int, stored_title: str) -> bool:
+        clean_stored = (stored_title or "").strip()[:128]
+        if not clean_stored:
+            return False
+        for client in (self.bot, self.user):
+            getter = getattr(client, "get_entity", None)
+            if not callable(getter):
+                continue
+            with contextlib.suppress(Exception):
+                ent = await getter(chat_id)
+                live_title = getattr(ent, "title", None)
+                if isinstance(live_title, str) and live_title.strip():
+                    return live_title.strip()[:128] != clean_stored
+        return False
+
+    def _has_meaningful_contact_name(self, wx_id: str, contact: dict[str, Any] | None) -> bool:
+        if not isinstance(contact, dict):
+            return False
+        is_group = bool(contact.get("is_group")) or wx_id.endswith("@chatroom")
+        if is_group:
+            eff = str(contact.get("remark") or contact.get("nickname") or "").strip()
+        else:
+            eff = str(contact.get("remark") or contact.get("nickname") or contact.get("alias") or "").strip()
+        return bool(eff and eff != wx_id)
+
+    async def _maybe_auto_sync_contact_title(self, wx_id: str) -> bool:
+        """Scheme B: sync latest WeChat remark/name to bound TG group/topic unless manually renamed."""
+        clean_id = (wx_id or "").strip()
+        if not clean_id or self.is_skipped_thread(clean_id):
+            return False
+        contact = self._contacts.get(clean_id)
+        if not self._has_meaningful_contact_name(clean_id, contact):
+            return False
+
+        is_group = bool(contact.get("is_group")) if isinstance(contact, dict) else clean_id.endswith("@chatroom")
+        lock = self._acquire_route_lock(clean_id)
+        try:
+            async with lock:
+                chat_id = self.store.chat_for_thread(clean_id)
+                topic_hit = self.store.topic_for_thread(clean_id)
+                if chat_id is None and topic_hit is None:
+                    self._discard_pending_unnamed_group(clean_id)
+                    return False
+
+                new_title = self.format_chat_title(clean_id, is_group=is_group)[:128]
+                changed = False
+
+                if chat_id is not None and not self.store.is_thread_title_custom(clean_id):
+                    old_title = (self.store.thread_title(clean_id) or "")[:128]
+                    if new_title and new_title != old_title:
+                        if await self._check_offline_group_manual_rename(chat_id, old_title):
+                            self.store.set_thread_title_custom(clean_id, True)
+                        else:
+                            await self._edit_chat_title(chat_id, new_title)
+                            self.store.update_title(clean_id, new_title)
+                            changed = True
+
+                if topic_hit is not None and not self.store.is_topic_title_custom(clean_id):
+                    t_chat, t_topic = topic_hit
+                    old_t_title = (self.store.topic_title(clean_id) or "")[:128]
+                    if new_title and new_title != old_t_title:
+                        if t_topic == 0 and await self._check_offline_group_manual_rename(t_chat, old_t_title):
+                            self.store.set_topic_title_custom(clean_id, True)
+                        else:
+                            await self._edit_chat_title(t_chat, new_title, topic_id=t_topic)
+                            self.store.update_topic_title(clean_id, new_title)
+                            changed = True
+
+                self._discard_pending_unnamed_group(clean_id)
+                return changed
+        finally:
+            self._release_route_lock(clean_id, lock)
+
+    def _register_pending_unnamed_group(
+        self,
+        room_id: str,
+        *,
+        created_at: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        clean_room = (room_id or "").strip()
+        if not clean_room.endswith("@chatroom") or self.is_skipped_thread(clean_room):
+            return
+        now_ts = float(time.time()) if now is None else float(now)
+        created_ts = float(created_at) if created_at is not None else now_ts
+        age = max(0.0, now_ts - created_ts)
+        interval = _unnamed_group_poll_interval(age)
+        if interval is None:
+            self._pending_unnamed_groups.pop(clean_room, None)
+            return
+        first_due = max(now_ts, created_ts + interval) if age < interval else (now_ts + min(15.0, interval))
+        self._pending_unnamed_groups[clean_room] = {
+            "created_at": created_ts,
+            "next_check_at": first_due,
+            "fail_attempts": 0,
+        }
+
+    def _discard_pending_unnamed_group(self, room_id: str) -> None:
+        self._pending_unnamed_groups.pop((room_id or "").strip(), None)
+
+    def _is_still_pending_unnamed_binding(self, room_id: str) -> tuple[bool, int | None]:
+        chat_id = self.store.chat_for_thread(room_id)
+        if chat_id is not None and not self.store.is_thread_title_custom(room_id):
+            t_title = self.store.thread_title(room_id) or ""
+            if _is_unnamed_placeholder_title(room_id, t_title):
+                return True, self.store.thread_created_at(room_id)
+        topic_hit = self.store.topic_for_thread(room_id)
+        if topic_hit is not None and not self.store.is_topic_title_custom(room_id):
+            tp_title = self.store.topic_title(room_id) or ""
+            if _is_unnamed_placeholder_title(room_id, tp_title):
+                return True, self.store.topic_created_at(room_id)
+        return False, None
+
+    def on_binding_updated(self, wx_thread: str, *, now: float | None = None) -> None:
+        clean_id = (wx_thread or "").strip()
+        if not clean_id.endswith("@chatroom"):
+            self._discard_pending_unnamed_group(clean_id)
+            return
+        still_pending, created_at = self._is_still_pending_unnamed_binding(clean_id)
+        if still_pending:
+            self._register_pending_unnamed_group(
+                clean_id,
+                created_at=float(created_at) if created_at is not None else None,
+                now=now,
+            )
+        else:
+            self._discard_pending_unnamed_group(clean_id)
+
+    def _restore_pending_unnamed_groups(self, *, now: float | None = None) -> None:
+        now_ts = float(time.time()) if now is None else float(now)
+        for wx_thread, _tg_chat, title, created_at in self.store.list_threads():
+            if (
+                wx_thread.endswith("@chatroom")
+                and not self.store.is_thread_title_custom(wx_thread)
+                and _is_unnamed_placeholder_title(wx_thread, title)
+                and (now_ts - float(created_at)) < UNNAMED_GROUP_MAX_POLL_AGE_SEC
+            ):
+                self._register_pending_unnamed_group(wx_thread, created_at=float(created_at), now=now_ts)
+
+        for wx_thread, _tg_chat, _tg_topic, title, created_at in self.store.list_all_topics():
+            if (
+                wx_thread.endswith("@chatroom")
+                and wx_thread not in self._pending_unnamed_groups
+                and not self.store.is_topic_title_custom(wx_thread)
+                and _is_unnamed_placeholder_title(wx_thread, title)
+                and (now_ts - float(created_at)) < UNNAMED_GROUP_MAX_POLL_AGE_SEC
+            ):
+                self._register_pending_unnamed_group(wx_thread, created_at=float(created_at), now=now_ts)
+
+    async def poll_pending_unnamed_groups_once(self, *, now: float | None = None) -> int:
+        ts = float(time.time()) if now is None else float(now)
+        for rid, st in list(self._pending_unnamed_groups.items()):
+            still_pending, _ = self._is_still_pending_unnamed_binding(rid)
+            if not still_pending or (ts - float(st["created_at"])) >= UNNAMED_GROUP_MAX_POLL_AGE_SEC:
+                self._pending_unnamed_groups.pop(rid, None)
+
+        due_ids = [
+            rid
+            for rid, st in self._pending_unnamed_groups.items()
+            if ts >= float(st["next_check_at"])
+        ]
+        if not due_ids:
+            return 0
+
+        if any(not self._has_meaningful_contact_name(rid, self._contacts.get(rid)) for rid in due_ids):
+            try:
+                await self.refresh_contacts()
+            except Exception as exc:
+                log.debug("Pending unnamed group contacts refresh failed: %s", exc)
+                for rid in due_ids:
+                    st = self._pending_unnamed_groups.get(rid)
+                    if st is not None:
+                        st["fail_attempts"] = int(st.get("fail_attempts", 0)) + 1
+                        backoff = min(300.0, 15.0 * (2 ** min(st["fail_attempts"] - 1, 5)))
+                        st["next_check_at"] = ts + backoff
+                return 0
+
+        updated = 0
+        for rid in due_ids:
+            st = self._pending_unnamed_groups.get(rid)
+            if st is None:
+                continue
+            if self._has_meaningful_contact_name(rid, self._contacts.get(rid)):
+                try:
+                    if await self._maybe_auto_sync_contact_title(rid):
+                        updated += 1
+                except Exception as exc:
+                    st["fail_attempts"] = int(st.get("fail_attempts", 0)) + 1
+                    flood_s = float(getattr(exc, "seconds", 0.0)) if isinstance(exc, FloodWaitError) else 0.0
+                    backoff = min(
+                        300.0,
+                        max(flood_s + 1.0, 15.0 * (2 ** min(st["fail_attempts"] - 1, 5))),
+                    )
+                    st["next_check_at"] = ts + backoff
+                    log.warning("Deferred title sync for unnamed group %s (retry in %.0fs): %s", rid, backoff, exc)
+            else:
+                interval = _unnamed_group_poll_interval(ts - float(st["created_at"]))
+                if interval is None:
+                    self._pending_unnamed_groups.pop(rid, None)
+                else:
+                    st["next_check_at"] = ts + interval
+        return updated
+
     async def sync_bindings(self) -> dict[str, int]:
         """Implement `/sync`: update bound group/topic titles & avatars from latest `/v1/contacts`."""
         contacts = await self.refresh_contacts()
@@ -540,10 +807,11 @@ class RoutingMixin:
             is_group = bool(contact.get("is_group")) if contact else wx_thread.endswith("@chatroom")
             new_title = self.format_chat_title(wx_thread, is_group=is_group, fallback=old_title)
             try:
-                if new_title and new_title != old_title:
+                if new_title and (new_title != old_title or self.store.is_thread_title_custom(wx_thread)):
                     await self._edit_chat_title(tg_chat, new_title)
-                    self.store.update_title(wx_thread, new_title)
+                    self.store.update_title(wx_thread, new_title, reset_custom=True)
                     stats["titles_updated"] += 1
+                self.on_binding_updated(wx_thread)
                 if await self._sync_chat_avatar(tg_chat, wx_thread, force=False):
                     stats["avatars_updated"] += 1
             except Exception:
@@ -555,10 +823,11 @@ class RoutingMixin:
             is_group = bool(contact.get("is_group")) if contact else wx_thread.endswith("@chatroom")
             new_title = self.format_chat_title(wx_thread, is_group=is_group, fallback=old_title)
             try:
-                if new_title and new_title != old_title:
+                if new_title and (new_title != old_title or self.store.is_topic_title_custom(wx_thread)):
                     await self._edit_chat_title(tg_chat, new_title, topic_id=tg_topic)
-                    self.store.update_topic_title(wx_thread, new_title)
+                    self.store.update_topic_title(wx_thread, new_title, reset_custom=True)
                     stats["titles_updated"] += 1
+                self.on_binding_updated(wx_thread)
                 if tg_topic == 0 and await self._sync_chat_avatar(tg_chat, wx_thread, force=False):
                     stats["avatars_updated"] += 1
             except Exception:

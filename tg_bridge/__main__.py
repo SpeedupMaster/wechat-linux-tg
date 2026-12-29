@@ -336,6 +336,22 @@ async def run_bridge(config: BridgeConfig) -> None:
         if isinstance(action, types.MessageActionChannelMigrateFrom) and getattr(action, "chat_id", None):
             core.handle_chat_migration(-abs(int(action.chat_id)), chat_id)
             return True
+        if isinstance(action, types.MessageActionChatEditTitle):
+            edited_title = str(getattr(action, "title", "") or "").strip()
+            if edited_title:
+                core.note_telegram_title_edited(chat_id, edited_title, topic_id=0)
+            return True
+        if isinstance(action, types.MessageActionTopicEdit):
+            edited_title = getattr(action, "title", None)
+            if isinstance(edited_title, str) and edited_title.strip():
+                t_id, _ = extract_topic_and_reply(message)
+                if t_id == 0:
+                    msg_id = int(getattr(message, "id", 0) or 0)
+                    if msg_id > 0 and core.store.thread_for_topic(chat_id, msg_id) is not None:
+                        t_id = msg_id
+                if t_id > 0:
+                    core.note_telegram_title_edited(chat_id, edited_title.strip(), topic_id=t_id)
+            return True
         return False
 
     @bot.on(events.NewMessage())
@@ -545,6 +561,7 @@ async def run_bridge(config: BridgeConfig) -> None:
 
     sse_task = asyncio.create_task(core.run_sse_loop(), name="wechatd-sse")
     outbox_task = asyncio.create_task(core.run_outbox_loop(), name="tg-outbox")
+    title_poll_task = asyncio.create_task(core.run_unnamed_group_poll_loop(), name="unnamed-group-poll")
     log.info("tg-bridge started (mode=%s, db=%s)", core.mode, config.resolved_db_path)
 
     try:
@@ -552,7 +569,7 @@ async def run_bridge(config: BridgeConfig) -> None:
     finally:
         log.info("Shutting down tg-bridge...")
         await core.stop()
-        for t in (sse_task, outbox_task):
+        for t in (sse_task, outbox_task, title_poll_task):
             t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await t
