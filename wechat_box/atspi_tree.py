@@ -114,6 +114,7 @@ _HEADER_IGNORE_LABELS: frozenset[str] = frozenset(
     {
         "最小化",
         "最大化",
+        "还原",
         "关闭",
         "置顶",
         "取消置顶",
@@ -123,11 +124,18 @@ _HEADER_IGNORE_LABELS: frozenset[str] = frozenset(
         "···",
         "语音聊天",
         "视频聊天",
+        "语音通话",
+        "视频通话",
         "搜索聊天记录",
         "minimize",
         "maximize",
+        "restore",
         "close",
         "pin",
+        "unpin",
+        "voice call",
+        "video call",
+        "search chat history",
         "chat info",
         "more",
     }
@@ -837,8 +845,36 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
     return candidates
 
 
+def _detect_chat_pane_min_x(root: AtspiNode, root_x: int, root_w: int) -> int:
+    """Dynamically determine the right-hand chat pane left X boundary from Messages/Chats lists."""
+    messages_x: int | None = None
+    chats_right: int | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if node.role not in {"list", "panel", "scroll pane", "table"}:
+            continue
+        name_l = node.name.strip().lower()
+        if name_l in {"messages", "消息", "消息列表", "chat messages"}:
+            if node.width >= 200 and node.x >= root_x + 200:
+                messages_x = node.x if messages_x is None else min(messages_x, node.x)
+        elif name_l in {"chats", "会话", "会话列表", "聊天", "chat list"}:
+            if node.width >= 100 and node.right <= root_x + int(root_w * 0.55):
+                chats_right = node.right if chats_right is None else max(chats_right, node.right)
+    if messages_x is not None:
+        return messages_x
+    if chats_right is not None:
+        return chats_right
+    return root_x + min(302, max(240, int(root_w * 0.235)))
+
+
 def read_active_chat_title(root: AtspiNode) -> str | None:
     """Read the right-hand main chat pane top-bar header title (raw, preserving group count)."""
+    root_x = root.x if root.has_bounds else 0
+    root_y = root.y if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
+
     # Pass 1: explicitly named chat title / header nodes.
     for node in root.iter_descendants():
         if not node.is_visible:
@@ -854,16 +890,13 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
                 if ctitle and ctitle.lower() not in _HEADER_IGNORE_LABELS:
                     return ctitle
         if node.role in {"heading", "title bar"} and node.display_text:
-            if not node.has_bounds or node.x >= 300:
+            if not node.has_bounds or node.x >= min_right_x:
                 if node.display_text.lower() not in _HEADER_IGNORE_LABELS:
                     return node.display_text
 
     # Pass 2: geometric detection in the right-hand main chat pane top bar.
-    root_x = root.x if root.has_bounds else 0
-    root_y = root.y if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    min_right_x = root_x + max(300, int(root_w * 0.25))
     max_header_y = root_y + 115
+    min_button_y = root_y + 36
 
     scored: list[tuple[int, int, str]] = []
     for node in root.iter_descendants():
@@ -872,6 +905,8 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
         if node.role not in {"label", "heading", "static", "text", "push button"}:
             continue
         if "editable" in node.states:
+            continue
+        if node.role == "push button" and node.y < min_button_y:
             continue
         txt = node.display_text
         if not txt or txt.lower() in _HEADER_IGNORE_LABELS:

@@ -36,6 +36,7 @@ from wechat_box.key_extractor import (
     xor_with_salt_cycle,
 )
 from wechat_box.parser import (
+    extract_media_hints_from_packed_info,
     extract_protobuf_strings,
     parse_protobuf_fields,
     parse_wcdb_message,
@@ -2557,6 +2558,246 @@ async def test_chat_history_rich_metadata_and_rec_submedia_resolution(tmp_path: 
     finally:
         await watcher.stop()
         pool.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Linux WeChat 4.1.13.29 (arm64) Compatibility Regressions (Issue #2)
+# ---------------------------------------------------------------------------
+
+
+def test_key_extractor_tier3_masked_codec_ctx_simulated_proc_mem(tmp_path: Path) -> None:
+    """Issue #2-1: 4.1.13.29 codec_ctx -> read_ctx -> 32B cyclic XOR masked keyspec & key fallback."""
+    db_storage = tmp_path / "db_storage"
+    (db_storage / "contact").mkdir(parents=True)
+    (db_storage / "message").mkdir(parents=True)
+    (db_storage / "session").mkdir(parents=True)
+
+    plain_template = _build_sqlite_with_reserve80(
+        tmp_path,
+        "tmpl_t3.db",
+        lambda c: c.execute("CREATE TABLE kv(k TEXT, v TEXT)"),
+    )
+
+    salt1 = bytes.fromhex("a1a2a3a4a5a6a7a8a9aaabacadaeafb0")
+    key1 = bytes.fromhex("11223344556677889900aabbccddeeff102030405060708090a0b0c0d0e0f001")
+    (db_storage / "contact" / "contact.db").write_bytes(_encrypt_sqlcipher4_db(plain_template, key1, salt1))
+
+    salt2 = bytes.fromhex("b1b2b3b4b5b6b7b8b9babbbcbdbebfc0")
+    key2 = bytes.fromhex("ffeeddccbbaa998877665544332211000102030405060708090a0b0c0d0e0f10")
+    (db_storage / "message" / "message_0.db").write_bytes(_encrypt_sqlcipher4_db(plain_template, key2, salt2))
+
+    # DB 3 has NULL keyspec pointer in read_ctx, only read_ctx->key masked by the same process-wide 32B mask
+    salt3 = bytes.fromhex("c1c2c3c4c5c6c7c8c9cacbcccdcecfd0")
+    key3 = bytes.fromhex("5566778899aabbccddeeff0011223344abcdef0123456789fedcba9876543210")
+    (db_storage / "session" / "session.db").write_bytes(_encrypt_sqlcipher4_db(plain_template, key3, salt3))
+
+    mask = bytes.fromhex("3c7e91a45b2f8810d24e67c903fa15be84216d9f4a0c35e772b819d460e351ac")
+
+    def _mask_buf(raw: bytes) -> bytes:
+        return bytes(b ^ mask[i % 32] for i, b in enumerate(raw))
+
+    proc_root = tmp_path / "proc"
+    pid_dir = proc_root / "4243"
+    pid_dir.mkdir(parents=True)
+
+    # Region 1: 0x00010000 - 0x00020000 (heap holding salts, codec_ctx, read_ctx)
+    # Region 2: 0x00030000 - 0x00040000 (anon arena holding key & keyspec buffers)
+    mem_buf = bytearray(0x00040000)
+
+    def _install_codec_ctx(
+        slot: int,
+        salt: bytes,
+        raw_key: bytes,
+        *,
+        include_keyspec: bool = True,
+    ) -> None:
+        salt_addr = 0x10100 + slot * 0x100
+        hmac_salt_addr = 0x10140 + slot * 0x100
+        codec_ctx_addr = 0x12000 + slot * 0x100
+        read_ctx_addr = 0x14000 + slot * 0x100
+        key_buf_addr = 0x30100 + slot * 0x200
+        hmac_key_buf_addr = 0x30140 + slot * 0x200
+        keyspec_buf_addr = 0x30180 + slot * 0x200
+
+        hmac_salt = bytes(b ^ 0x3A for b in salt)
+        mem_buf[salt_addr : salt_addr + 16] = salt
+        mem_buf[hmac_salt_addr : hmac_salt_addr + 16] = hmac_salt
+
+        # codec_ctx: +0=kdf_salt*, +8=hmac_kdf_salt*, +32=read_ctx*, +40=write_ctx*
+        struct.pack_into("<QQ", mem_buf, codec_ctx_addr, salt_addr, hmac_salt_addr)
+        struct.pack_into("<QQ", mem_buf, codec_ctx_addr + 32, read_ctx_addr, read_ctx_addr)
+
+        # read_ctx: +8=key*, +16=hmac_key*, +32=keyspec*
+        struct.pack_into("<Q", mem_buf, read_ctx_addr + 8, key_buf_addr)
+        struct.pack_into("<Q", mem_buf, read_ctx_addr + 16, hmac_key_buf_addr)
+        struct.pack_into("<Q", mem_buf, read_ctx_addr + 32, keyspec_buf_addr if include_keyspec else 0)
+
+        mem_buf[key_buf_addr : key_buf_addr + 32] = _mask_buf(raw_key)
+        mem_buf[hmac_key_buf_addr : hmac_key_buf_addr + 32] = _mask_buf(b"\x5a" * 32)
+        if include_keyspec:
+            keyspec_plain = f"x'{raw_key.hex()}{salt.hex()}'".encode("ascii")
+            assert len(keyspec_plain) == 99
+            mem_buf[keyspec_buf_addr : keyspec_buf_addr + 99] = _mask_buf(keyspec_plain)
+
+    # Install DB 3 (no keyspec) FIRST so fallback must wait for or reuse mask from DB 1/2
+    _install_codec_ctx(0, salt3, key3, include_keyspec=False)
+    _install_codec_ctx(1, salt1, key1, include_keyspec=True)
+    _install_codec_ctx(2, salt2, key2, include_keyspec=True)
+
+    (pid_dir / "mem").write_bytes(bytes(mem_buf))
+    (pid_dir / "maps").write_text(
+        "\n".join(
+            [
+                "00010000-00020000 rw-p 00000000 00:00 0 [heap]",
+                "00030000-00040000 rw-p 00000000 00:00 0 ",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache" / "db_keys.json"
+    extractor = KeyExtractor(db_storage, cache_path, proc_root=proc_root)
+    recovered = extractor.extract_for_pid(4243)
+
+    assert recovered == {
+        "contact/contact.db": key1.hex(),
+        "message/message_0.db": key2.hex(),
+        "session/session.db": key3.hex(),
+    }
+    assert extractor.load_cached_keys() == recovered
+
+
+async def test_packed_info_nested_field4_local_stem_and_locate_media_no_md5_short_circuit(
+    tmp_path: Path,
+) -> None:
+    """Issue #2-2: nested protobuf field 4 (0x22 0x20 <32hex>) & non-short-circuiting MD5 lookup."""
+    local_stem = "e4d909c290d0fb1ca068ffaddf22cbd0"
+    xml_md5 = "0123456789abcdef0123456789abcdef"
+
+    # Inner protobuf: field 4 (tag 0x22 = '"'), length 32 (0x20 = ' '), followed by 32-char hex stem
+    inner_pb = _pb_bytes(4, local_stem.encode("ascii"))
+    assert inner_pb[:2] == b'" '
+    packed_info = _pb_bytes(1, inner_pb)
+
+    hints = extract_media_hints_from_packed_info(packed_info)
+    assert hints["md5"] == local_stem
+    assert local_stem in hints["md5s"]
+    assert local_stem in hints["strings"]
+
+    # Guard: a plain 50-byte string starting with "20..." must NOT be corrupted by protobuf recursion
+    date_str = "2026-12-29/FileStorage/Image/abcdef123456789012345"
+    assert len(date_str) == 50
+    date_pb = _pb_bytes(1, date_str.encode("utf-8"))
+    assert date_str in extract_protobuf_strings(date_pb)
+
+    # DBWatcher._locate_media_files must search BOTH xml_md5 and packed_info local_stem (no `or` short-circuit)
+    account_root = tmp_path / "wxid_demo"
+    db_storage = account_root / "db_storage"
+    db_storage.mkdir(parents=True)
+    img_dir = account_root / "msg" / "attach" / "deadbeefdeadbeefdeadbeefdeadbeef" / "2026-12" / "Img"
+    img_dir.mkdir(parents=True)
+    thumb_file = img_dir / f"{local_stem}_t.dat"
+    thumb_file.write_bytes(b"\x07\x08V2\x08\x07" + b"\x00" * 40)
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, tmp_path / "events.db", media_root=account_root)
+    try:
+        msg_data = {
+            "msg_uid": "wxid_alice:10",
+            "thread_id": "wxid_alice",
+            "local_id": 10,
+            "svr_id": "999111222",
+            "msg_type": "image",
+            "media": {"md5": xml_md5, "filename": f"{xml_md5}.jpg", "mime": "image/jpeg"},
+        }
+        full_p, thumb_p = watcher._locate_media_files(msg_data, hints)
+        assert full_p is None
+        assert thumb_p == thumb_file
+
+        # Once full image .dat lands under local_stem, both full and thumb are located
+        full_file = img_dir / f"{local_stem}.dat"
+        full_file.write_bytes(b"\x07\x08V2\x08\x07" + b"\x11" * 80)
+        full_p2, thumb_p2 = watcher._locate_media_files(msg_data, hints)
+        assert full_p2 == full_file
+        assert thumb_p2 == thumb_file
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+def test_v4_v2_dat_aes_key_auto_extraction_cache_and_decrypt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #2-3: read-only extraction, caching, and decryption of V4 V2 .dat 16B AES-128-ECB key."""
+    monkeypatch.delenv("WECHAT_DAT_AES_KEY", raising=False)
+
+    account_root = tmp_path / "wxid_v2"
+    db_storage = account_root / "db_storage"
+    db_storage.mkdir(parents=True)
+    img_dir = account_root / "msg" / "attach" / "11112222333344445555666677778888" / "2026-12" / "Img"
+    img_dir.mkdir(parents=True)
+
+    # WeChat 4.x V4 V2 key: first 16 ASCII bytes of a 32-char lowercase hex string in process memory
+    full_hex_in_mem = b"a1b2c3d4e5f607189988776655443322"
+    aes_key_16b = full_hex_in_mem[:16]
+
+    def _build_v4_v2_dat(plain_head: bytes, middle: bytes, tail: bytes, xor_b: int) -> bytes:
+        pad_len = (16 - (len(plain_head) % 16)) % 16
+        aes_in = plain_head + (bytes([pad_len] * pad_len) if pad_len else b"")
+        enc = Cipher(algorithms.AES(aes_key_16b), modes.ECB()).encryptor()
+        aes_ct = enc.update(aes_in) + enc.finalize()
+        tail_ct = bytes(b ^ xor_b for b in tail)
+        return (
+            V4_MAGIC_V2
+            + struct.pack("<II", len(plain_head), len(tail))
+            + b"\x00"
+            + aes_ct
+            + middle
+            + tail_ct
+        )
+
+    jpg_head = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01" + b"\x42" * 48
+    jpg_mid = b"JPEG_MIDDLE_BYTES" * 4
+    jpg_tail = b"\x01\x02\x03\x04\xff\xd9"
+    jpg_dat = img_dir / "sample1_t.dat"
+    jpg_dat.write_bytes(_build_v4_v2_dat(jpg_head, jpg_mid, jpg_tail, 0x5E))
+
+    png_head = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x33" * 21  # non-16-aligned (37B -> padded to 48B)
+    png_mid = b"PNG_MIDDLE_BYTES" * 3
+    png_tail = b"TAIL" + b"IEND\xaeB`\x82"
+    png_dat = img_dir / "sample2.dat"
+    png_dat.write_bytes(_build_v4_v2_dat(png_head, png_mid, png_tail, 0x2A))
+
+    # Build simulated /proc/4244/mem containing decoys + the real 32-char hex key
+    proc_root = tmp_path / "proc"
+    pid_dir = proc_root / "4244"
+    pid_dir.mkdir(parents=True)
+    mem_buf = bytearray(0x8000)
+    mem_buf[0x100:0x120] = b"deadbeef00112233445566778899aabb"  # decoy 1
+    mem_buf[0x400:0x420] = b"00000000000000000000000000000000"  # decoy 2
+    mem_buf[0x1200:0x1220] = full_hex_in_mem
+    (pid_dir / "mem").write_bytes(bytes(mem_buf))
+    (pid_dir / "maps").write_text("00000000-00008000 rw-p 00000000 00:00 0 [heap]\n", encoding="utf-8")
+
+    cache_path = tmp_path / "cache" / "db_keys.json"
+    extractor = KeyExtractor(db_storage, cache_path, proc_root=proc_root)
+    recovered_key = extractor.extract_dat_aes_key_for_pid(4244)
+    assert recovered_key == aes_key_16b
+    assert not cache_path.exists()  # must not pollute db_keys.json
+    assert extractor.load_cached_dat_aes_key() == aes_key_16b
+
+    # Decrypt both V2 .dat files with the recovered key
+    dec_jpg, mime_jpg = decrypt_dat_file(jpg_dat, aes_key=recovered_key)
+    assert dec_jpg == jpg_head + jpg_mid + jpg_tail
+    assert mime_jpg == "image/jpeg"
+
+    dec_png, mime_png = decrypt_dat_file(png_dat, aes_key=recovered_key)
+    assert dec_png == png_head + png_mid + png_tail
+    assert mime_png == "image/png"
+
+    # Cached key must satisfy subsequent calls without needing /proc/<pid>/mem
+    (pid_dir / "mem").unlink()
+    assert extractor.extract_dat_aes_key_for_pid(4244) == aes_key_16b
+
 
 
 

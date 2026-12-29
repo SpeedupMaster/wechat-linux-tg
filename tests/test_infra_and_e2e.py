@@ -64,6 +64,7 @@ def test_env_and_config_examples() -> None:
         "ARTICLE_PROXY",
         "NOVNC_PORT",
         "WECHAT_V4L2_DEVICE",
+        "WECHAT_DAT_AES_KEY",
         "TZ",
         "WECHAT_DEB_URL",
         "WECHAT_DEB_SHA256",

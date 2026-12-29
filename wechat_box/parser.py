@@ -166,13 +166,22 @@ def extract_protobuf_strings(data: bytes, *, max_depth: int = 4) -> list[str]:
                 continue
             text = _is_printable_utf8(val)
             nested: list[str] = []
+            nested_fields: dict[int, list[Any]] = {}
             if max_depth > 1 and len(val) >= 2:
                 try:
-                    parse_protobuf_fields(val)
+                    nested_fields = parse_protobuf_fields(val)
                     nested = extract_protobuf_strings(val, max_depth=max_depth - 1)
                 except ValueError:
                     nested = []
-            if nested and (text is None or len(nested) > 1 or any(ch in val for ch in (0x08, 0x0A, 0x12, 0x1A))):
+            is_nested_pb = bool(nested) and (
+                text is None
+                or len(nested) > 1
+                or sum(len(v) for v in nested_fields.values()) > 1
+                or any(ch in val for ch in (0x08, 0x0A, 0x12, 0x1A))
+                or val[0] in (0x22, 0x2A, 0x3A)
+                or (val[1] == 0x20 and all(1 <= k <= 15 for k in nested_fields))
+            )
+            if is_nested_pb:
                 out.extend(nested)
             elif text is not None:
                 out.append(text)
@@ -287,7 +296,7 @@ def parse_mentions_from_msgsource(msgsource: str | bytes | None) -> list[str]:
 
 def extract_media_hints_from_packed_info(packed_info: bytes | str | None) -> dict[str, Any]:
     """Extract local path / filename / md5 / msgsource / raw strings from WCDB `packed_info_data` / `BytesExtra`."""
-    hints: dict[str, Any] = {"paths": [], "md5": "", "msgsource": "", "strings": []}
+    hints: dict[str, Any] = {"paths": [], "md5": "", "md5s": [], "msgsource": "", "strings": []}
     if not packed_info:
         return hints
 
@@ -315,8 +324,12 @@ def extract_media_hints_from_packed_info(packed_info: bytes | str | None) -> dic
             hints["strings"].append(st)
         if "<msgsource" in st:
             hints["msgsource"] = st
-        elif md5_re.fullmatch(st) and not hints["md5"]:
-            hints["md5"] = st.lower()
+        elif md5_re.fullmatch(st):
+            low = st.lower()
+            if not hints["md5"]:
+                hints["md5"] = low
+            if low not in hints["md5s"]:
+                hints["md5s"].append(low)
         elif ("/" in st or "\\" in st or media_ext_re.search(st)) and not st.startswith("http"):
             if st not in hints["paths"]:
                 hints["paths"].append(st)

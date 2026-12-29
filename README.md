@@ -277,6 +277,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `ARTICLE_PROXY` | *空（直连）* | 小红书笔记预取、朋友圈分享链接抓取与抖音/B站短链解析专用代理（支持 `http://`、`https://`、`socks5://`） |
 | `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
 | `WECHAT_V4L2_DEVICE` | *空（仅下行看对方）* | 可选宿主机 `v4l2loopback` 虚拟摄像头设备（如 `/dev/video0`），开启后支持把 TG 摄像头画面实时注入微信视频通话上行 |
+| `WECHAT_DAT_AES_KEY` | *空（自动只读提取）* | 可选：Linux 微信 4.x `V4 V2` `.dat` 图片解密的 16 字节 AES-128-ECB 密钥手动兜底（填 16 位 ASCII 或 32 位十六进制；留空时由 `KeyExtractor` 自动从只读进程内存提取并以 `0600` 缓存） |
 | `TZ` | `Asia/Shanghai` | 双容器系统时区 |
 | `WECHAT_DEB_URL` | *空（按架构自动选择）* | 本地源码构建（`compose.build.yaml`）时可选自定义的官方微信 `.deb` 地址；留空则按架构自动下载 `WeChatLinux_x86_64.deb` 或 `WeChatLinux_arm64.deb` |
 | `WECHAT_DEB_SHA256` | *空* | 本地源码构建时可选的微信 `.deb` 包 `SHA-256` 完整性校验值 |

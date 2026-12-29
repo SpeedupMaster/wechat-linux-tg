@@ -24,6 +24,11 @@ V4_HEADER_SIZE = 15
 # Default WeChat 4.x V1 AES-128-ECB key (`md5("0")[:16]`)
 DEFAULT_V4_V1_AES_KEY = b"cfcd208495d565ef"
 
+# Valid JPEG marker bytes immediately following `FF D8 FF`
+_VALID_JPEG_MARKERS: frozenset[int] = frozenset(
+    {0xC0, 0xC2, 0xC4, 0xDB, 0xE0, 0xE1, 0xE2, 0xE3, 0xED, 0xEE, 0xFE}
+)
+
 # Known media tail signatures for inferring V4 tail `xor_key` when omitted
 _TAIL_SIGNATURES: tuple[tuple[str, bytes], ...] = (
     ("image/jpeg", b"\xff\xd9"),
@@ -170,18 +175,78 @@ def _discover_v3_xor_key(header: bytes) -> tuple[int, str] | None:
     return None
 
 
+def parse_v4_aes_key(raw: str | bytes | None) -> bytes | None:
+    """Parse a 16-byte V4 AES-128-ECB key from 16 raw/ASCII bytes or a 32-char hex string."""
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw if len(raw) == 16 else None
+    text = raw.strip()
+    if not text:
+        return None
+    if len(text) == 16:
+        try:
+            return text.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+    if len(text) == 32:
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            return None
+    return None
+
+
+def verify_v4_v2_aes_key(sample_data: bytes, aes_key: bytes) -> bool:
+    """Verify a candidate 16-byte AES-128-ECB key against a V4 V2 `.dat` sample buffer."""
+    if len(aes_key) != 16 or len(sample_data) < V4_HEADER_SIZE + 16:
+        return False
+    if sample_data[:6] != V4_MAGIC_V2:
+        return False
+
+    aes_size, _xor_size = struct.unpack_from("<II", sample_data, 6)
+    if aes_size < 4:
+        return False
+
+    payload = sample_data[V4_HEADER_SIZE:]
+    cipher = Cipher(algorithms.AES(aes_key), modes.ECB())
+    dec0 = cipher.decryptor()
+    block0 = dec0.update(payload[:16]) + dec0.finalize()
+
+    valid_header = (
+        (block0[:3] == b"\xff\xd8\xff" and block0[3] in _VALID_JPEG_MARKERS)
+        or block0[:8] == b"\x89PNG\r\n\x1a\n"
+        or block0[:6] in (b"GIF87a", b"GIF89a")
+        or (block0[:4] == b"wxgf" and 4 <= block0[4] <= 128)
+        or (block0[:4] == b"RIFF" and block0[8:12] == b"WEBP")
+        or (block0[:2] == b"BM" and block0[6:10] == b"\x00\x00\x00\x00")
+    )
+    if not valid_header:
+        return False
+
+    # When aes_size is not a multiple of 16 and the full AES section is present, verify PKCS7 padding.
+    rem = aes_size % 16
+    if rem != 0:
+        aligned_len = ((aes_size // 16) + 1) * 16
+        pad_len = 16 - rem
+        if len(payload) >= aligned_len:
+            dec_last = cipher.decryptor()
+            last_block = dec_last.update(payload[aligned_len - 16 : aligned_len]) + dec_last.finalize()
+            if last_block[-pad_len:] != bytes([pad_len] * pad_len):
+                return False
+
+    return True
+
+
 def _resolve_v4_aes_key(magic: bytes, aes_key: bytes | None) -> bytes:
     if aes_key is not None:
         if len(aes_key) != 16:
             raise ValueError(f"V4 AES-128-ECB key must be 16 bytes, got {len(aes_key)}")
         return aes_key
 
-    env_key = os.environ.get("WECHAT_DAT_AES_KEY", "").strip()
-    if env_key:
-        if len(env_key) == 16:
-            return env_key.encode("ascii")
-        if len(env_key) == 32:
-            return bytes.fromhex(env_key)
+    env_key = parse_v4_aes_key(os.environ.get("WECHAT_DAT_AES_KEY", ""))
+    if env_key is not None:
+        return env_key
 
     if magic == V4_MAGIC_V1:
         return DEFAULT_V4_V1_AES_KEY

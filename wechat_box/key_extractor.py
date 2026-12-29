@@ -4,11 +4,14 @@ Anti-Goal Invariant:
 - Strictly read-only (`os.O_RDONLY`) access to `/proc/<pid>/maps` and `/proc/<pid>/mem`.
 - NEVER calls `ptrace`, NEVER writes to target memory, NEVER uses GDB, Frida, or `LD_PRELOAD`.
 
-Two-tier recovery:
+Three-tier SQLCipher 4 recovery:
 - Tier 1: Scans readable heap/anonymous regions for 99-byte Salt-XOR obfuscated
   `x'<64-hex><32-hex>'` SQLCipher raw-key literals and plaintext `x'<64-hex>[<32-hex>]'` literals.
 - Tier 2: Scans 8-byte aligned heap structures (`CodecContext` / key buffers) around matching
   16-byte DB salts (both inline 32-byte keys and single-hop heap pointers).
+- Tier 3: Follows heap-allocated `codec_ctx -> read_ctx/write_ctx -> keyspec/key` pointers for
+  WeChat 4.1.13+ where `kdf_salt` and `hmac_kdf_salt` are separate heap buffers and `keyspec`/`key`
+  are obfuscated with a process-wide 32-byte cyclic XOR mask.
 
 All candidates are cryptographically verified against Page 1 using the exact
 SQLCipher v4 (`page_size=4096`, `hmac_kdf_iter=2`, `HMAC-SHA512`) specification.
@@ -16,6 +19,7 @@ SQLCipher v4 (`page_size=4096`, `hmac_kdf_iter=2`, `HMAC-SHA512`) specification.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import hmac
 import json
@@ -28,6 +32,13 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from wechat_box.dat_decrypt import (
+    V4_HEADER_SIZE,
+    V4_MAGIC_V2,
+    parse_v4_aes_key,
+    verify_v4_v2_aes_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +54,8 @@ SQLCIPHER4_KDF_ITER = 256000
 SQLCIPHER4_MAC_SALT_MASK = 0x3A
 
 _RAW_LITERAL_RE = re.compile(rb"x'([0-9a-fA-F]{64})(?:([0-9a-fA-F]{32}))?'")
+_HEX32_TOKEN_RE = re.compile(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
+_HEX16_LOWER_TOKEN_RE = re.compile(rb"(?<![0-9a-fA-F])[0-9a-f]{16}(?![0-9a-fA-F])")
 _MAPS_LINE_RE = re.compile(
     r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+([rwxps-]{4})\s+([0-9a-fA-F]+)\s+\S+\s+\d+\s*(.*)$"
 )
@@ -377,20 +390,155 @@ def scan_chunk_tier2(
                 break
 
 
+def recover_masked_keyspec(b_spec: bytes, salt: bytes) -> tuple[bytes, bytes] | None:
+    """Recover `(raw_key_32b, mask_32b)` from a 99-byte `keyspec` XORed with a 32-byte cyclic mask.
+
+    In Linux WeChat 4.1.13+, `read_ctx->keyspec` stores `x'<64hex><32hex>'` (99 bytes) masked with
+    a process-wide 32-byte cyclic XOR mask `M[0..31]`. Because `keyspec[66:98]` holds the 32-char
+    ASCII hex `salt` and `66 % 32 == 2`, those 32 bytes cover every position of `M[0..31]`.
+    """
+    if len(b_spec) < 99 or len(salt) != SQLCIPHER4_SALT_SIZE:
+        return None
+    for salt_hex in (salt.hex().encode("ascii"), salt.hex().upper().encode("ascii")):
+        mask = bytearray(32)
+        for j in range(32):
+            mask[(66 + j) % 32] = b_spec[66 + j] ^ salt_hex[j]
+        if (
+            (b_spec[0] ^ mask[0]) != ord("x")
+            or (b_spec[1] ^ mask[1]) != ord("'")
+            or (b_spec[98] ^ mask[2]) != ord("'")
+        ):
+            continue
+        decoded = bytes(b_spec[i] ^ mask[i % 32] for i in range(99))
+        parsed = parse_raw_key_literal(decoded)
+        if not parsed:
+            continue
+        raw_key, parsed_salt = parsed
+        if parsed_salt is not None and parsed_salt != salt:
+            continue
+        return raw_key, bytes(mask)
+    return None
+
+
+def discover_v4_v2_dat_samples(media_root: Path, *, max_samples: int = 8) -> list[bytes]:
+    """Collect up to `max_samples` distinct V4 V2 `.dat` file headers/AES payloads under `media_root`."""
+    samples: list[bytes] = []
+    seen_ct0: set[bytes] = set()
+    root = Path(media_root)
+    if not root.is_dir():
+        return samples
+
+    for path in sorted(root.rglob("*.dat")):
+        if len(samples) >= max_samples:
+            break
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(4096)
+        except OSError:
+            continue
+        if len(head) < V4_HEADER_SIZE + 16 or head[:6] != V4_MAGIC_V2:
+            continue
+        aes_size, _xor_size = struct.unpack_from("<II", head, 6)
+        if aes_size < 4:
+            continue
+        ct0 = head[V4_HEADER_SIZE : V4_HEADER_SIZE + 16]
+        if ct0 in seen_ct0:
+            continue
+        seen_ct0.add(ct0)
+        samples.append(head)
+    return samples
+
+
+def verify_v4_v2_aes_key_against_samples(samples: list[bytes], aes_key: bytes) -> bool:
+    """Verify a candidate 16-byte V4 V2 AES key across discovered `.dat` samples."""
+    if not samples or len(aes_key) != 16:
+        return False
+    if not verify_v4_v2_aes_key(samples[0], aes_key):
+        return False
+    if len(samples) == 1:
+        return True
+    matches = 1 + sum(1 for sample in samples[1:] if verify_v4_v2_aes_key(sample, aes_key))
+    if len(samples) == 2:
+        return matches == 2
+    return matches >= max(2, (len(samples) + 1) // 2)
+
+
+def scan_chunk_v4_v2_aes_key(
+    chunk: bytes,
+    samples: list[bytes],
+    *,
+    seen: set[bytes] | None = None,
+) -> bytes | None:
+    """Scan a memory chunk for WeChat 4.x V4 V2 16-byte AES-128-ECB keys verified against `.dat` samples."""
+    if not samples or len(chunk) < 16:
+        return None
+    tested = seen if seen is not None else set()
+
+    def _try(cand: bytes) -> bytes | None:
+        if len(cand) != 16 or cand in tested:
+            return None
+        tested.add(cand)
+        if verify_v4_v2_aes_key_against_samples(samples, cand):
+            return cand
+        return None
+
+    # 1. 32-char ASCII hex strings (standard WeChat 4.x V2 key: hex32[:16] ASCII, plus raw bytes fallback)
+    for m in _HEX32_TOKEN_RE.finditer(chunk):
+        raw32 = m.group(0)
+        if len(set(raw32)) < 5:
+            continue
+        prefix16 = raw32[:16]
+        hit = _try(prefix16)
+        if hit is not None:
+            return hit
+        lower16 = prefix16.lower()
+        if lower16 != prefix16:
+            hit = _try(lower16)
+            if hit is not None:
+                return hit
+        try:
+            raw16 = bytes.fromhex(raw32.decode("ascii"))
+        except ValueError:
+            continue
+        if len(set(raw16)) >= 5:
+            hit = _try(raw16)
+            if hit is not None:
+                return hit
+
+    # 2. Standalone 16-char lowercase ASCII hex strings (e.g. `cfcd208495d565ef` style)
+    for m in _HEX16_LOWER_TOKEN_RE.finditer(chunk):
+        raw16 = m.group(0)
+        if len(set(raw16)) < 5:
+            continue
+        hit = _try(raw16)
+        if hit is not None:
+            return hit
+
+    return None
+
+
 class KeyExtractor:
-    """Read-only SQLCipher 4 key extractor scanning `/proc/<pid>/mem`."""
+    """Read-only SQLCipher 4 & V4 V2 `.dat` AES key extractor scanning `/proc/<pid>/mem`."""
 
     def __init__(
         self,
         db_storage_dir: Path,
         keys_cache_path: Path,
         *,
+        dat_aes_cache_path: Path | None = None,
         proc_root: Path = Path("/proc"),
         chunk_size: int = 4 * 1024 * 1024,
         chunk_overlap: int = 512,
     ) -> None:
         self.db_storage_dir = Path(db_storage_dir)
         self.keys_cache_path = Path(keys_cache_path)
+        self.dat_aes_cache_path = (
+            Path(dat_aes_cache_path)
+            if dat_aes_cache_path is not None
+            else self.keys_cache_path.with_name("dat_aes_key.json")
+        )
         self.proc_root = Path(proc_root)
         self.chunk_size = max(65536, int(chunk_size))
         self.chunk_overlap = max(128, int(chunk_overlap))
@@ -474,6 +622,114 @@ class KeyExtractor:
             except OSError:
                 pass
             raise
+
+    def load_cached_dat_aes_key(self) -> bytes | None:
+        """Load persisted 16-byte V4 V2 `.dat` AES-128-ECB key from `dat_aes_cache_path`."""
+        if not self.dat_aes_cache_path.exists():
+            return None
+        try:
+            raw = json.loads(self.dat_aes_cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load .dat AES key cache %s: %s", self.dat_aes_cache_path, exc)
+            return None
+        if not isinstance(raw, dict):
+            return None
+        val = raw.get("v4_v2_aes_key")
+        if not isinstance(val, str):
+            return None
+        return parse_v4_aes_key(val)
+
+    def save_cached_dat_aes_key(self, aes_key: bytes) -> None:
+        """Atomically persist 16-byte V4 V2 `.dat` AES key to `dat_aes_cache_path` with `0o600` permissions."""
+        if len(aes_key) != 16:
+            raise ValueError(f"Expected 16-byte .dat AES key, got {len(aes_key)}")
+        self.dat_aes_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"v4_v2_aes_key": aes_key.hex()}, indent=2, sort_keys=True) + "\n"
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".dat_aes_key.",
+            suffix=".tmp",
+            dir=str(self.dat_aes_cache_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.name == "posix":
+                os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+            os.replace(tmp_path, self.dat_aes_cache_path)
+            if os.name == "posix":
+                os.chmod(self.dat_aes_cache_path, stat.S_IRUSR | stat.S_IWUSR)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def extract_dat_aes_key_for_pid(
+        self,
+        pid: int,
+        *,
+        media_root: Path | None = None,
+    ) -> bytes | None:
+        """Extract V4 V2 `.dat` 16-byte AES-128-ECB key from `/proc/<pid>/mem` (read-only).
+
+        Checks `WECHAT_DAT_AES_KEY` env override and `dat_aes_cache_path` first; falls back to
+        scanning `/proc/<pid>/mem` verified against V4 V2 `.dat` samples on disk, then atomically
+        persists the verified key with `0o600` permissions.
+        """
+        env_key = parse_v4_aes_key(os.environ.get("WECHAT_DAT_AES_KEY", ""))
+        if env_key is not None:
+            return env_key
+
+        scan_root = Path(media_root) if media_root is not None else self.db_storage_dir.parent
+        samples = discover_v4_v2_dat_samples(scan_root)
+
+        cached = self.load_cached_dat_aes_key()
+        if cached is not None:
+            if not samples or verify_v4_v2_aes_key_against_samples(samples, cached):
+                return cached
+
+        if not samples:
+            return None
+
+        maps_path = self.proc_root / str(pid) / "maps"
+        mem_path = self.proc_root / str(pid) / "mem"
+        maps_fd = os.open(str(maps_path), os.O_RDONLY)
+        try:
+            with os.fdopen(maps_fd, "r", encoding="utf-8", errors="replace") as fh:
+                regions = [r for r in parse_proc_maps(fh.read()) if r.is_candidate()]
+        except Exception:
+            try:
+                os.close(maps_fd)
+            except OSError:
+                pass
+            raise
+
+        if not regions:
+            return None
+
+        open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        mem_fd = os.open(str(mem_path), open_flags)
+        seen: set[bytes] = set()
+        found: bytes | None = None
+        try:
+            for region in regions:
+                for chunk in self._iter_region_chunks(mem_fd, region):
+                    found = scan_chunk_v4_v2_aes_key(chunk, samples, seen=seen)
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+        finally:
+            os.close(mem_fd)
+
+        if found is not None and found != cached:
+            self.save_cached_dat_aes_key(found)
+        return found
 
     def extract_for_pid(self, pid: int) -> dict[str, str]:
         """Extract SQLCipher 4 raw keys for all encrypted DBs from `/proc/<pid>/mem` (read-only).
@@ -569,10 +825,225 @@ class KeyExtractor:
                         )
                         if len(found_bytes) >= len(targets):
                             break
+
+            # Pass 3: Tier 3 (WeChat 4.1.13+ separate heap kdf_salt/hmac_kdf_salt ->
+            # codec_ctx -> read_ctx/write_ctx -> 32-byte cyclic XOR masked keyspec/key)
+            if len(found_bytes) < len(targets):
+                self._scan_regions_tier3(
+                    mem_fd,
+                    regions,
+                    targets,
+                    targets_by_salt,
+                    found_bytes,
+                    read_mem=_read_at,
+                    valid_ranges=valid_ranges,
+                )
         finally:
             os.close(mem_fd)
 
-    def _iter_region_chunks(self, mem_fd: int, region: MemoryRegion):
+    def _scan_regions_tier3(
+        self,
+        mem_fd: int,
+        regions: list[MemoryRegion],
+        targets: list[DBTarget],
+        targets_by_salt: dict[bytes, list[DBTarget]],
+        found_bytes: dict[str, bytes],
+        *,
+        read_mem: Callable[[int, int], bytes | None],
+        valid_ranges: list[tuple[int, int]],
+    ) -> None:
+        unfound_salts = {
+            salt: [t for t in ts if t.rel_path not in found_bytes]
+            for salt, ts in targets_by_salt.items()
+        }
+        unfound_salts = {s: ts for s, ts in unfound_salts.items() if ts}
+        if not unfound_salts or not valid_ranges:
+            return
+
+        sorted_ranges = sorted(valid_ranges)
+        range_starts = [r[0] for r in sorted_ranges]
+
+        def _is_valid_ptr(ptr: int, min_size: int) -> bool:
+            if ptr < 0x10000:
+                return False
+            idx = bisect.bisect_right(range_starts, ptr) - 1
+            if idx < 0:
+                return False
+            r_start, r_end = sorted_ranges[idx]
+            return r_start <= ptr <= r_end - min_size
+
+        hmac_salts = {
+            salt: bytes(b ^ SQLCIPHER4_MAC_SALT_MASK for b in salt)
+            for salt in unfound_salts
+        }
+        salt_addrs: dict[bytes, set[int]] = {salt: set() for salt in unfound_salts}
+        hmac_addrs: dict[bytes, set[int]] = {salt: set() for salt in unfound_salts}
+        max_addrs_per_salt = 512
+
+        # Pass 3A: collect virtual addresses of kdf_salt and hmac_kdf_salt across all regions
+        for region in regions:
+            for base_addr, chunk in self._iter_region_chunks_with_addr(mem_fd, region):
+                for salt, h_salt in hmac_salts.items():
+                    s_set = salt_addrs[salt]
+                    if len(s_set) < max_addrs_per_salt:
+                        pos = 0
+                        while len(s_set) < max_addrs_per_salt:
+                            idx = chunk.find(salt, pos)
+                            if idx == -1:
+                                break
+                            s_set.add(base_addr + idx)
+                            pos = idx + 1
+                    h_set = hmac_addrs[salt]
+                    if len(h_set) < max_addrs_per_salt:
+                        pos = 0
+                        while len(h_set) < max_addrs_per_salt:
+                            idx = chunk.find(h_salt, pos)
+                            if idx == -1:
+                                break
+                            h_set.add(base_addr + idx)
+                            pos = idx + 1
+
+        # Build pointer-pair search tables choosing the smaller address set per salt
+        search_by_salt_ptr: dict[bytes, list[tuple[bytes, set[int]]]] = {}
+        search_by_hmac_ptr: dict[bytes, list[tuple[bytes, set[int]]]] = {}
+        for salt in unfound_salts:
+            s_set = salt_addrs[salt]
+            h_set = hmac_addrs[salt]
+            if not s_set or not h_set:
+                continue
+            if len(s_set) <= len(h_set):
+                for s_addr in s_set:
+                    search_by_salt_ptr.setdefault(struct.pack("<Q", s_addr), []).append((salt, h_set))
+            else:
+                for h_addr in h_set:
+                    search_by_hmac_ptr.setdefault(struct.pack("<Q", h_addr), []).append((salt, s_set))
+
+        if not search_by_salt_ptr and not search_by_hmac_ptr:
+            return
+
+        process_mask: bytes | None = None
+        pending_key_ptrs: dict[bytes, set[int]] = {}
+        tested_cctx_ptrs: set[int] = set()
+
+        def _has_pending(salt: bytes) -> bool:
+            return any(t.rel_path not in found_bytes for t in unfound_salts[salt])
+
+        def _try_key(salt: bytes, cand: bytes) -> bool:
+            if not _has_key_entropy(cand):
+                return False
+            matched = False
+            for target in unfound_salts[salt]:
+                if target.rel_path not in found_bytes and verify_sqlcipher4_page1(target.page1, cand):
+                    found_bytes[target.rel_path] = cand
+                    matched = True
+            return matched
+
+        def _flush_pending_with_mask(mask: bytes) -> None:
+            for p_salt, ptrs in list(pending_key_ptrs.items()):
+                if not _has_pending(p_salt):
+                    pending_key_ptrs.pop(p_salt, None)
+                    continue
+                for k_ptr in list(ptrs):
+                    raw_buf = read_mem(k_ptr, 32)
+                    if not raw_buf or len(raw_buf) < 32:
+                        continue
+                    unmasked = bytes(raw_buf[i] ^ mask[i] for i in range(32))
+                    if _try_key(p_salt, unmasked) and not _has_pending(p_salt):
+                        pending_key_ptrs.pop(p_salt, None)
+                        break
+
+        def _inspect_codec_ctx(salt: bytes, ctx_addr: int, chunk: bytes, ctx_off: int) -> None:
+            nonlocal process_mask
+            if not _has_pending(salt):
+                return
+            if 0 <= ctx_off and ctx_off + 48 <= len(chunk):
+                ctx_bytes = chunk[ctx_off : ctx_off + 48]
+            else:
+                ctx_bytes = read_mem(ctx_addr, 48) or b""
+            if len(ctx_bytes) < 48:
+                return
+
+            read_ctx_ptr, write_ctx_ptr = struct.unpack_from("<QQ", ctx_bytes, 32)
+            for cctx_ptr in (read_ctx_ptr, write_ctx_ptr):
+                if not _has_pending(salt):
+                    break
+                if cctx_ptr in tested_cctx_ptrs or not _is_valid_ptr(cctx_ptr, 40):
+                    continue
+                tested_cctx_ptrs.add(cctx_ptr)
+
+                cctx = read_mem(cctx_ptr, 48)
+                if not cctx or len(cctx) < 40:
+                    continue
+                key_ptr = struct.unpack_from("<Q", cctx, 8)[0]
+                keyspec_ptr = struct.unpack_from("<Q", cctx, 32)[0]
+
+                if _is_valid_ptr(keyspec_ptr, 99):
+                    b_spec = read_mem(keyspec_ptr, 99)
+                    if b_spec and len(b_spec) == 99:
+                        recovered = recover_masked_keyspec(b_spec, salt)
+                        if recovered is not None:
+                            raw_key, mask = recovered
+                            if _try_key(salt, raw_key):
+                                if process_mask is None:
+                                    process_mask = mask
+                                    _flush_pending_with_mask(process_mask)
+
+                if _has_pending(salt) and _is_valid_ptr(key_ptr, 32):
+                    if process_mask is not None:
+                        raw_buf = read_mem(key_ptr, 32)
+                        if raw_buf and len(raw_buf) == 32:
+                            unmasked = bytes(raw_buf[i] ^ process_mask[i] for i in range(32))
+                            if not _try_key(salt, unmasked):
+                                _try_key(salt, raw_buf)
+                    else:
+                        pending_key_ptrs.setdefault(salt, set()).add(key_ptr)
+
+        # Pass 3B: locate codec_ctx holding (kdf_salt*, hmac_kdf_salt*) and recover keys
+        for region in regions:
+            if len(found_bytes) >= len(targets):
+                break
+            for base_addr, chunk in self._iter_region_chunks_with_addr(mem_fd, region):
+                if len(found_bytes) >= len(targets):
+                    break
+                chunk_len = len(chunk)
+                for needle, entries in search_by_salt_ptr.items():
+                    active = [(s, hs) for s, hs in entries if _has_pending(s)]
+                    if not active:
+                        continue
+                    pos = 0
+                    while True:
+                        idx = chunk.find(needle, pos)
+                        if idx == -1:
+                            break
+                        pos = idx + 1
+                        if idx + 16 > chunk_len:
+                            continue
+                        next_ptr = struct.unpack_from("<Q", chunk, idx + 8)[0]
+                        for s, h_set in active:
+                            if next_ptr in h_set:
+                                _inspect_codec_ctx(s, base_addr + idx, chunk, idx)
+
+                for needle, entries in search_by_hmac_ptr.items():
+                    active = [(s, ss) for s, ss in entries if _has_pending(s)]
+                    if not active:
+                        continue
+                    pos = 0
+                    while True:
+                        idx = chunk.find(needle, pos)
+                        if idx == -1:
+                            break
+                        pos = idx + 1
+                        if idx < 8:
+                            continue
+                        prev_ptr = struct.unpack_from("<Q", chunk, idx - 8)[0]
+                        for s, s_set in active:
+                            if prev_ptr in s_set:
+                                _inspect_codec_ctx(s, base_addr + idx - 8, chunk, idx - 8)
+
+        if process_mask is not None and pending_key_ptrs and len(found_bytes) < len(targets):
+            _flush_pending_with_mask(process_mask)
+
+    def _iter_region_chunks_with_addr(self, mem_fd: int, region: MemoryRegion):
         pos = region.start
         step = self.chunk_size
         overlap = self.chunk_overlap
@@ -585,7 +1056,11 @@ class KeyExtractor:
                 break
             if not data:
                 break
-            yield data
+            yield pos, data
             if pos + len(data) >= region.end:
                 break
             pos += step
+
+    def _iter_region_chunks(self, mem_fd: int, region: MemoryRegion):
+        for _, data in self._iter_region_chunks_with_addr(mem_fd, region):
+            yield data

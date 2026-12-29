@@ -52,6 +52,7 @@ services:
     environment:
       WECHAT_PROXY: ${WECHAT_PROXY:-}
       WECHAT_V4L2_DEVICE: ${WECHAT_V4L2_DEVICE:-}
+      WECHAT_DAT_AES_KEY: ${WECHAT_DAT_AES_KEY:-}
       TZ: ${TZ:-Asia/Shanghai}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       NO_AT_BRIDGE: "0"

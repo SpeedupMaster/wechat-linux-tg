@@ -140,6 +140,7 @@ class DBWatcher:
         bootstrap_from_zero: bool = False,
         dat_xor_key: int | None = None,
         dat_aes_key: bytes | None = None,
+        ensure_dat_aes_key_fn: Callable[[], bytes | None] | None = None,
         self_wxid: str = "",
         self_nickname: str = "",
     ) -> None:
@@ -152,6 +153,8 @@ class DBWatcher:
         self.bootstrap_from_zero = bool(bootstrap_from_zero)
         self.dat_xor_key = dat_xor_key
         self.dat_aes_key = dat_aes_key
+        self.ensure_dat_aes_key_fn = ensure_dat_aes_key_fn
+        self._last_dat_aes_probe_at: float = 0.0
 
         self.is_ready: bool = False
         self.self_wxid: str = self_wxid
@@ -1000,12 +1003,26 @@ class DBWatcher:
                     else:
                         full_path = full_path or cand
 
-        # 2. Search by MD5 / filename / svr_id under media_root and sibling emoticon/FileStorage directories
+        # 2. Search by MD5 / local_stem / filename / svr_id under media_root and sibling emoticon/FileStorage dirs
         media_meta = data.get("media") or {}
-        md5 = str(media_meta.get("md5") or media_hints.get("md5") or "").strip().lower()
-        filename = str(media_meta.get("filename") or media_hints.get("filename") or "").strip()
-        svr_id = str(data.get("svr_id") or "").strip()
-        search_tokens = [tok.lower() for tok in (md5, filename, svr_id) if tok]
+        search_tokens: list[str] = []
+
+        def _add_token(val: Any) -> None:
+            tok = str(val or "").strip().lower()
+            if tok and tok not in search_tokens:
+                search_tokens.append(tok)
+
+        _add_token(media_meta.get("md5"))
+        _add_token(media_hints.get("md5"))
+        for extra_md5 in media_hints.get("md5s") or ():
+            _add_token(extra_md5)
+        for raw_s in media_hints.get("strings") or ():
+            st = str(raw_s or "").strip()
+            if len(st) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in st):
+                _add_token(st)
+        _add_token(media_meta.get("filename"))
+        _add_token(media_hints.get("filename"))
+        _add_token(data.get("svr_id"))
 
         if search_tokens and (full_path is None or thumb_path is None):
             search_roots: list[Path] = []
@@ -1616,6 +1633,8 @@ class DBWatcher:
             return None
 
         actual_is_dat = bool(is_dat) or self._is_dat_file(path)
+        if actual_is_dat:
+            self._maybe_ensure_dat_aes_key(path)
         resolved_mime = mime or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         return {
             "msg_uid": msg_uid,
@@ -1631,6 +1650,29 @@ class DBWatcher:
             "aes_key": self.dat_aes_key,
             "meta": json.loads(meta_json) if meta_json else {},
         }
+
+    def _maybe_ensure_dat_aes_key(self, path: Path) -> None:
+        """Lazily recover V4 V2 `.dat` 16-byte AES key on first V2 file access if still unset."""
+        if self.dat_aes_key is not None or self.ensure_dat_aes_key_fn is None:
+            return
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(6)
+        except OSError:
+            return
+        if head != V4_MAGIC_V2:
+            return
+        now = time.monotonic()
+        if (now - self._last_dat_aes_probe_at) < 10.0:
+            return
+        self._last_dat_aes_probe_at = now
+        try:
+            recovered = self.ensure_dat_aes_key_fn()
+        except Exception as exc:
+            logger.debug("On-demand V4 V2 .dat AES key extraction failed: %s", exc)
+            return
+        if recovered is not None and len(recovered) == 16:
+            self.dat_aes_key = recovered
 
     def resolve_history_item_media(
         self,
@@ -1854,6 +1896,9 @@ class DBWatcher:
                     or mimetypes.guess_type(chosen.name)[0]
                     or "application/octet-stream"
                 )
+
+        if actual_is_dat:
+            self._maybe_ensure_dat_aes_key(chosen)
 
         return {
             "msg_uid": uid_s,

@@ -2210,6 +2210,162 @@ async def test_server_history_item_media_streaming_and_range(tmp_path: Path) -> 
         await server.stop()
 
 
+def test_read_active_chat_title_wechat_4_1_13_29_english_maximized_layout() -> None:
+    """Issue #2-4: 1280x800 English maximized WeChat 4.1.13.29 header title at x=317 & Restore button."""
+    tree = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="tool bar", name="Navigation", bounds=(1, 1, 60, 798)),
+            AtspiNode(
+                role="list",
+                name="Chats",
+                bounds=(61, 81, 240, 718),
+                children=[
+                    AtspiNode(role="label", name="09:42", text="09:42", bounds=(255, 90, 40, 16)),
+                ],
+            ),
+            AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 578)),
+            AtspiNode(role="label", name="测试群 (12)", text="测试群 (12)", bounds=(317, 47, 56, 18)),
+            AtspiNode(role="push button", name="Pin", bounds=(1103, 1, 44, 32)),
+            AtspiNode(role="push button", name="Minimize", bounds=(1147, 1, 44, 32)),
+            AtspiNode(role="push button", name="Restore", bounds=(1191, 1, 44, 32)),
+            AtspiNode(role="push button", name="Close", bounds=(1235, 1, 44, 32)),
+            AtspiNode(role="push button", name="Voice Call", bounds=(1199, 42, 28, 28)),
+            AtspiNode(role="push button", name="Chat Info", bounds=(1235, 42, 28, 28)),
+        ],
+    )
+    assert read_active_chat_title(tree) == "测试群 (12)"
+
+    # Geometric fallback (no named Messages/Chats lists) still reads label at x=317
+    tree_no_lists = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="label", name="Alice", text="Alice", bounds=(317, 47, 56, 18)),
+            AtspiNode(role="push button", name="Restore", bounds=(1191, 1, 44, 32)),
+            AtspiNode(role="push button", name="Voice Call", bounds=(1199, 42, 28, 28)),
+        ],
+    )
+    assert read_active_chat_title(tree_no_lists) == "Alice"
+
+    # When no chat is open, window/header control buttons must never be misread as chat title
+    empty_chat_tree = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(role="push button", name="Unpin", bounds=(1103, 1, 44, 32)),
+            AtspiNode(role="push button", name="Restore", bounds=(1191, 1, 44, 32)),
+            AtspiNode(role="push button", name="还原", bounds=(1191, 1, 44, 32)),
+            AtspiNode(role="push button", name="Unmaximize", bounds=(1191, 1, 44, 32)),
+            AtspiNode(role="push button", name="Voice Call", bounds=(1199, 42, 28, 28)),
+            AtspiNode(role="push button", name="Video Call", bounds=(1160, 42, 28, 28)),
+            AtspiNode(role="push button", name="Search Chat History", bounds=(1120, 42, 28, 28)),
+        ],
+    )
+    assert read_active_chat_title(empty_chat_tree) is None
+
+
+async def test_db_watcher_on_demand_v4_v2_dat_aes_key_and_daemon_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #2-3 runtime wiring: DBWatcher recovers V4 V2 AES key on demand & Daemon loads cached key."""
+    import struct
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    from wechat_box.__main__ import DaemonConfig, WeChatBoxDaemon
+    from wechat_box.dat_decrypt import V4_MAGIC_V2, decrypt_dat_file
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.key_extractor import KeyExtractor
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+
+    monkeypatch.delenv("WECHAT_DAT_AES_KEY", raising=False)
+
+    wechat_home = tmp_path / "wechat_home"
+    account_root = wechat_home / "xwechat_files" / "wxid_demo_v2"
+    db_storage = account_root / "db_storage"
+    img_dir = account_root / "msg" / "attach" / "aaaabbbbccccddddeeeeffff00001111" / "2026-12" / "Img"
+    db_storage.mkdir(parents=True)
+    img_dir.mkdir(parents=True)
+
+    aes_key = b"1122334455667788"
+    jpg_plain = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x42" * 20 + b"\xff\xd9"
+    enc = Cipher(algorithms.AES(aes_key), modes.ECB()).encryptor()
+    aes_ct = enc.update(jpg_plain[:16]) + enc.finalize()
+    v2_bytes = V4_MAGIC_V2 + struct.pack("<II", 16, 0) + b"\x00" + aes_ct + jpg_plain[16:]
+    dat_path = img_dir / "v2_sample_t.dat"
+    dat_path.write_bytes(v2_bytes)
+
+    # 1. DBWatcher invokes ensure_dat_aes_key_fn on first V4 V2 .dat access
+    probe_calls = 0
+
+    def _ensure_key() -> bytes:
+        nonlocal probe_calls
+        probe_calls += 1
+        return aes_key
+
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=account_root,
+        ensure_dat_aes_key_fn=_ensure_key,
+    )
+    try:
+        watcher._record_media_index(
+            {
+                "msg_uid": "wxid_alice:42",
+                "thread_id": "wxid_alice",
+                "local_id": 42,
+                "msg_type": "image",
+                "media": {"filename": "v2.jpg", "mime": "image/jpeg"},
+            },
+            None,
+            dat_path,
+        )
+        info = watcher.resolve_media("wxid_alice:42", tier="thumb")
+        assert info is not None
+        assert info["aes_key"] == aes_key
+        assert probe_calls == 1
+        plain_out, mime = decrypt_dat_file(info["path"], aes_key=info["aes_key"])
+        assert plain_out == jpg_plain
+        assert mime == "image/jpeg"
+
+        # Cached on watcher; second lookup does not re-probe
+        info2 = watcher.resolve_media("wxid_alice:42", tier="thumb")
+        assert info2 is not None and info2["aes_key"] == aes_key
+        assert probe_calls == 1
+    finally:
+        await watcher.stop()
+        pool.close()
+
+    # 2. WeChatBoxDaemon loads cached dat_aes_key.json into DBWatcher at startup
+    keys_cache = wechat_home / ".wxbridge" / "db_keys.json"
+    KeyExtractor(db_storage, keys_cache).save_cached_dat_aes_key(aes_key)
+    cfg = DaemonConfig(
+        wechat_home=wechat_home,
+        sock_path=None,
+        tcp_host="127.0.0.1",
+        tcp_port=0,
+        token="v2-daemon-tok",
+        staging_dir=tmp_path / "staging",
+    )
+    daemon = WeChatBoxDaemon(cfg)
+    try:
+        assert daemon._watcher.dat_aes_key == aes_key
+        assert daemon._watcher.ensure_dat_aes_key_fn is not None
+    finally:
+        daemon._watcher._event_conn.close()
+        daemon._pool.close()
+
+
+
+
 
 
 

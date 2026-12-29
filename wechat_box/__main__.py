@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import signal
+import threading
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -283,6 +284,7 @@ class WeChatBoxDaemon:
         self._watcher_started = False
         self._keys_cache_path = config.db_keys_path or (config.wechat_home / ".wxbridge" / "db_keys.json")
         self._event_db_path = config.wechat_home / ".wxbridge" / "events.db"
+        self._dat_key_lock = threading.Lock()
 
         self._init_watcher_placeholder()
 
@@ -324,13 +326,22 @@ class WeChatBoxDaemon:
         )
 
     def _init_watcher_placeholder(self) -> None:
+        from wechat_box.dat_decrypt import parse_v4_aes_key
         from wechat_box.db_watcher import DBWatcher
+        from wechat_box.key_extractor import KeyExtractor
         from wechat_box.sqlcipher_pool import SQLCipherPool
 
         self._event_db_path.parent.mkdir(parents=True, exist_ok=True)
         initial_db_dir = discover_db_storage_dir(self.config.wechat_home) or (
             self.config.wechat_home / "xwechat_files"
         )
+        initial_dat_aes_key = parse_v4_aes_key(os.environ.get("WECHAT_DAT_AES_KEY", ""))
+        if initial_dat_aes_key is None:
+            initial_dat_aes_key = KeyExtractor(
+                db_storage_dir=initial_db_dir,
+                keys_cache_path=self._keys_cache_path,
+            ).load_cached_dat_aes_key()
+
         self._pool = SQLCipherPool(db_storage_dir=initial_db_dir, keys={})
         self._watcher = DBWatcher(
             pool=self._pool,
@@ -339,7 +350,31 @@ class WeChatBoxDaemon:
             poll_interval=self.config.wal_poll_interval,
             media_wait_timeout=self.config.media_wait_timeout,
             max_events=self.config.event_ring_capacity,
+            dat_aes_key=initial_dat_aes_key,
+            ensure_dat_aes_key_fn=self._ensure_dat_aes_key,
         )
+
+    def _ensure_dat_aes_key(self) -> bytes | None:
+        """Read-only extraction/loading of the V4 V2 `.dat` 16-byte AES key (thread-safe)."""
+        if self._watcher is not None and self._watcher.dat_aes_key is not None:
+            return self._watcher.dat_aes_key
+        with self._dat_key_lock:
+            if self._watcher is not None and self._watcher.dat_aes_key is not None:
+                return self._watcher.dat_aes_key
+            from wechat_box.key_extractor import KeyExtractor
+
+            pid = self.supervisor.wechat_pid
+            db_dir = discover_db_storage_dir(self.config.wechat_home)
+            if db_dir is None:
+                return None
+            extractor = KeyExtractor(db_storage_dir=db_dir, keys_cache_path=self._keys_cache_path)
+            if pid is None:
+                key = extractor.load_cached_dat_aes_key()
+            else:
+                key = extractor.extract_dat_aes_key_for_pid(pid, media_root=db_dir.parent)
+            if key is not None and self._watcher is not None:
+                self._watcher.dat_aes_key = key
+            return key
 
     @staticmethod
     def _discover_db_files(db_dir: Path | None) -> frozenset[str]:
@@ -413,6 +448,11 @@ class WeChatBoxDaemon:
                         await self._watcher.start()
                         self._watcher_started = True
                         logger.info("DBWatcher started for %s", db_dir)
+
+                    if self._watcher.dat_aes_key is None:
+                        dat_key = await loop.run_in_executor(None, self._ensure_dat_aes_key)
+                        if dat_key is not None:
+                            logger.info("Recovered V4 V2 .dat AES-128-ECB key")
                 else:
                     poll_interval = base_interval
             except asyncio.CancelledError:
