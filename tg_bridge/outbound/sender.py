@@ -1,0 +1,813 @@
+"""Outgoing Telegram -> WeChat text, media, voice, location & echo-guard pipeline."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import shutil
+import tempfile
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from telethon.tl import types
+
+from ..client import TargetMismatchError, VoiceUnavailableError, WeChatdError
+from ..formatting import (
+    build_wechat_quote_prefix,
+    convert_unicode_to_wechat_emojis,
+    escape_html,
+)
+from ..forwards import (
+    ForwardEntry,
+    extract_tg_fwd_info,
+    extract_tg_media_uid,
+    extract_tg_msg_date,
+)
+from ..geocoding import format_outgoing_location_text
+from ..media import (
+    MediaConversionError,
+    is_static_image_document,
+    tg_sticker_to_png_or_gif,
+    tg_voice_to_wav_segments,
+)
+from ..tgtransfer import download_file_fast
+from ..utils.tg_helpers import extract_topic_and_reply
+from .albums import _TgOutAlbumEntry
+
+log = logging.getLogger(__name__)
+
+OUTGOING_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024  # 8 MiB
+
+
+class OutboundSenderMixin:
+    """Outgoing Telegram -> WeChat delivery & inflight echo race guard composed into `BridgeCore`."""
+
+    # --- self-sent deduplication race guard -------------------------------
+    def _begin_inflight_send(self, thread_id: str) -> asyncio.Event:
+        ev = asyncio.Event()
+        self._inflight_sends.setdefault(thread_id, []).append(ev)
+        return ev
+
+    def _end_inflight_send(self, thread_id: str, ev: asyncio.Event) -> None:
+        ev.set()
+        lst = self._inflight_sends.get(thread_id)
+        if lst:
+            with contextlib.suppress(ValueError):
+                lst.remove(ev)
+            if not lst:
+                self._inflight_sends.pop(thread_id, None)
+
+    async def _wait_inflight_sends(self, thread_id: str, *, timeout: float | None = None) -> None:
+        """Wait for any actively in-flight outbound sends on `thread_id` (returns in 0ms when none active)."""
+        events = list(self._inflight_sends.get(thread_id) or ())
+        if not events:
+            return
+        max_wait = float(self.config.inflight_send_wait_sec if timeout is None else timeout)
+        deadline = time.monotonic() + max(0.05, max_wait)
+        while True:
+            events = list(self._inflight_sends.get(thread_id) or ())
+            if not events:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(asyncio.gather(*(e.wait() for e in events)), timeout=remaining)
+            except TimeoutError:
+                return
+
+    async def _extract_group_mentions(self, thread_id: str, text: str) -> list[dict[str, str]]:
+        if not thread_id.endswith("@chatroom") or "@" not in text:
+            return []
+        members = await self.get_group_members(thread_id)
+        if not members:
+            return []
+
+        mentions: list[dict[str, str]] = []
+        seen: set[str] = set()
+        candidates = sorted(
+            members,
+            key=lambda m: max(len(str(m.get("display_name") or "")), len(str(m.get("nickname") or ""))),
+            reverse=True,
+        )
+        for m in candidates:
+            wxid = str(m.get("wxid") or "").strip()
+            if not wxid or wxid in seen:
+                continue
+            disp = str(m.get("display_name") or m.get("nickname") or "").strip()
+            nick = str(m.get("nickname") or "").strip()
+            matched_name = ""
+            if disp and f"@{disp}" in text:
+                matched_name = disp
+            elif nick and f"@{nick}" in text:
+                matched_name = nick
+            if matched_name:
+                seen.add(wxid)
+                mentions.append({"wxid": wxid, "display_name": disp or matched_name})
+        return mentions
+
+    def _build_reply_quote_prefix(
+        self,
+        tg_chat: int,
+        reply_to_msg_id: int | None,
+        *,
+        reply_sender_name: str = "",
+        reply_text: str = "",
+    ) -> str:
+        if not reply_to_msg_id:
+            return ""
+        if self.store.thread_for_topic(tg_chat, reply_to_msg_id) is not None:
+            return ""
+        snippet = self._msg_snippets.get((tg_chat, int(reply_to_msg_id)))
+        mapped = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side="user")
+        if snippet is None and mapped is None and not reply_text:
+            return ""
+        who = (snippet[0] if snippet and snippet[0] else reply_sender_name) or "对方"
+        excerpt = (snippet[1] if snippet and snippet[1] else reply_text) or "[消息]"
+        return build_wechat_quote_prefix(who, excerpt)
+
+    def _resolve_reply_wx_target(
+        self,
+        tg_chat: int,
+        thread_id: str,
+        reply_to_msg_id: int | None,
+    ) -> tuple[str, str]:
+        """Resolve `(wx_msg_uid, wx_svr_id)` for native WeChat `49/57` quote reply when mapped."""
+        if not reply_to_msg_id or not self.config.native_quote_reply:
+            return ("", "")
+        if self.store.thread_for_topic(tg_chat, int(reply_to_msg_id)) is not None:
+            return ("", "")
+        entry = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side="bot") or self.store.wx_entry_for_tg(
+            tg_chat, int(reply_to_msg_id), side="user"
+        )
+        if not entry or entry[0] != thread_id:
+            return ("", "")
+        return (str(entry[1] or ""), str(entry[2] or ""))
+
+    def _normalize_outgoing_text(self, text: str) -> str:
+        if self.config.emoji_to_wechat:
+            return convert_unicode_to_wechat_emojis(text or "")
+        return text or ""
+
+    def _classify_outgoing_wx_media(
+        self,
+        media_kind: str,
+        media_mime: str,
+        media_filename: str,
+        media_bytes: bytes | Path,
+    ) -> tuple[str, str]:
+        if media_kind == "photo":
+            wx_kind = "image"
+        elif media_kind == "video":
+            wx_kind = "video"
+        elif isinstance(media_bytes, bytes) and is_static_image_document(media_mime, media_filename, media_bytes):
+            wx_kind = "image"
+        elif isinstance(media_bytes, Path):
+            head = b""
+            size = 0
+            with contextlib.suppress(OSError):
+                size = media_bytes.stat().st_size
+                if size <= 25 * 1024 * 1024:
+                    with media_bytes.open("rb") as fh:
+                        head = fh.read(65536)
+            wx_kind = "image" if (head and size <= 25 * 1024 * 1024 and is_static_image_document(media_mime, media_filename, head)) else "file"
+        else:
+            wx_kind = "file"
+        fname = media_filename or (
+            "photo.jpg" if wx_kind == "image" else ("video.mp4" if wx_kind == "video" else "file.bin")
+        )
+        return wx_kind, fname
+
+    async def _classify_outgoing_wx_media_async(
+        self,
+        media_kind: str,
+        media_mime: str,
+        media_filename: str,
+        media_data: bytes | Path,
+    ) -> tuple[str, str]:
+        if media_kind in ("photo", "video"):
+            return self._classify_outgoing_wx_media(media_kind, media_mime, media_filename, media_data)
+        return await asyncio.to_thread(
+            self._classify_outgoing_wx_media,
+            media_kind,
+            media_mime,
+            media_filename,
+            media_data,
+        )
+
+    def _record_outgoing_wx_mapping(
+        self,
+        *,
+        tg_chat: int,
+        tg_msg_id: int,
+        side: str,
+        thread_id: str,
+        msg_uid: str,
+        svr_id: str,
+        text: str = "",
+    ) -> None:
+        with self.store._tx():
+            if svr_id:
+                self.store.add_sent(thread_id, svr_id)
+            self.store.map_message(tg_chat, side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
+            if int(tg_chat) < -1000000000000:
+                other_side = "bot" if side == "user" else "user"
+                self.store.map_message(tg_chat, other_side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
+        if text:
+            self._remember_snippet(tg_chat, tg_msg_id, "我", text)
+
+    async def handle_tg_outgoing(
+        self,
+        *,
+        tg_chat: int,
+        tg_msg_id: int,
+        text: str = "",
+        tg_topic: int = 0,
+        reply_to_msg_id: int | None = None,
+        reply_sender_name: str = "",
+        reply_text: str = "",
+        media_kind: str | None = None,  # photo | sticker | video | document | voice | location
+        media_bytes: bytes | Path | None = None,
+        media_filename: str = "",
+        media_mime: str = "",
+        voice_duration: float = 0.0,
+        location: tuple[float, float, str] | tuple[float, float, str, str] | None = None,
+        side: str = "user",
+        grouped_id: str | int | None = None,
+    ) -> dict[str, Any] | None:
+        """Forward an outgoing Telegram message to WeChat via `wechatd` with echo dedup guard."""
+        if (text or "").lstrip().startswith("//"):
+            return None
+
+        thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+        if not thread_id:
+            return None
+
+        gid_clean = str(grouped_id).strip() if grouped_id is not None else ""
+        if (
+            gid_clean
+            and self.config.tg_album_window_sec > 0
+            and media_kind in ("photo", "video", "document")
+            and isinstance(media_bytes, bytes)
+        ):
+            await self._enqueue_tg_outgoing_album_item(
+                grouped_id=gid_clean,
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                entry=_TgOutAlbumEntry(
+                    tg_msg_id=int(tg_msg_id),
+                    side=side,
+                    media_kind=media_kind,
+                    media_bytes=media_bytes,
+                    media_filename=media_filename,
+                    media_mime=media_mime,
+                    text=text,
+                    reply_to_msg_id=reply_to_msg_id,
+                    reply_sender_name=reply_sender_name,
+                    reply_text=reply_text,
+                ),
+            )
+            return {"status": "buffered_album", "grouped_id": gid_clean}
+
+        if (int(tg_chat), int(tg_topic)) in self._tg_out_albums or (
+            int(tg_chat),
+            int(tg_topic),
+        ) in self._tg_out_album_inflight:
+            await self.flush_tg_outgoing_album(tg_chat, tg_topic)
+        if self.forwards.has_pending(tg_chat, tg_topic):
+            await self.flush_tg_forwards(tg_chat, tg_topic)
+
+        inflight_ev = self._begin_inflight_send(thread_id)
+        try:
+            res: dict[str, Any] | None = None
+            norm_caption = self._normalize_outgoing_text(text)
+            if media_kind == "location" and location is not None:
+                loc_text = await self.format_outgoing_location(location)
+                if norm_caption:
+                    loc_text = f"{loc_text}\n{norm_caption}"
+                quote_prefix = self._build_reply_quote_prefix(
+                    tg_chat,
+                    reply_to_msg_id,
+                    reply_sender_name=reply_sender_name,
+                    reply_text=reply_text,
+                )
+                r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, reply_to_msg_id)
+                loc_kw: dict[str, Any] = {"quote_prefix": quote_prefix}
+                if r_uid:
+                    loc_kw["reply_msg_uid"] = r_uid
+                if r_svr:
+                    loc_kw["reply_svr_id"] = r_svr
+                res = await self.wechat.send_text(thread_id, loc_text, **loc_kw)
+            elif media_kind == "voice" and media_bytes is not None:
+                raw_voice = (
+                    await asyncio.to_thread(media_bytes.read_bytes) if isinstance(media_bytes, Path) else media_bytes
+                )
+                res = await self._send_outgoing_voice(
+                    thread_id,
+                    raw_voice,
+                    voice_duration=voice_duration,
+                    caption=norm_caption,
+                )
+            elif media_kind == "sticker" and media_bytes is not None:
+                raw_stk = (
+                    await asyncio.to_thread(media_bytes.read_bytes) if isinstance(media_bytes, Path) else media_bytes
+                )
+                conv_bytes, conv_name, wx_kind = await tg_sticker_to_png_or_gif(
+                    raw_stk,
+                    media_mime,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                )
+                res = await self.wechat.send_media(
+                    thread_id,
+                    wx_kind,
+                    conv_bytes,
+                    filename=conv_name,
+                    caption=norm_caption,
+                )
+            elif media_kind in ("photo", "video", "document") and media_bytes is not None:
+                wx_kind, fname = await self._classify_outgoing_wx_media_async(
+                    media_kind,
+                    media_mime,
+                    media_filename,
+                    media_bytes,
+                )
+                res = await self.wechat.send_media(
+                    thread_id,
+                    wx_kind,
+                    media_bytes,
+                    filename=fname,
+                    caption=norm_caption,
+                )
+            else:
+                out_text = norm_caption
+                quote_prefix = self._build_reply_quote_prefix(
+                    tg_chat,
+                    reply_to_msg_id,
+                    reply_sender_name=reply_sender_name,
+                    reply_text=reply_text,
+                )
+                r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, reply_to_msg_id)
+                mentions = await self._extract_group_mentions(thread_id, out_text)
+                txt_kw: dict[str, Any] = {
+                    "quote_prefix": quote_prefix,
+                    "mentions": mentions,
+                }
+                if r_uid:
+                    txt_kw["reply_msg_uid"] = r_uid
+                if r_svr:
+                    txt_kw["reply_svr_id"] = r_svr
+                res = await self.wechat.send_text(
+                    thread_id,
+                    out_text,
+                    **txt_kw,
+                )
+                if reply_to_msg_id:
+                    self._outgoing_reply_ctx[(int(tg_chat), int(tg_msg_id))] = (
+                        int(reply_to_msg_id),
+                        reply_sender_name,
+                        reply_text,
+                    )
+                    while len(self._outgoing_reply_ctx) > 500:
+                        self._outgoing_reply_ctx.popitem(last=False)
+
+            if res:
+                svr_id = str(res.get("svr_id") or "")
+                msg_uid = str(res.get("msg_uid") or "")
+                self._record_outgoing_wx_mapping(
+                    tg_chat=tg_chat,
+                    tg_msg_id=tg_msg_id,
+                    side=side,
+                    thread_id=thread_id,
+                    msg_uid=msg_uid,
+                    svr_id=svr_id,
+                    text=text,
+                )
+            return res
+        except TargetMismatchError as exc:
+            await self.bot.send_message(
+                tg_chat,
+                f"⛔ 发送已中止（防发错群校验未通过）：<code>{escape_html(exc.message)}</code>",
+                reply_to=tg_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except WeChatdError as exc:
+            await self.bot.send_message(
+                tg_chat,
+                f"❌ 发送到微信失败：<code>{escape_html(exc.message)}</code>",
+                reply_to=tg_msg_id,
+                parse_mode="html",
+            )
+            return None
+        finally:
+            self._end_inflight_send(thread_id, inflight_ev)
+
+    async def _send_outgoing_voice(
+        self,
+        thread_id: str,
+        media_bytes: bytes,
+        *,
+        voice_duration: float = 0.0,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Send an outgoing TG voice note as native WeChat voice bar(s), falling back to `.m4a`/`.mp3`."""
+        import tg_bridge.core as _core_mod
+
+        if self.voice_send_hook is not None:
+            hook_res = await self.voice_send_hook.send_voice(thread_id, media_bytes, voice_duration)
+            if hook_res is not None:
+                return hook_res
+
+        max_native_sec = float(self.config.native_voice_max_sec)
+        within_duration_cap = max_native_sec <= 0 or voice_duration <= max_native_sec
+
+        if self.config.native_voice_out and within_duration_cap:
+            sent_any_segment = False
+            try:
+                segments = await tg_voice_to_wav_segments(media_bytes, ffmpeg_bin=self.ffmpeg_bin)
+                total_seg_dur = sum(dur for _, dur in segments)
+                if max_native_sec <= 0 or total_seg_dur <= max_native_sec + 2.0:
+                    last_res: dict[str, Any] | None = None
+                    for idx, (seg_wav, _seg_dur) in enumerate(segments):
+                        seg_res = await self.wechat.send_voice(
+                            thread_id,
+                            seg_wav,
+                            filename=f"voice_{idx + 1}.wav",
+                        )
+                        sent_any_segment = True
+                        seg_svr = str(seg_res.get("svr_id") or "")
+                        if seg_svr:
+                            self.store.add_sent(thread_id, seg_svr)
+                        last_res = seg_res
+
+                    if caption.strip():
+                        cap_res = await self.wechat.send_text(
+                            thread_id,
+                            self._normalize_outgoing_text(caption.strip()),
+                        )
+                        cap_svr = str(cap_res.get("svr_id") or "")
+                        if cap_svr:
+                            self.store.add_sent(thread_id, cap_svr)
+
+                    if last_res is not None:
+                        return last_res
+            except (VoiceUnavailableError, MediaConversionError) as exc:
+                if sent_any_segment:
+                    raise
+                log.warning(
+                    "Native WeChat voice bar unavailable (%s); falling back to .%s file attachment",
+                    exc,
+                    self.config.voice_out_format,
+                )
+
+        audio_bytes, audio_name = await _core_mod.tg_voice_to_audio_file(
+            media_bytes,
+            fmt=self.config.voice_out_format,
+            ffmpeg_bin=self.ffmpeg_bin,
+        )
+        return await self.wechat.send_media(
+            thread_id,
+            "file",
+            audio_bytes,
+            filename=audio_name,
+            caption=caption,
+        )
+
+    @staticmethod
+    def _sender_display_name(sender: Any) -> str:
+        if sender is None:
+            return ""
+        first = str(getattr(sender, "first_name", "") or "").strip()
+        last = str(getattr(sender, "last_name", "") or "").strip()
+        full = " ".join(p for p in (first, last) if p).strip()
+        if full:
+            return full
+        return str(getattr(sender, "title", "") or getattr(sender, "username", "") or "").strip()
+
+    async def flush_tg_forwards(self, tg_chat: int, tg_topic: int = 0) -> dict[str, Any] | None:
+        """Flush any buffered native Telegram forward batch for `(tg_chat, tg_topic)` immediately."""
+        return await self.forwards.flush(tg_chat, tg_topic)
+
+    def _download_fast_kwargs(self) -> dict[str, Any]:
+        return {
+            "workers": self.config.transfer_parallel_connections,
+            "part_size": self.config.transfer_part_size_bytes,
+        }
+
+    async def handle_telethon_outgoing_event(self, event: Any, *, via_bot: bool = False) -> dict[str, Any] | None:
+        """Adapter converting a real Telethon `events.NewMessage.Event` into `handle_tg_outgoing`."""
+        msg = event.message
+        tg_chat = int(event.chat_id)
+        tg_msg_id = int(msg.id)
+
+        action = getattr(msg, "action", None)
+        if action is not None:
+            mig_to = getattr(action, "channel_id", None)
+            if isinstance(action, types.MessageActionChatMigrateTo) and mig_to:
+                self.handle_chat_migration(tg_chat, int(f"-100{mig_to}"))
+                return None
+            mig_from = getattr(action, "chat_id", None)
+            if isinstance(action, types.MessageActionChannelMigrateFrom) and mig_from:
+                self.handle_chat_migration(-abs(int(mig_from)), tg_chat)
+                return None
+            return None
+
+        await self._ensure_bot_identity()
+        sender_id = getattr(msg, "sender_id", None)
+        if sender_id is None:
+            sender_id = getattr(event, "sender_id", None)
+        if self._bot_id is not None and sender_id == self._bot_id:
+            return None
+
+        if via_bot:
+            owner = self.store.owner
+            if owner is None or sender_id is None or int(sender_id) != int(owner):
+                return None
+
+        fwd_info = extract_tg_fwd_info(msg)
+        text = str(getattr(msg, "raw_text", "") or "")
+        if fwd_info is None and (text.startswith("/") or text.lstrip().startswith("//")):
+            return None
+
+        if not self._claim_tg_msg(tg_chat, tg_msg_id):
+            return None
+
+        tg_topic, reply_to_msg_id = extract_topic_and_reply(msg)
+        downloader = self.bot if via_bot else (self.user or self.bot)
+        side = "bot" if via_bot else "user"
+        dl_kw = self._download_fast_kwargs()
+
+        if fwd_info is not None:
+            if (int(tg_chat), int(tg_topic)) in self._tg_out_albums or (
+                int(tg_chat),
+                int(tg_topic),
+            ) in self._tg_out_album_inflight:
+                await self.flush_tg_outgoing_album(tg_chat, tg_topic)
+            thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+            if not thread_id:
+                return None
+
+            f_kind: str | None = None
+            f_fname = ""
+            f_mime = ""
+            f_voice_dur = 0.0
+            f_loc: tuple[float, float, str] | tuple[float, float, str, str] | None = None
+            f_dl: Callable[[], Awaitable[bytes]] | None = None
+
+            if getattr(msg, "geo", None) is not None:
+                f_kind = "location"
+                geo = msg.geo
+                venue_obj = getattr(msg, "venue", None)
+                v_title = str(getattr(venue_obj, "title", "") or "")
+                v_addr = str(getattr(venue_obj, "address", "") or "")
+                f_loc = (float(geo.lat), float(geo.long), v_title, v_addr)
+            elif getattr(msg, "voice", None) is not None:
+                f_kind = "voice"
+                for attr in getattr(getattr(msg, "document", None), "attributes", []) or []:
+                    if isinstance(attr, types.DocumentAttributeAudio):
+                        f_voice_dur = float(getattr(attr, "duration", 0) or 0)
+
+                async def _dl_v() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                f_dl = _dl_v
+            elif getattr(msg, "sticker", None) is not None:
+                f_kind = "sticker"
+                f_mime = str(getattr(getattr(msg, "file", None), "mime_type", "image/webp") or "image/webp")
+
+                async def _dl_s() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                f_dl = _dl_s
+            elif getattr(msg, "photo", None) is not None:
+                f_kind = "photo"
+                f_fname = "photo.jpg"
+
+                async def _dl_p() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                f_dl = _dl_p
+            elif getattr(msg, "video", None) is not None:
+                f_kind = "video"
+                f_fname = str(getattr(getattr(msg, "file", None), "name", "") or "video.mp4")
+
+                async def _dl_vid() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                f_dl = _dl_vid
+            elif getattr(msg, "document", None) is not None:
+                f_kind = "document"
+                f_fname = str(getattr(getattr(msg, "file", None), "name", "") or "file.bin")
+                f_mime = str(getattr(getattr(msg, "file", None), "mime_type", "") or "")
+
+                async def _dl_doc() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                f_dl = _dl_doc
+
+            return await self.forwards.enqueue(
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                entry=ForwardEntry(
+                    tg_msg_id=tg_msg_id,
+                    side=side,
+                    msg=msg,
+                    fwd_info=fwd_info,
+                    raw_text=text,
+                    tg_media_kind=f_kind,
+                    tg_media_filename=f_fname,
+                    tg_media_mime=f_mime,
+                    tg_voice_duration=f_voice_dur,
+                    tg_location=f_loc,
+                    download_fn=f_dl,
+                ),
+            )
+
+        reply_sender = ""
+        reply_text = ""
+        if reply_to_msg_id:
+            with contextlib.suppress(Exception):
+                replied = await event.get_reply_message()
+                if replied:
+                    reply_text = str(getattr(replied, "raw_text", "") or "")
+                    sender_obj = getattr(replied, "sender", None)
+                    if sender_obj is None and callable(getattr(replied, "get_sender", None)):
+                        with contextlib.suppress(Exception):
+                            sender_obj = await replied.get_sender()
+                    reply_sender = self._sender_display_name(sender_obj)
+
+        media_kind: str | None = None
+        media_data: bytes | Path | None = None
+        media_filename = ""
+        media_mime = ""
+        voice_duration = 0.0
+        location: tuple[float, float, str] | tuple[float, float, str, str] | None = None
+
+        raw_gid = getattr(msg, "grouped_id", None)
+        gid_clean = str(raw_gid).strip() if raw_gid is not None else ""
+
+        if gid_clean and self.config.tg_album_window_sec > 0:
+            alb_kind: str | None = None
+            alb_fname = ""
+            alb_mime = ""
+            if getattr(msg, "photo", None) is not None:
+                alb_kind = "photo"
+                alb_fname = "photo.jpg"
+            elif getattr(msg, "video", None) is not None:
+                alb_kind = "video"
+                alb_fname = str(getattr(msg.file, "name", "") or "video.mp4")
+            elif (
+                getattr(msg, "document", None) is not None
+                and getattr(msg, "voice", None) is None
+                and getattr(msg, "sticker", None) is None
+            ):
+                alb_kind = "document"
+                alb_fname = str(getattr(msg.file, "name", "") or "file.bin")
+                alb_mime = str(getattr(msg.file, "mime_type", "") or "")
+
+            if alb_kind is not None:
+                thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+                if not thread_id:
+                    return None
+
+                async def _lazy_dl() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                await self._enqueue_tg_outgoing_album_item(
+                    grouped_id=gid_clean,
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    entry=_TgOutAlbumEntry(
+                        tg_msg_id=tg_msg_id,
+                        side="bot" if via_bot else "user",
+                        media_kind=alb_kind,
+                        download_fn=_lazy_dl,
+                        media_filename=alb_fname,
+                        media_mime=alb_mime,
+                        text=text,
+                        reply_to_msg_id=reply_to_msg_id,
+                        reply_sender_name=reply_sender,
+                        reply_text=reply_text,
+                    ),
+                )
+                return {"status": "buffered_album", "grouped_id": gid_clean}
+
+        tmp_out_dir: str | None = None
+        doc_size = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
+        can_stream_out = bool(
+            doc_size > OUTGOING_STREAM_THRESHOLD_BYTES
+            and getattr(self.wechat, "staging_dir", None) is not None
+        )
+
+        try:
+            if getattr(msg, "geo", None) is not None:
+                media_kind = "location"
+                geo = msg.geo
+                venue_obj = getattr(msg, "venue", None)
+                venue_title = str(getattr(venue_obj, "title", "") or "")
+                venue_addr = str(getattr(venue_obj, "address", "") or "")
+                location = (float(geo.lat), float(geo.long), venue_title, venue_addr)
+            elif getattr(msg, "voice", None) is not None:
+                media_kind = "voice"
+                media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
+                for attr in getattr(msg.document, "attributes", []):
+                    if isinstance(attr, types.DocumentAttributeAudio):
+                        voice_duration = float(getattr(attr, "duration", 0) or 0)
+            elif getattr(msg, "sticker", None) is not None:
+                media_kind = "sticker"
+                media_mime = str(getattr(msg.file, "mime_type", "image/webp") or "image/webp")
+                media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
+            elif getattr(msg, "photo", None) is not None:
+                media_kind = "photo"
+                media_filename = "photo.jpg"
+                media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
+            elif getattr(msg, "video", None) is not None:
+                media_kind = "video"
+                media_filename = str(getattr(msg.file, "name", "") or "video.mp4")
+                if can_stream_out:
+                    tmp_out_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="wxbridge_out_")
+                    out_file = Path(tmp_out_dir) / (Path(media_filename).name or "video.mp4")
+                    media_data = await download_file_fast(downloader, msg, out_path=out_file, **dl_kw)
+                else:
+                    media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
+            elif getattr(msg, "document", None) is not None:
+                media_kind = "document"
+                media_filename = str(getattr(msg.file, "name", "") or "file.bin")
+                media_mime = str(getattr(msg.file, "mime_type", "") or "")
+                if can_stream_out:
+                    tmp_out_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="wxbridge_out_")
+                    out_file = Path(tmp_out_dir) / (Path(media_filename).name or "file.bin")
+                    media_data = await download_file_fast(downloader, msg, out_path=out_file, **dl_kw)
+                else:
+                    media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+            out_res = await self.handle_tg_outgoing(
+                tg_chat=tg_chat,
+                tg_msg_id=tg_msg_id,
+                text=text,
+                tg_topic=tg_topic,
+                reply_to_msg_id=reply_to_msg_id,
+                reply_sender_name=reply_sender,
+                reply_text=reply_text,
+                media_kind=media_kind,
+                media_bytes=media_data,
+                media_filename=media_filename,
+                media_mime=media_mime,
+                voice_duration=voice_duration,
+                location=location,
+                side=side,
+            )
+            if out_res and out_res.get("thread_id"):
+                tg_date = extract_tg_msg_date(msg)
+                media_uid = extract_tg_media_uid(msg)
+                text_hash = self.store.normalize_fwd_text_hash(text)
+                if tg_date > 0 and (media_uid or text_hash):
+                    self.store.index_tg_forward(
+                        tg_chat,
+                        side,
+                        tg_msg_id,
+                        tg_date=tg_date,
+                        sender_kind="user",
+                        media_uid=media_uid,
+                        text_hash=text_hash,
+                        wx_thread=str(out_res["thread_id"]),
+                        wx_msg=str(out_res.get("msg_uid") or "") or None,
+                        wx_server=str(out_res.get("svr_id") or "") or None,
+                    )
+            return out_res
+        finally:
+            if tmp_out_dir is not None:
+                await asyncio.to_thread(shutil.rmtree, tmp_out_dir, True)
+
+    async def format_outgoing_location(
+        self,
+        location: tuple[float, float, str] | tuple[float, float, str, str],
+    ) -> str:
+        """Resolve reverse-geocoded POI/address for plain coordinate pins and format WeChat location text."""
+        lat = float(location[0])
+        lng = float(location[1])
+        title = str(location[2] or "").strip() if len(location) >= 3 else ""
+        address = str(location[3] or "").strip() if len(location) >= 4 else ""
+
+        if not title and not address and self.config.location_reverse_geocode:
+            resolved = await self.geocoder.resolve(
+                lat,
+                lng,
+                coord_system=self.config.location_coord_system,
+            )
+            if resolved is not None:
+                title, address = resolved
+
+        return format_outgoing_location_text(
+            lat,
+            lng,
+            title=title,
+            address=address,
+            coord_system=self.config.location_coord_system,
+            include_map_link=self.config.location_map_link,
+        )

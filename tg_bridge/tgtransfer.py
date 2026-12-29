@@ -24,6 +24,52 @@ def _supports_parallel_mtproto(client: Any) -> bool:
     )
 
 
+def _resolve_download_location(
+    media_or_location: Any,
+    file_size: int = 0,
+) -> tuple[Any, int, int | None]:
+    """Extract `(InputFileLocation, resolved_size, dc_id)` from a Telethon `Message`, `Document`, or location."""
+    if isinstance(
+        media_or_location,
+        (
+            types.InputDocumentFileLocation,
+            types.InputPhotoFileLocation,
+            types.InputFileLocation,
+        ),
+    ):
+        return (
+            media_or_location,
+            int(file_size or 0),
+            getattr(media_or_location, "dc_id", None),
+        )
+
+    doc = None
+    if isinstance(media_or_location, types.Document):
+        doc = media_or_location
+    else:
+        doc = getattr(media_or_location, "document", None)
+        if doc is None:
+            media = getattr(media_or_location, "media", None)
+            doc = getattr(media, "document", None)
+
+    if doc is not None:
+        doc_id = getattr(doc, "id", None)
+        access_hash = getattr(doc, "access_hash", None)
+        file_reference = getattr(doc, "file_reference", None)
+        doc_size = int(getattr(doc, "size", 0) or 0)
+        doc_dc = getattr(doc, "dc_id", None)
+        if doc_id is not None and access_hash is not None and file_reference is not None:
+            loc = types.InputDocumentFileLocation(
+                id=int(doc_id),
+                access_hash=int(access_hash),
+                file_reference=bytes(file_reference),
+                thumb_size="",
+            )
+            return loc, int(file_size or doc_size), (int(doc_dc) if doc_dc is not None else None)
+
+    return media_or_location, int(file_size or 0), None
+
+
 async def upload_file_fast(
     client: Any,
     file_data: bytes | Path,
@@ -39,7 +85,7 @@ async def upload_file_fast(
     """
     if isinstance(file_data, Path):
         resolved_name = file_name or file_data.name
-        size = file_data.stat().st_size
+        size = (await asyncio.to_thread(file_data.stat)).st_size
         is_path = True
     else:
         resolved_name = file_name or "file.bin"
@@ -47,8 +93,6 @@ async def upload_file_fast(
         is_path = False
 
     if size <= large_threshold or not _supports_parallel_mtproto(client):
-        if is_path:
-            return await client.upload_file(file_data, file_name=resolved_name)
         return await client.upload_file(file_data, file_name=resolved_name)
 
     part_sz = max(4096, min(PART_SIZE, int(part_size)))
@@ -71,15 +115,19 @@ async def upload_file_fast(
         for _ in range(worker_count):
             queue.put_nowait(None)
 
-        fh = file_data.open("rb") if is_path else None
+        fh = await asyncio.to_thread(file_data.open, "rb") if is_path else None
         read_lock = asyncio.Lock()
+
+        def _read_at_sync(offset: int, length: int) -> bytes:
+            assert fh is not None
+            fh.seek(offset)
+            return fh.read(length)
 
         async def _read_chunk(idx: int) -> bytes:
             offset = idx * part_sz
             if fh is not None:
                 async with read_lock:
-                    fh.seek(offset)
-                    return fh.read(part_sz)
+                    return await asyncio.to_thread(_read_at_sync, offset, part_sz)
             assert isinstance(file_data, bytes)
             return file_data[offset : offset + part_sz]
 
@@ -103,7 +151,7 @@ async def upload_file_fast(
             await asyncio.gather(*(_worker(s) for s in senders))
         finally:
             if fh is not None:
-                fh.close()
+                await asyncio.to_thread(fh.close)
     finally:
         for sender in senders:
             try:
@@ -126,10 +174,13 @@ async def download_file_fast(
 ) -> bytes | Path:
     """Download a file from Telegram, using parallel `upload.GetFileRequest` for large files.
 
-    Falls back cleanly to `client.download_media(...)` for small files or mock clients.
+    Automatically extracts `InputDocumentFileLocation` + `size` + `dc_id` from a Telethon
+    `Message` or `Document` when `size > large_threshold`. When `out_path` is provided, writes
+    each downloaded part directly to disk at `offset` instead of buffering the entire file in RAM.
     """
+    location, resolved_size, loc_dc_id = _resolve_download_location(media_or_location, file_size)
     is_input_location = isinstance(
-        media_or_location,
+        location,
         (
             types.InputDocumentFileLocation,
             types.InputPhotoFileLocation,
@@ -137,7 +188,7 @@ async def download_file_fast(
         ),
     )
 
-    if file_size <= large_threshold or not is_input_location or not _supports_parallel_mtproto(client):
+    if resolved_size <= large_threshold or not is_input_location or not _supports_parallel_mtproto(client):
         if out_path is not None:
             res = await client.download_media(media_or_location, file=str(out_path))
             return Path(res) if res else out_path
@@ -146,11 +197,25 @@ async def download_file_fast(
 
     part_sz = max(4096, min(PART_SIZE, int(part_size)))
     part_sz = (part_sz // 4096) * 4096 or PART_SIZE
-    total_parts = max(1, math.ceil(file_size / part_sz))
+    total_parts = max(1, math.ceil(resolved_size / part_sz))
     worker_count = max(1, min(MAX_WORKERS, int(workers), total_parts))
-    dc_id = int(getattr(media_or_location, "dc_id", None) or client.session.dc_id)
+    dc_id = int(loc_dc_id or client.session.dc_id)
 
-    chunks: list[bytes] = [b""] * total_parts
+    fh = None
+    write_lock = asyncio.Lock()
+    mem_buf: bytearray | None = None
+
+    if out_path is not None:
+        await asyncio.to_thread(out_path.parent.mkdir, parents=True, exist_ok=True)
+        fh = await asyncio.to_thread(out_path.open, "wb")
+    else:
+        mem_buf = bytearray(resolved_size)
+
+    def _write_at_sync(offset: int, payload: bytes) -> None:
+        assert fh is not None
+        fh.seek(offset)
+        fh.write(payload)
+
     senders: list[Any] = []
     try:
         for _ in range(worker_count):
@@ -170,24 +235,40 @@ async def download_file_fast(
                     return
                 offset = idx * part_sz
                 req = functions.upload.GetFileRequest(
-                    location=media_or_location,
+                    location=location,
                     offset=offset,
                     limit=part_sz,
                 )
                 result = await sender.send(req)
-                chunks[idx] = getattr(result, "bytes", b"")
+                chunk = bytes(getattr(result, "bytes", b"") or b"")
+                if not chunk:
+                    continue
+                remaining = resolved_size - offset
+                if remaining <= 0:
+                    continue
+                if len(chunk) > remaining:
+                    chunk = chunk[:remaining]
+                if fh is not None:
+                    async with write_lock:
+                        await asyncio.to_thread(_write_at_sync, offset, chunk)
+                elif mem_buf is not None:
+                    mem_buf[offset : offset + len(chunk)] = chunk
 
         await asyncio.gather(*(_worker(s) for s in senders))
     finally:
+        if fh is not None:
+            try:
+                await asyncio.to_thread(fh.truncate, resolved_size)
+            except Exception:
+                pass
+            await asyncio.to_thread(fh.close)
         for sender in senders:
             try:
                 await client._return_exported_sender(sender)
             except Exception:
                 pass
 
-    raw = b"".join(chunks)[:file_size]
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(raw)
         return out_path
-    return raw
+    assert mem_buf is not None
+    return bytes(mem_buf)

@@ -523,6 +523,9 @@ class ForwardAggregator:
         finally:
             if self._inflight.get(key) is cur_task:
                 self._inflight.pop(key, None)
+            if not lock.locked() and key not in self._buffers and key not in self._inflight:
+                if self._locks.get(key) is lock:
+                    self._locks.pop(key, None)
 
     def _lookup_candidates(self, entry: ForwardEntry) -> list[tuple[int, int, str, str | None, str | None]]:
         info = entry.fwd_info
@@ -906,10 +909,26 @@ class ForwardAggregator:
                     chosen = filt[0]
             chosen_cands.append(chosen)
 
-        resolved_list = [
-            await self._resolve_item(entry, chosen)
-            for entry, chosen in zip(ordered, chosen_cands, strict=False)
-        ]
+        if len(ordered) == 1:
+            resolved_list = [await self._resolve_item(ordered[0], chosen_cands[0])]
+        else:
+            sem = asyncio.Semaphore(4)
+
+            async def _resolve_bounded(
+                entry: ForwardEntry,
+                chosen: tuple[int, int, str, str | None, str | None] | None,
+            ) -> dict[str, Any]:
+                async with sem:
+                    return await self._resolve_item(entry, chosen)
+
+            resolved_list = list(
+                await asyncio.gather(
+                    *(
+                        _resolve_bounded(entry, chosen)
+                        for entry, chosen in zip(ordered, chosen_cands, strict=False)
+                    )
+                )
+            )
 
         if len(resolved_list) == 1:
             return await self._send_single_resolved(buf, resolved_list[0])

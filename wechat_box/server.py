@@ -13,22 +13,33 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
 from aiohttp import web
 
-from wechat_box.atspi_tree import AtspiBackend, detect_login_state, detect_logout_reason
+from wechat_box.atspi_tree import (
+    AtspiBackend,
+    async_get_wechat_root,
+    detect_login_state,
+    detect_logout_reason,
+)
 from wechat_box.sns import SnsError, SnsManager
 from wechat_box.ui_queue import UIQueue, UIQueueError
 
 logger = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_EOF_SENTINEL = object()
+_ORPHAN_STAGING_PATTERNS: tuple[str, ...] = ("wxup_*", "wxbatch_*", "wxvoice_*", "wxpyqup_*")
+_FORBIDDEN_FILE_PREFIXES: tuple[str, ...] = ("/proc/", "/sys/", "/etc/", "/dev/")
+_FORBIDDEN_EXACT_PATHS: frozenset[str] = frozenset({"/proc", "/sys", "/etc", "/dev", "/run/wxbridge/token"})
 
 
 def _error_response(code: str, message: str, status: int) -> web.Response:
@@ -42,7 +53,6 @@ def _parse_single_range(range_header: str, total_size: int) -> tuple[int, int] |
     """
     value = range_header.strip()
     if "," in value:
-        # Take first range spec if multi-range is sent.
         value = value.split(",", 1)[0].strip()
     match = _RANGE_RE.match(value)
     if not match:
@@ -82,6 +92,22 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 65536) 
             yield buf
 
 
+async def _iter_sync_in_thread(sync_iter: Iterator[bytes]) -> AsyncIterator[bytes]:
+    """Pull chunks from a blocking file/decryption iterator in a worker thread."""
+    try:
+        while True:
+            chunk = await asyncio.to_thread(next, sync_iter, _EOF_SENTINEL)
+            if chunk is _EOF_SENTINEL:
+                break
+            if isinstance(chunk, (bytes, bytearray)) and chunk:
+                yield bytes(chunk)
+    finally:
+        close_fn = getattr(sync_iter, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(close_fn)
+
+
 def _format_sse_event(event: dict[str, Any]) -> bytes:
     event_id = int(event["id"])
     event_type = str(event["type"])
@@ -104,6 +130,64 @@ def _sanitize_filename(name: str) -> str:
     return (cleaned or "upload.bin")[:180]
 
 
+def _validate_json_file_path(raw_path: str, *, token_file: Path | None = None) -> Path:
+    """Validate a JSON-supplied `file_path`, rejecting traversal and sensitive/non-regular files."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise UIQueueError("bad_request", "Invalid file_path")
+
+    # Reject explicit path traversal segments in both POSIX and Windows separators
+    raw_parts = re.split(r"[\\/]+", cleaned)
+    if ".." in raw_parts:
+        raise UIQueueError("bad_request", f"Path traversal is not allowed in file_path: {cleaned!r}")
+
+    norm_raw = cleaned.replace("\\", "/")
+    if norm_raw in _FORBIDDEN_EXACT_PATHS or any(norm_raw.startswith(p) for p in _FORBIDDEN_FILE_PREFIXES):
+        raise UIQueueError("bad_request", f"Access to sensitive system path is forbidden: {cleaned!r}")
+
+    candidate = Path(cleaned)
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise UIQueueError("bad_request", f"Invalid file_path: {exc}") from exc
+
+    resolved_posix = resolved.as_posix()
+    if resolved_posix in _FORBIDDEN_EXACT_PATHS or any(
+        resolved_posix.startswith(p) for p in _FORBIDDEN_FILE_PREFIXES
+    ):
+        raise UIQueueError("bad_request", f"Access to sensitive system path is forbidden: {cleaned!r}")
+
+    if token_file is not None:
+        with contextlib.suppress(OSError):
+            if resolved == token_file.resolve():
+                raise UIQueueError("bad_request", "Access to bearer token file is forbidden")
+
+    if resolved.exists():
+        try:
+            st = resolved.stat()
+        except OSError as exc:
+            raise UIQueueError("bad_request", f"Cannot inspect file_path: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise UIQueueError("bad_request", f"file_path must reference a regular file: {cleaned!r}")
+
+    return resolved
+
+
+@dataclass
+class _StagedFile:
+    field_name: str
+    path: Path
+    original_filename: str
+    content_type: str
+
+
+@dataclass
+class _StagedMultipart:
+    temp_dir: Path
+    fields: dict[str, str] = field(default_factory=dict)
+    files: list[_StagedFile] = field(default_factory=list)
+
+
 class WeChatdServer:
     """Internal REST + SSE daemon serving tg-bridge over Unix Socket (or TCP in tests)."""
 
@@ -120,6 +204,7 @@ class WeChatdServer:
         host: str | None = None,
         port: int | None = None,
         staging_dir: Path | str = "/run/wxbridge/staging",
+        token_file: Path | str | None = None,
         keepalive_interval: float = 15.0,
         status_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
@@ -145,6 +230,7 @@ class WeChatdServer:
         self.host = host
         self.port = port
         self.staging_dir = Path(staging_dir)
+        self._token_file = Path(token_file) if token_file is not None else Path("/run/wxbridge/token")
         self._keepalive_interval = keepalive_interval
         self._status_provider = status_provider
         self._started_at = time.monotonic()
@@ -226,20 +312,34 @@ class WeChatdServer:
             logger.exception("Unhandled error on %s %s", request.method, request.path)
             return _error_response("internal_error", str(exc), 500)
 
-    def _compute_status(self) -> dict[str, Any]:
-        if self._status_provider is not None:
-            return self._status_provider()
+    def _evaluate_health(self) -> tuple[bool, bool, list[str]]:
+        issues: list[str] = []
+        wedged_fn = getattr(self._ui_queue, "is_wedged", None)
+        ui_wedged = bool(wedged_fn()) if callable(wedged_fn) else False
+        if ui_wedged:
+            issues.append("ui_queue_wedged")
 
+        sup_health_fn = getattr(self._supervisor, "is_healthy", None)
+        if callable(sup_health_fn):
+            sup_ok, sup_reasons = sup_health_fn()
+            if not sup_ok:
+                issues.extend(str(r) for r in (sup_reasons or ["supervisor_unhealthy"]))
+
+        return (len(issues) == 0), ui_wedged, issues
+
+    def _build_status_payload(self, root: Any, wechat_running: bool) -> dict[str, Any]:
         sup = self._supervisor
         wechat_pid = getattr(sup, "wechat_pid", None) if sup is not None else None
-        wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
-        root = self._atspi.get_wechat_root() if wechat_running else None
         login_state = detect_login_state(root, wechat_running)
         logout_reason = detect_logout_reason(root)
         voip_snap = self._voip.get_snapshot() if self._voip is not None else {}
+        healthy, ui_wedged, health_issues = self._evaluate_health()
 
         return {
             "ok": True,
+            "healthy": healthy,
+            "ui_wedged": ui_wedged,
+            "health_issues": health_issues,
             "wechat_pid": wechat_pid,
             "login_state": login_state,
             "logout_reason": logout_reason,
@@ -263,8 +363,28 @@ class WeChatdServer:
             ),
         }
 
+    def _compute_status(self) -> dict[str, Any]:
+        if self._status_provider is not None:
+            return self._status_provider()
+        sup = self._supervisor
+        wechat_pid = getattr(sup, "wechat_pid", None) if sup is not None else None
+        wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
+        root = self._atspi.get_wechat_root() if wechat_running else None
+        return self._build_status_payload(root, wechat_running)
+
+    async def _compute_status_async(self) -> dict[str, Any]:
+        if self._status_provider is not None:
+            return await asyncio.to_thread(self._status_provider)
+        sup = self._supervisor
+        wechat_pid = getattr(sup, "wechat_pid", None) if sup is not None else None
+        wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
+        root = await async_get_wechat_root(self._atspi) if wechat_running else None
+        return await asyncio.to_thread(self._build_status_payload, root, wechat_running)
+
     async def _handle_status(self, _request: web.Request) -> web.Response:
-        return web.json_response(self._compute_status())
+        payload = await self._compute_status_async()
+        status_code = 200 if payload.get("healthy", True) else 503
+        return web.json_response(payload, status=status_code)
 
     async def _handle_auth_login(self, request: web.Request) -> web.Response:
         allow_qr = True
@@ -308,13 +428,11 @@ class WeChatdServer:
         await resp.prepare(request)
 
         try:
-            # First flush any backlog events > cursor.
-            backlog = self._watcher.get_events_after(cursor, limit=200)
+            backlog = await asyncio.to_thread(self._watcher.get_events_after, cursor, limit=200)
             for evt in backlog:
                 await resp.write(_format_sse_event(evt))
                 cursor = max(cursor, int(evt["id"]))
 
-            # Then stream live events until client disconnects or server shuts down.
             while not self._shutdown_event.is_set():
                 wait_task = asyncio.create_task(
                     self._watcher.wait_for_events(cursor, timeout=self._keepalive_interval)
@@ -348,12 +466,12 @@ class WeChatdServer:
         return resp
 
     async def _handle_contacts(self, _request: web.Request) -> web.Response:
-        contacts = self._watcher.get_contacts()
+        contacts = await asyncio.to_thread(self._watcher.get_contacts)
         return web.json_response({"ok": True, "contacts": contacts})
 
     async def _handle_group_members(self, request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
-        info = self._watcher.get_group_members(room_id)
+        info = await asyncio.to_thread(self._watcher.get_group_members, room_id)
         if info is None:
             return _error_response("not_found", f"Group {room_id!r} not found", 404)
         payload: dict[str, Any] = {
@@ -371,7 +489,10 @@ class WeChatdServer:
     async def _handle_avatar(self, request: web.Request) -> web.Response:
         wx_id = request.match_info["wx_id"]
         avatar_fn = getattr(self._watcher, "get_avatar", None)
-        result = await avatar_fn(wx_id) if inspect.iscoroutinefunction(avatar_fn) else self._watcher.get_avatar(wx_id)
+        if inspect.iscoroutinefunction(avatar_fn):
+            result = await avatar_fn(wx_id)
+        else:
+            result = await asyncio.to_thread(self._watcher.get_avatar, wx_id)
         if result is None:
             return _error_response("not_found", f"Avatar for {wx_id!r} not found", 404)
         raw_bytes, mime = result
@@ -386,7 +507,7 @@ class WeChatdServer:
         fn = getattr(self._watcher, "get_message_item", None)
         if not callable(fn):
             return _error_response("not_found", "Message item lookup unavailable", 404)
-        item = fn(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+        item = await asyncio.to_thread(fn, thread_id, msg_uid=msg_uid, svr_id=svr_id)
         if item is None:
             return _error_response("not_found", f"Message not found: {msg_uid or svr_id}", 404)
         return web.json_response({"ok": True, "item": item})
@@ -397,7 +518,7 @@ class WeChatdServer:
         if tier not in {"thumb", "full"}:
             return _error_response("bad_request", f"Invalid tier {tier!r}; expected 'thumb' or 'full'", 400)
 
-        info = self._watcher.resolve_media(msg_uid, tier=tier)
+        info = await asyncio.to_thread(self._watcher.resolve_media, msg_uid, tier=tier)
         if info is None:
             return _error_response("media_not_found", f"Media not found for {msg_uid!r} (tier={tier})", 404)
         return await self._serve_resolved_media(request, info, label=msg_uid)
@@ -413,7 +534,10 @@ class WeChatdServer:
         fn = getattr(self._watcher, "resolve_channels_media", None)
         if not callable(fn):
             return _error_response("media_not_found", "Channels media resolver unavailable", 404)
-        info = await fn(msg_uid, int(idx_s), tier=tier) if inspect.iscoroutinefunction(fn) else fn(msg_uid, int(idx_s), tier=tier)
+        if inspect.iscoroutinefunction(fn):
+            info = await fn(msg_uid, int(idx_s), tier=tier)
+        else:
+            info = await asyncio.to_thread(fn, msg_uid, int(idx_s), tier=tier)
         if info is None:
             return _error_response(
                 "media_not_found",
@@ -476,7 +600,7 @@ class WeChatdServer:
         fn = getattr(self._watcher, "resolve_history_item_media", None)
         if not callable(fn):
             return _error_response("media_not_found", "History item media resolver unavailable", 404)
-        info = fn(msg_uid, item_id, tier=tier)
+        info = await asyncio.to_thread(fn, msg_uid, item_id, tier=tier)
         if info is None:
             return _error_response(
                 "media_not_found",
@@ -496,7 +620,7 @@ class WeChatdServer:
         if not raw_path:
             return _error_response("media_not_found", f"No media file path for {label!r}", 404)
         file_path = Path(raw_path)
-        if not file_path.is_file():
+        if not await asyncio.to_thread(file_path.is_file):
             return _error_response("media_not_found", f"Media file missing on disk: {file_path.name}", 404)
 
         is_dat = bool(info.get("is_dat", False))
@@ -512,26 +636,34 @@ class WeChatdServer:
                     return detected
                 return info_mime or detected or "application/octet-stream"
 
-            # Determine total decrypted size & MIME first when handling suffix or validating Range.
+            def _probe_dat() -> tuple[int, str]:
+                probe_iter, sz, det = stream_decrypted_dat(
+                    file_path, start=0, end=0, xor_key=xor_key, aes_key=aes_key
+                )
+                for _ in probe_iter:
+                    break
+                return sz, det
+
             if range_header:
+                total_size = 0
                 try:
-                    probe_iter, total_size, detected_mime = stream_decrypted_dat(
-                        file_path, start=0, end=0, xor_key=xor_key, aes_key=aes_key
-                    )
-                    # Exhaust or discard 1-byte probe cleanly
-                    for _ in probe_iter:
-                        break
-                    start, end = _parse_single_range(range_header, total_size)
+                    total_size, _ = await asyncio.to_thread(_probe_dat)
+                    start, end = _parse_single_range(range_header, total_size)  # type: ignore[misc]
                 except ValueError as exc:
                     if "out of bounds" in str(exc) or "empty resource" in str(exc) or "Zero suffix" in str(exc):
                         return web.Response(
                             status=416,
-                            headers={"Content-Range": f"bytes */{locals().get('total_size', 0)}"},
+                            headers={"Content-Range": f"bytes */{total_size}"},
                         )
                     return _error_response("bad_request", str(exc), 400)
 
-                chunk_iter, total_size, detected_mime = stream_decrypted_dat(
-                    file_path, start=start, end=end, xor_key=xor_key, aes_key=aes_key
+                chunk_iter, total_size, detected_mime = await asyncio.to_thread(
+                    stream_decrypted_dat,
+                    file_path,
+                    start=start,
+                    end=end,
+                    xor_key=xor_key,
+                    aes_key=aes_key,
                 )
                 mime = _pick_dat_mime(info.get("mime"), detected_mime)
                 return await self._stream_chunks(
@@ -543,8 +675,13 @@ class WeChatdServer:
                     content_range=f"bytes {start}-{end}/{total_size}",
                 )
 
-            chunk_iter, total_size, detected_mime = stream_decrypted_dat(
-                file_path, start=0, end=None, xor_key=xor_key, aes_key=aes_key
+            chunk_iter, total_size, detected_mime = await asyncio.to_thread(
+                stream_decrypted_dat,
+                file_path,
+                start=0,
+                end=None,
+                xor_key=xor_key,
+                aes_key=aes_key,
             )
             mime = _pick_dat_mime(info.get("mime"), detected_mime)
             return await self._stream_chunks(
@@ -555,14 +692,14 @@ class WeChatdServer:
                 content_length=total_size,
             )
 
-        # Plain unencrypted file on disk
-        total_size = file_path.stat().st_size
+        st = await asyncio.to_thread(file_path.stat)
+        total_size = st.st_size
         guessed_mime, _ = mimetypes.guess_type(str(file_path))
         mime = info.get("mime") or guessed_mime or "application/octet-stream"
 
         if range_header:
             try:
-                start, end = _parse_single_range(range_header, total_size)
+                start, end = _parse_single_range(range_header, total_size)  # type: ignore[misc]
             except ValueError as exc:
                 if "out of bounds" in str(exc) or "empty resource" in str(exc) or "Zero suffix" in str(exc):
                     return web.Response(status=416, headers={"Content-Range": f"bytes */{total_size}"})
@@ -594,6 +731,7 @@ class WeChatdServer:
         mime: str,
         content_length: int,
         content_range: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> web.StreamResponse:
         headers: dict[str, str] = {
             "Accept-Ranges": "bytes",
@@ -602,6 +740,8 @@ class WeChatdServer:
         }
         if content_range is not None:
             headers["Content-Range"] = content_range
+        if extra_headers:
+            headers.update(extra_headers)
 
         resp = web.StreamResponse(status=status, headers=headers)
         await resp.prepare(request)
@@ -610,11 +750,71 @@ class WeChatdServer:
                 if chunk:
                     await resp.write(chunk)
         else:
-            for chunk in chunks:
-                if chunk:
-                    await resp.write(chunk)
+            async for chunk in _iter_sync_in_thread(chunks):
+                await resp.write(chunk)
         await resp.write_eof()
         return resp
+
+    # ------------------------------------------------------------------
+    # Shared async multipart staging helper
+    # ------------------------------------------------------------------
+
+    @contextlib.asynccontextmanager
+    async def _stage_multipart(
+        self,
+        request: web.Request,
+        *,
+        prefix: str,
+        file_fields: Callable[[str], bool],
+        default_filename: str = "upload.bin",
+        slot_subdirs: bool = False,
+    ) -> AsyncIterator[_StagedMultipart]:
+        """Stream multipart/form-data fields and file uploads into an auto-cleaned staging dir."""
+        await asyncio.to_thread(self.staging_dir.mkdir, parents=True, exist_ok=True)
+        temp_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix=prefix, dir=str(self.staging_dir)))
+        staged = _StagedMultipart(temp_dir=temp_dir)
+        try:
+            reader = await request.multipart()
+            seq = 0
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                field_name = part.name or ""
+                if file_fields(field_name):
+                    orig_name = part.filename or default_filename
+                    safe_name = _sanitize_filename(orig_name)
+                    if slot_subdirs:
+                        dest_dir = temp_dir / f"{seq:03d}"
+                        await asyncio.to_thread(dest_dir.mkdir, parents=True, exist_ok=True)
+                        dest = dest_dir / safe_name
+                    else:
+                        dest = temp_dir / safe_name
+                        if dest.exists():
+                            dest = temp_dir / f"{seq:03d}_{safe_name}"
+                    seq += 1
+                    fh = await asyncio.to_thread(dest.open, "wb")
+                    try:
+                        while True:
+                            chunk = await part.read_chunk(65536)
+                            if not chunk:
+                                break
+                            await asyncio.to_thread(fh.write, chunk)
+                    finally:
+                        await asyncio.to_thread(fh.close)
+                    staged.files.append(
+                        _StagedFile(
+                            field_name=field_name,
+                            path=dest,
+                            original_filename=orig_name,
+                            content_type=str(part.headers.get("Content-Type") or ""),
+                        )
+                    )
+                else:
+                    staged.fields[field_name] = await part.text()
+            yield staged
+        finally:
+            await asyncio.to_thread(shutil.rmtree, temp_dir, True)
 
     async def _handle_send_text(self, request: web.Request) -> web.Response:
         try:
@@ -666,65 +866,43 @@ class WeChatdServer:
 
         thread_id = str(body.get("thread_id") or "").strip()
         kind = str(body.get("kind") or "file").strip()
-        file_path = str(body.get("file_path") or "").strip()
+        file_path_s = str(body.get("file_path") or "").strip()
         caption = str(body.get("caption") or "")
-        if not thread_id or not file_path:
+        if not thread_id or not file_path_s:
             return _error_response("bad_request", "thread_id and file_path are required", 400)
 
+        validated = _validate_json_file_path(file_path_s, token_file=self._token_file)
         result = await self._ui_queue.send_media(
             thread_id=thread_id,
             kind=kind,
-            file_path=Path(file_path),
+            file_path=validated,
             caption=caption,
         )
         return web.json_response(result)
 
     async def _handle_send_media_multipart(self, request: web.Request) -> web.Response:
-        reader = await request.multipart()
-        thread_id = ""
-        kind = "file"
-        caption = ""
-        explicit_filename = ""
-        temp_dir: Path | None = None
-        temp_file: Path | None = None
-
-        self.staging_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            while True:
-                part = await reader.next()
-                if part is None:
-                    break
-                field_name = part.name or ""
-                if field_name == "thread_id":
-                    thread_id = (await part.text()).strip()
-                elif field_name == "kind":
-                    kind = (await part.text()).strip() or "file"
-                elif field_name == "caption":
-                    caption = await part.text()
-                elif field_name == "filename":
-                    explicit_filename = (await part.text()).strip()
-                elif field_name == "file":
-                    fname = _sanitize_filename(explicit_filename or part.filename or "upload.bin")
-                    temp_dir = Path(tempfile.mkdtemp(prefix="wxup_", dir=str(self.staging_dir)))
-                    temp_file = temp_dir / fname
-                    with temp_file.open("wb") as out:
-                        while True:
-                            chunk = await part.read_chunk(65536)
-                            if not chunk:
-                                break
-                            out.write(chunk)
+        async with self._stage_multipart(
+            request,
+            prefix="wxup_",
+            file_fields=lambda name: name == "file",
+            default_filename="upload.bin",
+        ) as staged:
+            thread_id = staged.fields.get("thread_id", "").strip()
+            kind = staged.fields.get("kind", "file").strip() or "file"
+            caption = staged.fields.get("caption", "")
+            explicit_filename = staged.fields.get("filename", "").strip()
 
             if not thread_id:
                 return _error_response("bad_request", "multipart field 'thread_id' is required", 400)
-            if temp_file is None or not temp_file.is_file():
+            if not staged.files or not staged.files[0].path.is_file():
                 return _error_response("bad_request", "multipart field 'file' is required", 400)
 
-            if explicit_filename and temp_dir is not None:
+            temp_file = staged.files[0].path
+            if explicit_filename:
                 desired_name = _sanitize_filename(explicit_filename)
                 if temp_file.name != desired_name:
-                    renamed = temp_dir / desired_name
-                    temp_file.rename(renamed)
+                    renamed = staged.temp_dir / desired_name
+                    await asyncio.to_thread(temp_file.rename, renamed)
                     temp_file = renamed
 
             result = await self._ui_queue.send_media(
@@ -734,9 +912,6 @@ class WeChatdServer:
                 caption=caption,
             )
             return web.json_response(result)
-        finally:
-            if temp_dir is not None:
-                shutil.rmtree(temp_dir, ignore_errors=True)
 
     async def _handle_send_media_batch(self, request: web.Request) -> web.Response:
         content_type = (request.content_type or "").lower()
@@ -765,7 +940,7 @@ class WeChatdServer:
                 fp = ""
             if not fp:
                 return _error_response("bad_request", "Each files entry must specify file_path", 400)
-            paths.append(Path(fp))
+            paths.append(_validate_json_file_path(fp, token_file=self._token_file))
 
         caption = str(body.get("caption") or "")
         quote_prefix = str(body.get("quote_prefix") or "")
@@ -782,57 +957,49 @@ class WeChatdServer:
         return web.json_response(result)
 
     async def _handle_send_media_batch_multipart(self, request: web.Request) -> web.Response:
-        reader = await request.multipart()
-        meta: dict[str, Any] = {}
-        temp_root: Path | None = None
-        saved_files: list[tuple[int, Path]] = []
+        async with self._stage_multipart(
+            request,
+            prefix="wxbatch_",
+            file_fields=lambda name: name.startswith("file"),
+            default_filename="item.bin",
+            slot_subdirs=True,
+        ) as staged:
+            meta: dict[str, Any] = {}
+            raw_meta = staged.fields.get("meta")
+            if raw_meta is not None:
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    return _error_response("bad_request", "multipart 'meta' must be valid JSON", 400)
 
-        self.staging_dir.mkdir(parents=True, exist_ok=True)
-        temp_root = Path(tempfile.mkdtemp(prefix="wxbatch_", dir=str(self.staging_dir)))
-        try:
-            seq = 0
-            while True:
-                part = await reader.next()
-                if part is None:
-                    break
-                field_name = part.name or ""
-                if field_name == "meta":
-                    raw_meta = await part.text()
-                    try:
-                        parsed = json.loads(raw_meta)
-                        if isinstance(parsed, dict):
-                            meta = parsed
-                    except ValueError:
-                        return _error_response("bad_request", "multipart 'meta' must be valid JSON", 400)
-                elif field_name.startswith("file"):
-                    idx = seq
-                    if "_" in field_name:
-                        tail = field_name.rsplit("_", 1)[-1]
-                        if tail.isdigit():
-                            idx = int(tail)
-                    seq += 1
-                    meta_files = meta.get("files") if isinstance(meta.get("files"), list) else []
-                    desired = ""
-                    if 0 <= idx < len(meta_files) and isinstance(meta_files[idx], dict):
-                        desired = str(meta_files[idx].get("filename") or "").strip()
-                    fname = _sanitize_filename(desired or part.filename or f"item_{idx}.bin")
-                    slot_dir = temp_root / f"{idx:02d}"
-                    slot_dir.mkdir(parents=True, exist_ok=True)
-                    dest = slot_dir / fname
-                    with dest.open("wb") as out:
-                        while True:
-                            chunk = await part.read_chunk(65536)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                    saved_files.append((idx, dest))
+            meta_files = meta.get("files") if isinstance(meta.get("files"), list) else []
+            ordered: list[tuple[int, Path]] = []
+            for seq, sf in enumerate(staged.files):
+                idx = seq
+                if "_" in sf.field_name:
+                    tail = sf.field_name.rsplit("_", 1)[-1]
+                    if tail.isdigit():
+                        idx = int(tail)
+                desired = ""
+                if 0 <= idx < len(meta_files) and isinstance(meta_files[idx], dict):
+                    desired = str(meta_files[idx].get("filename") or "").strip()
+                dest = sf.path
+                if desired:
+                    safe_desired = _sanitize_filename(desired)
+                    if dest.name != safe_desired:
+                        renamed = dest.parent / safe_desired
+                        await asyncio.to_thread(dest.rename, renamed)
+                        dest = renamed
+                ordered.append((idx, dest))
 
             thread_id = str(meta.get("thread_id") or "").strip()
-            if not thread_id or not saved_files:
+            if not thread_id or not ordered:
                 return _error_response("bad_request", "multipart 'meta.thread_id' and file_* parts are required", 400)
 
-            saved_files.sort(key=lambda pair: pair[0])
-            ordered_paths = [p for _, p in saved_files]
+            ordered.sort(key=lambda pair: pair[0])
+            ordered_paths = [p for _, p in ordered]
             caption = str(meta.get("caption") or "")
             quote_prefix = str(meta.get("quote_prefix") or "")
             mentions_raw = meta.get("mentions")
@@ -846,9 +1013,6 @@ class WeChatdServer:
                 mentions=mentions,
             )
             return web.json_response(result)
-        finally:
-            if temp_root is not None:
-                shutil.rmtree(temp_root, ignore_errors=True)
 
     async def _handle_send_voice(self, request: web.Request) -> web.Response:
         content_type = (request.content_type or "").lower()
@@ -863,61 +1027,39 @@ class WeChatdServer:
             return _error_response("bad_request", "JSON body must be an object", 400)
 
         thread_id = str(body.get("thread_id") or "").strip()
-        file_path = str(body.get("file_path") or "").strip()
+        file_path_s = str(body.get("file_path") or "").strip()
         hold_mode = str(body.get("hold_mode") or "").strip() or None
-        if not thread_id or not file_path:
+        if not thread_id or not file_path_s:
             return _error_response("bad_request", "thread_id and file_path are required", 400)
 
+        validated = _validate_json_file_path(file_path_s, token_file=self._token_file)
         result = await self._ui_queue.send_voice(
             thread_id=thread_id,
-            wav_path=Path(file_path),
+            wav_path=validated,
             hold_mode=hold_mode,
         )
         return web.json_response(result)
 
     async def _handle_send_voice_multipart(self, request: web.Request) -> web.Response:
-        reader = await request.multipart()
-        thread_id = ""
-        hold_mode: str | None = None
-        temp_dir: Path | None = None
-        temp_file: Path | None = None
-
-        self.staging_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            while True:
-                part = await reader.next()
-                if part is None:
-                    break
-                field_name = part.name or ""
-                if field_name == "thread_id":
-                    thread_id = (await part.text()).strip()
-                elif field_name == "hold_mode":
-                    hold_mode = (await part.text()).strip() or None
-                elif field_name == "file":
-                    fname = _sanitize_filename(part.filename or "voice.wav")
-                    temp_dir = Path(tempfile.mkdtemp(prefix="wxvoice_", dir=str(self.staging_dir)))
-                    temp_file = temp_dir / fname
-                    with temp_file.open("wb") as out:
-                        while True:
-                            chunk = await part.read_chunk(65536)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-
+        async with self._stage_multipart(
+            request,
+            prefix="wxvoice_",
+            file_fields=lambda name: name == "file",
+            default_filename="voice.wav",
+        ) as staged:
+            thread_id = staged.fields.get("thread_id", "").strip()
+            hold_mode = staged.fields.get("hold_mode", "").strip() or None
             if not thread_id:
                 return _error_response("bad_request", "multipart field 'thread_id' is required", 400)
-            if temp_file is None or not temp_file.is_file():
+            if not staged.files or not staged.files[0].path.is_file():
                 return _error_response("bad_request", "multipart field 'file' is required", 400)
 
             result = await self._ui_queue.send_voice(
                 thread_id=thread_id,
-                wav_path=temp_file,
+                wav_path=staged.files[0].path,
                 hold_mode=hold_mode,
             )
             return web.json_response(result)
-        finally:
-            if temp_dir is not None:
-                shutil.rmtree(temp_dir, ignore_errors=True)
 
     async def _handle_pay_claim(self, request: web.Request) -> web.Response:
         try:
@@ -1098,14 +1240,14 @@ class WeChatdServer:
         except (TypeError, ValueError):
             return _error_response("invalid_moments_request", "Invalid limit parameter", 400)
 
-        # Trigger lightweight serialized UI refresh when explicitly requested or when sns.db has not synced yet
-        if refresh or (sns.find_sns_db() is None and refresh_q not in {"0", "false", "no"} and not before):
+        sns_db = await asyncio.to_thread(sns.find_sns_db)
+        if refresh or (sns_db is None and refresh_q not in {"0", "false", "no"} and not before):
             refresh_fn = getattr(self._ui_queue, "refresh_moments", None)
             if callable(refresh_fn):
                 with contextlib.suppress(Exception):
                     await refresh_fn(force=refresh)
 
-        page = sns.list_moments(author=author, before=before, pinned=pinned, limit=limit)
+        page = await asyncio.to_thread(sns.list_moments, author=author, before=before, pinned=pinned, limit=limit)
         return web.json_response({"ok": True, **page})
 
     async def _handle_moment_detail(self, request: web.Request) -> web.Response:
@@ -1119,14 +1261,15 @@ class WeChatdServer:
             if callable(refresh_fn):
                 with contextlib.suppress(Exception):
                     await refresh_fn(force=True)
-        post = sns.get_moment(moment_id)
+        post = await asyncio.to_thread(sns.get_moment, moment_id)
         if post is None:
             return _error_response("moment_not_found", f"Moment {moment_id!r} not found", 404)
         return web.json_response({"ok": True, "post": post})
 
     async def _handle_moments_status(self, _request: web.Request) -> web.Response:
         sns = self._require_sns()
-        return web.json_response(sns.get_status())
+        status = await asyncio.to_thread(sns.get_status)
+        return web.json_response(status)
 
     async def _handle_moments_read(self, request: web.Request) -> web.Response:
         sns = self._require_sns()
@@ -1143,7 +1286,7 @@ class WeChatdServer:
                 up_to = int(raw_up_to)
             except (TypeError, ValueError):
                 return _error_response("invalid_moments_request", "Invalid upTo timestamp", 400)
-        res = sns.mark_feed_read(up_to=up_to)
+        res = await asyncio.to_thread(sns.mark_feed_read, up_to=up_to)
         emit_fn = getattr(self._watcher, "emit_event", None)
         if callable(emit_fn):
             emit_fn("moment_feed.read", {"origin": "local", "upTo": res.get("upTo"), "cleared": True})
@@ -1173,7 +1316,7 @@ class WeChatdServer:
             return _error_response("invalid_moments_request", f"Invalid variant {variant!r}", 400)
 
         file_path, mime = await sns.resolve_moment_media_file(moment_id, int(idx_s), variant=variant)
-        st = file_path.stat()
+        st = await asyncio.to_thread(file_path.stat)
         total_size = st.st_size
         etag = f'"{hashlib.sha256(f"{file_path.name}:{total_size}:{st.st_mtime_ns}".encode()).hexdigest()[:20]}"'
 
@@ -1207,88 +1350,52 @@ class WeChatdServer:
                     )
                 return _error_response("bad_request", str(exc), 400)
 
-            resp = web.StreamResponse(
+            return await self._stream_chunks(
+                request,
+                _iter_file_range(file_path, start, end),
                 status=206,
-                headers={
-                    "Accept-Ranges": "bytes",
-                    "Content-Type": mime,
-                    "Content-Length": str(end - start + 1),
-                    "Content-Range": f"bytes {start}-{end}/{total_size}",
-                    "ETag": etag,
-                },
+                mime=mime,
+                content_length=end - start + 1,
+                content_range=f"bytes {start}-{end}/{total_size}",
+                extra_headers={"ETag": etag},
             )
-            await resp.prepare(request)
-            for chunk in _iter_file_range(file_path, start, end):
-                if chunk:
-                    await resp.write(chunk)
-            await resp.write_eof()
-            return resp
 
-        resp = web.StreamResponse(
+        return await self._stream_chunks(
+            request,
+            _iter_file_range(file_path, 0, total_size - 1) if total_size > 0 else iter(()),
             status=200,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Type": mime,
-                "Content-Length": str(total_size),
-                "ETag": etag,
-            },
+            mime=mime,
+            content_length=total_size,
+            extra_headers={"ETag": etag},
         )
-        await resp.prepare(request)
-        if total_size > 0:
-            for chunk in _iter_file_range(file_path, 0, total_size - 1):
-                if chunk:
-                    await resp.write(chunk)
-        await resp.write_eof()
-        return resp
 
     async def _handle_moments_upload(self, request: web.Request) -> web.Response:
         sns = self._require_sns()
         content_type = (request.content_type or "").lower()
 
         if content_type.startswith("multipart/"):
-            reader = await request.multipart()
-            kind = "image"
-            explicit_filename = ""
-            mime = ""
-            temp_dir: Path | None = None
-            temp_file: Path | None = None
-            self.staging_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                while True:
-                    part = await reader.next()
-                    if part is None:
-                        break
-                    fname_field = part.name or ""
-                    if fname_field == "kind":
-                        kind = (await part.text()).strip().lower() or "image"
-                    elif fname_field == "filename":
-                        explicit_filename = (await part.text()).strip()
-                    elif fname_field == "mime":
-                        mime = (await part.text()).strip()
-                    elif fname_field == "file":
-                        safe_name = _sanitize_filename(explicit_filename or part.filename or "upload.bin")
-                        if not mime:
-                            mime = str(part.headers.get("Content-Type") or "")
-                        temp_dir = Path(tempfile.mkdtemp(prefix="wxpyqup_", dir=str(self.staging_dir)))
-                        temp_file = temp_dir / safe_name
-                        with temp_file.open("wb") as out:
-                            while True:
-                                chunk = await part.read_chunk(65536)
-                                if not chunk:
-                                    break
-                                out.write(chunk)
-                if temp_file is None or not temp_file.is_file():
+            async with self._stage_multipart(
+                request,
+                prefix="wxpyqup_",
+                file_fields=lambda name: name == "file",
+                default_filename="upload.bin",
+            ) as staged:
+                kind = staged.fields.get("kind", "image").strip().lower() or "image"
+                explicit_filename = staged.fields.get("filename", "").strip()
+                mime = staged.fields.get("mime", "").strip()
+                if not staged.files or not staged.files[0].path.is_file():
                     return _error_response("bad_request", "multipart field 'file' is required", 400)
-                staged = sns.stage_upload(
-                    temp_file,
-                    filename=explicit_filename or temp_file.name,
+                sf = staged.files[0]
+                if not mime:
+                    mime = sf.content_type
+                res = await asyncio.to_thread(
+                    sns.stage_upload,
+                    sf.path,
+                    filename=explicit_filename or sf.path.name,
                     kind=kind,
                     mime=mime,
                 )
-                return web.json_response({"ok": True, **staged})
-            finally:
-                if temp_dir is not None:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
+                return web.json_response({"ok": True, **res})
 
         try:
             body = await request.json()
@@ -1300,14 +1407,14 @@ class WeChatdServer:
         file_path_s = str(body.get("file_path") or "").strip()
         if not file_path_s:
             return _error_response("bad_request", "file_path is required", 400)
-        src_path = Path(file_path_s)
-        if not src_path.is_file():
+        src_path = _validate_json_file_path(file_path_s, token_file=self._token_file)
+        if not await asyncio.to_thread(src_path.is_file):
             return _error_response("media_not_found", f"Upload file not found: {src_path.name}", 404)
         kind = str(body.get("kind") or "image").strip().lower()
         filename = _sanitize_filename(str(body.get("filename") or src_path.name))
         mime = str(body.get("mime") or "")
-        staged = sns.stage_upload(src_path, filename=filename, kind=kind, mime=mime)
-        return web.json_response({"ok": True, **staged})
+        staged_res = await asyncio.to_thread(sns.stage_upload, src_path, filename=filename, kind=kind, mime=mime)
+        return web.json_response({"ok": True, **staged_res})
 
     async def _handle_moments_publish(self, request: web.Request) -> web.Response:
         try:
@@ -1341,7 +1448,7 @@ class WeChatdServer:
             limit = max(1, min(100, int(request.query.get("limit") or 20)))
         except (TypeError, ValueError):
             return _error_response("invalid_moments_request", "Invalid limit parameter", 400)
-        page = sns.list_notices(unread=unread, before=before, limit=limit)
+        page = await asyncio.to_thread(sns.list_notices, unread=unread, before=before, limit=limit)
         return web.json_response({"ok": True, **page})
 
     async def _handle_moment_notices_read(self, request: web.Request) -> web.Response:
@@ -1359,7 +1466,7 @@ class WeChatdServer:
                 up_to = int(raw_up_to)
             except (TypeError, ValueError):
                 return _error_response("invalid_moments_request", "Invalid upTo timestamp", 400)
-        res = sns.mark_notices_read(up_to=up_to)
+        res = await asyncio.to_thread(sns.mark_notices_read, up_to=up_to)
         emit_fn = getattr(self._watcher, "emit_event", None)
         if callable(emit_fn):
             emit_fn(
@@ -1372,9 +1479,19 @@ class WeChatdServer:
             )
         return web.json_response(res)
 
+    def _sweep_orphan_staging_dirs(self) -> None:
+        if not self.staging_dir.is_dir():
+            return
+        for pat in _ORPHAN_STAGING_PATTERNS:
+            with contextlib.suppress(OSError):
+                for entry in self.staging_dir.glob(pat):
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+
     async def start(self) -> None:
         """Bind and start serving on Unix Domain Socket (if configured) or TCP host:port."""
         self._shutdown_event.clear()
+        await asyncio.to_thread(self._sweep_orphan_staging_dirs)
         self._runner = web.AppRunner(self.app, access_log=None)
         await self._runner.setup()
 
@@ -1412,3 +1529,6 @@ class WeChatdServer:
         if self.sock_path is not None:
             with contextlib.suppress(OSError):
                 self.sock_path.unlink(missing_ok=True)
+
+
+__all__ = ["WeChatdServer"]

@@ -1,0 +1,1247 @@
+"""AT-SPI2 locators for WeChat login, main chat workspace, payments, bubbles, voice, and friends."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+from wechat_box.ui.models import (
+    _CLICKABLE_ITEM_ROLES,
+    _INPUT_ROLES,
+    AtspiNode,
+    _collect_visible_texts,
+    _contains_any,
+    child_in_chat_pane,
+)
+
+_SECURITY_KEYWORDS: tuple[str, ...] = (
+    "安全验证",
+    "滑块",
+    "拼图",
+    "验证登录",
+    "验证码",
+    "登录环境异常",
+    "security verification",
+    "verify your identity",
+)
+
+_CONFIRM_WAIT_KEYWORDS: tuple[str, ...] = (
+    "请在手机上确认",
+    "手机确认登录",
+    "手机确认",
+    "扫描成功",
+    "已扫码",
+    "正在登录",
+    "登录中",
+    "confirm on phone",
+    "confirm login",
+    "scan successful",
+)
+
+_QR_LOGIN_KEYWORDS: tuple[str, ...] = (
+    "扫码登录",
+    "二维码",
+    "进入微信",
+    "切换账号",
+    "刷新二维码",
+    "微信登录",
+    "重新登录",
+    "log in",
+    "enter wechat",
+    "switch account",
+    "scan qr",
+    "qr code",
+)
+
+_RELOGIN_BUTTON_LABELS: tuple[str, ...] = (
+    "进入微信",
+    "登录",
+    "重新登录",
+    "enter wechat",
+    "log in",
+    "login",
+)
+
+_SWITCH_ACCOUNT_LABELS: tuple[str, ...] = (
+    "切换账号",
+    "switch account",
+)
+
+_KICKED_LOGOUT_KEYWORDS: tuple[str, ...] = (
+    "另一台电脑",
+    "另一台设备",
+    "其他设备登录",
+    "其他电脑登录",
+    "已在别处登录",
+    "在别处登录",
+    "logged in on another",
+    "another device",
+    "another computer",
+)
+
+_SIGNED_OUT_KEYWORDS: tuple[str, ...] = (
+    "已退出微信",
+    "已在手机上退出",
+    "已退出登录",
+    "你的微信已退出",
+    "登录已过期",
+    "登录状态已失效",
+    "signed out",
+    "logged out",
+    "session expired",
+)
+
+_LOGOUT_DISMISS_LABELS: frozenset[str] = frozenset(
+    {
+        "确定",
+        "我知道了",
+        "知道了",
+        "好",
+        "好的",
+        "ok",
+        "got it",
+    }
+)
+
+_HEADER_IGNORE_LABELS: frozenset[str] = frozenset(
+    {
+        "最小化",
+        "最大化",
+        "还原",
+        "关闭",
+        "置顶",
+        "取消置顶",
+        "聊天信息",
+        "更多",
+        "...",
+        "···",
+        "语音聊天",
+        "视频聊天",
+        "语音通话",
+        "视频通话",
+        "搜索聊天记录",
+        "minimize",
+        "maximize",
+        "restore",
+        "close",
+        "pin",
+        "unpin",
+        "voice call",
+        "video call",
+        "search chat history",
+        "chat info",
+        "more",
+    }
+)
+
+_SEARCH_SECTION_HEADERS: frozenset[str] = frozenset(
+    {
+        "联系人",
+        "群聊",
+        "聊天记录",
+        "公众号",
+        "功能",
+        "更多",
+        "最近使用",
+        "contacts",
+        "group chats",
+        "chat history",
+        "official accounts",
+        "more",
+    }
+)
+
+_VOICE_SEND_KEYWORDS: tuple[str, ...] = (
+    "按住说话",
+    "发送语音",
+    "语音消息",
+    "发语音",
+    "hold to talk",
+    "send voice",
+    "voice message",
+)
+
+_VOICE_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    "语音聊天",
+    "视频聊天",
+    "语音通话",
+    "视频通话",
+    "语音输入",
+    "语音转文字",
+    "voice call",
+    "video call",
+    "voice input",
+    "speech to text",
+    "dictation",
+)
+
+_PAYMENT_UNSUPPORTED_KEYWORDS: tuple[str, ...] = (
+    "请在手机上查看",
+    "请在手机端",
+    "请使用手机微信",
+    "当前版本暂不支持",
+    "暂不支持在电脑",
+    "手机微信查看",
+    "view on phone",
+    "mobile only",
+)
+
+_PAYMENT_ALREADY_DONE_KEYWORDS: tuple[str, ...] = (
+    "已收款",
+    "已存入零钱",
+    "已被接收",
+    "已退还",
+    "手慢了",
+    "红包派完了",
+    "已被领完",
+    "已过期",
+)
+
+_TRANSFER_ACTION_LABELS: tuple[str, ...] = (
+    "确认收款",
+    "收款",
+    "立即收款",
+    "confirm receipt",
+)
+
+_RED_PACKET_ACTION_LABELS: tuple[str, ...] = (
+    "开",
+    "開",
+    "拆红包",
+    "拆开",
+    "open",
+)
+
+_REVOKE_MENU_LABELS: tuple[str, ...] = ("撤回", "revoke", "recall")
+_VOICE_TRANSCRIBE_MENU_LABELS: tuple[str, ...] = (
+    "转文字",
+    "语音转文字",
+    "重新转文字",
+    "转换文字",
+    "convert to text",
+    "transcribe",
+)
+_VOICE_COLLAPSE_MENU_LABELS: tuple[str, ...] = (
+    "收起文字",
+    "隐藏文字",
+    "关闭转文字",
+    "hide text",
+    "collapse text",
+)
+
+_CONTACTS_NAV_LABELS: frozenset[str] = frozenset({"通讯录", "联系人", "contacts"})
+_NEW_FRIENDS_LABELS: frozenset[str] = frozenset({"新的朋友", "新朋友", "new friends"})
+_FRIEND_ACCEPT_BTN_LABELS: tuple[str, ...] = ("接受", "前往验证", "通过验证", "通过", "accept")
+_FRIEND_ALREADY_LABELS: tuple[str, ...] = ("已添加", "已过期", "已拒绝", "等待验证", "added", "expired")
+_FRIEND_CONFIRM_BTN_LABELS: frozenset[str] = frozenset({"确定", "完成", "通过", "done", "ok", "confirm"})
+
+_FILE_CHOOSER_HINTS: tuple[str, ...] = (
+    "打开",
+    "选择文件",
+    "选择图片",
+    "选择视频",
+    "open",
+    "choose file",
+    "select file",
+    "file chooser",
+)
+
+
+def detect_file_chooser_dialog(root: AtspiNode | None) -> bool:
+    """Return True if an active file-chooser dialog or path prompt is visible in the AT-SPI tree."""
+    if root is None:
+        return False
+    for node in root.iter_descendants(include_self=False):
+        if not node.is_visible:
+            continue
+        if node.role == "file chooser":
+            return True
+        combined = f"{node.name} {node.text}".strip().lower()
+        if node.role in {"dialog", "alert"}:
+            if any(h in combined for h in _FILE_CHOOSER_HINTS):
+                return True
+            # Generic dialog containing an entry/location input or Open/Cancel buttons
+            texts = _collect_visible_texts(node)
+            if _contains_any(texts, _FILE_CHOOSER_HINTS):
+                return True
+        elif node.role in {"frame", "window"} and any(h in combined for h in _FILE_CHOOSER_HINTS):
+            return True
+    return False
+
+
+def detect_logout_reason(root: AtspiNode | None) -> str:
+    """Detect whether a sign-out or another-device takeover dialog is visible.
+
+    Returns `'kicked'`, `'signed_out'`, or `''`.
+    """
+    if root is None:
+        return ""
+    texts = _collect_visible_texts(root)
+    if _contains_any(texts, _KICKED_LOGOUT_KEYWORDS):
+        return "kicked"
+    if _contains_any(texts, _SIGNED_OUT_KEYWORDS):
+        return "signed_out"
+    return ""
+
+
+def find_logout_notice_dismiss_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate a modal confirmation button ('确定' / 'OK') on a WeChat sign-out alert dialog."""
+    if root is None:
+        return None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role in {"push button", "button"} and node.display_text.strip().lower() in _LOGOUT_DISMISS_LABELS:
+            return node
+    return None
+
+
+def detect_login_state(root: AtspiNode | None, wechat_running: bool) -> str:
+    """Determine WeChat login state from the AT-SPI2 tree.
+
+    Returns one of: 'online', 'qr_ready', 'confirm_wait', 'security_verify', 'offline'.
+    """
+    if not wechat_running or root is None:
+        return "offline"
+
+    texts = _collect_visible_texts(root)
+    if _contains_any(texts, _SECURITY_KEYWORDS):
+        return "security_verify"
+    if _contains_any(texts, _CONFIRM_WAIT_KEYWORDS):
+        return "confirm_wait"
+
+    # A sign-out / takeover modal floating over the background chat workspace means signed out, not online!
+    if detect_logout_reason(root):
+        return "qr_ready"
+
+    has_search = find_search_input(root) is not None
+    has_chat_input = find_chat_input_box(root) is not None
+    has_send_btn = find_send_button(root) is not None
+    nav_markers = ("聊天", "通讯录", "chats", "contacts")
+    nav_hits = sum(1 for kw in nav_markers if _contains_any(texts, (kw,)))
+    if has_chat_input or has_send_btn or (has_search and nav_hits >= 1) or nav_hits >= 2:
+        return "online"
+
+    if _contains_any(texts, _QR_LOGIN_KEYWORDS):
+        return "qr_ready"
+
+    for node in root.iter_descendants():
+        if node.role == "push button" and node.display_text.lower() in _RELOGIN_BUTTON_LABELS:
+            return "qr_ready"
+
+    return "offline"
+
+
+def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
+    """Locate '进入微信'/'登录'/'切换账号' button coordinates or QR code region bounds."""
+    relogin_btn: AtspiNode | None = None
+    switch_btn: AtspiNode | None = None
+    qr_node: AtspiNode | None = None
+
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        label_l = node.display_text.lower()
+        if node.role in {"push button", "button", "link"}:
+            if any(lbl == label_l or lbl in label_l for lbl in _SWITCH_ACCOUNT_LABELS):
+                if switch_btn is None:
+                    switch_btn = node
+            elif any(lbl == label_l or lbl in label_l for lbl in _RELOGIN_BUTTON_LABELS):
+                if relogin_btn is None:
+                    relogin_btn = node
+        if qr_node is None and node.has_bounds:
+            is_qr_named = any(k in label_l for k in ("二维码", "qr", "qrcode"))
+            is_qr_shape = (
+                node.role in {"image", "icon", "canvas", "graphic"}
+                and 100 <= node.width <= 420
+                and 100 <= node.height <= 420
+                and 0.8 <= (node.width / max(1, node.height)) <= 1.25
+            )
+            if is_qr_named or is_qr_shape:
+                qr_node = node
+
+    switch_center = switch_btn.center if (switch_btn and switch_btn.has_bounds) else None
+
+    if relogin_btn is not None:
+        return {
+            "kind": "relogin_button",
+            "label": relogin_btn.display_text,
+            "bounds": relogin_btn.bounds if relogin_btn.has_bounds else None,
+            "center": relogin_btn.center if relogin_btn.has_bounds else None,
+            "node": relogin_btn,
+            "switch_account_center": switch_center,
+        }
+
+    if qr_node is not None:
+        return {
+            "kind": "qr_region",
+            "label": qr_node.display_text or "qr",
+            "bounds": qr_node.bounds,
+            "center": qr_node.center,
+            "node": qr_node,
+            "switch_account_center": switch_center,
+        }
+
+    return {
+        "kind": "none",
+        "label": "",
+        "bounds": None,
+        "center": None,
+        "node": None,
+        "switch_account_center": switch_center,
+    }
+
+
+def find_search_input(root: AtspiNode) -> AtspiNode | None:
+    """Locate the left/top search input box in WeChat's main window."""
+    fallback: AtspiNode | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in _INPUT_ROLES and "editable" not in node.states:
+            continue
+        label_l = f"{node.name} {node.text}".lower()
+        if "搜索" in label_l or "search" in label_l:
+            return node
+        if fallback is None and node.has_bounds and node.x < 420 and node.y < 140:
+            fallback = node
+    return fallback
+
+
+def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
+    """Return selectable contact/group candidate rows from the active search dropdown."""
+    search_box = find_search_input(root)
+    candidates: list[AtspiNode] = []
+    seen_ids: set[int] = set()
+
+    def _add_if_candidate(node: AtspiNode) -> None:
+        if id(node) in seen_ids or not node.is_visible:
+            return
+        label = node.display_text
+        if not label:
+            return
+        if label.lower() in _SEARCH_SECTION_HEADERS:
+            return
+        seen_ids.add(id(node))
+        candidates.append(node)
+
+    for container in root.iter_descendants():
+        if not container.is_visible:
+            continue
+        cname = container.name.lower()
+        if container.role in {"list", "menu", "popup menu", "table", "tree", "panel"} and any(
+            k in cname for k in ("search", "搜索", "result", "结果", "candidate", "候选")
+        ):
+            for child in container.iter_descendants(include_self=False):
+                if child.role in _CLICKABLE_ITEM_ROLES:
+                    _add_if_candidate(child)
+
+    if candidates:
+        return candidates
+
+    if search_box is not None and search_box.has_bounds:
+        min_y = search_box.bottom - 4
+        max_x = max(search_box.right + 160, 420)
+        for node in root.iter_descendants():
+            if node is search_box or not node.is_visible or not node.has_bounds:
+                continue
+            if node.role not in {"list item", "menu item", "table cell", "tree item"}:
+                continue
+            if node.y >= min_y and node.x <= max_x:
+                _add_if_candidate(node)
+
+    return candidates
+
+
+def _detect_chat_pane_min_x(root: AtspiNode, root_x: int, root_w: int) -> int:
+    """Dynamically determine the right-hand chat pane left X boundary from Messages/Chats lists."""
+    messages_x: int | None = None
+    chats_right: int | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if node.role not in {"list", "panel", "scroll pane", "table"}:
+            continue
+        name_l = node.name.strip().lower()
+        if name_l in {"messages", "消息", "消息列表", "chat messages"}:
+            if node.width >= 200 and node.x >= root_x + 200:
+                messages_x = node.x if messages_x is None else min(messages_x, node.x)
+        elif name_l in {"chats", "会话", "会话列表", "聊天", "chat list"}:
+            if node.width >= 100 and node.right <= root_x + int(root_w * 0.55):
+                chats_right = node.right if chats_right is None else max(chats_right, node.right)
+    if messages_x is not None:
+        return messages_x
+    if chats_right is not None:
+        return chats_right
+    return root_x + min(302, max(240, int(root_w * 0.235)))
+
+
+def read_active_chat_title(root: AtspiNode) -> str | None:
+    """Read the right-hand main chat pane top-bar header title (raw, preserving group count)."""
+    root_x = root.x if root.has_bounds else 0
+    root_y = root.y if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
+
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        name_l = node.name.lower()
+        if any(k in name_l for k in ("chat_title", "chat-title", "chat title", "聊天标题", "会话标题")):
+            title = (node.text or node.name).strip()
+            if title and title.lower() not in {"chat_title", "chat-title", "chat title", "聊天标题", "会话标题"}:
+                return title
+            for child in node.iter_descendants(include_self=False):
+                ctitle = child.display_text
+                if ctitle and ctitle.lower() not in _HEADER_IGNORE_LABELS:
+                    return ctitle
+        if node.role in {"heading", "title bar"} and node.display_text:
+            if not node.has_bounds or node.x >= min_right_x:
+                if node.display_text.lower() not in _HEADER_IGNORE_LABELS:
+                    return node.display_text
+
+    max_header_y = root_y + 115
+    min_button_y = root_y + 36
+
+    scored: list[tuple[int, int, str]] = []
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if node.role not in {"label", "heading", "static", "text", "push button"}:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.role == "push button" and node.y < min_button_y:
+            continue
+        txt = node.display_text
+        if not txt or txt.lower() in _HEADER_IGNORE_LABELS:
+            continue
+        if node.x >= min_right_x and node.y <= max_header_y:
+            role_rank = 0 if node.role in {"heading", "label", "static"} else 1
+            scored.append((role_rank, node.x, txt))
+
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return scored[0][2]
+
+    return None
+
+
+def find_mention_popup_candidates(root: AtspiNode, display_name: str) -> AtspiNode | None:
+    """Locate matching member item in the group '@' mention selection popup."""
+    target = display_name.strip()
+    if not target:
+        return None
+    target_l = target.lower()
+
+    popup_items: list[AtspiNode] = []
+    fallback_items: list[AtspiNode] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        name_l = node.name.lower()
+        is_mention_popup = node.role in {"popup menu", "menu", "window"} or (
+            node.role in {"list", "panel", "table"}
+            and any(k in name_l for k in ("@", "mention", "提醒", "at_popup", "at-popup", "选择"))
+        )
+        if is_mention_popup:
+            for child in node.iter_descendants(include_self=False):
+                if child.is_visible and child.role in _CLICKABLE_ITEM_ROLES and child.display_text:
+                    popup_items.append(child)
+        elif node.role in {"menu item", "list item", "table cell"} and child_in_chat_pane(node):
+            if node.display_text:
+                fallback_items.append(node)
+
+    for pool in (popup_items, fallback_items):
+        for item in pool:
+            if item.display_text == target:
+                return item
+        for item in pool:
+            if item.display_text.lower() == target_l:
+                return item
+        for item in pool:
+            if target_l in item.display_text.lower():
+                return item
+
+    return None
+
+
+def find_chat_input_box(root: AtspiNode) -> AtspiNode | None:
+    """Locate the main chat message composer input box in the right-hand pane."""
+    search_box = find_search_input(root)
+    candidates: list[tuple[int, AtspiNode]] = []
+
+    for node in root.iter_descendants():
+        if node is search_box or not node.is_visible:
+            continue
+        is_editable = node.role in _INPUT_ROLES or "editable" in node.states
+        if not is_editable:
+            continue
+        label_l = f"{node.name} {node.text}".lower()
+        if "搜索" in label_l or "search" in label_l:
+            continue
+        score = 0
+        if any(k in label_l for k in ("输入", "input", "message", "消息", "发送")):
+            score += 100
+        if node.has_bounds:
+            if node.x >= 300:
+                score += 50
+            if node.y >= 300:
+                score += 50
+        candidates.append((score, node))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def find_send_button(root: AtspiNode) -> AtspiNode | None:
+    """Locate the '发送' / 'Send' push button in the right chat pane."""
+    send_labels = {"发送", "发送(s)", "send", "send(s)"}
+    best: AtspiNode | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in {"push button", "button"}:
+            continue
+        if node.display_text.lower() in send_labels:
+            if best is None or (node.has_bounds and node.y > best.y):
+                best = node
+    return best
+
+
+def find_voice_button(root: AtspiNode) -> AtspiNode | None:
+    """Locate WeChat 4.1.13+ hold-to-talk voice message button in the composer pane."""
+    best: AtspiNode | None = None
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in {"push button", "button", "toggle button", "icon", "label"}:
+            continue
+        if node.has_bounds and (node.x < 300 or node.y < 450):
+            continue
+        combined = f"{node.name} {node.text}".strip().lower()
+        if not combined:
+            continue
+        if any(excl in combined for excl in _VOICE_EXCLUDE_KEYWORDS):
+            continue
+        if any(kw in combined for kw in _VOICE_SEND_KEYWORDS):
+            if best is None or (node.has_bounds and node.y >= best.y):
+                best = node
+    return best
+
+
+def find_payment_bubble(
+    root: AtspiNode,
+    *,
+    kind: str,
+    hint_texts: Sequence[str] = (),
+) -> AtspiNode | None:
+    """Locate the most recent (bottom-most) red-packet or transfer bubble in the chat message pane."""
+    specific_hints: list[str] = []
+    for raw in hint_texts:
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        specific_hints.append(clean.lower())
+        stripped_amt = clean.lstrip("￥¥ ").strip().lower()
+        if stripped_amt and stripped_amt not in specific_hints:
+            specific_hints.append(stripped_amt)
+
+    generic_hints = ("转账", "待你收款", "收款") if kind == "transfer" else ("红包", "微信红包", "恭喜发财")
+    scored: list[tuple[int, int, AtspiNode]] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.x < 300 or node.y < 85 or node.bottom > 625:
+            continue
+        combined = f"{node.name} {node.text}".strip().lower()
+        if not combined:
+            continue
+        if specific_hints and any(h in combined for h in specific_hints):
+            scored.append((2, node.y, node))
+        elif any(g in combined for g in generic_hints):
+            scored.append((1, node.y, node))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return scored[0][2]
+
+
+def inspect_payment_modal(root: AtspiNode | None, *, kind: str) -> dict[str, Any]:
+    """Inspect an open red-packet or transfer popup dialog in the AT-SPI2 tree."""
+    if root is None:
+        return {"state": "unknown", "message": "", "button": None}
+
+    dialogs = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"dialog", "alert", "frame", "window"} and n is not root
+    ]
+    search_roots = dialogs if dialogs else [root]
+    texts: list[str] = []
+    for sr in search_roots:
+        texts.extend(_collect_visible_texts(sr))
+
+    for txt in texts:
+        tl = txt.lower()
+        if any(k in tl for k in _PAYMENT_UNSUPPORTED_KEYWORDS):
+            return {"state": "unsupported_on_desktop", "message": txt, "button": None}
+
+    for txt in texts:
+        tl = txt.lower()
+        if any(k in tl for k in _PAYMENT_ALREADY_DONE_KEYWORDS):
+            return {"state": "already_processed", "message": txt, "button": None}
+
+    action_labels = _TRANSFER_ACTION_LABELS if kind == "transfer" else _RED_PACKET_ACTION_LABELS
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role not in {"push button", "button", "label", "icon", "panel"}:
+                continue
+            label = node.display_text.strip()
+            if not label:
+                continue
+            ll = label.lower()
+            if any(ll == act or (len(act) >= 2 and act in ll) for act in action_labels):
+                return {"state": "actionable", "message": label, "button": node}
+
+    return {"state": "unknown", "message": "", "button": None}
+
+
+def find_outgoing_message_bubble(
+    root: AtspiNode,
+    *,
+    hint_text: str = "",
+    outbound_offset: int = 0,
+) -> AtspiNode | None:
+    """Locate a self-sent (right-aligned) message bubble in the active chat viewport."""
+    clean_hint = (hint_text or "").strip().lower()
+    root_x = root.x if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    right_threshold_center = root_x + int(root_w * 0.56)
+    right_threshold_edge = root_x + int(root_w * 0.66)
+    avatar_col_x = root_x + root_w - 75
+
+    text_matches: list[tuple[int, int, AtspiNode]] = []
+    right_bubbles: list[AtspiNode] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if node.x < root_x + 320 or node.y < 85 or node.bottom > 630:
+            continue
+        if node.width < 20 or node.height < 18:
+            continue
+        if node.width >= int(root_w * 0.60) and node.height >= 260:
+            continue
+        if node.x >= avatar_col_x and node.width <= 56 and node.height <= 56:
+            continue
+
+        cx, _cy = node.center
+        is_right = cx >= right_threshold_center or node.right >= right_threshold_edge
+        combined = f"{node.name} {node.text}".strip().lower()
+
+        if clean_hint and combined and clean_hint in combined:
+            text_matches.append((1 if is_right else 0, node.y, node))
+        if is_right:
+            right_bubbles.append(node)
+
+    if text_matches:
+        text_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return text_matches[0][2]
+
+    if not right_bubbles:
+        return None
+
+    right_bubbles.sort(key=lambda n: (n.center[1], -(n.width * n.height)))
+    deduped: list[AtspiNode] = []
+    for cand in right_bubbles:
+        if deduped and abs(cand.center[1] - deduped[-1].center[1]) < 18:
+            continue
+        deduped.append(cand)
+
+    idx = len(deduped) - 1 - max(0, int(outbound_offset))
+    if 0 <= idx < len(deduped):
+        return deduped[idx]
+    return None
+
+
+def find_context_menu_revoke_item(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate the '撤回' / 'Revoke' context menu item; strictly ignores '删除' and all other items."""
+    if root is None:
+        return None
+
+    menus = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
+    ]
+    search_roots = menus if menus else [root]
+
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role not in {"menu item", "push button", "button", "label", "list item"}:
+                continue
+            label = node.display_text.strip().lower()
+            if label in _REVOKE_MENU_LABELS:
+                return node
+    return None
+
+
+def find_voice_message_bubble(
+    root: AtspiNode,
+    *,
+    is_outbound: bool,
+    side_offset: int = 0,
+    duration_sec: int = 0,
+) -> AtspiNode | None:
+    """Locate an incoming (left) or outgoing (right) voice message bubble by side-relative offset."""
+    _ = duration_sec
+    if is_outbound:
+        return find_outgoing_message_bubble(root, hint_text="", outbound_offset=side_offset)
+
+    root_x = root.x if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    left_min_x = root_x + 320
+    left_avatar_max_x = root_x + 375
+    right_threshold_center = root_x + int(root_w * 0.56)
+    right_threshold_edge = root_x + int(root_w * 0.66)
+
+    left_bubbles: list[AtspiNode] = []
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if node.x < left_min_x or node.y < 85 or node.bottom > 630:
+            continue
+        if node.width < 20 or node.height < 18:
+            continue
+        if node.width >= int(root_w * 0.60) and node.height >= 260:
+            continue
+        if node.x < left_avatar_max_x and node.width <= 56 and node.height <= 56:
+            continue
+        if node.height <= 24 and node.role in {"label", "static", "text"}:
+            combined_l = f"{node.name} {node.text}".strip().lower()
+            if not any(k in combined_l for k in ("语音", "voice", '"', "″", "秒")):
+                continue
+
+        cx, _cy = node.center
+        if cx < right_threshold_center and node.right < right_threshold_edge:
+            left_bubbles.append(node)
+
+    if not left_bubbles:
+        return None
+
+    left_bubbles.sort(key=lambda n: (n.center[1], -(n.width * n.height)))
+    deduped: list[AtspiNode] = []
+    for cand in left_bubbles:
+        if deduped and abs(cand.center[1] - deduped[-1].center[1]) < 18:
+            continue
+        deduped.append(cand)
+
+    idx = len(deduped) - 1 - max(0, int(side_offset))
+    if 0 <= idx < len(deduped):
+        return deduped[idx]
+    return None
+
+
+def inspect_voice_context_menu(root: AtspiNode | None) -> dict[str, Any]:
+    """Inspect an open message context menu for WeChat native '转文字' action (excluding '翻译')."""
+    if root is None:
+        return {"state": "missing", "item": None}
+
+    menus = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
+    ]
+    search_roots = menus if menus else [root]
+
+    collapse_item: AtspiNode | None = None
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role not in {"menu item", "push button", "button", "label", "list item"}:
+                continue
+            label = node.display_text.strip().lower()
+            if label in _VOICE_TRANSCRIBE_MENU_LABELS:
+                return {"state": "transcribe", "item": node}
+            if collapse_item is None and label in _VOICE_COLLAPSE_MENU_LABELS:
+                collapse_item = node
+
+    if collapse_item is not None:
+        return {"state": "already_expanded", "item": collapse_item}
+    return {"state": "missing", "item": None}
+
+
+def find_context_menu_item(root: AtspiNode | None, labels: Sequence[str]) -> AtspiNode | None:
+    """Locate a context menu item matching any label in `labels` (exact match first)."""
+    if root is None:
+        return None
+    targets = [lbl.strip().lower() for lbl in labels if lbl.strip()]
+    if not targets:
+        return None
+
+    menus = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
+    ]
+    search_roots = menus if menus else [root]
+
+    for exact in (True, False):
+        for sr in search_roots:
+            for node in sr.iter_descendants():
+                if not node.is_visible:
+                    continue
+                if node.role not in {"menu item", "push button", "button", "label", "list item"}:
+                    continue
+                txt = node.display_text.strip().lower()
+                name_l = node.name.strip().lower()
+                for t in targets:
+                    if exact and (txt == t or name_l == t):
+                        return node
+                    if not exact and len(t) >= 3 and ((txt and t in txt) or (name_l and t in name_l)):
+                        return node
+    return None
+
+
+def find_chat_message_bubble(
+    root: AtspiNode,
+    *,
+    is_outbound: bool,
+    side_offset: int = 0,
+    hint_text: str = "",
+) -> AtspiNode | None:
+    """Locate an incoming (left) or outgoing (right) message bubble by text hint or side-relative offset."""
+    if is_outbound:
+        return find_outgoing_message_bubble(root, hint_text=hint_text, outbound_offset=side_offset)
+
+    clean_hint = (hint_text or "").strip().lower()
+    root_x = root.x if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    left_min_x = root_x + 320
+    left_avatar_max_x = root_x + 375
+    right_threshold_center = root_x + int(root_w * 0.56)
+    right_threshold_edge = root_x + int(root_w * 0.66)
+
+    text_matches: list[tuple[int, int, AtspiNode]] = []
+    left_bubbles: list[AtspiNode] = []
+
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds:
+            continue
+        if "editable" in node.states:
+            continue
+        if node.role in {"popup menu", "menu", "menu item", "dialog", "alert"}:
+            continue
+        if node.x < left_min_x or node.y < 85 or node.bottom > 630:
+            continue
+        if node.width < 20 or node.height < 18:
+            continue
+        if node.width >= int(root_w * 0.60) and node.height >= 260:
+            continue
+        if node.x < left_avatar_max_x and node.width <= 56 and node.height <= 56:
+            continue
+
+        cx, _cy = node.center
+        is_left = cx < right_threshold_center and node.right < right_threshold_edge
+        combined = f"{node.name} {node.text}".strip().lower()
+        if clean_hint and combined and clean_hint in combined:
+            text_matches.append((1 if is_left else 0, node.y, node))
+        if is_left:
+            left_bubbles.append(node)
+
+    if text_matches:
+        text_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return text_matches[0][2]
+
+    if not left_bubbles:
+        return None
+
+    left_bubbles.sort(key=lambda n: (n.center[1], -(n.width * n.height)))
+    deduped: list[AtspiNode] = []
+    for cand in left_bubbles:
+        if deduped and abs(cand.center[1] - deduped[-1].center[1]) < 18:
+            continue
+        deduped.append(cand)
+
+    idx = len(deduped) - 1 - max(0, int(side_offset))
+    if 0 <= idx < len(deduped):
+        return deduped[idx]
+    return None
+
+
+def find_message_avatar_coords(
+    root: AtspiNode,
+    *,
+    bubble_node: AtspiNode | None,
+    bubble_coords: tuple[int, int] | None,
+    is_outbound: bool,
+    sender_name: str = "",
+) -> tuple[AtspiNode | None, tuple[int, int] | None]:
+    """Locate the avatar icon adjacent to a chat message bubble for right-click '拍一拍'."""
+    root_x = root.x if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    ref_y = (
+        bubble_node.y
+        if (bubble_node is not None and bubble_node.has_bounds)
+        else (bubble_coords[1] if bubble_coords is not None else -1)
+    )
+    clean_sender = (sender_name or "").strip().lower()
+
+    if ref_y >= 80:
+        scored: list[tuple[int, AtspiNode]] = []
+        for node in root.iter_descendants():
+            if not node.is_visible or not node.has_bounds:
+                continue
+            if node is bubble_node:
+                continue
+            if node.role not in {"push button", "button", "image", "icon", "panel", "label"}:
+                continue
+            if not (16 <= node.width <= 64 and 16 <= node.height <= 64):
+                continue
+            if abs(node.y - ref_y) > 40 and abs(node.center[1] - ref_y) > 40:
+                continue
+            if not is_outbound:
+                max_x = bubble_node.x + 4 if (bubble_node is not None and bubble_node.has_bounds) else (root_x + 390)
+                if not (root_x + 310 <= node.x <= max_x):
+                    continue
+            else:
+                min_x = (
+                    bubble_node.right - 4
+                    if (bubble_node is not None and bubble_node.has_bounds)
+                    else (root_x + root_w - 95)
+                )
+                if node.x < min_x:
+                    continue
+
+            score = 50 - min(40, abs(node.y - ref_y))
+            combined = f"{node.name} {node.text}".strip().lower()
+            if "头像" in combined or "avatar" in combined:
+                score += 40
+            if clean_sender and clean_sender in combined:
+                score += 50
+            scored.append((score, node))
+
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            best = scored[0][1]
+            return best, best.center
+
+    if bubble_node is not None and bubble_node.has_bounds:
+        ay = bubble_node.y + min(18, max(10, bubble_node.height // 2))
+        if not is_outbound:
+            ax = max(root_x + 340, bubble_node.x - 24)
+        else:
+            ax = min(root_x + root_w - 28, bubble_node.right + 24)
+        return None, (ax, ay)
+
+    if bubble_coords is not None:
+        ax = (root_x + 348) if not is_outbound else (root_x + root_w - 44)
+        return None, (ax, bubble_coords[1])
+
+    return None, None
+
+
+def find_contacts_nav_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate the left-sidebar '通讯录' / 'Contacts' navigation tab."""
+    if root is None:
+        return None
+    scored: list[tuple[int, AtspiNode]] = []
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in {
+            "push button",
+            "button",
+            "toggle button",
+            "radio button",
+            "page tab",
+            "list item",
+            "icon",
+            "label",
+        }:
+            continue
+        label_l = node.display_text.strip().lower()
+        name_l = node.name.strip().lower()
+        if label_l not in _CONTACTS_NAV_LABELS and name_l not in _CONTACTS_NAV_LABELS:
+            continue
+        score = 30
+        if node.has_bounds and node.x < 140:
+            score += 60
+        scored.append((score, node))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1]
+
+
+def find_new_friends_entry(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate the '新的朋友' / 'New Friends' row inside the Contacts list pane."""
+    if root is None:
+        return None
+    scored: list[tuple[int, AtspiNode]] = []
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in _CLICKABLE_ITEM_ROLES:
+            continue
+        txt_l = node.display_text.strip().lower()
+        name_l = node.name.strip().lower()
+        if not any(lbl == txt_l or lbl == name_l or lbl in txt_l for lbl in _NEW_FRIENDS_LABELS):
+            continue
+        score = 40
+        if node.has_bounds and 50 <= node.x <= 360:
+            score += 50
+        scored.append((score, node))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1]
+
+
+def find_friend_request_accept_button(
+    root: AtspiNode | None,
+    *,
+    nickname: str,
+    greeting: str = "",
+) -> AtspiNode | None:
+    """Locate the '接受' / '前往验证' button specifically matching applicant `nickname`."""
+    if root is None:
+        return None
+    clean_nick = (nickname or "").strip().lower()
+    clean_greet = (greeting or "").strip().lower()
+
+    anchors: list[AtspiNode] = []
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.has_bounds and node.x < 300:
+            continue
+        combined = f"{node.name} {node.text}".strip().lower()
+        if not combined:
+            continue
+        if clean_nick and clean_nick in combined:
+            anchors.append(node)
+        elif not clean_nick and clean_greet and clean_greet in combined:
+            anchors.append(node)
+
+    if (clean_nick or clean_greet) and not anchors:
+        return None
+
+    buttons: list[AtspiNode] = []
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        if node.role not in {"push button", "button", "label", "list item"}:
+            continue
+        if node.has_bounds and node.x < 300:
+            continue
+        lbl = node.display_text.strip().lower()
+        if not lbl or any(done in lbl for done in _FRIEND_ALREADY_LABELS):
+            continue
+        if any(lbl == act or act in lbl for act in _FRIEND_ACCEPT_BTN_LABELS):
+            buttons.append(node)
+
+    if not buttons:
+        return None
+    if not anchors:
+        return buttons[0]
+
+    best_pair: tuple[int, AtspiNode] | None = None
+    for btn in buttons:
+        if not btn.has_bounds:
+            return btn
+        for anc in anchors:
+            if not anc.has_bounds:
+                return btn
+            dy = abs(btn.center[1] - anc.center[1])
+            if dy <= 72 and (best_pair is None or dy < best_pair[0]):
+                best_pair = (dy, btn)
+    return best_pair[1] if best_pair is not None else None
+
+
+def inspect_friend_accept_dialog(root: AtspiNode | None) -> dict[str, AtspiNode | None]:
+    """Inspect the '通过朋友验证' confirmation dialog for optional remark input and confirm button."""
+    if root is None:
+        return {"remark_input": None, "confirm_button": None}
+
+    dialogs = [
+        n
+        for n in root.iter_descendants(include_self=False)
+        if n.is_visible and n.role in {"dialog", "alert", "frame", "window"} and n is not root
+    ]
+    search_roots = dialogs if dialogs else [root]
+
+    remark_input: AtspiNode | None = None
+    fallback_input: AtspiNode | None = None
+    confirm_button: AtspiNode | None = None
+
+    for sr in search_roots:
+        for node in sr.iter_descendants():
+            if not node.is_visible:
+                continue
+            combined = f"{node.name} {node.text}".strip().lower()
+            is_editable = node.role in _INPUT_ROLES or "editable" in node.states
+            if is_editable and "搜索" not in combined and "search" not in combined:
+                if remark_input is None and any(k in combined for k in ("备注", "remark", "alias")):
+                    remark_input = node
+                elif fallback_input is None and sr is not root:
+                    fallback_input = node
+            if confirm_button is None and node.role in {"push button", "button", "label"}:
+                lbl = node.display_text.strip().lower()
+                if lbl in _FRIEND_CONFIRM_BTN_LABELS:
+                    confirm_button = node
+
+    return {
+        "remark_input": remark_input or fallback_input,
+        "confirm_button": confirm_button,
+    }
+
+
+__all__ = [
+    "detect_file_chooser_dialog",
+    "detect_login_state",
+    "detect_logout_reason",
+    "find_chat_input_box",
+    "find_chat_message_bubble",
+    "find_contacts_nav_button",
+    "find_context_menu_item",
+    "find_context_menu_revoke_item",
+    "find_friend_request_accept_button",
+    "find_logout_notice_dismiss_button",
+    "find_mention_popup_candidates",
+    "find_message_avatar_coords",
+    "find_new_friends_entry",
+    "find_outgoing_message_bubble",
+    "find_payment_bubble",
+    "find_relogin_or_qr_target",
+    "find_search_candidates",
+    "find_search_input",
+    "find_send_button",
+    "find_voice_button",
+    "find_voice_message_bubble",
+    "inspect_friend_accept_dialog",
+    "inspect_payment_modal",
+    "inspect_voice_context_menu",
+    "read_active_chat_title",
+]

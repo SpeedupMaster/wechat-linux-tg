@@ -76,7 +76,7 @@ check_memory_and_swap() {
   mem_mb=$((mem_kb / 1024))
   swap_mb=$((swap_kb / 1024))
 
-  log_info "检测到物理内存: ${mem_mb} MiB，Swap: ${swap_mb} MiB（双容器内存上限合计 950 MiB）"
+  log_info "检测到物理内存: ${mem_mb} MiB，Swap: ${swap_mb} MiB（双容器内存上限合计 2816 MiB：wechat-box 2048 MiB + tg-bridge 768 MiB）"
   if (( mem_mb < 1800 )); then
     log_warn "物理内存低于 2 GiB，建议至少配置 1~2 GiB Swap 以防系统 OOM。"
   fi

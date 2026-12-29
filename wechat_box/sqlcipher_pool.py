@@ -19,6 +19,8 @@ import sqlite3
 import struct
 import tempfile
 import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -323,10 +325,21 @@ class _CachedDBHandle:
     conn: Any
     temp_path: Path | None = None
     is_native: bool = False
+    is_plain: bool = False
+    st_ino: int = 0
+
+
+def _is_transient_lock_error(exc: Exception) -> bool:
+    """Return True if `exc` is a SQLite/SQLCipher OperationalError caused by a lock or busy DB."""
+    is_op_err = isinstance(exc, sqlite3.OperationalError) or type(exc).__name__ == "OperationalError"
+    if not is_op_err:
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 class SQLCipherPool:
-    """Read-only SQLCipher 4 / plain SQLite connection pool with stat-based cache invalidation."""
+    """Read-only SQLCipher 4 / plain SQLite connection pool with LRU eviction and inode validation."""
 
     def __init__(
         self,
@@ -334,15 +347,25 @@ class SQLCipherPool:
         keys: dict[str, str] | None = None,
         *,
         prefer_native: bool = True,
+        max_open_handles: int = 24,
     ) -> None:
         self.db_storage_dir = Path(db_storage_dir)
         self._keys: dict[str, str] = {}
         self._prefer_native = prefer_native
+        self._max_open_handles = max(1, int(max_open_handles))
         self._lock = threading.RLock()
-        self._cache: dict[str, _CachedDBHandle] = {}
+        self._cache: OrderedDict[str, _CachedDBHandle] = OrderedDict()
         self._temp_dir = Path(tempfile.mkdtemp(prefix="wxbox_sqlcipher_"))
         if keys:
             self.update_keys(keys)
+
+    def set_storage_dir(self, db_storage_dir: Path) -> None:
+        """Thread-safely switch `db_storage_dir` (e.g. on account switch) and close all open handles."""
+        new_dir = Path(db_storage_dir)
+        with self._lock:
+            self.db_storage_dir = new_dir
+            for rel in list(self._cache.keys()):
+                self._close_handle(rel)
 
     def update_keys(self, keys: dict[str, str]) -> None:
         """Update raw hex keys `{db_rel_path: hex64}` and invalidate affected handles."""
@@ -356,12 +379,14 @@ class SQLCipherPool:
 
     def list_databases(self) -> list[str]:
         """Return sorted POSIX relative paths of all `.db` files under `db_storage_dir`."""
-        if not self.db_storage_dir.exists():
+        with self._lock:
+            storage_dir = self.db_storage_dir
+        if not storage_dir.exists():
             return []
         result: list[str] = []
-        for path in sorted(self.db_storage_dir.rglob("*.db")):
+        for path in sorted(storage_dir.rglob("*.db")):
             if path.is_file():
-                result.append(path.relative_to(self.db_storage_dir).as_posix())
+                result.append(path.relative_to(storage_dir).as_posix())
         return result
 
     def query(
@@ -375,9 +400,12 @@ class SQLCipherPool:
         with self._lock:
             conn = self._get_connection(rel)
             cur = conn.execute(sql, params)
-            cols = [desc[0] for desc in (cur.description or ())]
-            rows = cur.fetchall()
-            return [dict(zip(cols, row, strict=False)) for row in rows]
+            try:
+                cols = [desc[0] for desc in (cur.description or ())]
+                rows = cur.fetchall()
+                return [dict(zip(cols, row, strict=False)) for row in rows]
+            finally:
+                cur.close()
 
     def close(self) -> None:
         """Close all open SQLite handles and delete temporary decrypted snapshots."""
@@ -395,6 +423,10 @@ class SQLCipherPool:
         handle = self._cache.pop(rel, None)
         if handle is None:
             return
+        self._dispose_handle(handle)
+
+    @staticmethod
+    def _dispose_handle(handle: _CachedDBHandle) -> None:
         try:
             handle.conn.close()
         except Exception:
@@ -405,42 +437,98 @@ class SQLCipherPool:
             except OSError:
                 pass
 
-    def _stat_signature(self, db_path: Path, key_hex: str) -> tuple[int, int, int, int, str]:
-        st = db_path.stat()
+    def _put_cache(self, rel: str, handle: _CachedDBHandle) -> None:
+        old = self._cache.pop(rel, None)
+        if old is not None:
+            self._dispose_handle(old)
+        self._cache[rel] = handle
+        while len(self._cache) > self._max_open_handles:
+            _, evicted = self._cache.popitem(last=False)
+            self._dispose_handle(evicted)
+
+    def _stat_signature(
+        self,
+        db_path: Path,
+        key_hex: str,
+        *,
+        db_stat: os.stat_result | None = None,
+    ) -> tuple[int, int, int, int, str]:
+        st = db_stat if db_stat is not None else db_path.stat()
         wal_path = Path(f"{db_path}-wal")
-        if wal_path.exists():
+        try:
             wst = wal_path.stat()
             return (st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size, key_hex)
-        return (st.st_mtime_ns, st.st_size, 0, 0, key_hex)
+        except OSError:
+            return (st.st_mtime_ns, st.st_size, 0, 0, key_hex)
 
     def _get_connection(self, rel: str) -> Any:
         db_path = self.db_storage_dir / rel
-        if not db_path.exists():
-            raise FileNotFoundError(f"Database not found: {db_path}")
+        registered_key = self._keys.get(rel, "")
+
+        # Fast-path for live cached native SQLCipher or plain SQLite handles:
+        # at most one `db_path.stat()` checking inode hasn't rotated and file is non-empty,
+        # without re-opening the file to read the 16-byte header on every query.
+        cached = self._cache.get(rel)
+        if cached is not None:
+            if cached.is_native and cached.signature[4] == registered_key:
+                try:
+                    st = db_path.stat()
+                except FileNotFoundError:
+                    self._close_handle(rel)
+                    raise FileNotFoundError(f"Database not found: {db_path}") from None
+                if st.st_ino == cached.st_ino and st.st_size > 0:
+                    self._cache.move_to_end(rel)
+                    return cached.conn
+                self._close_handle(rel)
+            elif cached.is_plain and not registered_key:
+                try:
+                    st = db_path.stat()
+                except FileNotFoundError:
+                    self._close_handle(rel)
+                    raise FileNotFoundError(f"Database not found: {db_path}") from None
+                if st.st_ino == cached.st_ino and st.st_size > 0:
+                    self._cache.move_to_end(rel)
+                    return cached.conn
+                self._close_handle(rel)
+            else:
+                try:
+                    st = db_path.stat()
+                except FileNotFoundError:
+                    self._close_handle(rel)
+                    raise FileNotFoundError(f"Database not found: {db_path}") from None
+                sig = self._stat_signature(db_path, registered_key, db_stat=st)
+                if cached.signature == sig and st.st_ino == cached.st_ino and st.st_size > 0:
+                    self._cache.move_to_end(rel)
+                    return cached.conn
+                self._close_handle(rel)
+
+        try:
+            st = db_path.stat()
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Database not found: {db_path}") from None
 
         with db_path.open("rb") as fh:
             header = fh.read(len(SQLITE_HEADER_MAGIC))
 
         is_plain = header == SQLITE_HEADER_MAGIC
-        key_hex = "" if is_plain else self._keys.get(rel, "")
-        sig = self._stat_signature(db_path, key_hex)
-
-        cached = self._cache.get(rel)
-        if cached is not None:
-            # For plain SQLite or native sqlcipher3 live connections, reuse directly when key unchanged
-            if is_plain and cached.signature[4] == key_hex:
-                return cached.conn
-            if cached.is_native and cached.signature[4] == key_hex:
-                return cached.conn
-            if cached.signature == sig:
-                return cached.conn
-            self._close_handle(rel)
+        key_hex = "" if is_plain else registered_key
+        sig = self._stat_signature(db_path, key_hex, db_stat=st)
 
         if is_plain:
             uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+            conn.execute("PRAGMA cache_size = -16384")
+            conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA query_only = ON")
-            self._cache[rel] = _CachedDBHandle(signature=sig, conn=conn)
+            self._put_cache(
+                rel,
+                _CachedDBHandle(
+                    signature=sig,
+                    conn=conn,
+                    is_plain=True,
+                    st_ino=st.st_ino,
+                ),
+            )
             return conn
 
         if not key_hex:
@@ -450,12 +538,32 @@ class SQLCipherPool:
 
         # Prefer native sqlcipher3 if available (Linux container with sqlcipher3 installed)
         if self._prefer_native and sqlcipher3 is not None:
-            try:
-                conn = self._open_native_sqlcipher(db_path, key_hex)
-                self._cache[rel] = _CachedDBHandle(signature=sig, conn=conn, is_native=True)
-                return conn
-            except Exception as exc:
-                logger.debug("Native sqlcipher3 open failed for %s (%s); falling back to Python", rel, exc)
+            retry_delays = (0.03, 0.06, 0.12)
+            for attempt in range(len(retry_delays) + 1):
+                try:
+                    conn = self._open_native_sqlcipher(db_path, key_hex)
+                    self._put_cache(
+                        rel,
+                        _CachedDBHandle(
+                            signature=sig,
+                            conn=conn,
+                            is_native=True,
+                            st_ino=st.st_ino,
+                        ),
+                    )
+                    return conn
+                except Exception as exc:
+                    if _is_transient_lock_error(exc):
+                        if attempt < len(retry_delays):
+                            time.sleep(retry_delays[attempt])
+                            continue
+                        raise
+                    logger.debug(
+                        "Native sqlcipher3 open failed for %s (%s); falling back to Python",
+                        rel,
+                        exc,
+                    )
+                    break
 
         # Streaming pure-Python SQLCipher 4 decryption with WAL overlay (<2 MiB peak RAM)
         wal_path = Path(f"{db_path}-wal")
@@ -471,10 +579,19 @@ class SQLCipherPool:
             os.chmod(tmp_path, 0o600)
 
         uri = f"file:{tmp_path.resolve().as_posix()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-        conn.execute("PRAGMA cache_size = -2048")
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+        conn.execute("PRAGMA cache_size = -16384")
+        conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute("PRAGMA query_only = ON")
-        self._cache[rel] = _CachedDBHandle(signature=sig, conn=conn, temp_path=tmp_path)
+        self._put_cache(
+            rel,
+            _CachedDBHandle(
+                signature=sig,
+                conn=conn,
+                temp_path=tmp_path,
+                st_ino=st.st_ino,
+            ),
+        )
         return conn
 
     @staticmethod
@@ -488,19 +605,30 @@ class SQLCipherPool:
             conn.execute("PRAGMA kdf_iter = 256000")
             conn.execute("PRAGMA cipher_hmac_algorithm = HMAC_SHA512")
             conn.execute("PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512")
-            conn.execute("PRAGMA cache_size = -2048")
+            conn.execute("PRAGMA cache_size = -16384")
+            conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA busy_timeout = 3000")
             conn.execute("PRAGMA query_only = ON")
-            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            cur = conn.execute("SELECT count(*) FROM sqlite_master")
+            try:
+                cur.fetchone()
+            finally:
+                cur.close()
             return conn
 
         uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
         try:
-            conn = sqlcipher3.connect(uri, uri=True, check_same_thread=False)
-            return _configure(conn)
-        except Exception:
+            conn = sqlcipher3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+            try:
+                return _configure(conn)
+            except Exception:
+                conn.close()
+                raise
+        except Exception as first_exc:
+            if _is_transient_lock_error(first_exc):
+                raise
             # Fallback when WAL DB lacks -shm for mode=ro URI; still enforce query_only=ON
-            conn = sqlcipher3.connect(str(db_path), check_same_thread=False)
+            conn = sqlcipher3.connect(str(db_path), check_same_thread=False, isolation_level=None)
             try:
                 return _configure(conn)
             except Exception:

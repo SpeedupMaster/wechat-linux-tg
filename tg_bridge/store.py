@@ -26,6 +26,8 @@ ARTICLES_MAX_ROWS = 20_000
 HISTORIES_MAX_ROWS = 20_000
 RED_PACKETS_MAX_ROWS = 5_000
 MOMENT_NOTICES_MAX_ROWS = 2_000
+EPHEMERAL_KV_MAX_ROWS = 500
+EPHEMERAL_KV_TTL_SEC = 7 * 24 * 3600
 PRUNE_EVERY_WRITES = 200
 
 WECHATD_CURSOR_KEY = "wechatd_cursor"
@@ -199,9 +201,9 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=5000")
-        self.db.execute("PRAGMA cache_size=-2048")
+        self.db.execute("PRAGMA cache_size=-16384")
         self.db.execute("PRAGMA journal_size_limit=4194304")
-        self.db.execute("PRAGMA temp_store=FILE")
+        self.db.execute("PRAGMA temp_store=MEMORY")
         self.db.executescript(SCHEMA)
 
         # Additive-only migrations for older legacy bridge.db schemas
@@ -294,6 +296,60 @@ class Store:
         self._prune_skip[table] = (max_id, keep)
         return deleted
 
+    def prune_ephemeral_kv(
+        self,
+        *,
+        now: float | None = None,
+        max_age_seconds: float = EPHEMERAL_KV_TTL_SEC,
+        max_entries: int = EPHEMERAL_KV_MAX_ROWS,
+    ) -> int:
+        """Bound `pay:*`, `freq:*`, and `freq_id:*` ephemeral `kv` rows by TTL and row count."""
+        ts = float(time.time()) if now is None else float(now)
+        cutoff = ts - max(0.0, float(max_age_seconds))
+        limit = max(0, int(max_entries))
+        keys_to_delete: list[str] = []
+
+        for prefix in ("pay:", "freq:"):
+            rows = self.db.execute(
+                "SELECT key, value FROM kv WHERE key LIKE ? ORDER BY rowid DESC",
+                (f"{prefix}%",),
+            ).fetchall()
+            kept = 0
+            for key, raw_val in rows:
+                expired = False
+                if max_age_seconds > 0 and raw_val:
+                    try:
+                        parsed = json.loads(raw_val)
+                        if isinstance(parsed, dict):
+                            created = float(parsed.get("created_at") or 0.0)
+                            if created > 0 and created < cutoff:
+                                expired = True
+                    except (TypeError, ValueError):
+                        pass
+                if expired or (limit > 0 and kept >= limit):
+                    keys_to_delete.append(str(key))
+                else:
+                    kept += 1
+
+        # Drop orphaned `freq_id:*` indices pointing to deleted or missing `freq:<tok>` entries
+        freq_id_rows = self.db.execute("SELECT key, value FROM kv WHERE key LIKE 'freq_id:%'").fetchall()
+        if freq_id_rows:
+            del_set = set(keys_to_delete)
+            live_freq = {
+                str(r[0])[5:]
+                for r in self.db.execute("SELECT key FROM kv WHERE key LIKE 'freq:%'").fetchall()
+                if str(r[0]) not in del_set
+            }
+            for fid_key, tok in freq_id_rows:
+                if str(tok) not in live_freq:
+                    keys_to_delete.append(str(fid_key))
+
+        if not keys_to_delete:
+            return 0
+        with self._tx():
+            self.db.executemany("DELETE FROM kv WHERE key=?", ((k,) for k in keys_to_delete))
+        return len(keys_to_delete)
+
     def prune(
         self,
         *,
@@ -318,13 +374,11 @@ class Store:
         )
         candidates = [(t, k) for t, k in limits if self._table_may_exceed(t, k)]
         removed = {t: 0 for t, _ in limits}
-        if not candidates:
-            return removed
-        with self._tx():
-            for table, keep in candidates:
-                removed[table] = self._prune_table(table, keep)
-        if any(removed.values()):
-            self.shrink_memory()
+        if candidates:
+            with self._tx():
+                for table, keep in candidates:
+                    removed[table] = self._prune_table(table, keep)
+        removed["kv_ephemeral"] = self.prune_ephemeral_kv()
         return removed
 
     def _maybe_prune(self) -> None:

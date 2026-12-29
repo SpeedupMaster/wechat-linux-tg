@@ -37,12 +37,13 @@ services:
       - wechat_home:/var/lib/wechat
       - wxbridge_run:/run/wxbridge
       - ./config.toml:/etc/wxbridge/config.toml:ro
-    mem_limit: 700m
-    shm_size: 512m
+    mem_limit: 2048m
+    shm_size: 1024m
+    init: true
     deploy:
       resources:
         limits:
-          memory: 700M
+          memory: 2048M
     # Required only when optional WECHAT_PROXY is enabled for NIC-level tun2socks
     # (hev-socks5-tunnel). Zero LD_PRELOAD or process injection is ever used.
     cap_add:
@@ -86,11 +87,12 @@ services:
       - bridge_data:/app/data
       - wxbridge_run:/run/wxbridge
       - ./config.toml:/etc/wxbridge/config.toml:ro
-    mem_limit: 250m
+    mem_limit: 768m
+    init: true
     deploy:
       resources:
         limits:
-          memory: 250M
+          memory: 768M
     command: ["python", "-m", "tg_bridge"]
     environment:
       TG_API_ID: ${TG_API_ID:?TG_API_ID is required}

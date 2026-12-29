@@ -515,6 +515,13 @@ class CommandRouter:
         threads_n = len(store.list_threads())
         topics_n = len(store.list_all_topics())
         outbox_n = store.outbox_count()
+        drop_stats = store.get_outbox_drop_stats()
+        drop_line = ""
+        if drop_stats:
+            drop_line = (
+                f"\n• ⚠️ Outbox 历史丢弃：过期 <code>{drop_stats['expired']}</code> | "
+                f"溢出 <code>{drop_stats['overflow']}</code>"
+            )
         packs_n = len(store.list_sticker_packs())
         tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
         relay_summary = await self.core.calls.get_relay_summary()
@@ -528,6 +535,7 @@ class CommandRouter:
             f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
             f"• Outbox 待重试：<code>{outbox_n}</code> | Cursor：<code>{store.get_wechatd_cursor()}</code>"
+            f"{drop_line}"
         )
         return await self._reply(chat_id, text, topic_id=topic_id)
 
@@ -850,7 +858,7 @@ class CommandRouter:
         thread_id = self.core.resolve_thread_for_tg(chat_id, 0)
         if not thread_id:
             return await self._reply(chat_id, "当前群组尚未绑定微信会话。", topic_id=0)
-        ok = await self.core._sync_chat_avatar(chat_id, thread_id)
+        ok = await self.core._sync_chat_avatar(chat_id, thread_id, force=True)
         if ok:
             return await self._reply(chat_id, "✅ 已同步最新微信头像。")
         return await self._reply(chat_id, "⚠️ 暂未获取到可用的微信头像（或机器人缺少修改群信息权限）。")

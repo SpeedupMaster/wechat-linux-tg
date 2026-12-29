@@ -1,0 +1,995 @@
+"""Message inspection, index-friendly lookups, bounded viewport offsets, and unified async polling."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, TypeVar
+
+from wechat_box.dat_decrypt import detect_media_mime
+from wechat_box.parser import extract_voice_transcript, parse_wcdb_message
+
+if TYPE_CHECKING:
+    from wechat_box.watcher.core import DBWatcher
+
+_T = TypeVar("_T")
+_VIEWPORT_OFFSET_LIMIT = 25
+
+
+def _is_int_string(val: str) -> bool:
+    if not val:
+        return False
+    if val[0] == "-":
+        return len(val) > 1 and val[1:].isdigit()
+    return val.isdigit()
+
+
+class MessageInspector:
+    """Message row inspector and unified `_poll_until` waiter engine for `DBWatcher`."""
+
+    def __init__(self, watcher: DBWatcher) -> None:
+        self._w = watcher
+
+    # ------------------------------------------------------------------
+    # Unified async poller replacing 8 duplicated `wait_for_*` loops
+    # ------------------------------------------------------------------
+
+    async def poll_until(
+        self,
+        probe_fn: Callable[[], _T | None],
+        *,
+        timeout: float,
+        is_complete: Callable[[_T], bool] | None = None,
+        on_timeout_return: Callable[[_T | None], _T | None] | None = None,
+    ) -> _T | None:
+        """Wait on `_wal_waiters` (with optional `wait_backoff_s` or `poll_interval`) until `probe_fn` succeeds."""
+        last_val = probe_fn()
+        if last_val is not None and (is_complete is None or is_complete(last_val)):
+            return last_val
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        backoff_seq: Sequence[float] | None = self._w.wait_backoff_s
+        step_idx = 0
+
+        while True:
+            waiter = asyncio.Event()
+            self._w._wal_waiters.append(waiter)
+            try:
+                last_val = probe_fn()
+                if last_val is not None and (is_complete is None or is_complete(last_val)):
+                    return last_val
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if on_timeout_return is not None:
+                        return on_timeout_return(last_val)
+                    return last_val if is_complete is not None else None
+                if backoff_seq:
+                    interval = float(backoff_seq[min(step_idx, len(backoff_seq) - 1)])
+                    step_idx += 1
+                else:
+                    interval = self._w.poll_interval
+                wait_s = min(max(0.005, interval), remaining)
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=wait_s)
+                except TimeoutError:
+                    pass
+            finally:
+                try:
+                    self._w._wal_waiters.remove(waiter)
+                except ValueError:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Table / row lookup helpers (index-friendly, zero CAST on columns)
+    # ------------------------------------------------------------------
+
+    def find_thread_table(self, thread_id: str) -> tuple[str, str] | None:
+        expected_table = f"msg_{hashlib.md5(thread_id.encode('utf-8')).hexdigest().lower()}"
+        for db_rel in self._w._list_message_dbs():
+            try:
+                rows = self._w.pool.query(
+                    db_rel,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) = ?",
+                    (expected_table,),
+                )
+                if rows:
+                    return db_rel, str(rows[0]["name"])
+            except Exception:
+                continue
+        return None
+
+    def _query_row_by_uid_or_svr(
+        self,
+        db_rel: str,
+        table_name: str,
+        cols: set[str],
+        *,
+        target_local_id: int,
+        clean_svr: str,
+    ) -> dict[str, Any] | None:
+        if target_local_id > 0:
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                (target_local_id,),
+            )
+            if rows:
+                return dict(rows[0])
+        if clean_svr:
+            svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
+            if svr_col is not None:
+                # Bind typed integer / string directly without wrapping column in `CAST(...)`
+                # so SQLite can utilize indexes on `server_id` / `svr_id` / `MsgSvrID`.
+                if _is_int_string(clean_svr):
+                    rows = self._w.pool.query(
+                        db_rel,
+                        f'SELECT * FROM "{table_name}" WHERE "{svr_col}" IN (?, ?) ORDER BY local_id DESC LIMIT 1',
+                        (int(clean_svr, 10), clean_svr),
+                    )
+                else:
+                    rows = self._w.pool.query(
+                        db_rel,
+                        f'SELECT * FROM "{table_name}" WHERE "{svr_col}" = ? ORDER BY local_id DESC LIMIT 1',
+                        (clean_svr,),
+                    )
+                if rows:
+                    return dict(rows[0])
+        return None
+
+    def is_row_outbound(
+        self,
+        row: dict[str, Any],
+        cols: set[str],
+        name_map: dict[str, str],
+    ) -> bool:
+        if "is_sender" in cols and row.get("is_sender") is not None:
+            return bool(int(row["is_sender"]))
+        if "IsSender" in cols and row.get("IsSender") is not None:
+            return bool(int(row["IsSender"]))
+        if self._w.self_wxid and row.get("real_sender_id") is not None:
+            return name_map.get(f"id:{row['real_sender_id']}", "") == self._w.self_wxid
+        return False
+
+    def _compute_viewport_offsets(
+        self,
+        db_rel: str,
+        table_name: str,
+        cols: set[str],
+        name_map: dict[str, str],
+        local_id: int,
+        *,
+        match_outbound: bool,
+    ) -> tuple[int, int]:
+        """Compute bounded `(matching_side_offset, total_offset)` without fetching BLOB columns."""
+        type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+        select_cols = ["local_id"]
+        if type_col:
+            select_cols.append(f'"{type_col}"')
+        for c in ("is_sender", "IsSender", "real_sender_id"):
+            if c in cols:
+                select_cols.append(f'"{c}"')
+        col_sql = ", ".join(select_cols)
+
+        side_offset = 0
+        total_offset = 0
+        try:
+            later_rows = self._w.pool.query(
+                db_rel,
+                f'SELECT {col_sql} FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC LIMIT ?',
+                (int(local_id), _VIEWPORT_OFFSET_LIMIT),
+            )
+            for lrow in later_rows:
+                raw_t = int(lrow.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
+                if raw_t in (10000, 10002):
+                    continue
+                total_offset += 1
+                if self.is_row_outbound(lrow, cols, name_map) == match_outbound:
+                    side_offset += 1
+        except Exception:
+            pass
+        return side_offset, total_offset
+
+    # ------------------------------------------------------------------
+    # Synchronous inspection queries
+    # ------------------------------------------------------------------
+
+    def get_max_local_id(self, thread_id: str) -> int:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return 0
+        db_rel, table_name = found
+        try:
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT COALESCE(MAX(local_id), 0) AS max_id FROM "{table_name}"',
+            )
+            return int(rows[0]["max_id"]) if rows else 0
+        except Exception:
+            return 0
+
+    def query_outbound_list_after(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return []
+        db_rel, table_name = found
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+        except Exception:
+            return []
+
+        name_map = self._w._get_name2id_map(db_rel)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not self.is_row_outbound(row, cols, name_map):
+                if (
+                    self._w.self_wxid
+                    and row.get("real_sender_id") is not None
+                    and f"id:{row['real_sender_id']}" not in name_map
+                ):
+                    name_map = self._w._load_name2id_map(db_rel)
+                    if not self.is_row_outbound(row, cols, name_map):
+                        continue
+                else:
+                    continue
+
+            local_id = int(row["local_id"])
+            svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
+            svr_id = "" if svr_raw is None else str(svr_raw)
+            out.append(
+                {
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": f"{thread_id}:{local_id}",
+                }
+            )
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def query_payment_claim_after(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        kind: str,
+    ) -> dict[str, Any] | None:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        try:
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+        except Exception:
+            return None
+
+        norm_kind = kind.strip().lower()
+        for row in rows:
+            parsed = parse_wcdb_message(
+                dict(row),
+                thread_id,
+                self_wxid=self._w.self_wxid,
+                sender_name_resolver=self._w._resolve_sender_name,
+            )
+            data = parsed.get("data") or {}
+            msg_type = str(data.get("msg_type") or "")
+            text = str(data.get("text") or "")
+            payment = data.get("payment") if isinstance(data.get("payment"), dict) else {}
+
+            matched = False
+            if norm_kind == "transfer":
+                if payment.get("paysubtype") == 3 or any(k in text for k in ("已收款", "已接收", "你已收款")):
+                    matched = True
+            elif norm_kind == "red_packet":
+                if msg_type == "system" and any(k in text for k in ("领取了", "红包")):
+                    matched = True
+
+            if matched:
+                local_id = int(row["local_id"])
+                svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
+                svr_id = "" if svr_raw is None else str(svr_raw)
+                return {
+                    "confirmed": True,
+                    "local_id": local_id,
+                    "svr_id": svr_id,
+                    "msg_uid": f"{thread_id}:{local_id}",
+                    "summary": text or ("已确认收款" if norm_kind == "transfer" else "已领取红包"),
+                }
+        return None
+
+    def inspect_revocable_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        now_ts: float | int | None = None,
+    ) -> dict[str, Any] | None:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+
+        target_local_id = 0
+        clean_uid = (msg_uid or "").strip()
+        if clean_uid:
+            tail = clean_uid.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                target_local_id = int(tail)
+        clean_svr = (svr_id or "").strip()
+
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            target_row = self._query_row_by_uid_or_svr(
+                db_rel,
+                table_name,
+                cols,
+                target_local_id=target_local_id,
+                clean_svr=clean_svr,
+            )
+        except Exception:
+            return None
+
+        if target_row is None:
+            return None
+
+        name_map = self._w._get_name2id_map(db_rel)
+        parsed = parse_wcdb_message(
+            dict(target_row),
+            thread_id,
+            self_wxid=self._w.self_wxid,
+            sender_name_resolver=self._w._resolve_sender_name,
+        )
+        event_type = str(parsed.get("event_type") or "")
+        data = parsed.get("data") or {}
+        local_id = int(target_row["local_id"])
+        resolved_svr = str(data.get("svr_id") or clean_svr or "")
+        msg_type = str(data.get("msg_type") or "unknown")
+        is_outbound = self.is_row_outbound(target_row, cols, name_map) or bool(data.get("is_sender"))
+
+        if not is_outbound:
+            return {
+                "eligible": False,
+                "reason": "not_sender",
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        if event_type == "message.revoked" or msg_type in {"transfer", "red_packet", "system", "pat"}:
+            return {
+                "eligible": False,
+                "reason": "unsupported_type",
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        create_time = int(
+            data.get("create_time")
+            or target_row.get("create_time")
+            or target_row.get("CreateTime")
+            or 0
+        )
+        now_sec = float(time.time() if now_ts is None else now_ts)
+        window_sec = 10800.0 if msg_type == "file" else 120.0
+        if create_time > 0 and (now_sec - create_time) > window_sec:
+            return {
+                "eligible": False,
+                "reason": "expired",
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        outbound_offset, total_offset = self._compute_viewport_offsets(
+            db_rel,
+            table_name,
+            cols,
+            name_map,
+            local_id,
+            match_outbound=True,
+        )
+
+        return {
+            "eligible": True,
+            "reason": "",
+            "local_id": local_id,
+            "svr_id": resolved_svr,
+            "msg_type": msg_type,
+            "text": str(data.get("text") or ""),
+            "outbound_offset": outbound_offset,
+            "total_offset": total_offset,
+        }
+
+    def query_revoke_confirm(
+        self,
+        thread_id: str,
+        target_local_id: int,
+        after_local_id: int,
+        *,
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        clean_svr = (svr_id or "").strip()
+
+        try:
+            if target_local_id > 0:
+                t_rows = self._w.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                    (int(target_local_id),),
+                )
+                if not t_rows:
+                    return {"confirmed": True, "local_id": target_local_id, "svr_id": clean_svr}
+                t_row = dict(t_rows[0])
+                raw_type = int(t_row.get("local_type", t_row.get("type", t_row.get("Type", 0))) or 0) & 0xFFFFFFFF
+                parsed_t = parse_wcdb_message(
+                    t_row,
+                    thread_id,
+                    self_wxid=self._w.self_wxid,
+                    sender_name_resolver=self._w._resolve_sender_name,
+                )
+                ev_t = str(parsed_t.get("event_type") or "")
+                dt_t = parsed_t.get("data") or {}
+                txt_t = str(dt_t.get("text") or dt_t.get("replace_text") or "").lower()
+                if ev_t == "message.revoked" or (
+                    raw_type in (10000, 10002) and any(k in txt_t for k in ("撤回", "recalled", "revoked"))
+                ):
+                    return {"confirmed": True, "local_id": target_local_id, "svr_id": clean_svr}
+
+            new_rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+            for nrow in new_rows:
+                parsed_n = parse_wcdb_message(
+                    dict(nrow),
+                    thread_id,
+                    self_wxid=self._w.self_wxid,
+                    sender_name_resolver=self._w._resolve_sender_name,
+                )
+                ev_n = str(parsed_n.get("event_type") or "")
+                dt_n = parsed_n.get("data") or {}
+                if ev_n == "message.revoked":
+                    rev_svr = str(dt_n.get("svr_id") or "")
+                    if not clean_svr or not rev_svr or rev_svr == clean_svr:
+                        return {
+                            "confirmed": True,
+                            "local_id": int(nrow["local_id"]),
+                            "svr_id": rev_svr or clean_svr,
+                        }
+                elif str(dt_n.get("msg_type") or "") == "system":
+                    txt_n = str(dt_n.get("text") or "").lower()
+                    if any(k in txt_n for k in ("你撤回了一条消息", "撤回了一条消息", "recalled a message")):
+                        return {
+                            "confirmed": True,
+                            "local_id": int(nrow["local_id"]),
+                            "svr_id": clean_svr,
+                        }
+        except Exception:
+            return None
+
+        return None
+
+    def inspect_voice_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+
+        target_local_id = 0
+        clean_uid = (msg_uid or "").strip()
+        if clean_uid:
+            tail = clean_uid.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                target_local_id = int(tail)
+        clean_svr = (svr_id or "").strip()
+
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            target_row = self._query_row_by_uid_or_svr(
+                db_rel,
+                table_name,
+                cols,
+                target_local_id=target_local_id,
+                clean_svr=clean_svr,
+            )
+        except Exception:
+            return None
+
+        if target_row is None:
+            return None
+
+        type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+        raw_type = int(target_row.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
+
+        name_map = self._w._get_name2id_map(db_rel)
+        parsed = parse_wcdb_message(
+            dict(target_row),
+            thread_id,
+            self_wxid=self._w.self_wxid,
+            sender_name_resolver=self._w._resolve_sender_name,
+        )
+        event_type = str(parsed.get("event_type") or "")
+        data = parsed.get("data") or {}
+        local_id = int(target_row["local_id"])
+        resolved_svr = str(data.get("svr_id") or clean_svr or "")
+        msg_type = str(data.get("msg_type") or "unknown")
+
+        if raw_type != 34 or msg_type != "voice" or event_type != "message.created":
+            return {
+                "is_voice": False,
+                "local_id": local_id,
+                "svr_id": resolved_svr,
+                "msg_type": msg_type,
+            }
+
+        is_outbound = self.is_row_outbound(target_row, cols, name_map) or bool(data.get("is_sender"))
+        side_offset, total_offset = self._compute_viewport_offsets(
+            db_rel,
+            table_name,
+            cols,
+            name_map,
+            local_id,
+            match_outbound=is_outbound,
+        )
+
+        media = data.get("media") if isinstance(data.get("media"), dict) else {}
+        dur_raw = float(media.get("duration_sec") or 0.0)
+        duration_sec = max(1, int(round(dur_raw))) if dur_raw > 0 else 0
+
+        packed_raw = target_row.get("packed_info_data", target_row.get("bytes_extra", target_row.get("BytesExtra")))
+        tr = extract_voice_transcript(packed_raw)
+        final_tr = tr if (tr and tr.get("status") in ("done", "failed")) else None
+
+        return {
+            "is_voice": True,
+            "local_id": local_id,
+            "svr_id": resolved_svr,
+            "msg_type": "voice",
+            "is_outbound": is_outbound,
+            "side_offset": side_offset,
+            "total_offset": total_offset,
+            "duration_sec": duration_sec,
+            "transcript": final_tr,
+        }
+
+    def query_voice_transcript(self, thread_id: str, local_id: int) -> dict[str, str] | None:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        try:
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                (int(local_id),),
+            )
+        except Exception:
+            return None
+        if not rows:
+            return None
+        row = dict(rows[0])
+        packed_raw = row.get("packed_info_data", row.get("bytes_extra", row.get("BytesExtra")))
+        tr = extract_voice_transcript(packed_raw)
+        if tr and tr.get("status") in ("done", "failed"):
+            return tr
+        return None
+
+    def get_message_item(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        media_msg_types: frozenset[str],
+    ) -> dict[str, Any] | None:
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid or (not clean_uid and not clean_svr):
+            return None
+
+        found = self.find_thread_table(clean_tid)
+        if found is None:
+            return None
+        db_rel, table_name = found
+
+        target_local_id = 0
+        if clean_uid:
+            tail = clean_uid.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                target_local_id = int(tail)
+
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            target_row = self._query_row_by_uid_or_svr(
+                db_rel,
+                table_name,
+                cols,
+                target_local_id=target_local_id,
+                clean_svr=clean_svr,
+            )
+        except Exception:
+            return None
+
+        if target_row is None:
+            return None
+
+        if not self._w._contacts_cache:
+            self._w.get_contacts()
+
+        name_map = self._w._get_name2id_map(db_rel)
+        enriched_row = dict(target_row)
+        if not enriched_row.get("sender_id") and enriched_row.get("real_sender_id") is not None:
+            rsid_key = f"id:{enriched_row['real_sender_id']}"
+            mapped_sender = name_map.get(rsid_key, "")
+            if not mapped_sender:
+                name_map = self._w._load_name2id_map(db_rel)
+                mapped_sender = name_map.get(rsid_key, "")
+            if mapped_sender:
+                enriched_row["sender_id"] = mapped_sender
+
+        parsed = parse_wcdb_message(
+            enriched_row,
+            clean_tid,
+            self_wxid=self._w.self_wxid,
+            sender_name_resolver=self._w._resolve_sender_name,
+        )
+        data = dict(parsed.get("data") or {})
+        media_hints = parsed.get("media_hints") or {}
+
+        if data.get("msg_type") in media_msg_types:
+            self._w._enrich_sticker_cdn_meta(data, media_hints)
+            full_path, thumb_path = self._w._locate_media_files(data, media_hints)
+            media = dict(data.get("media") or {})
+            media["available"] = full_path is not None
+            media["has_thumb"] = thumb_path is not None
+            if full_path is not None:
+                try:
+                    media["size"] = full_path.stat().st_size
+                    if not self._w._is_dat_file(full_path):
+                        with full_path.open("rb") as fh:
+                            magic_mime = detect_media_mime(fh.read(16))
+                        if magic_mime != "application/octet-stream":
+                            media["mime"] = magic_mime
+                except OSError:
+                    pass
+            elif data.get("msg_type") == "sticker" and not media.get("cdn_url"):
+                emo = self._w.lookup_emoticon(str(media.get("md5") or ""))
+                if emo:
+                    cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
+                    if cand_url.startswith(("http://", "https://")):
+                        media["cdn_url"] = cand_url
+            data["media"] = media
+            self._w._record_media_index(data, full_path, thumb_path)
+
+        return data
+
+    def inspect_target_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid or (not clean_uid and not clean_svr):
+            return None
+
+        found = self.find_thread_table(clean_tid)
+        if found is None:
+            return None
+        db_rel, table_name = found
+
+        target_local_id = 0
+        if clean_uid:
+            tail = clean_uid.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                target_local_id = int(tail)
+
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            target_row = self._query_row_by_uid_or_svr(
+                db_rel,
+                table_name,
+                cols,
+                target_local_id=target_local_id,
+                clean_svr=clean_svr,
+            )
+        except Exception:
+            return None
+
+        if target_row is None:
+            return None
+
+        name_map = self._w._get_name2id_map(db_rel)
+        enriched = dict(target_row)
+        if not enriched.get("sender_id") and enriched.get("real_sender_id") is not None:
+            rsid_key = f"id:{enriched['real_sender_id']}"
+            mapped = name_map.get(rsid_key, "")
+            if not mapped:
+                name_map = self._w._load_name2id_map(db_rel)
+                mapped = name_map.get(rsid_key, "")
+            if mapped:
+                enriched["sender_id"] = mapped
+
+        parsed = parse_wcdb_message(
+            enriched,
+            clean_tid,
+            self_wxid=self._w.self_wxid,
+            sender_name_resolver=self._w._resolve_sender_name,
+        )
+        data = parsed.get("data") or {}
+        local_id = int(target_row["local_id"])
+        resolved_svr = str(data.get("svr_id") or clean_svr or "")
+        msg_type = str(data.get("msg_type") or "unknown")
+        is_outbound = self.is_row_outbound(target_row, cols, name_map) or bool(data.get("is_sender"))
+
+        side_offset, total_offset = self._compute_viewport_offsets(
+            db_rel,
+            table_name,
+            cols,
+            name_map,
+            local_id,
+            match_outbound=is_outbound,
+        )
+
+        media = data.get("media") if isinstance(data.get("media"), dict) else {}
+        return {
+            "local_id": local_id,
+            "svr_id": resolved_svr,
+            "msg_uid": f"{clean_tid}:{local_id}",
+            "msg_type": msg_type,
+            "is_outbound": is_outbound,
+            "sender_id": str(data.get("sender_id") or ""),
+            "sender_name": str(data.get("sender_name") or ""),
+            "text": str(data.get("text") or ""),
+            "filename": str(media.get("filename") or ""),
+            "side_offset": side_offset,
+            "total_offset": total_offset,
+        }
+
+    def inspect_latest_incoming_message(self, thread_id: str) -> dict[str, Any] | None:
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            return None
+        found = self.find_thread_table(clean_tid)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+            select_cols = ["local_id"]
+            if type_col:
+                select_cols.append(f'"{type_col}"')
+            for c in ("is_sender", "IsSender", "real_sender_id"):
+                if c in cols:
+                    select_cols.append(f'"{c}"')
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT {", ".join(select_cols)} FROM "{table_name}" ORDER BY local_id DESC LIMIT 30',
+            )
+        except Exception:
+            return None
+
+        name_map = self._w._get_name2id_map(db_rel)
+        for row in rows:
+            raw_t = int(row.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
+            if raw_t in (10000, 10002):
+                continue
+            if not self.is_row_outbound(row, cols, name_map):
+                lid = int(row["local_id"])
+                return self.inspect_target_message(clean_tid, msg_uid=f"{clean_tid}:{lid}")
+        return None
+
+    def query_pat_after(self, thread_id: str, after_local_id: int) -> dict[str, Any] | None:
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return None
+        db_rel, table_name = found
+        try:
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC',
+                (int(after_local_id),),
+            )
+        except Exception:
+            return None
+        for row in rows:
+            parsed = parse_wcdb_message(
+                dict(row),
+                thread_id,
+                self_wxid=self._w.self_wxid,
+                sender_name_resolver=self._w._resolve_sender_name,
+            )
+            data = parsed.get("data") or {}
+            txt = str(data.get("text") or "")
+            if data.get("msg_type") == "pat" or ("拍了拍" in txt):
+                lid = int(row["local_id"])
+                svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
+                svr_id = "" if svr_raw is None else str(svr_raw)
+                return {
+                    "confirmed": True,
+                    "local_id": lid,
+                    "svr_id": svr_id,
+                    "msg_uid": f"{thread_id}:{lid}",
+                    "text": txt,
+                }
+        return None
+
+    # ------------------------------------------------------------------
+    # Unified async `wait_for_*` methods
+    # ------------------------------------------------------------------
+
+    async def wait_for_outbound_messages(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        expected_count: int = 1,
+        timeout: float = 12.0,
+    ) -> list[dict[str, Any]]:
+        need = max(1, int(expected_count))
+        res = await self.poll_until(
+            lambda: self.query_outbound_list_after(thread_id, after_local_id, limit=need),
+            timeout=timeout,
+            is_complete=lambda hits: len(hits) >= need,
+            on_timeout_return=lambda hits: hits or [],
+        )
+        return (res or [])[:need]
+
+    async def wait_for_payment_claim(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        kind: str,
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        return await self.poll_until(
+            lambda: self.query_payment_claim_after(thread_id, after_local_id, kind=kind),
+            timeout=timeout,
+        )
+
+    async def wait_for_revoke_confirm(
+        self,
+        thread_id: str,
+        target_local_id: int,
+        after_local_id: int,
+        *,
+        svr_id: str = "",
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        return await self.poll_until(
+            lambda: self.query_revoke_confirm(thread_id, target_local_id, after_local_id, svr_id=svr_id),
+            timeout=timeout,
+        )
+
+    async def wait_for_outbound_moment(
+        self,
+        after_tid_u64: int,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any] | None:
+        return await self.poll_until(
+            lambda: self._w.sns.find_new_self_moment_after(after_tid_u64, self._w.self_wxid),
+            timeout=timeout,
+        )
+
+    async def wait_for_voice_transcript(
+        self,
+        thread_id: str,
+        local_id: int,
+        *,
+        timeout: float = 25.0,
+    ) -> dict[str, str] | None:
+        return await self.poll_until(
+            lambda: self.query_voice_transcript(thread_id, local_id),
+            timeout=timeout,
+        )
+
+    async def wait_for_media_landing(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        timeout: float = 120.0,
+    ) -> dict[str, Any] | None:
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid and clean_uid and ":" in clean_uid:
+            clean_tid = clean_uid.rpartition(":")[0]
+        if not clean_tid:
+            return None
+
+        def _probe_once() -> dict[str, Any] | None:
+            item = self._w.get_message_item(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+            if not isinstance(item, dict):
+                return None
+            resolved_uid = str(item.get("msg_uid") or clean_uid)
+            if not resolved_uid:
+                return None
+            return self._w.resolve_media(resolved_uid, tier="full")
+
+        # Fast-path: already landed on disk
+        immediate = _probe_once()
+        if immediate is not None:
+            return immediate
+
+        last_seen_size = -1
+
+        def _stable_probe() -> dict[str, Any] | None:
+            nonlocal last_seen_size
+            hit = _probe_once()
+            if hit is None:
+                return None
+            cur_size = int(hit.get("size") or 0)
+            if cur_size <= 0:
+                return None
+            if last_seen_size == cur_size or timeout <= 0.2:
+                return hit
+            last_seen_size = cur_size
+            return None
+
+        res = await self.poll_until(
+            _stable_probe,
+            timeout=timeout,
+            on_timeout_return=lambda _: _probe_once(),
+        )
+        return res
+
+    async def wait_for_pat_confirm(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        *,
+        timeout: float = 4.0,
+    ) -> dict[str, Any] | None:
+        return await self.poll_until(
+            lambda: self.query_pat_after(thread_id, after_local_id),
+            timeout=timeout,
+        )
+
+    async def wait_for_new_contact(
+        self,
+        wxid: str = "",
+        *,
+        nickname: str = "",
+        timeout: float = 8.0,
+    ) -> dict[str, Any] | None:
+        return await self.poll_until(
+            lambda: self._w.find_friend_contact(wxid, nickname=nickname),
+            timeout=timeout,
+        )

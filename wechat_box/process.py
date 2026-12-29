@@ -321,6 +321,11 @@ class Tun2SocksManager:
         self.binary = binary
         self.resolved_ip: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
 
     def resolve_proxy_ip(self) -> str:
         try:
@@ -332,6 +337,37 @@ class Tun2SocksManager:
                 raise RuntimeError(f"Failed to resolve proxy host {self.proxy.host!r}") from None
             self.resolved_ip = str(infos[0][4][0])
         return self.resolved_ip
+
+    async def resolve_proxy_ip_async(self) -> str:
+        try:
+            ipaddress.ip_address(self.proxy.host)
+            self.resolved_ip = self.proxy.host
+        except ValueError:
+            loop = asyncio.get_running_loop()
+            infos = await loop.getaddrinfo(
+                self.proxy.host,
+                self.proxy.port,
+                family=socket.AF_INET,
+                type=socket.SOCK_STREAM,
+            )
+            if not infos:
+                raise RuntimeError(f"Failed to resolve proxy host {self.proxy.host!r}") from None
+            self.resolved_ip = str(infos[0][4][0])
+        return self.resolved_ip
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                raw = await stream.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").strip()
+                if line:
+                    logger.warning("tun2socks: %s", line)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("tun2socks stderr drain stopped", exc_info=True)
 
     def write_config(self, resolved_ip: str | None = None) -> Path:
         ip_str = resolved_ip or self.resolved_ip or self.proxy.host
@@ -369,7 +405,7 @@ class Tun2SocksManager:
         raise RuntimeError(f"Could not find IPv4 default gateway in: {stdout.decode(errors='replace')!r}")
 
     async def start(self) -> None:
-        resolved_ip = self.resolve_proxy_ip()
+        resolved_ip = await self.resolve_proxy_ip_async()
         cfg = self.write_config(resolved_ip)
         gw, dev = await self._detect_default_route()
         commands = build_tun_route_commands(
@@ -400,16 +436,29 @@ class Tun2SocksManager:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
+        if self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(
+                self._drain_stderr(self._proc.stderr),
+                name="tun2socks-stderr",
+            )
 
     async def stop(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
-            self._proc.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                self._proc.terminate()
             try:
                 await asyncio.wait_for(self._proc.wait(), timeout=5.0)
             except TimeoutError:
-                self._proc.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    self._proc.kill()
                 await self._proc.wait()
         self._proc = None
+
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._stderr_task
+            self._stderr_task = None
 
         if self.resolved_ip:
             for cmd in build_tun_teardown_commands(self.resolved_ip, tun_name=self.tun_name):
@@ -488,6 +537,17 @@ def _find_atspi_launcher() -> str | None:
     return None
 
 
+def _display_socket_path(display: str) -> Path | None:
+    """Resolve an X11 DISPLAY like ':1' or ':1.0' to its Unix socket '/tmp/.X11-unix/X1'."""
+    raw = (display or "").strip()
+    if ":" not in raw:
+        return None
+    disp_part = raw.rsplit(":", 1)[-1].split(".", 1)[0].strip()
+    if not disp_part.isdigit():
+        return None
+    return Path(f"/tmp/.X11-unix/X{disp_part}")
+
+
 class ProcessSupervisor:
     """Supervises D-Bus, Xtigervnc, openbox, noVNC, AT-SPI2, optional tun2socks, and WeChat 4.x."""
 
@@ -497,10 +557,32 @@ class ProcessSupervisor:
         self._stopping = False
         self._dbus_address: str | None = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
         self._support_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._support_specs: dict[str, tuple[list[str], dict[str, str] | None]] = {}
+        self._support_backoff: dict[str, float] = {}
+        self._support_next_retry: dict[str, float] = {}
         self._wechat_proc: asyncio.subprocess.Process | None = None
         self._tun_manager: Tun2SocksManager | None = None
+        self._tun_backoff: float = self.config.restart_backoff_sec
+        self._tun_next_retry: float = 0.0
         self._watchdog_task: asyncio.Task[None] | None = None
         self._virtual_mic_ready = False
+        self._spawn_lock = asyncio.Lock()
+        self._restart_epoch: int = 0
+        self._pulse_env: dict[str, str] | None = None
+
+    def is_healthy(self) -> tuple[bool, list[str]]:
+        """Report whether all active supervised daemons are running cleanly."""
+        reasons: list[str] = []
+        if self._stopping:
+            reasons.append("supervisor_stopping")
+        for name, proc in self._support_procs.items():
+            if proc.returncode is not None:
+                reasons.append(f"{name}_dead")
+        if self._tun_manager is not None and not self._tun_manager.is_running:
+            reasons.append("tun2socks_dead")
+        if self._wechat_proc is not None and self._wechat_proc.returncode is not None:
+            reasons.append("wechat_dead")
+        return (len(reasons) == 0, reasons)
 
     @property
     def virtual_mic_ready(self) -> bool:
@@ -572,6 +654,8 @@ class ProcessSupervisor:
             logger.debug("pulseaudio/pactl not installed; skipping virtual microphone setup")
             return
 
+        self._pulse_env = dict(env)
+        self._virtual_mic_ready = False
         await self._spawn_support(
             "pulseaudio",
             [
@@ -677,6 +761,28 @@ class ProcessSupervisor:
             stderr=asyncio.subprocess.DEVNULL,
         )
         self._support_procs[name] = proc
+        self._support_specs[name] = (list(cmd), dict(env) if env is not None else None)
+        self._support_backoff[name] = self.config.restart_backoff_sec
+        self._support_next_retry[name] = 0.0
+
+    async def _wait_for_x11_ready(self, *, timeout: float = 3.0, interval: float = 0.05) -> bool:
+        """Poll for the X11 Unix socket to appear instead of using a blind fixed sleep."""
+        xvnc = self._support_procs.get("xvnc")
+        if xvnc is None:
+            return False
+        sock_path = _display_socket_path(self.config.display)
+        if sock_path is None:
+            return False
+        deadline = time.monotonic() + max(0.05, timeout)
+        while time.monotonic() < deadline:
+            if sock_path.exists():
+                return True
+            if xvnc.returncode is not None:
+                logger.warning("xvnc exited early (rc=%s) while waiting for %s", xvnc.returncode, sock_path)
+                return False
+            await asyncio.sleep(interval)
+        logger.warning("Timed out waiting %.1fs for X11 socket %s; continuing startup", timeout, sock_path)
+        return False
 
     async def _spawn_wechat(self) -> int | None:
         cmd = build_wechat_cmd(self.config)
@@ -694,26 +800,98 @@ class ProcessSupervisor:
         )
         return self._wechat_proc.pid
 
+    async def _supervise_support_daemons_once(self) -> None:
+        now = time.monotonic()
+        for name in ("xvnc", "openbox", "websockify", "atspi", "pulseaudio"):
+            proc = self._support_procs.get(name)
+            if proc is None:
+                continue
+            if proc.returncode is None:
+                self._support_backoff[name] = self.config.restart_backoff_sec
+                continue
+            next_retry = self._support_next_retry.get(name, 0.0)
+            if now < next_retry:
+                continue
+            spec = self._support_specs.get(name)
+            if spec is None:
+                continue
+            cmd, env = spec
+            backoff = self._support_backoff.get(name, self.config.restart_backoff_sec)
+            logger.warning("Support daemon %s exited (rc=%s); restarting", name, proc.returncode)
+            try:
+                if name == "pulseaudio" and self._pulse_env is not None:
+                    await self._start_pulseaudio_virtual_mic(self._pulse_env)
+                else:
+                    await self._spawn_support(name, cmd, env=env)
+                    if name == "xvnc":
+                        await self._wait_for_x11_ready()
+                self._support_backoff[name] = self.config.restart_backoff_sec
+                self._support_next_retry[name] = time.monotonic() + self.config.restart_backoff_sec
+            except Exception:
+                logger.exception("Failed to restart support daemon %s", name)
+                next_backoff = min(backoff * 2.0, 30.0)
+                self._support_backoff[name] = next_backoff
+                self._support_next_retry[name] = time.monotonic() + next_backoff
+
+        if self._tun_manager is not None:
+            if self._tun_manager.is_running:
+                self._tun_backoff = self.config.restart_backoff_sec
+            elif now >= self._tun_next_retry:
+                logger.warning("tun2socks daemon exited; restarting")
+                try:
+                    await self._tun_manager.stop()
+                    await self._tun_manager.start()
+                    self._tun_backoff = self.config.restart_backoff_sec
+                    self._tun_next_retry = time.monotonic() + self.config.restart_backoff_sec
+                except Exception:
+                    logger.exception("Failed to restart tun2socks daemon")
+                    self._tun_backoff = min(self._tun_backoff * 2.0, 30.0)
+                    self._tun_next_retry = time.monotonic() + self._tun_backoff
+
     async def _wechat_watchdog(self) -> None:
         backoff = self.config.restart_backoff_sec
+        check_interval = min(1.0, max(0.05, self.config.restart_backoff_sec))
         while not self._stopping:
-            proc = self._wechat_proc
-            if proc is None:
-                await asyncio.sleep(backoff)
-                continue
-            rc = await proc.wait()
+            await self._supervise_support_daemons_once()
             if self._stopping:
                 break
+
+            proc = self._wechat_proc
+            epoch = self._restart_epoch
+            if proc is None:
+                await asyncio.sleep(check_interval)
+                continue
+
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=check_interval)
+                except TimeoutError:
+                    continue
+
+            if self._stopping:
+                break
+            # If restart_wechat() already replaced the process, do NOT double-spawn!
+            if self._restart_epoch != epoch or self._wechat_proc is not proc:
+                continue
+
+            rc = proc.returncode
             logger.warning("WeChat process exited with code %s; restarting in %.1fs", rc, backoff)
             await asyncio.sleep(backoff)
             if self._stopping:
                 break
-            try:
-                await self._spawn_wechat()
-                backoff = self.config.restart_backoff_sec
-            except Exception:
-                logger.exception("Failed to restart WeChat process")
-                backoff = min(backoff * 2.0, 30.0)
+            async with self._spawn_lock:
+                if self._stopping:
+                    break
+                if self._restart_epoch != epoch or self._wechat_proc is not proc:
+                    continue
+                if self._wechat_proc is not None and self._wechat_proc.returncode is None:
+                    continue
+                try:
+                    await self._spawn_wechat()
+                    backoff = self.config.restart_backoff_sec
+                except Exception:
+                    logger.exception("Failed to restart WeChat process")
+                    backoff = min(backoff * 2.0, 30.0)
 
     async def start(self) -> None:
         """Start desktop stack, optional NIC-level tun2socks, AT-SPI2, and WeChat."""
@@ -732,7 +910,7 @@ class ProcessSupervisor:
         base_env = self.build_wechat_env()
 
         await self._spawn_support("xvnc", build_xvnc_cmd(self.config), env=base_env)
-        await asyncio.sleep(0.5)
+        await self._wait_for_x11_ready()
         await self._spawn_support("openbox", ["openbox"], env=base_env)
         await self._spawn_support("websockify", build_websockify_cmd(self.config), env=base_env)
 
@@ -745,19 +923,25 @@ class ProcessSupervisor:
         await self._start_pulseaudio_virtual_mic(base_env)
 
         await asyncio.sleep(0.3)
-        await self._spawn_wechat()
+        async with self._spawn_lock:
+            await self._spawn_wechat()
         self._watchdog_task = asyncio.create_task(self._wechat_watchdog(), name="wechat-watchdog")
 
     async def restart_wechat(self) -> int | None:
-        """Gracefully terminate and relaunch WeChat."""
-        if self._wechat_proc is not None and self._wechat_proc.returncode is None:
-            self._wechat_proc.terminate()
-            try:
-                await asyncio.wait_for(self._wechat_proc.wait(), timeout=5.0)
-            except TimeoutError:
-                self._wechat_proc.kill()
-                await self._wechat_proc.wait()
-        return await self._spawn_wechat()
+        """Gracefully terminate and relaunch WeChat without racing the watchdog."""
+        async with self._spawn_lock:
+            self._restart_epoch += 1
+            proc = self._wechat_proc
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+            return await self._spawn_wechat()
 
     async def stop(self) -> None:
         """Stop WeChat, watchdog, support services, and optional tun2socks cleanly."""

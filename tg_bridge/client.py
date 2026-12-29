@@ -1,6 +1,7 @@
 """Async HTTP + SSE client for `wechatd` over Unix Domain Socket or TCP."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -89,6 +90,7 @@ class WeChatdClient:
         self.base_url = (base_url or "http://wechatd").rstrip("/")
         self._explicit_token = token.strip()
         self.token_file = Path(token_file) if token_file else None
+        self._token_cache: tuple[int, int, str] | None = None
         self.staging_dir = Path(staging_dir) if staging_dir else None
         self.timeout = float(timeout)
 
@@ -105,7 +107,19 @@ class WeChatdClient:
     def token(self) -> str:
         if self._explicit_token:
             return self._explicit_token
-        return _read_token_file(self.token_file)
+        if not self.token_file:
+            return ""
+        try:
+            st = self.token_file.stat()
+        except OSError:
+            self._token_cache = None
+            return ""
+        sig = (st.st_mtime_ns, st.st_size)
+        if self._token_cache is not None and self._token_cache[0] == sig[0] and self._token_cache[1] == sig[1]:
+            return self._token_cache[2]
+        val = _read_token_file(self.token_file)
+        self._token_cache = (sig[0], sig[1], val)
+        return val
 
     def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -200,7 +214,7 @@ class WeChatdClient:
     async def iter_events(self, after: int = 0) -> AsyncIterator[dict[str, Any]]:
         """Stream SSE events from `GET /v1/events?after=<after>`."""
         headers = self._auth_headers({"Accept": "text/event-stream"})
-        sse_timeout = httpx.Timeout(None, connect=15.0)
+        sse_timeout = httpx.Timeout(None, connect=15.0, read=75.0)
         async with self._client.stream(
             "GET",
             "/v1/events",
@@ -396,6 +410,37 @@ class WeChatdClient:
                 if chunk:
                     yield chunk
 
+    async def download_media_to_file(
+        self,
+        msg_uid: str,
+        dest_path: Path,
+        *,
+        tier: str = "full",
+        chunk_size: int = 65536,
+    ) -> tuple[Path, str]:
+        """Stream media directly to `dest_path` without buffering the whole payload in RAM."""
+        encoded = quote(msg_uid, safe="")
+        await asyncio.to_thread(dest_path.parent.mkdir, parents=True, exist_ok=True)
+        async with self._client.stream(
+            "GET",
+            f"/v1/media/{encoded}",
+            params={"tier": tier},
+            headers=self._auth_headers(),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                self._raise_for_payload(resp)
+            content_type = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
+            fh = await asyncio.to_thread(dest_path.open, "wb")
+            try:
+                async for chunk in resp.aiter_bytes(chunk_size=chunk_size):
+                    if chunk:
+                        await asyncio.to_thread(fh.write, chunk)
+            finally:
+                await asyncio.to_thread(fh.close)
+            return dest_path, content_type
+
     async def history_item_media(
         self,
         msg_uid: str,
@@ -477,6 +522,61 @@ class WeChatdClient:
         except OSError:
             return False
 
+    @staticmethod
+    def _write_staged_entries_sync(
+        staging_dir: Path,
+        entries: list[tuple[bytes | Path, str]],
+        *,
+        prefix: str = "",
+        nested_slots: bool = False,
+    ) -> tuple[Path, list[Path]]:
+        subdir_name = f"{prefix}{secrets.token_hex(8)}"
+        stage_subdir = staging_dir / subdir_name
+        stage_subdir.mkdir(parents=True, exist_ok=True)
+        staged_paths: list[Path] = []
+        try:
+            for idx, (data, safe_name) in enumerate(entries):
+                if nested_slots:
+                    slot_dir = stage_subdir / f"{idx:02d}"
+                    slot_dir.mkdir(parents=True, exist_ok=True)
+                    target = slot_dir / safe_name
+                else:
+                    target = stage_subdir / safe_name
+                if isinstance(data, Path):
+                    shutil.copyfile(data, target)
+                else:
+                    target.write_bytes(bytes(data))
+                staged_paths.append(target)
+            return stage_subdir, staged_paths
+        except BaseException:
+            shutil.rmtree(stage_subdir, ignore_errors=True)
+            raise
+
+    @asynccontextmanager
+    async def _staged_files(
+        self,
+        entries: list[tuple[bytes | Path, str]],
+        *,
+        prefix: str = "",
+        nested_slots: bool = False,
+    ) -> AsyncIterator[list[Path] | None]:
+        """Stage one or more files into `staging_dir` on a worker thread and clean up afterwards."""
+        can_stage = await asyncio.to_thread(self._can_use_staging)
+        if not can_stage or self.staging_dir is None:
+            yield None
+            return
+        stage_subdir, staged_paths = await asyncio.to_thread(
+            self._write_staged_entries_sync,
+            self.staging_dir,
+            entries,
+            prefix=prefix,
+            nested_slots=nested_slots,
+        )
+        try:
+            yield staged_paths
+        finally:
+            await asyncio.to_thread(shutil.rmtree, stage_subdir, True)
+
     async def send_media(
         self,
         thread_id: str,
@@ -493,29 +593,19 @@ class WeChatdClient:
             inferred_name = filename or f"{kind}.bin"
         safe_name = _sanitize_filename(inferred_name, fallback=f"{kind}.bin")
 
-        if self._can_use_staging():
-            assert self.staging_dir is not None
-            stage_subdir = self.staging_dir / secrets.token_hex(8)
-            stage_subdir.mkdir(parents=True, exist_ok=True)
-            staged_path = stage_subdir / safe_name
-            try:
-                if isinstance(data, Path):
-                    shutil.copyfile(data, staged_path)
-                else:
-                    staged_path.write_bytes(data)
+        async with self._staged_files([(data, safe_name)]) as staged:
+            if staged is not None:
                 body = {
                     "thread_id": thread_id,
                     "kind": kind,
-                    "file_path": str(staged_path),
+                    "file_path": str(staged[0]),
                     "filename": safe_name,
                     "caption": caption,
                 }
                 return await self._request_json("POST", "/v1/send/media", json_body=body, timeout=120.0)
-            finally:
-                shutil.rmtree(stage_subdir, ignore_errors=True)
 
         # Fallback: multipart/form-data when staging_dir is unavailable
-        raw = data.read_bytes() if isinstance(data, Path) else data
+        raw = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else data
         return await self._request_json(
             "POST",
             "/v1/send/media",
@@ -542,32 +632,25 @@ class WeChatdClient:
         if not items:
             raise ValueError("send_media_batch requires at least one media item")
 
-        if self._can_use_staging():
-            assert self.staging_dir is not None
-            stage_subdir = self.staging_dir / f"batch_{secrets.token_hex(8)}"
-            stage_subdir.mkdir(parents=True, exist_ok=True)
-            try:
-                file_entries: list[dict[str, str]] = []
-                for idx, item in enumerate(items):
-                    kind = str(item.get("kind") or "file").strip() or "file"
-                    data = item["data"]
-                    raw_name = str(item.get("filename") or "").strip()
-                    inferred = raw_name or (data.name if isinstance(data, Path) else f"{kind}_{idx + 1}.bin")
-                    safe_name = _sanitize_filename(inferred, fallback=f"{kind}_{idx + 1}.bin")
-                    slot_dir = stage_subdir / f"{idx:02d}"
-                    slot_dir.mkdir(parents=True, exist_ok=True)
-                    staged_path = slot_dir / safe_name
-                    if isinstance(data, Path):
-                        shutil.copyfile(data, staged_path)
-                    else:
-                        staged_path.write_bytes(bytes(data))
-                    file_entries.append(
-                        {
-                            "file_path": str(staged_path),
-                            "filename": safe_name,
-                            "kind": kind,
-                        }
-                    )
+        prepared: list[tuple[bytes | Path, str, str]] = []
+        for idx, item in enumerate(items):
+            kind = str(item.get("kind") or "file").strip() or "file"
+            data = item["data"]
+            raw_name = str(item.get("filename") or "").strip()
+            inferred = raw_name or (data.name if isinstance(data, Path) else f"{kind}_{idx + 1}.bin")
+            safe_name = _sanitize_filename(inferred, fallback=f"{kind}_{idx + 1}.bin")
+            prepared.append((data, safe_name, kind))
+
+        async with self._staged_files(
+            [(d, name) for d, name, _k in prepared],
+            prefix="batch_",
+            nested_slots=True,
+        ) as staged:
+            if staged is not None:
+                file_entries = [
+                    {"file_path": str(path), "filename": safe_name, "kind": kind}
+                    for path, (_d, safe_name, kind) in zip(staged, prepared, strict=False)
+                ]
                 body: dict[str, Any] = {
                     "thread_id": thread_id,
                     "files": file_entries,
@@ -576,18 +659,11 @@ class WeChatdClient:
                     "mentions": mentions or [],
                 }
                 return await self._request_json("POST", "/v1/send/media_batch", json_body=body, timeout=180.0)
-            finally:
-                shutil.rmtree(stage_subdir, ignore_errors=True)
 
         meta_files: list[dict[str, str]] = []
         mp_files: list[tuple[str, tuple[str, bytes, str]]] = []
-        for idx, item in enumerate(items):
-            kind = str(item.get("kind") or "file").strip() or "file"
-            data = item["data"]
-            raw_name = str(item.get("filename") or "").strip()
-            inferred = raw_name or (data.name if isinstance(data, Path) else f"{kind}_{idx + 1}.bin")
-            safe_name = _sanitize_filename(inferred, fallback=f"{kind}_{idx + 1}.bin")
-            raw_bytes = data.read_bytes() if isinstance(data, Path) else bytes(data)
+        for idx, (data, safe_name, kind) in enumerate(prepared):
+            raw_bytes = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else bytes(data)
             meta_files.append({"filename": safe_name, "kind": kind})
             mp_files.append((f"file_{idx}", (safe_name, raw_bytes, "application/octet-stream")))
 
@@ -621,27 +697,17 @@ class WeChatdClient:
         inferred_name = filename or (data.name if isinstance(data, Path) else "voice.wav")
         safe_name = _sanitize_filename(inferred_name, fallback="voice.wav")
 
-        if self._can_use_staging():
-            assert self.staging_dir is not None
-            stage_subdir = self.staging_dir / secrets.token_hex(8)
-            stage_subdir.mkdir(parents=True, exist_ok=True)
-            staged_path = stage_subdir / safe_name
-            try:
-                if isinstance(data, Path):
-                    shutil.copyfile(data, staged_path)
-                else:
-                    staged_path.write_bytes(data)
+        async with self._staged_files([(data, safe_name)]) as staged:
+            if staged is not None:
                 body: dict[str, Any] = {
                     "thread_id": thread_id,
-                    "file_path": str(staged_path),
+                    "file_path": str(staged[0]),
                 }
                 if hold_mode:
                     body["hold_mode"] = hold_mode
                 return await self._request_json("POST", "/v1/send/voice", json_body=body, timeout=120.0)
-            finally:
-                shutil.rmtree(stage_subdir, ignore_errors=True)
 
-        raw = data.read_bytes() if isinstance(data, Path) else data
+        raw = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else data
         form_data: dict[str, Any] = {"thread_id": thread_id}
         if hold_mode:
             form_data["hold_mode"] = hold_mode
@@ -941,31 +1007,21 @@ class WeChatdClient:
         inferred = filename or (data.name if isinstance(data, Path) else ("video.mp4" if kind == "video" else "photo.jpg"))
         safe_name = _sanitize_filename(inferred, fallback="video.mp4" if kind == "video" else "photo.jpg")
 
-        if self._can_use_staging():
-            assert self.staging_dir is not None
-            stage_subdir = self.staging_dir / secrets.token_hex(8)
-            stage_subdir.mkdir(parents=True, exist_ok=True)
-            staged_path = stage_subdir / safe_name
-            try:
-                if isinstance(data, Path):
-                    shutil.copyfile(data, staged_path)
-                else:
-                    staged_path.write_bytes(data)
+        async with self._staged_files([(data, safe_name)]) as staged:
+            if staged is not None:
                 return await self._request_json(
                     "POST",
                     "/v1/moments/uploads",
                     json_body={
-                        "file_path": str(staged_path),
+                        "file_path": str(staged[0]),
                         "filename": safe_name,
                         "kind": kind,
                         "mime": mime,
                     },
                     timeout=90.0,
                 )
-            finally:
-                shutil.rmtree(stage_subdir, ignore_errors=True)
 
-        raw = data.read_bytes() if isinstance(data, Path) else data
+        raw = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else data
         return await self._request_json(
             "POST",
             "/v1/moments/uploads",

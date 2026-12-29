@@ -37,30 +37,46 @@ _TAIL_SIGNATURES: tuple[tuple[str, bytes], ...] = (
 )
 
 
-def detect_media_mime(data: bytes) -> str:
-    """Detect MIME type from plaintext media magic bytes (including WeChat `wxgf` containers)."""
+def detect_media_mime(
+    data: bytes,
+    *,
+    wxgf_mime: str = "image/wxgf",
+    media_only: bool = False,
+) -> str:
+    """Detect MIME type from plaintext media magic bytes (including WeChat `wxgf` containers).
+
+    Shared across `.dat` decryption and Moments CDN media detection:
+    - Set `wxgf_mime="image/x-wxgf"` and `media_only=True` for Moments image/video sniffing.
+    """
     if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
         return "image/jpeg"
     if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
-    if len(data) >= 4 and data[:4] == b"\x89PNG":
+    if not media_only and len(data) >= 4 and data[:4] == b"\x89PNG":
         return "image/png"
     if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
-    if len(data) >= 4 and data[:4] == b"GIF8":
+    if not media_only and len(data) >= 4 and data[:4] == b"GIF8":
         return "image/gif"
-    if len(data) >= 4 and data[:4] == b"wxgf":
-        return "image/wxgf"
+    if (len(data) >= 4 and data[:4] == b"wxgf") or (len(data) >= 8 and data[1:5] == b"wxgf"):
+        return wxgf_mime
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
-        return "audio/wav"
     if len(data) >= 8 and data[4:8] == b"ftyp":
+        if len(data) >= 12:
+            brand = data[8:12].lower()
+            if brand == b"qt  ":
+                return "video/quicktime"
+            if brand.startswith((b"3gp", b"3g2")):
+                return "video/3gpp"
         return "video/mp4"
     if len(data) >= 14 and data[:2] == b"BM":
-        # Sanity check BMP file header (reserved fields bytes 6..10 are zero)
-        if data[6:10] == b"\x00\x00\x00\x00":
+        if media_only or data[6:10] == b"\x00\x00\x00\x00":
             return "image/bmp"
+    if media_only:
+        return "application/octet-stream"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
     if data.startswith(b"#!SILK_V3") or data.startswith(b"\x02#!SILK_V3"):
         return "audio/silk"
     if len(data) >= 4 and data[:4] == b"OggS":
@@ -426,21 +442,152 @@ def stream_decrypted_dat(
 
         return _v3_iter(), total_size, mime
 
-    # V4 decrypt & slice
-    plain, mime = decrypt_dat_file(file_path, xor_key=xor_key, aes_key=aes_key)
-    total_size = len(plain)
+    # V4 O(1)-RAM seekable streaming (AES-128-ECB head + raw middle + XOR tail)
+    magic = head[:6]
+    aes_size, xor_size = struct.unpack_from("<II", head, 6)
+    payload_len = file_size - V4_HEADER_SIZE
+    if payload_len < 0:
+        raise ValueError("Truncated V4 .dat header")
+
+    cipher: Cipher | None = None
+    aes_consumed = 0
+    if aes_size == 0 and xor_size == 0:
+        middle_file_off = V4_HEADER_SIZE
+        middle_len = payload_len
+        tail_file_off = file_size
+    else:
+        resolved_aes_key = _resolve_v4_aes_key(magic, aes_key)
+        cipher = Cipher(algorithms.AES(resolved_aes_key), modes.ECB())
+
+        if aes_size > 0:
+            if aes_size % 16 == 0:
+                if payload_len < aes_size:
+                    raise ValueError("Truncated V4 AES payload")
+                aes_consumed = aes_size
+                if payload_len >= aes_size + 16 + xor_size:
+                    with file_path.open("rb") as fh:
+                        fh.seek(V4_HEADER_SIZE + aes_size)
+                        extra_ct = fh.read(16)
+                    extra_dec = cipher.decryptor()
+                    extra_block = extra_dec.update(extra_ct) + extra_dec.finalize()
+                    if extra_block == b"\x10" * 16:
+                        aes_consumed = aes_size + 16
+            else:
+                aligned_len = ((aes_size // 16) + 1) * 16
+                if payload_len < aligned_len:
+                    raise ValueError("Truncated V4 padded AES payload")
+                aes_consumed = aligned_len
+
+        remaining_len = payload_len - aes_consumed
+        if xor_size > remaining_len:
+            raise ValueError(
+                f"V4 xor_size ({xor_size}) exceeds remaining payload ({remaining_len})"
+            )
+        middle_len = remaining_len - xor_size
+        middle_file_off = V4_HEADER_SIZE + aes_consumed
+        tail_file_off = middle_file_off + middle_len
+
+    # Probe <= 32 plaintext header bytes & <= 16 encrypted tail bytes in O(1) RAM
+    probe = bytearray()
+    tail_suffix = b""
+    tail_head_enc = b""
+    with file_path.open("rb") as fh:
+        if aes_size > 0 and cipher is not None:
+            probe_aes_len = min(aes_size, 32)
+            probe_blocks = ((probe_aes_len + 15) // 16) * 16
+            fh.seek(V4_HEADER_SIZE)
+            aes_head_ct = fh.read(probe_blocks)
+            dec_head = cipher.decryptor()
+            aes_head_plain = dec_head.update(aes_head_ct) + dec_head.finalize()
+            probe.extend(aes_head_plain[:probe_aes_len])
+        if len(probe) < 32 and middle_len > 0:
+            fh.seek(middle_file_off)
+            probe.extend(fh.read(min(middle_len, 32 - len(probe))))
+        if xor_size > 0:
+            suffix_len = min(xor_size, 16)
+            fh.seek(file_size - suffix_len)
+            tail_suffix = fh.read(suffix_len)
+            if len(probe) < 32:
+                fh.seek(tail_file_off)
+                tail_head_enc = fh.read(min(xor_size, 32 - len(probe)))
+
+    mime = detect_media_mime(bytes(probe))
+    if xor_size > 0:
+        resolved_xor = (
+            (xor_key & 0xFF)
+            if xor_key is not None
+            else _infer_v4_tail_xor_key(tail_suffix, mime)
+        )
+        if mime == "application/octet-stream" and tail_head_enc:
+            probe.extend(_xor_bytes(tail_head_enc, resolved_xor))
+            mime = detect_media_mime(bytes(probe))
+    else:
+        resolved_xor = 0
+
+    total_size = aes_size + middle_len + xor_size
     actual_end = total_size - 1 if end is None else min(end, total_size - 1)
     if total_size > 0 and (start >= total_size or actual_end < start):
         raise ValueError(f"Invalid byte range {start}-{actual_end} for size {total_size}")
 
+    aes_region_end = aes_size
+    mid_region_end = aes_size + middle_len
+    aligned_chunk = max(16, (chunk_size // 16) * 16)
+
     def _v4_iter() -> Iterator[bytes]:
         if total_size == 0:
             return
-        pos = start
         stop = actual_end + 1
-        while pos < stop:
-            nxt = min(pos + chunk_size, stop)
-            yield plain[pos:nxt]
-            pos = nxt
+        xor_table = bytes(i ^ resolved_xor for i in range(256)) if resolved_xor else None
+
+        with file_path.open("rb") as fh:
+            # 1. AES-128-ECB head region: logical [0, aes_size)
+            if start < aes_region_end and cipher is not None:
+                s = start
+                e = min(stop, aes_region_end)
+                cur = s
+                while cur < e:
+                    block_start = (cur // 16) * 16
+                    # Read up to aligned_chunk bytes of full 16-byte AES blocks
+                    want_end = min(e, block_start + aligned_chunk)
+                    block_end = ((want_end + 15) // 16) * 16
+                    fh.seek(V4_HEADER_SIZE + block_start)
+                    ct = fh.read(block_end - block_start)
+                    if not ct:
+                        break
+                    dec = cipher.decryptor()
+                    pt = dec.update(ct) + dec.finalize()
+                    slice_start = cur - block_start
+                    slice_end = want_end - block_start
+                    out_chunk = pt[slice_start:slice_end]
+                    if not out_chunk:
+                        break
+                    yield out_chunk
+                    cur = want_end
+
+            # 2. Raw middle region: logical [aes_size, aes_size + middle_len)
+            if start < mid_region_end and stop > aes_region_end:
+                s = max(start, aes_region_end)
+                e = min(stop, mid_region_end)
+                remaining = e - s
+                fh.seek(middle_file_off + (s - aes_region_end))
+                while remaining > 0:
+                    buf = fh.read(min(chunk_size, remaining))
+                    if not buf:
+                        break
+                    remaining -= len(buf)
+                    yield buf
+
+            # 3. XOR tail region: logical [aes_size + middle_len, total_size)
+            if stop > mid_region_end:
+                s = max(start, mid_region_end)
+                e = stop
+                remaining = e - s
+                fh.seek(tail_file_off + (s - mid_region_end))
+                while remaining > 0:
+                    buf = fh.read(min(chunk_size, remaining))
+                    if not buf:
+                        break
+                    remaining -= len(buf)
+                    yield buf.translate(xor_table) if xor_table is not None else buf
 
     return _v4_iter(), total_size, mime

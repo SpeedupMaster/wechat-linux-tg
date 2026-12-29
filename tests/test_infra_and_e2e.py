@@ -126,11 +126,13 @@ def test_compose_topology_security_and_memory_budget() -> None:
     assert "0.0.0.0:" not in compose_text
     assert ":5901" not in compose_text
 
-    # Memory budget strictly <= 950 MiB total (700m + 250m)
+    # Stability-first memory/SHM limits & init process reaping (2048m + 768m, shm 1024m)
     mem_limits = [int(m) for m in re.findall(r"mem_limit:\s*(\d+)m", compose_text)]
-    assert mem_limits == [700, 250]
-    assert sum(mem_limits) <= 950
-    assert "shm_size: 512m" in compose_text
+    assert mem_limits == [2048, 768]
+    assert "memory: 2048M" in compose_text
+    assert "memory: 768M" in compose_text
+    assert "shm_size: 1024m" in compose_text
+    assert compose_text.count("init: true") == 2
 
     # Network isolation & NIC-level tun2socks capability (zero LD_PRELOAD)
     assert "wx_net" in compose_text

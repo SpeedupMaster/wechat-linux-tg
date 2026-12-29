@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import io
 import logging
 import os
 import random
 import shutil
+import threading
+import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any
 from urllib.parse import quote
 
 from PIL import Image
+
+from wechat_box.protocols import AudioPlayerBackend, X11Backend
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +44,97 @@ _KEY_ALIASES: dict[str, str] = {
     "left": "Left",
     "right": "Right",
 }
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_char_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("obdata", ctypes.c_void_p),
+    ]
+
+
+_LIBX11_LOCK = threading.Lock()
+_LIBX11_CACHE: Any = None
+
+
+def _get_libx11() -> Any:
+    """Lazily load and cache libX11.so.6 with configured ctypes function signatures."""
+    global _LIBX11_CACHE
+    if _LIBX11_CACHE is not None:
+        return _LIBX11_CACHE
+    with _LIBX11_LOCK:
+        if _LIBX11_CACHE is not None:
+            return _LIBX11_CACHE
+        libx11 = ctypes.CDLL("libX11.so.6")
+        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        libx11.XDefaultRootWindow.restype = ctypes.c_ulong
+        libx11.XGetWindowAttributes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(_XWindowAttributes),
+        ]
+        libx11.XGetWindowAttributes.restype = ctypes.c_int
+        libx11.XGetImage.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_ulong,
+            ctypes.c_int,
+        ]
+        libx11.XGetImage.restype = ctypes.POINTER(_XImage)
+        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        libx11.XCloseDisplay.restype = ctypes.c_int
+        libx11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+        libx11.XDestroyImage.restype = ctypes.c_int
+        _LIBX11_CACHE = libx11
+        return libx11
 
 
 @dataclass(frozen=True)
@@ -106,122 +202,16 @@ def build_file_clipboard_payloads(paths: Sequence[Path | str]) -> dict[str, byte
     }
 
 
-@runtime_checkable
-class X11Backend(Protocol):
-    """Injectable X11 input, clipboard, and screen-capture interface."""
-
-    async def set_clipboard_text(self, text: str) -> None: ...
-
-    async def set_clipboard_png(self, png_bytes: bytes) -> None: ...
-
-    async def set_clipboard_files(self, paths: Sequence[Path | str]) -> None: ...
-
-    async def hotkey(self, *keys: str) -> None: ...
-
-    async def key_press(self, key: str) -> None: ...
-
-    async def type_text(self, text: str) -> None: ...
-
-    async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None: ...
-
-    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None: ...
-
-    async def mouse_up(self, *, button: int = 1) -> None: ...
-
-    async def key_down(self, key: str) -> None: ...
-
-    async def key_up(self, key: str) -> None: ...
-
-    async def capture_screen_png(self) -> bytes: ...
-
-
-@runtime_checkable
-class AudioPlayerBackend(Protocol):
-    """Injectable real-time WAV playback interface feeding the PulseAudio virtual mic."""
-
-    async def play_wav(self, wav_path: Path) -> None: ...
-
-
 def _capture_x11_root_png_ctypes(display: str) -> bytes:
-    """Capture the X11 root window directly via libX11 + Pillow (no ImageMagick/xwd needed)."""
-    libx11 = ctypes.CDLL("libX11.so.6")
-
-    class XWindowAttributes(ctypes.Structure):
-        _fields_ = [
-            ("x", ctypes.c_int),
-            ("y", ctypes.c_int),
-            ("width", ctypes.c_int),
-            ("height", ctypes.c_int),
-            ("border_width", ctypes.c_int),
-            ("depth", ctypes.c_int),
-            ("visual", ctypes.c_void_p),
-            ("root", ctypes.c_ulong),
-            ("c_class", ctypes.c_int),
-            ("bit_gravity", ctypes.c_int),
-            ("win_gravity", ctypes.c_int),
-            ("backing_store", ctypes.c_int),
-            ("backing_planes", ctypes.c_ulong),
-            ("backing_pixel", ctypes.c_ulong),
-            ("save_under", ctypes.c_int),
-            ("colormap", ctypes.c_ulong),
-            ("map_installed", ctypes.c_int),
-            ("map_state", ctypes.c_int),
-            ("all_event_masks", ctypes.c_long),
-            ("your_event_mask", ctypes.c_long),
-            ("do_not_propagate_mask", ctypes.c_long),
-            ("override_redirect", ctypes.c_int),
-            ("screen", ctypes.c_void_p),
-        ]
-
-    class XImage(ctypes.Structure):
-        _fields_ = [
-            ("width", ctypes.c_int),
-            ("height", ctypes.c_int),
-            ("xoffset", ctypes.c_int),
-            ("format", ctypes.c_int),
-            ("data", ctypes.c_char_p),
-            ("byte_order", ctypes.c_int),
-            ("bitmap_unit", ctypes.c_int),
-            ("bitmap_bit_order", ctypes.c_int),
-            ("bitmap_pad", ctypes.c_int),
-            ("depth", ctypes.c_int),
-            ("bytes_per_line", ctypes.c_int),
-            ("bits_per_pixel", ctypes.c_int),
-            ("red_mask", ctypes.c_ulong),
-            ("green_mask", ctypes.c_ulong),
-            ("blue_mask", ctypes.c_ulong),
-            ("obdata", ctypes.c_void_p),
-        ]
-
-    libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    libx11.XOpenDisplay.restype = ctypes.c_void_p
-    libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-    libx11.XDefaultRootWindow.restype = ctypes.c_ulong
-    libx11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
-    libx11.XGetWindowAttributes.restype = ctypes.c_int
-    libx11.XGetImage.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_ulong,
-        ctypes.c_int,
-    ]
-    libx11.XGetImage.restype = ctypes.POINTER(XImage)
-    libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    libx11.XCloseDisplay.restype = ctypes.c_int
-    libx11.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
-    libx11.XDestroyImage.restype = ctypes.c_int
-
+    """Capture the X11 root window directly via cached libX11 + Pillow (no ImageMagick/xwd needed)."""
+    libx11 = _get_libx11()
     dpy = libx11.XOpenDisplay(display.encode("utf-8"))
     if not dpy:
         raise RuntimeError(f"Failed to open X11 display {display!r}")
     ximg_ptr = None
     try:
         root = libx11.XDefaultRootWindow(dpy)
-        attrs = XWindowAttributes()
+        attrs = _XWindowAttributes()
         if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(attrs)):
             raise RuntimeError(f"XGetWindowAttributes failed on display {display!r}")
         width, height = attrs.width, attrs.height
@@ -244,6 +234,14 @@ def _capture_x11_root_png_ctypes(display: str) -> bytes:
         libx11.XCloseDisplay(dpy)
 
 
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+
+
 class LinuxX11Backend:
     """Linux X11 backend using xdotool, xclip, and libX11/Pillow screenshot capture."""
 
@@ -253,17 +251,26 @@ class LinuxX11Backend:
         display: str = ":1",
         jitter: JitterConfig | None = None,
         type_delay_ms: int = 18,
+        cmd_timeout: float = 5.0,
     ) -> None:
         self.display = display
         self.jitter = jitter or JitterConfig()
         self.type_delay_ms = type_delay_ms
+        self.cmd_timeout = max(0.05, float(cmd_timeout))
 
     def _env(self) -> dict[str, str]:
         env = dict(os.environ)
         env["DISPLAY"] = self.display
         return env
 
-    async def _run_cmd(self, cmd: list[str], *, input_bytes: bytes | None = None) -> bytes:
+    async def _run_cmd(
+        self,
+        cmd: list[str],
+        *,
+        input_bytes: bytes | None = None,
+        timeout: float | None = None,
+    ) -> bytes:
+        effective_timeout = self.cmd_timeout if timeout is None else max(0.05, float(timeout))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             env=self._env(),
@@ -271,16 +278,33 @@ class LinuxX11Backend:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await proc.communicate(input=input_bytes)
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(input=input_bytes),
+                timeout=effective_timeout,
+            )
+        except TimeoutError:
+            await _kill_and_reap(proc)
+            raise TimeoutError(
+                f"X11 command {' '.join(cmd)} timed out after {effective_timeout:.2f}s"
+            ) from None
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Command {' '.join(cmd)} failed (rc={proc.returncode}): {stderr.decode(errors='replace').strip()}"
             )
         return stdout
 
-    async def _set_xclip(self, target: str, payload: bytes, *, selection: str = "clipboard") -> None:
+    async def _set_xclip(
+        self,
+        target: str,
+        payload: bytes,
+        *,
+        selection: str = "clipboard",
+        timeout: float | None = None,
+    ) -> None:
         # Redirect stdout/stderr to DEVNULL because xclip forks a background selection owner
         # that inherits open pipes and would otherwise block communicate().
+        effective_timeout = self.cmd_timeout if timeout is None else max(0.05, float(timeout))
         proc = await asyncio.create_subprocess_exec(
             "xclip",
             "-selection",
@@ -293,11 +317,20 @@ class LinuxX11Backend:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        assert proc.stdin is not None
-        proc.stdin.write(payload)
-        await proc.stdin.drain()
-        proc.stdin.close()
-        rc = await proc.wait()
+        try:
+            async def _feed_and_wait() -> int:
+                assert proc.stdin is not None
+                proc.stdin.write(payload)
+                await proc.stdin.drain()
+                proc.stdin.close()
+                return await proc.wait()
+
+            rc = await asyncio.wait_for(_feed_and_wait(), timeout=effective_timeout)
+        except TimeoutError:
+            await _kill_and_reap(proc)
+            raise TimeoutError(
+                f"xclip -target {target} timed out after {effective_timeout:.2f}s"
+            ) from None
         if rc != 0:
             raise RuntimeError(f"xclip -target {target} failed with rc={rc}")
 
@@ -382,20 +415,45 @@ class LinuxX11Backend:
         return await loop.run_in_executor(None, _capture_x11_root_png_ctypes, self.display)
 
 
+def _wav_duration_seconds(wav_path: Path) -> float:
+    with contextlib.suppress(wave.Error, EOFError, OSError):
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0 and frames > 0:
+                return frames / float(rate)
+    return 0.0
+
+
 class PulseAudioPlayer:
     """Streams a 16kHz PCM WAV file into the PulseAudio virtual null-sink at 1:1 cadence."""
 
-    def __init__(self, *, sink_name: str = "wx_spk", paplay_bin: str = "paplay") -> None:
+    def __init__(
+        self,
+        *,
+        sink_name: str = "wx_spk",
+        paplay_bin: str = "paplay",
+        cmd_timeout: float | None = None,
+    ) -> None:
         self.sink_name = sink_name
         self.paplay_bin = paplay_bin
+        self.cmd_timeout = cmd_timeout
 
     def is_available(self) -> bool:
         return shutil.which(self.paplay_bin) is not None
 
-    async def play_wav(self, wav_path: Path) -> None:
+    async def play_wav(self, wav_path: Path, *, timeout: float | None = None) -> None:
         exe = shutil.which(self.paplay_bin)
         if exe is None:
             raise RuntimeError(f"PulseAudio player binary {self.paplay_bin!r} is not installed")
+        if timeout is not None:
+            effective_timeout = max(0.05, float(timeout))
+        elif self.cmd_timeout is not None:
+            effective_timeout = max(0.05, float(self.cmd_timeout))
+        else:
+            duration = await asyncio.to_thread(_wav_duration_seconds, Path(wav_path))
+            effective_timeout = max(15.0, duration + 10.0)
+
         proc = await asyncio.create_subprocess_exec(
             exe,
             f"--device={self.sink_name}",
@@ -404,8 +462,29 @@ class PulseAudioPlayer:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
+        except TimeoutError:
+            await _kill_and_reap(proc)
+            raise TimeoutError(
+                f"paplay timed out after {effective_timeout:.2f}s playing {wav_path.name}"
+            ) from None
         if proc.returncode != 0:
             raise RuntimeError(
                 f"paplay failed (rc={proc.returncode}): {stderr.decode(errors='replace').strip()}"
             )
+
+
+__all__ = [
+    "AudioPlayerBackend",
+    "JitterConfig",
+    "LinuxX11Backend",
+    "PulseAudioPlayer",
+    "X11Backend",
+    "build_file_clipboard_payloads",
+    "format_gnome_copied_files",
+    "format_uri_list",
+    "micro_jitter",
+    "normalize_key_name",
+    "path_to_file_uri",
+]
