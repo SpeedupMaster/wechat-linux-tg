@@ -1,0 +1,2558 @@
+"""Single-lock serial UI send queue with anti-wrong-chat verification closed loop.
+
+Invariants strictly enforced:
+- Single asyncio.Lock serializes ALL UI interactions (send_text, send_media, login clicks,
+  screenshots) so zero concurrent X11 focus contention can occur.
+- Mandatory anti-wrong-chat double-check reads the right-hand main chat pane top-bar title
+  AFTER switching chats (with configurable retries) and compares against expected_titles;
+  on mismatch it sends Escape, NEVER pastes clipboard content, NEVER presses Return, and
+  raises UIQueueError('target_mismatch').
+- Every outbound send is verified against DBWatcher.wait_for_outbound_message() (is_sender=1).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import functools
+import io
+import logging
+import shutil
+import tempfile
+import time
+import wave
+from collections.abc import Callable, Coroutine, Sequence
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, UnidentifiedImageError
+
+from wechat_box.protocols import AtspiBackend, AudioPlayerBackend, X11Backend
+from wechat_box.ui.atspi_driver import async_click_node, async_get_wechat_root
+from wechat_box.ui.locators_chat import (
+    detect_file_chooser_dialog,
+    detect_login_state,
+    detect_logout_reason,
+    find_chat_input_box,
+    find_chat_message_bubble,
+    find_contacts_nav_button,
+    find_context_menu_item,
+    find_context_menu_revoke_item,
+    find_friend_request_accept_button,
+    find_logout_notice_dismiss_button,
+    find_mention_popup_candidates,
+    find_message_avatar_coords,
+    find_new_friends_entry,
+    find_outgoing_message_bubble,
+    find_payment_bubble,
+    find_relogin_or_qr_target,
+    find_search_candidates,
+    find_search_input,
+    find_send_button,
+    find_voice_button,
+    find_voice_message_bubble,
+    inspect_friend_accept_dialog,
+    inspect_payment_modal,
+    inspect_voice_context_menu,
+    read_active_chat_title,
+)
+from wechat_box.ui.locators_moments import (
+    find_chats_nav_button,
+    find_moments_camera_button,
+    find_moments_clickable_by_labels,
+    find_moments_composer_input,
+    find_moments_nav_button,
+    find_moments_refresh_button,
+    find_moments_submit_button,
+    find_moments_window,
+)
+from wechat_box.ui.locators_voip import find_voip_dial_button, inspect_voip_window
+from wechat_box.ui.models import AtspiNode, titles_match
+from wechat_box.ui.pillow_fallback import (
+    find_chat_bubble_pillow,
+    find_orange_payment_bubble_pillow,
+    find_outgoing_bubble_pillow,
+    find_payment_modal_button_pillow,
+    find_voice_bubble_pillow,
+    find_voip_action_buttons_pillow,
+    match_template_pillow,
+)
+from wechat_box.x11_input import JitterConfig, micro_jitter
+
+logger = logging.getLogger(__name__)
+
+ERROR_STATUS_MAP: dict[str, int] = {
+    "bad_request": 400,
+    "invalid_moment_post": 400,
+    "group_payment_unsupported": 400,
+    "group_call_unsupported": 400,
+    "recall_window_expired": 400,
+    "not_eligible": 400,
+    "replace_not_text": 400,
+    "voice_message_required": 400,
+    "unauthorized": 401,
+    "not_found": 404,
+    "call_not_found": 404,
+    "target_not_found": 404,
+    "media_not_found": 404,
+    "moment_not_found": 404,
+    "friend_request_not_found": 404,
+    "target_mismatch": 409,
+    "call_busy": 409,
+    "needs_review": 409,
+    "revoke_ui_failed": 422,
+    "voice_out_of_view": 422,
+    "voice_transcribe_ui_failed": 422,
+    "media_out_of_view": 422,
+    "media_download_ui_failed": 422,
+    "pat_out_of_view": 422,
+    "pat_ui_failed": 422,
+    "friend_accept_ui_failed": 422,
+    "voip_ui_failed": 422,
+    "moments_privacy_unsupported": 422,
+    "voice_unavailable": 501,
+    "moments_unsupported": 501,
+    "voice_transcription_failed": 502,
+    "wechat_offline": 503,
+    "db_not_ready": 503,
+    "moments_ui_unavailable": 503,
+    "ui_timeout": 504,
+    "db_confirm_timeout": 504,
+    "voice_transcription_timeout": 504,
+    "media_download_timeout": 504,
+    "internal_error": 500,
+}
+
+
+class UIQueueError(RuntimeError):
+    """Typed error raised by UIQueue and mapped directly to wechatd HTTP status codes."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code if status_code is not None else ERROR_STATUS_MAP.get(code, 500)
+        self.details = details or {}
+
+
+def _is_static_image_to_png(file_path: Path) -> bytes | None:
+    """If file_path is a static image readable by Pillow, return PNG bytes; else None."""
+    try:
+        with Image.open(file_path) as img:
+            is_animated = bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1)) > 1
+            if is_animated:
+                return None
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            return out.getvalue()
+    except (UnidentifiedImageError, OSError):
+        return None
+
+
+def _crop_png_region(png_bytes: bytes, bounds: tuple[int, int, int, int], *, padding: int = 40) -> bytes:
+    """Crop a PNG around bounds with generous padding if valid; otherwise return original PNG."""
+    x, y, w, h = bounds
+    if w <= 0 or h <= 0:
+        return png_bytes
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            iw, ih = img.size
+            left = max(0, x - padding)
+            top = max(0, y - padding)
+            right = min(iw, x + w + padding)
+            bottom = min(ih, y + h + padding)
+            if right - left < 64 or bottom - top < 64:
+                return png_bytes
+            cropped = img.crop((left, top, right, bottom))
+            out = io.BytesIO()
+            cropped.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:
+        return png_bytes
+
+
+def _read_wav_duration_checked(path: Path) -> float:
+    with wave.open(str(path), "rb") as wf:
+        rate = wf.getframerate()
+        frames = wf.getnframes()
+        if rate <= 0 or frames <= 0:
+            raise UIQueueError("bad_request", "Voice WAV file has zero frames")
+        return frames / float(rate)
+
+
+def _stage_moment_batch_files(files: Sequence[Path]) -> Path:
+    batch_dir = Path(tempfile.mkdtemp(prefix="wx_pyq_batch_", dir=str(files[0].parent.parent)))
+    for idx, src in enumerate(files, start=1):
+        ext = src.suffix or ".jpg"
+        shutil.copyfile(src, batch_dir / f"{idx:02d}_media{ext}")
+    return batch_dir
+
+
+def serialized_ui_op[T](
+    fn: Callable[..., Coroutine[Any, Any, T]],
+) -> Callable[..., Coroutine[Any, Any, T]]:
+    """Serialize a UIQueue method under `self._lock`, tracking queue depth and active-op start time."""
+
+    @functools.wraps(fn)
+    async def _wrapper(self: UIQueue, *args: Any, **kwargs: Any) -> T:
+        self._queued_count += 1
+        try:
+            async with self._lock:
+                self._active_op_started_at = time.monotonic()
+                try:
+                    return await fn(self, *args, **kwargs)
+                finally:
+                    self._active_op_started_at = None
+        finally:
+            self._queued_count -= 1
+
+    return _wrapper
+
+
+MAX_FILES_PER_PASTE = 9
+MAX_BATCH_MEDIA_FILES = 99
+
+
+class UIQueue:
+    """Global single-lock serial UI controller for WeChat 4.x."""
+
+    def __init__(
+        self,
+        atspi: AtspiBackend,
+        x11: X11Backend,
+        watcher: Any,
+        *,
+        audio_player: AudioPlayerBackend | None = None,
+        jitter: JitterConfig | None = None,
+        db_confirm_timeout: float = 8.0,
+        switch_settle_sec: float = 0.25,
+        mention_settle_sec: float = 0.20,
+        strict_title_verify: bool = True,
+        title_verify_retries: int = 3,
+        title_verify_interval_ms: float = 200.0,
+        send_timeout_s: float = 30.0,
+        voice_pre_roll_sec: float = 0.15,
+        voice_post_roll_sec: float = 0.15,
+        voice_hold_mode: str = "button",
+        moments_long_press_sec: float = 0.85,
+        moments_refresh_settle_sec: float = 0.60,
+        wechat_running_fn: Callable[[], bool] | None = None,
+        voip_active_fn: Callable[[], bool] | None = None,
+    ) -> None:
+        self._atspi = atspi
+        self._x11 = x11
+        self._watcher = watcher
+        self._audio_player = audio_player
+        self._jitter = jitter or JitterConfig()
+        self._db_confirm_timeout = db_confirm_timeout
+        self._switch_settle_sec = switch_settle_sec
+        self._mention_settle_sec = mention_settle_sec
+        self._strict_title_verify = bool(strict_title_verify)
+        self._title_verify_retries = max(1, int(title_verify_retries))
+        self._title_verify_interval_ms = max(0.0, float(title_verify_interval_ms))
+        self._send_timeout_s = max(1.0, float(send_timeout_s))
+        self._voice_pre_roll_sec = max(0.0, float(voice_pre_roll_sec))
+        self._voice_post_roll_sec = max(0.0, float(voice_post_roll_sec))
+        self._voice_hold_mode = voice_hold_mode
+        self._moments_long_press_sec = max(0.0, float(moments_long_press_sec))
+        self._moments_refresh_settle_sec = max(0.0, float(moments_refresh_settle_sec))
+        self._last_moments_refresh_at: float = 0.0
+        self._wechat_running_fn = wechat_running_fn or (lambda: True)
+        self._voip_active_fn = voip_active_fn or (lambda: False)
+
+        self._lock = asyncio.Lock()
+        self._queued_count = 0
+        self._active_op_started_at: float | None = None
+
+    @property
+    def queue_depth(self) -> int:
+        return self._queued_count
+
+    def is_wedged(self, max_age_sec: float | None = None) -> bool:
+        """Return True when the active serialized UI operation has held the lock too long."""
+        started = self._active_op_started_at
+        if started is None:
+            return False
+        threshold = max(30.0, self._send_timeout_s * 2.0) if max_age_sec is None else max(0.0, float(max_age_sec))
+        return (time.monotonic() - started) >= threshold
+
+    async def _jitter_sleep(self) -> None:
+        await micro_jitter(self._jitter.min_ms, self._jitter.max_ms, enabled=self._jitter.enabled)
+
+    async def _settle(self, seconds: float) -> None:
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+        await self._jitter_sleep()
+
+    async def _get_root(self) -> AtspiNode | None:
+        return await async_get_wechat_root(self._atspi)
+
+    async def _require_root(self) -> AtspiNode:
+        if not self._wechat_running_fn():
+            raise UIQueueError("wechat_offline", "WeChat process is not running")
+        root = await self._get_root()
+        if root is None:
+            raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
+        return root
+
+    async def _click_node_or_coords(self, node: AtspiNode) -> bool:
+        if await async_click_node(self._atspi, node):
+            await self._jitter_sleep()
+            return True
+        if node.has_bounds:
+            cx, cy = node.center
+            await self._x11.click(cx, cy)
+            return True
+        return False
+
+    def _pick_search_candidate(
+        self,
+        candidates: list[AtspiNode],
+        expected_titles: list[str],
+        search_term: str,
+    ) -> AtspiNode | None:
+        if not candidates:
+            return None
+        for cand in candidates:
+            if titles_match(cand.display_text, expected_titles):
+                return cand
+        term_l = search_term.strip().lower()
+        for cand in candidates:
+            txt_l = cand.display_text.lower()
+            if term_l and term_l in txt_l:
+                return cand
+            if any(exp.strip().lower() in txt_l for exp in expected_titles if exp.strip()):
+                return cand
+        return None
+
+    async def _ensure_active_chat(self, target: dict[str, Any]) -> AtspiNode:
+        """Switch to the target chat if needed and enforce mandatory top-bar verification with retries."""
+        expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
+        search_term = str(target.get("search_term") or "").strip()
+        if not expected_titles and search_term:
+            expected_titles = [search_term]
+        if not search_term and expected_titles:
+            search_term = expected_titles[0]
+
+        root = await self._require_root()
+        current_title = read_active_chat_title(root)
+
+        if not titles_match(current_title, expected_titles):
+            await self._x11.hotkey("ctrl", "f")
+
+            root = await self._require_root()
+            search_box = find_search_input(root)
+            if search_box is not None and search_box.has_bounds:
+                await self._x11.click(*search_box.center)
+
+            await self._x11.set_clipboard_text(search_term)
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "a")
+            await self._x11.hotkey("ctrl", "v")
+            await self._settle(self._switch_settle_sec)
+
+            root = await self._require_root()
+            candidates = find_search_candidates(root)
+            chosen = self._pick_search_candidate(candidates, expected_titles, search_term)
+            if chosen is not None:
+                clicked = await self._click_node_or_coords(chosen)
+                if not clicked:
+                    await self._x11.key_press("Return")
+            else:
+                await self._x11.key_press("Return")
+
+            await self._settle(self._switch_settle_sec)
+
+        # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK with retry loop for Qt header repaint lag:
+        retries = self._title_verify_retries if self._strict_title_verify else 1
+        interval_sec = self._title_verify_interval_ms / 1000.0
+        actual_title: str | None = None
+        for attempt in range(retries):
+            root = await self._require_root()
+            actual_title = read_active_chat_title(root)
+            if titles_match(actual_title, expected_titles):
+                return root
+            if attempt + 1 < retries and interval_sec > 0:
+                await asyncio.sleep(interval_sec)
+
+        if not self._strict_title_verify:
+            logger.warning(
+                "strict_title_verify=False: active chat title %r did not match expected %r; proceeding",
+                actual_title,
+                expected_titles,
+            )
+            return root
+
+        await self._x11.key_press("Escape")
+        raise UIQueueError(
+            "target_mismatch",
+            f"Active chat title {actual_title!r} does not match expected {expected_titles!r}",
+            details={"actual_title": actual_title, "expected_titles": expected_titles},
+        )
+
+    async def _focus_chat_input(self, root: AtspiNode) -> None:
+        input_box = find_chat_input_box(root)
+        if input_box is not None and input_box.has_bounds:
+            await self._x11.click(*input_box.center)
+
+    async def _trigger_send_key(self, root: AtspiNode) -> None:
+        _ = find_send_button(root)
+        await self._x11.key_press("Return")
+
+    async def _type_group_mentions(self, mentions: Sequence[dict[str, str]]) -> None:
+        """Type `@display_name` and select each real mention from WeChat's group popup."""
+        for mention in mentions:
+            display_name = str(mention.get("display_name") or "").strip()
+            if not display_name:
+                continue
+            await self._x11.type_text(f"@{display_name}")
+            await self._settle(self._mention_settle_sec)
+            popup_root = await self._get_root()
+            candidate = (
+                find_mention_popup_candidates(popup_root, display_name) if popup_root is not None else None
+            )
+            if candidate is not None:
+                clicked = await self._click_node_or_coords(candidate)
+                if not clicked:
+                    await self._x11.key_press("Return")
+            else:
+                await self._x11.type_text(" ")
+
+    async def _locate_chat_bubble_coords(
+        self,
+        root: AtspiNode,
+        *,
+        is_outbound: bool,
+        side_offset: int,
+        hint_text: str = "",
+    ) -> tuple[AtspiNode | None, tuple[int, int] | None]:
+        bubble = find_chat_message_bubble(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            hint_text=hint_text,
+        )
+        coords: tuple[int, int] | None = bubble.center if (bubble is not None and bubble.has_bounds) else None
+        if coords is None:
+            screen = await self._x11.capture_screen_png()
+            coords = await asyncio.to_thread(
+                find_chat_bubble_pillow,
+                screen,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+            )
+        return bubble, coords
+
+    async def _revoke_in_active_chat(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+        require_text: bool = False,
+    ) -> tuple[dict[str, Any], int, str, int]:
+        """Validate revocability, switch chat, right-click '撤回', and confirm in WCDB."""
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
+
+        inspect_fn = getattr(self._watcher, "inspect_revocable_message", None)
+        meta: dict[str, Any] | None = None
+        if callable(inspect_fn):
+            meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+            if meta is None:
+                raise UIQueueError("not_found", f"Message not found in WCDB: {clean_uid or clean_svr}")
+            if require_text and str(meta.get("msg_type") or "text") != "text":
+                raise UIQueueError("replace_not_text", "仅纯文本消息支持编辑撤回重发")
+            if not meta.get("eligible"):
+                reason = str(meta.get("reason") or "")
+                if reason == "expired":
+                    raise UIQueueError("recall_window_expired", "Message has exceeded WeChat recall time limit")
+                raise UIQueueError("not_eligible", f"Message is not eligible for WeChat recall ({reason})")
+
+        target_local_id = int(meta["local_id"]) if meta and meta.get("local_id") else 0
+        resolved_svr = str((meta or {}).get("svr_id") or clean_svr)
+        hint_text = str((meta or {}).get("text") or "")
+        outbound_offset = int((meta or {}).get("outbound_offset") or 0)
+        if outbound_offset > 15:
+            raise UIQueueError(
+                "revoke_ui_failed",
+                "目标消息已被过多新消息滚出当前可视区，请在手机微信撤回",
+            )
+
+        before_local_id = int(self._watcher.get_max_local_id(clean_tid))
+        root = await self._ensure_active_chat(target)
+
+        bubble_node = find_outgoing_message_bubble(
+            root,
+            hint_text=hint_text,
+            outbound_offset=outbound_offset,
+        )
+        coords: tuple[int, int] | None = (
+            bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
+        )
+        if coords is None:
+            screen = await self._x11.capture_screen_png()
+            coords = await asyncio.to_thread(find_outgoing_bubble_pillow, screen, outbound_offset=outbound_offset)
+        if coords is None:
+            raise UIQueueError(
+                "revoke_ui_failed",
+                "未能在当前聊天可视区定位到目标自发消息气泡，请在手机微信撤回",
+            )
+
+        await self._x11.click(coords[0], coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+        menu_root = await self._get_root()
+        revoke_item = find_context_menu_revoke_item(menu_root)
+        if revoke_item is None:
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            raise UIQueueError(
+                "recall_window_expired",
+                "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
+            )
+
+        if not await self._click_node_or_coords(revoke_item):
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
+
+        await self._settle(self._switch_settle_sec)
+
+        wait_fn = getattr(self._watcher, "wait_for_revoke_confirm", None)
+        if callable(wait_fn):
+            confirmed = await wait_fn(
+                clean_tid,
+                target_local_id,
+                before_local_id,
+                svr_id=resolved_svr,
+                timeout=min(self._db_confirm_timeout, 5.0),
+            )
+            if confirmed is None:
+                raise UIQueueError(
+                    "db_confirm_timeout",
+                    f"Timed out waiting for WCDB recall confirmation on {clean_tid}",
+                )
+
+        return target, target_local_id, resolved_svr, before_local_id
+
+    @serialized_ui_op
+    async def capture_screen(self) -> bytes:
+        """Capture the current :1 X11 root window PNG under the global UI lock."""
+        return await self._x11.capture_screen_png()
+
+    @serialized_ui_op
+    async def trigger_login_action(
+        self,
+        *,
+        template_png: bytes | None = None,
+        allow_qr: bool = True,
+    ) -> dict[str, Any]:
+        """Trigger one-click relogin if available, or capture QR login image when `allow_qr=True`."""
+        running = self._wechat_running_fn()
+        root = await self._get_root() if running else None
+        state = detect_login_state(root, running)
+        logout_reason = detect_logout_reason(root)
+
+        if state == "offline":
+            return {
+                "ok": True,
+                "action": "offline",
+                "login_state": "offline",
+                "logout_reason": logout_reason,
+                "image_png_b64": "",
+                "message": "WeChat is currently offline or starting up.",
+            }
+
+        if state == "online":
+            img_b64 = ""
+            if allow_qr:
+                screen = await self._x11.capture_screen_png()
+                img_b64 = base64.b64encode(screen).decode("ascii")
+            return {
+                "ok": True,
+                "action": "already_online",
+                "login_state": "online",
+                "logout_reason": "",
+                "image_png_b64": img_b64,
+                "message": "WeChat is already logged in.",
+            }
+
+        if not allow_qr and logout_reason == "kicked":
+            return {
+                "ok": True,
+                "action": "kicked",
+                "login_state": state,
+                "logout_reason": "kicked",
+                "image_png_b64": "",
+                "message": "检测到微信已在另一台设备登录，跳过自动重新登录。",
+            }
+
+        if state == "qr_ready" and root is not None:
+            target = find_relogin_or_qr_target(root)
+            if target["kind"] != "relogin_button" and logout_reason:
+                dismiss_btn = find_logout_notice_dismiss_button(root)
+                if dismiss_btn is not None:
+                    await self._click_node_or_coords(dismiss_btn)
+                    await self._settle(self._switch_settle_sec)
+                    root = await self._get_root()
+                    state = detect_login_state(root, self._wechat_running_fn())
+                    target = find_relogin_or_qr_target(root) if root is not None else target
+
+            if target["kind"] == "relogin_button":
+                node = target.get("node")
+                if isinstance(node, AtspiNode):
+                    await self._click_node_or_coords(node)
+                elif target["center"] is not None:
+                    cx, cy = target["center"]
+                    await self._x11.click(cx, cy)
+                await self._settle(self._switch_settle_sec)
+                new_root = await self._get_root()
+                new_state = detect_login_state(new_root, self._wechat_running_fn())
+                img_b64 = ""
+                if allow_qr:
+                    screen = await self._x11.capture_screen_png()
+                    img_b64 = base64.b64encode(screen).decode("ascii")
+                return {
+                    "ok": True,
+                    "action": "clicked_relogin",
+                    "login_state": new_state,
+                    "logout_reason": detect_logout_reason(new_root),
+                    "image_png_b64": img_b64,
+                    "message": f"Clicked {target['label']!r}; current state is {new_state}.",
+                }
+
+            if not allow_qr:
+                return {
+                    "ok": True,
+                    "action": "qr_required",
+                    "login_state": state,
+                    "logout_reason": logout_reason,
+                    "image_png_b64": "",
+                    "message": "当前需要扫码登录，无法自动完成",
+                }
+
+            screen = await self._x11.capture_screen_png()
+            if template_png is not None:
+                match_pt = await asyncio.to_thread(match_template_pillow, screen, template_png)
+                if match_pt is not None:
+                    await self._x11.click(match_pt[0], match_pt[1])
+                    await self._settle(self._switch_settle_sec)
+                    new_root = await self._get_root()
+                    new_state = detect_login_state(new_root, self._wechat_running_fn())
+                    screen = await self._x11.capture_screen_png()
+                    return {
+                        "ok": True,
+                        "action": "clicked_template_fallback",
+                        "login_state": new_state,
+                        "image_png_b64": base64.b64encode(screen).decode("ascii"),
+                        "message": f"Clicked modal button via Pillow fallback; state is {new_state}.",
+                    }
+
+            img_bytes = screen
+            if target["kind"] == "qr_region" and target["bounds"] is not None:
+                img_bytes = await asyncio.to_thread(_crop_png_region, screen, target["bounds"])
+            return {
+                "ok": True,
+                "action": "qr_captured",
+                "login_state": "qr_ready",
+                "image_png_b64": base64.b64encode(img_bytes).decode("ascii"),
+                "message": "Scan the QR code with WeChat on your phone to log in.",
+            }
+
+        img_b64 = ""
+        if allow_qr:
+            screen = await self._x11.capture_screen_png()
+            img_b64 = base64.b64encode(screen).decode("ascii")
+        return {
+            "ok": True,
+            "action": state,
+            "login_state": state,
+            "logout_reason": logout_reason,
+            "image_png_b64": img_b64,
+            "message": (
+                "Please confirm login on your phone."
+                if state == "confirm_wait"
+                else "Security verification required; inspect via /screen or /vnc."
+            ),
+        }
+
+    async def _try_activate_native_quote(
+        self,
+        root: AtspiNode,
+        thread_id: str,
+        *,
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+    ) -> bool:
+        """Attempt right-click '引用' on a visible chat bubble; returns False cleanly on out-of-view/miss."""
+        clean_uid = (reply_msg_uid or "").strip()
+        clean_svr = (reply_svr_id or "").strip()
+        if not clean_uid and not clean_svr:
+            return False
+
+        inspect_fn = getattr(self._watcher, "inspect_target_message", None)
+        if not callable(inspect_fn):
+            return False
+        meta = inspect_fn(thread_id, msg_uid=clean_uid, svr_id=clean_svr)
+        if not isinstance(meta, dict):
+            return False
+        if str(meta.get("msg_type") or "") in {"system", "pat", "transfer", "red_packet"}:
+            return False
+
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        if total_offset > 15 or side_offset > 12:
+            return False
+
+        is_outbound = bool(meta.get("is_outbound"))
+        hint = str(meta.get("text") or meta.get("filename") or "").strip()
+        _bubble, coords = await self._locate_chat_bubble_coords(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            hint_text=hint,
+        )
+        if coords is None:
+            return False
+
+        await self._x11.click(coords[0], coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+        menu_root = await self._get_root()
+        quote_item = find_context_menu_item(menu_root, ("引用", "quote"))
+        if quote_item is None:
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            return False
+
+        if not await self._click_node_or_coords(quote_item):
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            return False
+
+        await self._settle(min(self._switch_settle_sec, 0.15))
+        return True
+
+    async def send_text(
+        self,
+        thread_id: str,
+        text: str,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+        *,
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Serialize and send a text message (with native 49/57 quote reply, fallback quote prefix & @ mentions)."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not text and not quote_prefix and not mentions:
+            raise UIQueueError("bad_request", "text or mentions is required")
+        return await self._send_text_locked(
+            thread_id,
+            text,
+            quote_prefix=quote_prefix,
+            mentions=mentions,
+            reply_msg_uid=reply_msg_uid,
+            reply_svr_id=reply_svr_id,
+        )
+
+    @serialized_ui_op
+    async def _send_text_locked(
+        self,
+        thread_id: str,
+        text: str,
+        *,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(
+                self._do_send_text(
+                    thread_id,
+                    text,
+                    quote_prefix=quote_prefix,
+                    mentions=mentions,
+                    reply_msg_uid=reply_msg_uid,
+                    reply_svr_id=reply_svr_id,
+                ),
+                timeout=self._send_timeout_s,
+            )
+        except TimeoutError:
+            raise UIQueueError(
+                "ui_timeout",
+                f"send_text timed out after {self._send_timeout_s:.1f}s on {thread_id}",
+            ) from None
+
+    async def _do_send_text(
+        self,
+        thread_id: str,
+        text: str,
+        *,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+    ) -> dict[str, Any]:
+        target = self._watcher.resolve_contact_target(thread_id)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+        before_local_id = int(self._watcher.get_max_local_id(thread_id))
+        root = await self._ensure_active_chat(target)
+
+        native_quoted = False
+        if reply_msg_uid or reply_svr_id:
+            native_quoted = await self._try_activate_native_quote(
+                root,
+                thread_id,
+                reply_msg_uid=reply_msg_uid,
+                reply_svr_id=reply_svr_id,
+            )
+            if native_quoted:
+                root = await self._require_root()
+
+        await self._focus_chat_input(root)
+
+        is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
+        confirmed = await self._paste_and_send_text_in_active_chat(
+            root,
+            thread_id=thread_id,
+            is_group=is_group,
+            before_local_id=before_local_id,
+            text=text,
+            quote_prefix="" if native_quoted else quote_prefix,
+            mentions=mentions,
+        )
+        if confirmed is None:
+            raise UIQueueError(
+                "db_confirm_timeout",
+                f"Timed out waiting for outbound DB confirmation on {thread_id} after local_id={before_local_id}",
+            )
+
+        local_id = int(confirmed["local_id"])
+        svr_id = str(confirmed["svr_id"])
+        msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
+        out: dict[str, Any] = {
+            "ok": True,
+            "thread_id": thread_id,
+            "local_id": local_id,
+            "svr_id": svr_id,
+            "msg_uid": msg_uid,
+        }
+        if reply_msg_uid or reply_svr_id:
+            out["native_quote"] = native_quoted
+        return out
+
+    async def _wait_outbound_n(
+        self,
+        thread_id: str,
+        after_local_id: int,
+        expected_count: int,
+        *,
+        timeout: float,
+    ) -> list[dict[str, Any]]:
+        batch_fn = getattr(self._watcher, "wait_for_outbound_messages", None)
+        if callable(batch_fn):
+            res = await batch_fn(
+                thread_id,
+                after_local_id,
+                expected_count=expected_count,
+                timeout=timeout,
+            )
+            return list(res or [])
+
+        confirmed: list[dict[str, Any]] = []
+        cursor_id = int(after_local_id)
+        per_item_timeout = max(0.5, timeout / max(1, expected_count))
+        for _ in range(expected_count):
+            one = await self._watcher.wait_for_outbound_message(
+                thread_id,
+                cursor_id,
+                timeout=per_item_timeout,
+            )
+            if one is None:
+                break
+            confirmed.append(one)
+            cursor_id = max(cursor_id, int(one["local_id"]))
+        return confirmed
+
+    async def _paste_and_send_text_in_active_chat(
+        self,
+        root: AtspiNode,
+        *,
+        thread_id: str,
+        is_group: bool,
+        before_local_id: int,
+        text: str,
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        if is_group and mentions:
+            await self._type_group_mentions(mentions)
+
+        body = text
+        if quote_prefix:
+            if quote_prefix.endswith("\n") or not body:
+                body = f"{quote_prefix}{body}"
+            else:
+                body = f"{quote_prefix}\n{body}"
+
+        if body:
+            await self._x11.set_clipboard_text(body)
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "v")
+
+        await self._trigger_send_key(root)
+        return await self._watcher.wait_for_outbound_message(
+            thread_id,
+            before_local_id,
+            timeout=self._db_confirm_timeout,
+        )
+
+    async def send_media_batch(
+        self,
+        thread_id: str,
+        file_paths: Sequence[Path | str],
+        *,
+        caption: str = "",
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Paste and send a batch of media files (chunked at <=9 per paste) under one UI lock + title check."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not file_paths:
+            raise UIQueueError("bad_request", "file_paths must contain at least one file")
+        if len(file_paths) > MAX_BATCH_MEDIA_FILES:
+            raise UIQueueError("bad_request", f"Batch size {len(file_paths)} exceeds maximum {MAX_BATCH_MEDIA_FILES}")
+
+        resolved_paths: list[Path] = []
+        for raw_p in file_paths:
+            p = Path(raw_p)
+            if not p.is_file():
+                raise UIQueueError("media_not_found", f"Media file does not exist: {p}")
+            resolved_paths.append(p.resolve())
+
+        return await self._send_media_batch_locked(
+            thread_id,
+            resolved_paths,
+            caption=caption,
+            quote_prefix=quote_prefix,
+            mentions=mentions,
+        )
+
+    @serialized_ui_op
+    async def _send_media_batch_locked(
+        self,
+        thread_id: str,
+        resolved_paths: list[Path],
+        *,
+        caption: str = "",
+        quote_prefix: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        target = self._watcher.resolve_contact_target(thread_id)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+        cursor_local_id = int(self._watcher.get_max_local_id(thread_id))
+        root = await self._ensure_active_chat(target)
+        await self._focus_chat_input(root)
+
+        confirmed_items: list[dict[str, Any]] = []
+        partial = False
+
+        for start in range(0, len(resolved_paths), MAX_FILES_PER_PASTE):
+            chunk = resolved_paths[start : start + MAX_FILES_PER_PASTE]
+            await self._x11.set_clipboard_files(chunk)
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "v")
+            await self._trigger_send_key(root)
+
+            chunk_timeout = max(self._db_confirm_timeout, 4.0 + 1.5 * len(chunk))
+            chunk_hits = await self._wait_outbound_n(
+                thread_id,
+                cursor_local_id,
+                len(chunk),
+                timeout=chunk_timeout,
+            )
+            for hit in chunk_hits:
+                lid = int(hit["local_id"])
+                sid = str(hit["svr_id"])
+                uid = str(hit.get("msg_uid") or f"{thread_id}:{lid}")
+                confirmed_items.append({"local_id": lid, "svr_id": sid, "msg_uid": uid})
+                cursor_local_id = max(cursor_local_id, lid)
+
+            if len(chunk_hits) < len(chunk):
+                if not confirmed_items:
+                    raise UIQueueError(
+                        "db_confirm_timeout",
+                        f"Timed out waiting for outbound batch media DB confirmation on {thread_id}",
+                    )
+                partial = True
+                break
+
+        caption_result: dict[str, Any] | None = None
+        caption_clean = caption.strip()
+        has_trailing_text = bool(caption_clean or quote_prefix.strip() or mentions)
+        if confirmed_items and not partial and has_trailing_text:
+            is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
+            cap_hit = await self._paste_and_send_text_in_active_chat(
+                root,
+                thread_id=thread_id,
+                is_group=is_group,
+                before_local_id=cursor_local_id,
+                text=caption_clean,
+                quote_prefix=quote_prefix,
+                mentions=mentions,
+            )
+            if cap_hit is not None:
+                c_lid = int(cap_hit["local_id"])
+                c_sid = str(cap_hit["svr_id"])
+                c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
+                caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
+
+        return {
+            "ok": True,
+            "thread_id": thread_id,
+            "total": len(resolved_paths),
+            "confirmed_count": len(confirmed_items),
+            "partial": partial,
+            "items": confirmed_items,
+            "caption_result": caption_result,
+        }
+
+    async def send_media(
+        self,
+        thread_id: str,
+        kind: str,
+        file_path: Path | str,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Serialize and send an image, sticker, video, or arbitrary file (+ optional caption)."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+
+        path = Path(file_path)
+        if not path.is_file():
+            raise UIQueueError("media_not_found", f"Media file does not exist: {path}")
+
+        norm_kind = (kind or "file").strip().lower()
+        return await self._send_media_locked(thread_id, norm_kind, path, caption=caption)
+
+    @serialized_ui_op
+    async def _send_media_locked(
+        self,
+        thread_id: str,
+        norm_kind: str,
+        path: Path,
+        *,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(
+                self._do_send_media(thread_id, norm_kind, path, caption=caption),
+                timeout=self._send_timeout_s,
+            )
+        except TimeoutError:
+            raise UIQueueError(
+                "ui_timeout",
+                f"send_media timed out after {self._send_timeout_s:.1f}s on {thread_id}",
+            ) from None
+
+    async def _do_send_media(
+        self,
+        thread_id: str,
+        norm_kind: str,
+        path: Path,
+        *,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        target = self._watcher.resolve_contact_target(thread_id)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+        before_local_id = int(self._watcher.get_max_local_id(thread_id))
+        root = await self._ensure_active_chat(target)
+        await self._focus_chat_input(root)
+
+        png_bytes: bytes | None = None
+        if norm_kind in {"image", "sticker"}:
+            png_bytes = await asyncio.to_thread(_is_static_image_to_png, path)
+
+        if png_bytes is not None:
+            await self._x11.set_clipboard_png(png_bytes)
+        else:
+            await self._x11.set_clipboard_files([path.resolve()])
+
+        await self._jitter_sleep()
+        await self._x11.hotkey("ctrl", "v")
+        await self._trigger_send_key(root)
+
+        confirmed = await self._watcher.wait_for_outbound_message(
+            thread_id,
+            before_local_id,
+            timeout=self._db_confirm_timeout,
+        )
+        if confirmed is None:
+            raise UIQueueError(
+                "db_confirm_timeout",
+                f"Timed out waiting for outbound media DB confirmation on {thread_id}",
+            )
+
+        local_id = int(confirmed["local_id"])
+        svr_id = str(confirmed["svr_id"])
+        msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
+
+        caption_clean = caption.strip()
+        if caption_clean:
+            after_media_local_id = max(before_local_id, local_id)
+            await self._x11.set_clipboard_text(caption_clean)
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "v")
+            await self._trigger_send_key(root)
+            await self._watcher.wait_for_outbound_message(
+                thread_id,
+                after_media_local_id,
+                timeout=self._db_confirm_timeout,
+            )
+
+        return {
+            "ok": True,
+            "thread_id": thread_id,
+            "local_id": local_id,
+            "svr_id": svr_id,
+            "msg_uid": msg_uid,
+        }
+
+    async def send_voice(
+        self,
+        thread_id: str,
+        wav_path: Path | str,
+        *,
+        hold_mode: str | None = None,
+        template_png: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Record and send a native WeChat 4.1.13+ voice message bar via virtual microphone."""
+        if not thread_id or not thread_id.strip():
+            raise UIQueueError("bad_request", "thread_id is required")
+
+        path = Path(wav_path)
+        if not path.is_file():
+            raise UIQueueError("media_not_found", f"Voice WAV file does not exist: {path}")
+
+        try:
+            wav_duration = await asyncio.to_thread(_read_wav_duration_checked, path)
+        except UIQueueError:
+            raise
+        except (wave.Error, EOFError, OSError) as exc:
+            raise UIQueueError("bad_request", f"Invalid PCM WAV file: {exc}") from exc
+
+        if wav_duration > 60.5:
+            raise UIQueueError(
+                "bad_request",
+                f"Single voice segment ({wav_duration:.1f}s) exceeds WeChat 60s limit; slice first",
+            )
+
+        mode = (hold_mode or self._voice_hold_mode or "button").strip().lower()
+        return await self._send_voice_locked(thread_id, path, mode=mode, template_png=template_png)
+
+    @serialized_ui_op
+    async def _send_voice_locked(
+        self,
+        thread_id: str,
+        path: Path,
+        *,
+        mode: str,
+        template_png: bytes | None = None,
+    ) -> dict[str, Any]:
+        if self._voip_active_fn():
+            raise UIQueueError(
+                "voice_unavailable",
+                "1-on-1 VoIP call is currently active; falling back to audio file",
+            )
+
+        target = self._watcher.resolve_contact_target(thread_id)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
+
+        before_local_id = int(self._watcher.get_max_local_id(thread_id))
+        root = await self._ensure_active_chat(target)
+
+        if self._audio_player is None:
+            raise UIQueueError(
+                "voice_unavailable",
+                "PulseAudio virtual microphone player is not configured in wechatd",
+            )
+        avail_fn = getattr(self._audio_player, "is_available", None)
+        if callable(avail_fn) and not avail_fn():
+            raise UIQueueError(
+                "voice_unavailable",
+                "paplay / PulseAudio virtual microphone is not available in container",
+            )
+
+        use_alt_key = mode == "alt_key"
+        btn_coords: tuple[int, int] | None = None
+        if not use_alt_key:
+            voice_btn = find_voice_button(root)
+            if voice_btn is not None and voice_btn.has_bounds:
+                btn_coords = voice_btn.center
+            elif template_png is not None:
+                screen = await self._x11.capture_screen_png()
+                btn_coords = await asyncio.to_thread(match_template_pillow, screen, template_png)
+
+            if btn_coords is None:
+                raise UIQueueError(
+                    "voice_unavailable",
+                    "Hold-to-talk voice button not found in WeChat UI (requires WeChat >= 4.1.13)",
+                )
+
+        pressed = False
+        try:
+            if use_alt_key:
+                await self._focus_chat_input(root)
+                await self._x11.key_down("alt")
+            else:
+                assert btn_coords is not None
+                await self._x11.mouse_down(btn_coords[0], btn_coords[1], button=1)
+            pressed = True
+
+            if self._voice_pre_roll_sec > 0:
+                await asyncio.sleep(self._voice_pre_roll_sec)
+
+            await self._audio_player.play_wav(path)
+
+            if self._voice_post_roll_sec > 0:
+                await asyncio.sleep(self._voice_post_roll_sec)
+        finally:
+            if pressed:
+                with contextlib.suppress(Exception):
+                    if use_alt_key:
+                        await self._x11.key_up("alt")
+                    else:
+                        await self._x11.mouse_up(button=1)
+
+        confirm_wait = max(self._db_confirm_timeout, 5.0)
+        confirmed = await self._watcher.wait_for_outbound_message(
+            thread_id,
+            before_local_id,
+            timeout=confirm_wait,
+        )
+        if confirmed is None:
+            raise UIQueueError(
+                "db_confirm_timeout",
+                f"Timed out waiting for outbound voice DB confirmation on {thread_id}",
+            )
+
+        local_id = int(confirmed["local_id"])
+        svr_id = str(confirmed["svr_id"])
+        msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
+        return {
+            "ok": True,
+            "thread_id": thread_id,
+            "local_id": local_id,
+            "svr_id": svr_id,
+            "msg_uid": msg_uid,
+        }
+
+    async def claim_payment(
+        self,
+        thread_id: str,
+        kind: str,
+        *,
+        svr_id: str = "",
+        hint_texts: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Manually open a 1v1 red packet or confirm a 1v1 transfer, prompting mobile view if restricted."""
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        norm_kind = (kind or "").strip().lower()
+        if norm_kind not in {"transfer", "red_packet"}:
+            raise UIQueueError("bad_request", f"Unsupported payment kind: {kind!r}")
+        if clean_tid.endswith("@chatroom"):
+            raise UIQueueError(
+                "group_payment_unsupported",
+                "官方桌面端微信不支持拆群聊红包，请在手机上查看",
+            )
+        return await self._claim_payment_locked(
+            clean_tid,
+            norm_kind,
+            svr_id=svr_id,
+            hint_texts=hint_texts,
+        )
+
+    @serialized_ui_op
+    async def _claim_payment_locked(
+        self,
+        clean_tid: str,
+        norm_kind: str,
+        *,
+        svr_id: str = "",
+        hint_texts: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact: {clean_tid}")
+        if target.get("is_group"):
+            raise UIQueueError(
+                "group_payment_unsupported",
+                "官方桌面端微信不支持拆群聊红包，请在手机上查看",
+            )
+
+        before_local_id = int(self._watcher.get_max_local_id(clean_tid))
+        root = await self._ensure_active_chat(target)
+
+        bubble_node = find_payment_bubble(root, kind=norm_kind, hint_texts=hint_texts)
+        bubble_coords: tuple[int, int] | None = (
+            bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
+        )
+        if bubble_coords is None and bubble_node is None:
+            pre_screen = await self._x11.capture_screen_png()
+            bubble_coords = await asyncio.to_thread(find_orange_payment_bubble_pillow, pre_screen)
+            if bubble_coords is None:
+                return {
+                    "ok": True,
+                    "status": "manual_check_required",
+                    "confirmed": False,
+                    "svr_id": svr_id,
+                    "message": "请在手机上查看",
+                }
+
+        try:
+            if bubble_node is not None:
+                clicked = await self._click_node_or_coords(bubble_node)
+                if not clicked and bubble_coords is not None:
+                    await self._x11.click(bubble_coords[0], bubble_coords[1])
+            elif bubble_coords is not None:
+                await self._x11.click(bubble_coords[0], bubble_coords[1])
+
+            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+            modal_root = await self._get_root()
+            modal_info = inspect_payment_modal(modal_root, kind=norm_kind)
+            m_state = modal_info["state"]
+
+            if m_state == "unsupported_on_desktop":
+                return {
+                    "ok": True,
+                    "status": "unsupported_on_desktop",
+                    "confirmed": False,
+                    "svr_id": svr_id,
+                    "message": "请在手机上查看",
+                }
+
+            if m_state == "already_processed":
+                return {
+                    "ok": True,
+                    "status": "already_processed",
+                    "confirmed": False,
+                    "svr_id": svr_id,
+                    "message": modal_info["message"],
+                }
+
+            action_btn: AtspiNode | None = modal_info.get("button")
+            action_coords: tuple[int, int] | None = None
+            if action_btn is None:
+                modal_png_before_click = await self._x11.capture_screen_png()
+                action_coords = await asyncio.to_thread(
+                    find_payment_modal_button_pillow,
+                    modal_png_before_click,
+                    kind=norm_kind,
+                )
+
+            if action_btn is None and action_coords is None:
+                return {
+                    "ok": True,
+                    "status": "manual_check_required",
+                    "confirmed": False,
+                    "svr_id": svr_id,
+                    "message": "请在手机上查看",
+                }
+
+            if action_btn is not None:
+                await self._click_node_or_coords(action_btn)
+            elif action_coords is not None:
+                await self._x11.click(action_coords[0], action_coords[1])
+
+            await self._settle(self._switch_settle_sec)
+
+            wait_claim_fn = getattr(self._watcher, "wait_for_payment_claim", None)
+            confirmed_hit: dict[str, Any] | None = None
+            if callable(wait_claim_fn):
+                confirmed_hit = await wait_claim_fn(
+                    clean_tid,
+                    before_local_id,
+                    kind=norm_kind,
+                    timeout=min(self._db_confirm_timeout, 4.0),
+                )
+
+            if confirmed_hit and confirmed_hit.get("confirmed"):
+                return {
+                    "ok": True,
+                    "status": "claimed",
+                    "confirmed": True,
+                    "local_id": int(confirmed_hit.get("local_id", 0)),
+                    "svr_id": str(confirmed_hit.get("svr_id") or svr_id),
+                    "summary": str(confirmed_hit.get("summary") or "已成功领取"),
+                    "message": str(confirmed_hit.get("summary") or "已成功领取"),
+                }
+
+            return {
+                "ok": True,
+                "status": "clicked_pending_verify",
+                "confirmed": False,
+                "svr_id": svr_id,
+                "message": "请在手机上查看",
+            }
+        finally:
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+
+    async def revoke_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Revoke a self-sent WeChat message via right-click context menu ('撤回') + WCDB confirmation."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not clean_uid and not clean_svr:
+            raise UIQueueError("bad_request", "msg_uid or svr_id is required")
+        return await self._revoke_message_locked(clean_tid, clean_uid=clean_uid, clean_svr=clean_svr)
+
+    @serialized_ui_op
+    async def _revoke_message_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+    ) -> dict[str, Any]:
+        _, target_local_id, resolved_svr, _ = await self._revoke_in_active_chat(
+            clean_tid,
+            clean_uid=clean_uid,
+            clean_svr=clean_svr,
+            require_text=False,
+        )
+        return {
+            "ok": True,
+            "revoked": True,
+            "thread_id": clean_tid,
+            "local_id": target_local_id,
+            "svr_id": resolved_svr,
+        }
+
+    async def transcribe_voice(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Trigger official WeChat 4.x native voice-to-text ('转文字') or return cached WCDB Field 5 text."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        if not clean_uid and not clean_svr:
+            raise UIQueueError("bad_request", "msg_uid or svr_id is required")
+
+        inspect_fn = getattr(self._watcher, "inspect_voice_message", None)
+        if not callable(inspect_fn):
+            raise UIQueueError("db_not_ready", "DBWatcher does not support voice message inspection")
+
+        def _validate_or_cached() -> tuple[dict[str, Any], dict[str, Any] | None]:
+            meta_now = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+            if meta_now is None:
+                raise UIQueueError("not_found", f"Voice message not found in WCDB: {clean_uid or clean_svr}")
+            if not meta_now.get("is_voice"):
+                raise UIQueueError("voice_message_required", "Target message is not a WeChat voice message")
+            tr_now = meta_now.get("transcript")
+            if isinstance(tr_now, dict) and tr_now.get("status") == "done" and tr_now.get("text"):
+                return meta_now, {
+                    "ok": True,
+                    "thread_id": clean_tid,
+                    "local_id": int(meta_now.get("local_id") or 0),
+                    "svr_id": str(meta_now.get("svr_id") or clean_svr),
+                    "status": "done",
+                    "text": str(tr_now["text"]),
+                    "cached": True,
+                }
+            return meta_now, None
+
+        _pre_meta, cached_hit = _validate_or_cached()
+        if cached_hit is not None:
+            return cached_hit
+
+        return await self._transcribe_voice_locked(
+            clean_tid,
+            clean_svr=clean_svr,
+            validate_fn=_validate_or_cached,
+            timeout=timeout,
+        )
+
+    @serialized_ui_op
+    async def _transcribe_voice_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_svr: str,
+        validate_fn: Callable[[], tuple[dict[str, Any], dict[str, Any] | None]],
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        meta, cached_hit = validate_fn()
+        if cached_hit is not None:
+            return cached_hit
+
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
+
+        target_local_id = int(meta.get("local_id") or 0)
+        resolved_svr = str(meta.get("svr_id") or clean_svr)
+        is_outbound = bool(meta.get("is_outbound"))
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        duration_sec = int(meta.get("duration_sec") or 0)
+
+        if total_offset > 15 or side_offset > 12:
+            raise UIQueueError(
+                "voice_out_of_view",
+                "该语音消息已被过多新消息滚出当前聊天可视区，请在手机微信查看",
+            )
+
+        root = await self._ensure_active_chat(target)
+
+        bubble_node = find_voice_message_bubble(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            duration_sec=duration_sec,
+        )
+        coords: tuple[int, int] | None = (
+            bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
+        )
+        if coords is None:
+            screen = await self._x11.capture_screen_png()
+            coords = await asyncio.to_thread(
+                find_voice_bubble_pillow,
+                screen,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+            )
+        if coords is None:
+            raise UIQueueError(
+                "voice_transcribe_ui_failed",
+                "未能在当前聊天可视区定位到目标语音气泡，请在手机微信查看",
+            )
+
+        await self._x11.click(coords[0], coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+        menu_root = await self._get_root()
+        menu_info = inspect_voice_context_menu(menu_root)
+        if menu_info["state"] == "transcribe":
+            transcribe_item = menu_info["item"]
+            assert isinstance(transcribe_item, AtspiNode)
+            clicked = await self._click_node_or_coords(transcribe_item)
+            if not clicked:
+                with contextlib.suppress(Exception):
+                    await self._x11.key_press("Escape")
+                raise UIQueueError("voice_transcribe_ui_failed", "未能点击右键菜单「转文字」项")
+            await self._settle(self._switch_settle_sec)
+        elif menu_info["state"] == "already_expanded":
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+        else:
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
+
+        wait_fn = getattr(self._watcher, "wait_for_voice_transcript", None)
+        if not callable(wait_fn):
+            raise UIQueueError("db_not_ready", "DBWatcher does not support voice transcript waiting")
+
+        wait_timeout = (
+            float(timeout)
+            if (timeout is not None and timeout > 0)
+            else max(self._db_confirm_timeout * 2.0, 25.0)
+        )
+        tr_res = await wait_fn(clean_tid, target_local_id, timeout=wait_timeout)
+        if tr_res is None:
+            raise UIQueueError("voice_transcription_timeout", "微信语音转文字等待超时，请稍后重试")
+
+        return {
+            "ok": True,
+            "thread_id": clean_tid,
+            "local_id": target_local_id,
+            "svr_id": resolved_svr,
+            "status": str(tr_res.get("status") or "failed"),
+            "text": str(tr_res.get("text") or ""),
+            "cached": False,
+        }
+
+    def set_voip_active_fn(self, fn: Callable[[], bool]) -> None:
+        """Bind VoipManager active-call predicate so hold-to-talk avoids mic contention."""
+        self._voip_active_fn = fn
+
+    async def dial_voip_call(self, thread_id: str, *, media: str = "voice") -> dict[str, Any]:
+        """Switch to a 1-on-1 direct chat (with strict title verification) and trigger VoIP call."""
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        if clean_tid.endswith(("@chatroom", "@im.chatroom")):
+            raise UIQueueError("group_call_unsupported", "仅支持单聊好友音视频通话（不支持微信群通话）")
+        if clean_tid.startswith("gh_") or clean_tid in {"weixin", "filehelper"}:
+            raise UIQueueError("not_eligible", "公众号或系统账号不支持发起音视频通话")
+
+        norm_media = "video" if (media or "").strip().lower() == "video" else "voice"
+        return await self._dial_voip_call_locked(clean_tid, norm_media=norm_media)
+
+    @serialized_ui_op
+    async def _dial_voip_call_locked(self, clean_tid: str, *, norm_media: str) -> dict[str, Any]:
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact: {clean_tid}")
+        if bool(target.get("is_group")):
+            raise UIQueueError("group_call_unsupported", "仅支持单聊好友音视频通话（不支持微信群通话）")
+
+        root = await self._ensure_active_chat(target)
+        dial_btn = find_voip_dial_button(root, media=norm_media)
+        if dial_btn is None:
+            label = "视频聊天" if norm_media == "video" else "语音聊天"
+            raise UIQueueError(
+                "voip_ui_failed",
+                f"未在当前单聊窗口找到「{label}」按钮",
+            )
+
+        clicked = await self._click_node_or_coords(dial_btn)
+        if not clicked:
+            raise UIQueueError("voip_ui_failed", "未能点击单聊通话发起按钮")
+
+        await self._settle(self._switch_settle_sec)
+        after_root = await self._get_root()
+        snap = inspect_voip_window(after_root)
+        expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
+        peer_name = snap.peer_name or (expected_titles[0] if expected_titles else clean_tid)
+        return {
+            "ok": True,
+            "thread_id": clean_tid,
+            "media": norm_media,
+            "peer_name": peer_name,
+            "window_state": snap.state,
+            "window_bounds": list(snap.window_bounds),
+        }
+
+    async def click_voip_control(self, action: str) -> dict[str, Any]:
+        """Click an active/ringing WeChat VoIP window button under the global UI lock."""
+        norm_action = (action or "").strip().lower()
+        if norm_action not in {"answer", "reject", "hangup", "mute", "camera"}:
+            raise UIQueueError("bad_request", f"Unsupported VoIP action: {action!r}")
+        return await self._click_voip_control_locked(norm_action)
+
+    @serialized_ui_op
+    async def _click_voip_control_locked(self, norm_action: str) -> dict[str, Any]:
+        root = await self._require_root()
+        snap = inspect_voip_window(root)
+        node_map = {
+            "answer": snap.answer_button,
+            "reject": snap.reject_button or snap.hangup_button,
+            "hangup": snap.hangup_button or snap.reject_button,
+            "mute": snap.mute_button,
+            "camera": snap.camera_button,
+        }
+        btn_node = node_map.get(norm_action)
+        clicked_via = ""
+        if btn_node is not None and await self._click_node_or_coords(btn_node):
+            clicked_via = "atspi"
+        elif norm_action in {"answer", "reject", "hangup"}:
+            screen_png = await self._x11.capture_screen_png()
+            bounds = snap.window_bounds if snap.state != "idle" else None
+            pts = await asyncio.to_thread(find_voip_action_buttons_pillow, screen_png, bounds=bounds)
+            pt = pts["accept"] if norm_action == "answer" else pts["hangup"]
+            if pt is not None:
+                await self._x11.click(pt[0], pt[1])
+                clicked_via = "pillow"
+
+        if not clicked_via:
+            if norm_action in {"hangup", "reject"} and snap.state == "idle":
+                return {"ok": True, "action": norm_action, "via": "already_idle"}
+            raise UIQueueError(
+                "voip_ui_failed",
+                f"未在微信通话窗口找到可执行「{norm_action}」操作的按钮",
+            )
+
+        await self._settle(min(self._switch_settle_sec, 0.15))
+        return {"ok": True, "action": norm_action, "via": clicked_via}
+
+    # ------------------------------------------------------------------
+    # WeChat Moments (朋友圈) refresh & publishing
+    # ------------------------------------------------------------------
+
+    async def _open_moments_window(self) -> AtspiNode:
+        """Ensure the WeChat Moments ('朋友圈') window is open and return latest AT-SPI root."""
+        root = await self._require_root()
+        mwin = find_moments_window(root)
+        if mwin is not None:
+            return root
+
+        nav_btn = find_moments_nav_button(root)
+        if nav_btn is None:
+            raise UIQueueError(
+                "moments_ui_unavailable",
+                "未能在桌面端微信侧边栏定位到「朋友圈」入口（请确认微信已登录）",
+            )
+        clicked = await self._click_node_or_coords(nav_btn)
+        if not clicked:
+            raise UIQueueError("moments_ui_unavailable", "未能点击微信侧边栏「朋友圈」按钮")
+        await self._settle(self._switch_settle_sec)
+        return await self._require_root()
+
+    async def _restore_chats_tab(self) -> None:
+        """Best-effort return to main '微信' / '聊天' tab so active chat state remains tidy."""
+        with contextlib.suppress(Exception):
+            root = await self._get_root()
+            if root is None:
+                return
+            chats_btn = find_chats_nav_button(root)
+            if chats_btn is not None:
+                await self._click_node_or_coords(chats_btn)
+
+    async def refresh_moments(
+        self,
+        *,
+        force: bool = False,
+        min_interval_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        """Open/focus WeChat Moments window and trigger a timeline sync into `sns/sns.db`."""
+        now = time.monotonic()
+        if not force and self._last_moments_refresh_at > 0 and (now - self._last_moments_refresh_at) < min_interval_sec:
+            return {"ok": True, "refreshed": False, "cached": True}
+        return await self._refresh_moments_locked(force=force, min_interval_sec=min_interval_sec)
+
+    @serialized_ui_op
+    async def _refresh_moments_locked(
+        self,
+        *,
+        force: bool = False,
+        min_interval_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_moments_refresh_at > 0
+            and (now - self._last_moments_refresh_at) < min_interval_sec
+        ):
+            return {"ok": True, "refreshed": False, "cached": True}
+
+        if not self._wechat_running_fn():
+            return {"ok": False, "refreshed": False, "reason": "wechat_offline"}
+        root = await self._get_root()
+        if root is None or detect_login_state(root, True) != "online":
+            return {"ok": False, "refreshed": False, "reason": "not_online"}
+
+        try:
+            root = await self._open_moments_window()
+        except UIQueueError as exc:
+            return {"ok": False, "refreshed": False, "reason": exc.code}
+
+        ref_btn = find_moments_refresh_button(root)
+        if ref_btn is not None:
+            await self._click_node_or_coords(ref_btn)
+        else:
+            mwin = find_moments_window(root)
+            if mwin is not None and mwin.has_bounds:
+                await self._x11.click(mwin.center[0], max(mwin.y + 80, mwin.center[1] - 120))
+            await self._x11.key_press("Home")
+
+        await self._settle(self._moments_refresh_settle_sec)
+        self._last_moments_refresh_at = time.monotonic()
+
+        poll_fn = getattr(self._watcher, "poll_once", None)
+        if callable(poll_fn):
+            with contextlib.suppress(Exception):
+                await poll_fn()
+
+        await self._restore_chats_tab()
+        return {"ok": True, "refreshed": True, "cached": False}
+
+    async def _verify_file_chooser_safe(self) -> None:
+        """Poll AT-SPI briefly to confirm a file-chooser dialog opened and main chat does NOT hold focus."""
+        max_polls = 4 if self._switch_settle_sec > 0 else 1
+        poll_interval = min(0.15, max(0.05, self._switch_settle_sec / 2.0))
+        root: AtspiNode | None = None
+        for attempt in range(max_polls):
+            root = await self._get_root()
+            if detect_file_chooser_dialog(root):
+                return
+            if attempt + 1 < max_polls:
+                await asyncio.sleep(poll_interval)
+
+        if root is None:
+            return
+
+        mwin = find_moments_window(root)
+        # If Moments window is absent and the main chat window clearly still holds focus, abort
+        # before blindly injecting Ctrl+L + local filesystem path + Return!
+        if mwin is None:
+            chat_input = find_chat_input_box(root)
+            chat_title = read_active_chat_title(root)
+            if chat_input is not None or chat_title is not None:
+                raise UIQueueError(
+                    "moments_ui_unavailable",
+                    "未检测到文件选择对话框，当前焦点仍在聊天窗口，已中止操作以防误发本地路径",
+                )
+            return
+
+        # Even if Moments window exists in the tree, abort if a main-chat input outside Moments is actively focused.
+        mwin_ids = {id(n) for n in mwin.iter_descendants()}
+        for node in root.iter_descendants():
+            if id(node) in mwin_ids or not node.is_visible:
+                continue
+            if "focused" in node.states and "editable" in node.states:
+                label_l = f"{node.name} {node.text}".lower()
+                if "搜索" not in label_l and "search" not in label_l:
+                    raise UIQueueError(
+                        "moments_ui_unavailable",
+                        "未检测到文件选择对话框，聊天输入框仍持有焦点，已中止操作以防误发本地路径",
+                    )
+
+    async def _supply_files_to_dialog(self, files: Sequence[Path]) -> Path | None:
+        """Feed `1..9` local file paths into the active Linux file chooser dialog."""
+        await self._verify_file_chooser_safe()
+
+        if len(files) == 1:
+            await self._x11.hotkey("ctrl", "l")
+            await self._x11.set_clipboard_text(str(files[0].resolve()))
+            await self._jitter_sleep()
+            await self._x11.hotkey("ctrl", "v")
+            await self._x11.key_press("Return")
+            return None
+
+        batch_dir = await asyncio.to_thread(_stage_moment_batch_files, files)
+
+        await self._x11.hotkey("ctrl", "l")
+        await self._x11.set_clipboard_text(str(batch_dir.resolve()))
+        await self._jitter_sleep()
+        await self._x11.hotkey("ctrl", "v")
+        await self._x11.key_press("Return")
+        await self._settle(self._switch_settle_sec)
+        await self._x11.hotkey("ctrl", "a")
+        await self._x11.key_press("Return")
+        return batch_dir
+
+    async def publish_moment(
+        self,
+        content: dict[str, Any],
+        *,
+        visibility: dict[str, Any] | None = None,
+        mentions: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Publish a WeChat Moment (pure text, 1..9 images, video, or link/article) under the serial UI lock."""
+        if not isinstance(content, dict):
+            raise UIQueueError("invalid_moment_post", "朋友圈动态内容参数无效")
+
+        ckind = str(content.get("kind") or "").strip().lower()
+        raw_text = str(content.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+
+        vis_kind = "everyone"
+        if isinstance(visibility, dict):
+            vis_kind = str(visibility.get("kind") or "everyone").strip().lower()
+        if vis_kind not in ("everyone", "only_me"):
+            raise UIQueueError(
+                "moments_privacy_unsupported",
+                "当前 Linux 桌面零注入模式暂仅支持「公开」或「私密（仅自己可见）」，为保护可见范围已取消发表",
+            )
+        if mentions:
+            raise UIQueueError(
+                "moments_privacy_unsupported",
+                "当前 Linux 桌面零注入模式暂不支持「提醒谁看」，已取消发表",
+            )
+
+        sns = getattr(self._watcher, "sns", None)
+        files: list[Path] = []
+        consumed_upload_ids: list[str] = []
+
+        def _resolve_upload(uid: str) -> Path:
+            if sns is None:
+                raise UIQueueError("invalid_moment_post", "朋友圈上传服务未就绪")
+            rec = sns.get_upload(uid)
+            if rec is None:
+                raise UIQueueError("invalid_moment_post", f"上传的媒体文件已过期或不存在: {uid}")
+            return Path(rec["path"])
+
+        if ckind == "text":
+            body_text = raw_text.strip()
+            if not body_text:
+                raise UIQueueError("invalid_moment_post", "发表文字内容不能为空")
+        elif ckind == "images":
+            srcs = content.get("sources")
+            if not isinstance(srcs, list) or not (1 <= len(srcs) <= 9):
+                raise UIQueueError("invalid_moment_post", "请选择 1 至 9 张图片")
+            for s in srcs:
+                sid = str(s or "").strip()
+                files.append(_resolve_upload(sid))
+                consumed_upload_ids.append(sid)
+            body_text = raw_text.strip()
+        elif ckind == "video":
+            sid = str(content.get("source") or "").strip()
+            if not sid:
+                raise UIQueueError("invalid_moment_post", "缺少上传视频 ID")
+            files.append(_resolve_upload(sid))
+            consumed_upload_ids.append(sid)
+            body_text = raw_text.strip()
+        elif ckind in ("link", "article"):
+            share_url = str(content.get("url") or "").strip()
+            share_title = str(content.get("title") or "").strip()
+            if not share_url.startswith(("http://", "https://")) or not share_title:
+                raise UIQueueError("invalid_moment_post", "分享链接或标题无效")
+            cover = content.get("cover")
+            if isinstance(cover, dict) and cover.get("source"):
+                csid = str(cover["source"]).strip()
+                files.append(_resolve_upload(csid))
+                consumed_upload_ids.append(csid)
+            parts: list[str] = []
+            if raw_text.strip():
+                parts.append(raw_text.strip())
+            if share_title and share_title not in raw_text:
+                parts.append(share_title)
+            if share_url not in raw_text:
+                parts.append(share_url)
+            body_text = "\n".join(parts)
+        else:
+            raise UIQueueError("invalid_moment_post", f"不支持的朋友圈内容类型: {ckind!r}")
+
+        return await self._publish_moment_locked(
+            sns=sns,
+            files=files,
+            consumed_upload_ids=consumed_upload_ids,
+            body_text=body_text,
+            vis_kind=vis_kind,
+        )
+
+    @serialized_ui_op
+    async def _publish_moment_locked(
+        self,
+        *,
+        sns: Any,
+        files: list[Path],
+        consumed_upload_ids: list[str],
+        body_text: str,
+        vis_kind: str,
+    ) -> dict[str, Any]:
+        batch_dir: Path | None = None
+        submitted = False
+        try:
+            before_tid = int(sns.get_max_self_tid()) if sns is not None else 0
+            m_root = await self._open_moments_window()
+            cam_node, cam_coords = find_moments_camera_button(m_root)
+            if cam_coords is None and cam_node is not None and cam_node.has_bounds:
+                cam_coords = cam_node.center
+
+            if not files:
+                if cam_coords is None:
+                    raise UIQueueError(
+                        "moments_ui_unavailable",
+                        "未能在朋友圈窗口定位到右上角「发表/相机」按钮坐标，无法长按发表纯文字",
+                    )
+                await self._x11.mouse_down(cam_coords[0], cam_coords[1], button=1)
+                try:
+                    if self._moments_long_press_sec > 0:
+                        await asyncio.sleep(self._moments_long_press_sec)
+                finally:
+                    await self._x11.mouse_up(button=1)
+                await self._settle(self._switch_settle_sec)
+            else:
+                clicked = False
+                if cam_node is not None:
+                    clicked = await self._click_node_or_coords(cam_node)
+                if not clicked:
+                    if cam_coords is None:
+                        raise UIQueueError(
+                            "moments_ui_unavailable",
+                            "未能在朋友圈窗口定位到「发表/相机」按钮",
+                        )
+                    await self._x11.click(cam_coords[0], cam_coords[1])
+                await self._settle(self._switch_settle_sec)
+                batch_dir = await self._supply_files_to_dialog(files)
+                await self._settle(self._switch_settle_sec)
+
+            comp_root = await self._require_root()
+
+            if vis_kind == "only_me":
+                who_row = find_moments_clickable_by_labels(comp_root, ("谁可以看", "公开", "privacy", "who can see"))
+                if who_row is None or not await self._click_node_or_coords(who_row):
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError(
+                        "moments_privacy_unsupported",
+                        "未能在朋友圈发布页定位到「谁可以看」选项，为保护隐私已取消发表",
+                    )
+                await self._settle(self._switch_settle_sec)
+                priv_root = await self._require_root()
+                priv_opt = find_moments_clickable_by_labels(priv_root, ("私密", "仅自己可见", "private", "only me"))
+                if priv_opt is None or not await self._click_node_or_coords(priv_opt):
+                    with contextlib.suppress(Exception):
+                        await self._x11.key_press("Escape")
+                    raise UIQueueError(
+                        "moments_privacy_unsupported",
+                        "未能选中「私密（仅自己可见）」，为保护隐私已取消发表",
+                    )
+                await self._settle(self._switch_settle_sec)
+                done_root = await self._require_root()
+                done_btn = find_moments_clickable_by_labels(done_root, ("完成", "确定", "done", "ok"))
+                if done_btn is not None:
+                    await self._click_node_or_coords(done_btn)
+                    await self._settle(self._switch_settle_sec)
+                comp_root = await self._require_root()
+
+            if body_text:
+                input_node = find_moments_composer_input(comp_root)
+                if input_node is not None and input_node.has_bounds:
+                    await self._x11.click(*input_node.center)
+                await self._x11.set_clipboard_text(body_text)
+                await self._jitter_sleep()
+                await self._x11.hotkey("ctrl", "v")
+                comp_root = await self._require_root()
+
+            submit_btn = find_moments_submit_button(comp_root)
+            if submit_btn is None:
+                with contextlib.suppress(Exception):
+                    await self._x11.key_press("Escape")
+                raise UIQueueError(
+                    "moments_ui_unavailable",
+                    "未能在朋友圈编辑页定位到「发表」提交按钮",
+                )
+
+            if not await self._click_node_or_coords(submit_btn):
+                with contextlib.suppress(Exception):
+                    await self._x11.key_press("Escape")
+                raise UIQueueError("moments_ui_unavailable", "未能点击朋友圈「发表」提交按钮")
+
+            submitted = True
+            await self._settle(self._switch_settle_sec)
+
+            wait_fn = getattr(self._watcher, "wait_for_outbound_moment", None)
+            confirmed: dict[str, Any] | None = None
+            if callable(wait_fn):
+                confirmed = await wait_fn(before_tid, timeout=self._db_confirm_timeout)
+
+            self._last_moments_refresh_at = time.monotonic()
+            await self._restore_chats_tab()
+
+            if confirmed is not None and confirmed.get("id"):
+                return {
+                    "ok": True,
+                    "state": "succeeded",
+                    "result": {"momentId": str(confirmed["id"])},
+                }
+
+            return {
+                "ok": True,
+                "state": "needs_review",
+                "result": {},
+            }
+        finally:
+            if batch_dir is not None:
+                shutil.rmtree(batch_dir, ignore_errors=True)
+            if submitted and sns is not None:
+                for sid in consumed_upload_ids:
+                    sns.consume_upload(sid, delete_file=True)
+
+    # ------------------------------------------------------------------
+    # Friend Verification Approval, On-Demand Media Download, Pat & Replace
+    # ------------------------------------------------------------------
+
+    async def accept_friend_request(
+        self,
+        *,
+        request_id: str = "",
+        wxid: str = "",
+        nickname: str = "",
+        greeting: str = "",
+        remark: str = "",
+    ) -> dict[str, Any]:
+        """Accept an incoming WeChat friend request via '通讯录 -> 新的朋友' with strict nickname matching."""
+        clean_req_id = (request_id or "").strip()
+        clean_wxid = (wxid or "").strip()
+        clean_nick = (nickname or "").strip()
+        clean_greet = (greeting or "").strip()
+        clean_remark = (remark or "").strip()
+
+        get_req_fn = getattr(self._watcher, "get_friend_request", None)
+        if clean_req_id and callable(get_req_fn):
+            stored = get_req_fn(clean_req_id)
+            if stored is None and not clean_wxid and not clean_nick:
+                raise UIQueueError("friend_request_not_found", f"未找到对应的好友验证记录: {clean_req_id}")
+            if isinstance(stored, dict):
+                clean_wxid = clean_wxid or str(stored.get("wxid") or "").strip()
+                clean_nick = clean_nick or str(stored.get("nickname") or "").strip()
+                clean_greet = clean_greet or str(stored.get("greeting") or "").strip()
+
+        if not clean_nick and not clean_wxid:
+            raise UIQueueError("bad_request", "request_id, nickname, or wxid is required")
+
+        find_friend_fn = getattr(self._watcher, "find_friend_contact", None)
+        if callable(find_friend_fn) and not clean_remark:
+            already = find_friend_fn(clean_wxid, nickname=clean_nick)
+            if isinstance(already, dict):
+                return {
+                    "ok": True,
+                    "status": "already_accepted",
+                    "confirmed": True,
+                    "wxid": str(already.get("wxid") or clean_wxid),
+                    "nickname": str(already.get("nickname") or clean_nick),
+                    "remark": str(already.get("remark") or ""),
+                }
+
+        return await self._accept_friend_request_locked(
+            clean_wxid=clean_wxid,
+            clean_nick=clean_nick,
+            clean_greet=clean_greet,
+            clean_remark=clean_remark,
+            find_friend_fn=find_friend_fn,
+        )
+
+    @serialized_ui_op
+    async def _accept_friend_request_locked(
+        self,
+        *,
+        clean_wxid: str,
+        clean_nick: str,
+        clean_greet: str,
+        clean_remark: str,
+        find_friend_fn: Any,
+    ) -> dict[str, Any]:
+        if callable(find_friend_fn) and not clean_remark:
+            already = find_friend_fn(clean_wxid, nickname=clean_nick)
+            if isinstance(already, dict):
+                return {
+                    "ok": True,
+                    "status": "already_accepted",
+                    "confirmed": True,
+                    "wxid": str(already.get("wxid") or clean_wxid),
+                    "nickname": str(already.get("nickname") or clean_nick),
+                    "remark": str(already.get("remark") or ""),
+                }
+
+        root = await self._require_root()
+        try:
+            contacts_btn = find_contacts_nav_button(root)
+            if contacts_btn is None or not await self._click_node_or_coords(contacts_btn):
+                raise UIQueueError("friend_accept_ui_failed", "未能在微信左侧栏找到「通讯录」入口")
+            await self._settle(self._switch_settle_sec)
+
+            c_root = await self._require_root()
+            nf_entry = find_new_friends_entry(c_root)
+            if nf_entry is not None:
+                await self._click_node_or_coords(nf_entry)
+                await self._settle(self._switch_settle_sec)
+
+            nf_root = await self._require_root()
+            accept_btn = find_friend_request_accept_button(
+                nf_root,
+                nickname=clean_nick,
+                greeting=clean_greet,
+            )
+            if accept_btn is None:
+                if callable(find_friend_fn):
+                    already = find_friend_fn(clean_wxid, nickname=clean_nick)
+                    if isinstance(already, dict):
+                        return {
+                            "ok": True,
+                            "status": "already_accepted",
+                            "confirmed": True,
+                            "wxid": str(already.get("wxid") or clean_wxid),
+                            "nickname": str(already.get("nickname") or clean_nick),
+                            "remark": str(already.get("remark") or ""),
+                        }
+                raise UIQueueError(
+                    "friend_accept_ui_failed",
+                    f"未在「新的朋友」列表找到 {clean_nick or clean_wxid} 的待通过申请（可能已过期或已在手机处理）",
+                )
+
+            if not await self._click_node_or_coords(accept_btn):
+                raise UIQueueError("friend_accept_ui_failed", "未能点击好友申请「接受」按钮")
+            await self._settle(self._switch_settle_sec)
+
+            modal_root = await self._get_root()
+            dlg = inspect_friend_accept_dialog(modal_root)
+            remark_box = dlg.get("remark_input")
+            if clean_remark and remark_box is not None:
+                if remark_box.has_bounds:
+                    await self._x11.click(*remark_box.center)
+                await self._x11.set_clipboard_text(clean_remark)
+                await self._jitter_sleep()
+                await self._x11.hotkey("ctrl", "a")
+                await self._x11.hotkey("ctrl", "v")
+
+            confirm_btn = dlg.get("confirm_button")
+            if confirm_btn is not None:
+                await self._click_node_or_coords(confirm_btn)
+                await self._settle(self._switch_settle_sec)
+        finally:
+            await self._restore_chats_tab()
+
+        wait_fn = getattr(self._watcher, "wait_for_new_contact", None)
+        confirmed: dict[str, Any] | None = None
+        if callable(wait_fn):
+            confirmed = await wait_fn(
+                clean_wxid,
+                nickname=clean_nick,
+                timeout=min(self._db_confirm_timeout, 6.0),
+            )
+
+        resolved_wxid = str((confirmed or {}).get("wxid") or clean_wxid)
+        return {
+            "ok": True,
+            "status": "accepted" if confirmed is not None else "clicked_pending_verify",
+            "confirmed": confirmed is not None,
+            "wxid": resolved_wxid,
+            "nickname": str((confirmed or {}).get("nickname") or clean_nick),
+            "remark": clean_remark or str((confirmed or {}).get("remark") or ""),
+        }
+
+    async def trigger_media_download(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Click an unlanded file/video/image bubble to trigger WeChat's native CDN download, then release UI lock."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid and clean_uid and ":" in clean_uid:
+            clean_tid = clean_uid.rpartition(":")[0]
+        if not clean_tid or (not clean_uid and not clean_svr):
+            raise UIQueueError("bad_request", "thread_id and (msg_uid or svr_id) are required")
+
+        wait_land_fn = getattr(self._watcher, "wait_for_media_landing", None)
+        if callable(wait_land_fn):
+            existing = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
+            if existing is not None:
+                return {"ok": True, "triggered": False, "already_ready": True, "msg_uid": clean_uid}
+
+        inspect_fn = getattr(self._watcher, "inspect_target_message", None)
+        if not callable(inspect_fn):
+            raise UIQueueError("db_not_ready", "DBWatcher does not support target message inspection")
+
+        return await self._trigger_media_download_locked(
+            clean_tid,
+            clean_uid=clean_uid,
+            clean_svr=clean_svr,
+            wait_land_fn=wait_land_fn,
+            inspect_fn=inspect_fn,
+        )
+
+    @serialized_ui_op
+    async def _trigger_media_download_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+        wait_land_fn: Any,
+        inspect_fn: Any,
+    ) -> dict[str, Any]:
+        if callable(wait_land_fn):
+            existing = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
+            if existing is not None:
+                return {"ok": True, "triggered": False, "already_ready": True, "msg_uid": clean_uid}
+
+        meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        if meta is None:
+            raise UIQueueError("not_found", f"Message not found in WCDB: {clean_uid or clean_svr}")
+
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        if total_offset > 15 or side_offset > 12:
+            raise UIQueueError(
+                "media_out_of_view",
+                "该文件/媒体已被过多新消息滚出当前聊天可视区，请在手机微信查看",
+            )
+
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
+
+        root = await self._ensure_active_chat(target)
+        is_outbound = bool(meta.get("is_outbound"))
+        hint = str(meta.get("filename") or meta.get("text") or "").strip()
+        _bubble, coords = await self._locate_chat_bubble_coords(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            hint_text=hint,
+        )
+        if coords is None:
+            raise UIQueueError(
+                "media_download_ui_failed",
+                "未能在当前聊天可视区定位到该媒体消息气泡",
+            )
+
+        await self._x11.click(coords[0], coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+        menu_root = await self._get_root()
+        dl_item = find_context_menu_item(
+            menu_root,
+            ("下载", "接收文件", "接收", "查看原图", "download", "receive"),
+        )
+        if dl_item is not None and await self._click_node_or_coords(dl_item):
+            await self._settle(min(self._switch_settle_sec, 0.15))
+        else:
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            await self._x11.click(coords[0], coords[1], button=1)
+            await self._settle(min(self._switch_settle_sec, 0.2))
+            preview_root = await self._get_root()
+            orig_btn = find_context_menu_item(preview_root, ("查看原图", "下载", "view full image"))
+            if orig_btn is not None:
+                await self._click_node_or_coords(orig_btn)
+                await self._settle(min(self._switch_settle_sec, 0.15))
+            if str(meta.get("msg_type") or "") in {"image", "video"}:
+                with contextlib.suppress(Exception):
+                    await self._x11.key_press("Escape")
+
+        return {
+            "ok": True,
+            "triggered": True,
+            "already_ready": False,
+            "msg_uid": str(meta.get("msg_uid") or clean_uid),
+        }
+
+    async def pat_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Right-click the target message sender's avatar and trigger WeChat native '拍一拍'."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid:
+            raise UIQueueError("bad_request", "thread_id is required")
+        return await self._pat_message_locked(clean_tid, clean_uid=clean_uid, clean_svr=clean_svr)
+
+    @serialized_ui_op
+    async def _pat_message_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+    ) -> dict[str, Any]:
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
+
+        meta: dict[str, Any] | None = None
+        if clean_uid or clean_svr:
+            inspect_fn = getattr(self._watcher, "inspect_target_message", None)
+            if callable(inspect_fn):
+                meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        else:
+            latest_fn = getattr(self._watcher, "inspect_latest_incoming_message", None)
+            if callable(latest_fn):
+                meta = latest_fn(clean_tid)
+
+        if meta is None:
+            raise UIQueueError("not_found", "未找到可拍一拍的目标消息（请先回复对方的一条消息）")
+
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        if total_offset > 15 or side_offset > 12:
+            raise UIQueueError(
+                "pat_out_of_view",
+                "目标消息已被过多新消息滚出当前可视区，请回复较新的消息再拍一拍",
+            )
+
+        before_local_id = int(self._watcher.get_max_local_id(clean_tid))
+        root = await self._ensure_active_chat(target)
+
+        is_outbound = bool(meta.get("is_outbound"))
+        hint = str(meta.get("text") or meta.get("filename") or "").strip()
+        bubble, b_coords = await self._locate_chat_bubble_coords(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            hint_text=hint,
+        )
+
+        _av_node, av_coords = find_message_avatar_coords(
+            root,
+            bubble_node=bubble,
+            bubble_coords=b_coords,
+            is_outbound=is_outbound,
+            sender_name=str(meta.get("sender_name") or ""),
+        )
+        if av_coords is None:
+            raise UIQueueError("pat_ui_failed", "未能在当前可视区定位到该消息对应的头像位置")
+
+        await self._x11.click(av_coords[0], av_coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+        menu_root = await self._get_root()
+        pat_item = find_context_menu_item(menu_root, ("拍一拍", "pat", "nudge"))
+        if pat_item is None:
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            raise UIQueueError("pat_ui_failed", "右键头像菜单未找到「拍一拍」选项")
+
+        if not await self._click_node_or_coords(pat_item):
+            with contextlib.suppress(Exception):
+                await self._x11.key_press("Escape")
+            raise UIQueueError("pat_ui_failed", "未能点击右键菜单「拍一拍」项")
+
+        await self._settle(self._switch_settle_sec)
+
+        wait_pat_fn = getattr(self._watcher, "wait_for_pat_confirm", None)
+        confirmed: dict[str, Any] | None = None
+        if callable(wait_pat_fn):
+            confirmed = await wait_pat_fn(
+                clean_tid,
+                before_local_id,
+                timeout=min(self._db_confirm_timeout, 4.0),
+            )
+
+        return {
+            "ok": True,
+            "patted": True,
+            "confirmed": confirmed is not None,
+            "thread_id": clean_tid,
+            "local_id": int((confirmed or {}).get("local_id") or 0),
+            "svr_id": str((confirmed or {}).get("svr_id") or ""),
+            "text": str((confirmed or {}).get("text") or ""),
+        }
+
+    async def replace_text_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        new_text: str,
+        quote_prefix: str = "",
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically recall an eligible self-sent text bubble and send `new_text` under one UI lock."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid or (not clean_uid and not clean_svr):
+            raise UIQueueError("bad_request", "thread_id and (msg_uid or svr_id) are required")
+        if not (new_text or "").strip() and not mentions:
+            raise UIQueueError("bad_request", "new_text is required")
+        return await self._replace_text_message_locked(
+            clean_tid,
+            clean_uid=clean_uid,
+            clean_svr=clean_svr,
+            new_text=new_text,
+            quote_prefix=quote_prefix,
+            reply_msg_uid=reply_msg_uid,
+            reply_svr_id=reply_svr_id,
+            mentions=mentions,
+        )
+
+    @serialized_ui_op
+    async def _replace_text_message_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+        new_text: str,
+        quote_prefix: str = "",
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        target, target_local_id, resolved_svr, before_revoke_id = await self._revoke_in_active_chat(
+            clean_tid,
+            clean_uid=clean_uid,
+            clean_svr=clean_svr,
+            require_text=True,
+        )
+
+        before_send_id = max(before_revoke_id, int(self._watcher.get_max_local_id(clean_tid)))
+        root = await self._require_root()
+        native_quoted = False
+        if reply_msg_uid or reply_svr_id:
+            native_quoted = await self._try_activate_native_quote(
+                root,
+                clean_tid,
+                reply_msg_uid=reply_msg_uid,
+                reply_svr_id=reply_svr_id,
+            )
+            if native_quoted:
+                root = await self._require_root()
+
+        await self._focus_chat_input(root)
+        is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
+        confirmed = await self._paste_and_send_text_in_active_chat(
+            root,
+            thread_id=clean_tid,
+            is_group=is_group,
+            before_local_id=before_send_id,
+            text=new_text,
+            quote_prefix="" if native_quoted else quote_prefix,
+            mentions=mentions,
+        )
+        if confirmed is None:
+            raise UIQueueError(
+                "db_confirm_timeout",
+                f"原消息已撤回，但等待新文本落库确认超时 ({clean_tid})",
+            )
+
+        new_lid = int(confirmed["local_id"])
+        new_svr = str(confirmed["svr_id"])
+        new_uid = str(confirmed.get("msg_uid") or f"{clean_tid}:{new_lid}")
+        return {
+            "ok": True,
+            "replaced": True,
+            "thread_id": clean_tid,
+            "revoked_local_id": target_local_id,
+            "revoked_svr_id": resolved_svr,
+            "local_id": new_lid,
+            "svr_id": new_svr,
+            "msg_uid": new_uid,
+            "native_quote": native_quoted,
+        }
+
+
+__all__ = [
+    "ERROR_STATUS_MAP",
+    "MAX_BATCH_MEDIA_FILES",
+    "MAX_FILES_PER_PASTE",
+    "UIQueue",
+    "UIQueueError",
+    "_crop_png_region",
+    "_is_static_image_to_png",
+    "serialized_ui_op",
+]

@@ -1657,13 +1657,17 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
 
             try:
                 await ws.send_json({"type": "media.shm_ack"})
-                for _ in range(30):
-                    if not shm_path.exists():
-                        break
-                    await asyncio.sleep(0.01)
-                # Server immediately unlinks .shm on media.shm_ack while mmap stays live!
-                assert not shm_path.exists()
-                assert list(shm_dir.glob("*.shm")) == []
+                if os.name != "nt":
+                    for _ in range(30):
+                        if not shm_path.exists():
+                            break
+                        await asyncio.sleep(0.01)
+                    # On POSIX, server immediately unlinks .shm on media.shm_ack while mmap stays live!
+                    assert not shm_path.exists()
+                    assert list(shm_dir.glob("*.shm")) == []
+                else:
+                    # On Windows NTFS, unlink is deferred until open mmap handles close on teardown.
+                    await asyncio.sleep(0.05)
 
                 ack_gate.set()
                 dl_received: list[tuple[int, int, int, bytes]] = []
@@ -1697,6 +1701,7 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
     finally:
         await server.stop()
 
+    assert not shm_path.exists()
     assert list(shm_dir.glob("*.shm")) == []
 
     # 3. Full E2E BridgeCore <-> WeChatdServer over SHM (and then fallback with shm_dir=None)
@@ -1777,11 +1782,12 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
             if use_shm:
                 assert sess.shm_mm is not None
                 assert e2e_shm_dir is not None
-                for _ in range(30):
-                    if not list(e2e_shm_dir.glob("*.shm")):
-                        break
-                    await asyncio.sleep(0.01)
-                assert list(e2e_shm_dir.glob("*.shm")) == []
+                if os.name != "nt":
+                    for _ in range(30):
+                        if not list(e2e_shm_dir.glob("*.shm")):
+                            break
+                        await asyncio.sleep(0.01)
+                    assert list(e2e_shm_dir.glob("*.shm")) == []
             else:
                 assert sess.shm_mm is None
 
@@ -1808,6 +1814,7 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
                     break
                 await asyncio.sleep(0.03)
             assert sess.shm_mm is None
+            await e2e_voip.stop()
             if e2e_shm_dir is not None:
                 assert list(e2e_shm_dir.glob("*.shm")) == []
         finally:

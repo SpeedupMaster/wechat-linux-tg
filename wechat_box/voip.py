@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ctypes
-import gc
 import json
 import logging
 import mmap
@@ -23,17 +21,22 @@ import os
 import secrets
 import shutil
 import struct
-import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 from aiohttp import WSMsgType, web
 
-from wechat_box.atspi_tree import AtspiBackend, VoipWindowSnapshot, inspect_voip_window
+from wechat_box.atspi_tree import (
+    AtspiBackend,
+    VoipWindowSnapshot,
+    async_get_voip_window_root,
+    inspect_voip_window,
+)
 from wechat_box.process import DEFAULT_PULSE_SINK, DEFAULT_PULSE_VOIP_OUT_SINK
+from wechat_box.protocols import VoipMediaBackend
 from wechat_box.ui_queue import UIQueue, UIQueueError
 
 logger = logging.getLogger(__name__)
@@ -66,14 +69,6 @@ VOIP_VIDEO_WIDTH = 640
 VOIP_VIDEO_HEIGHT = 360
 VOIP_VIDEO_FPS = 15
 VOIP_VIDEO_FRAME_BYTES = (VOIP_VIDEO_WIDTH * VOIP_VIDEO_HEIGHT * 3) // 2
-
-
-def _trim_process_memory() -> None:
-    """Reclaim freed Python and glibc heap arenas back to the OS after a VoIP call."""
-    gc.collect()
-    if sys.platform.startswith("linux"):
-        with contextlib.suppress(Exception):
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 @dataclass(frozen=True)
@@ -295,30 +290,6 @@ def parse_geometry_wh(geometry: str) -> tuple[int, int]:
     return (1280, 800)
 
 
-@runtime_checkable
-class VoipMediaBackend(Protocol):
-    """Injectable full-duplex audio & video I/O backend for active 1-on-1 VoIP calls."""
-
-    def iter_downlink_audio(self) -> AsyncIterator[bytes]: ...
-
-    async def write_uplink_audio(self, pcm_bytes: bytes) -> None: ...
-
-    def iter_downlink_video(
-        self,
-        bounds_fn: Callable[[], tuple[int, int, int, int]],
-    ) -> AsyncIterator[tuple[int, int, bytes]]: ...
-
-    async def write_uplink_video(
-        self,
-        width: int,
-        height: int,
-        rotation: int,
-        i420_bytes: bytes,
-    ) -> None: ...
-
-    async def close(self) -> None: ...
-
-
 class LinuxVoipMediaBackend:
     """Production PulseAudio (`pacat`) + FFmpeg (`x11grab` / optional `v4l2`) VoIP media backend."""
 
@@ -466,7 +437,6 @@ class LinuxVoipMediaBackend:
 
         fps = self.video_profile.fps
         check_every = max(5, fps)
-        keepalive_every = max(1, fps)
 
         while not self._closed:
             gx, gy, gw, gh = clamp_x11_grab_region(bounds_fn(), screen_size=self.screen_size)
@@ -522,27 +492,12 @@ class LinuxVoipMediaBackend:
             self._rx_procs.add(proc)
             reconfigure = False
             frames_in_epoch = 0
-            prev_frame: bytes | None = None
-            skipped_run = 0
             try:
                 assert proc.stdout is not None
                 while not self._closed:
                     frame = await proc.stdout.readexactly(frame_bytes)
                     frames_in_epoch += 1
-
-                    should_yield = True
-                    if prev_frame is not None and frame == prev_frame:
-                        skipped_run += 1
-                        if skipped_run < keepalive_every:
-                            should_yield = False
-                        else:
-                            skipped_run = 0
-                    else:
-                        prev_frame = frame
-                        skipped_run = 0
-
-                    if should_yield:
-                        yield (out_w, out_h, frame)
+                    yield (out_w, out_h, frame)
 
                     if frames_in_epoch % check_every == 0:
                         nx, ny, nw, nh = clamp_x11_grab_region(bounds_fn(), screen_size=self.screen_size)
@@ -789,6 +744,29 @@ class VoipManager:
         self._op_lock = asyncio.Lock()
         # Suppress re-offering the exact same incoming window right after local reject/hangup
         self._suppress_inbound_until: float = 0.0
+        # Deferred SHM unlinks (required on Windows NTFS when mmap handles are still open)
+        self._pending_unlink_shm: set[Path] = set()
+
+    def _drain_pending_unlink_shm(self) -> None:
+        if not self._pending_unlink_shm:
+            return
+        for path in list(self._pending_unlink_shm):
+            try:
+                path.unlink(missing_ok=True)
+                self._pending_unlink_shm.discard(path)
+            except PermissionError:
+                pass
+            except OSError:
+                self._pending_unlink_shm.discard(path)
+
+    def _sweep_orphan_shm(self) -> None:
+        self._drain_pending_unlink_shm()
+        if self._shm_dir is None or not self._shm_dir.is_dir():
+            return
+        with contextlib.suppress(OSError):
+            for entry in self._shm_dir.glob("voip_*.shm"):
+                with contextlib.suppress(OSError):
+                    entry.unlink(missing_ok=True)
 
     @property
     def video_profile(self) -> VoipVideoProfile:
@@ -945,12 +923,13 @@ class VoipManager:
             reason,
             snap["duration_sec"],
         )
-        _trim_process_memory()
+        self._drain_pending_unlink_shm()
         return snap
 
     async def poll_once(self) -> None:
         """Inspect the AT-SPI2 tree once and synchronize 1-on-1 call lifecycle state."""
         async with self._op_lock:
+            self._drain_pending_unlink_shm()
             running = (
                 bool(getattr(self._supervisor, "is_wechat_running", True))
                 if self._supervisor is not None
@@ -961,8 +940,7 @@ class VoipManager:
                     await self._finish_call("wechat_offline")
                 return
 
-            fn = getattr(self._atspi, "get_voip_window_root", self._atspi.get_wechat_root)
-            root = await asyncio.to_thread(fn)
+            root = await async_get_voip_window_root(self._atspi)
             snap: VoipWindowSnapshot = inspect_voip_window(root)
             now = time.monotonic()
 
@@ -1076,6 +1054,7 @@ class VoipManager:
 
     async def start(self) -> None:
         self._stop_event.clear()
+        self._sweep_orphan_shm()
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_loop(), name="voip-poller")
 
@@ -1088,6 +1067,7 @@ class VoipManager:
             self._poll_task = None
         await self._close_active_ws()
         self._current = None
+        self._drain_pending_unlink_shm()
 
     def _require_matching_call(self, call_id: str | None) -> VoipCall:
         if self._current is None:
@@ -1357,9 +1337,15 @@ class VoipManager:
                         if isinstance(ctrl, dict) and ctrl.get("type") == "media.shm_ack" and shm_mm is not None:
                             dl_shm_active = True
                             if shm_path is not None:
-                                with contextlib.suppress(OSError):
+                                try:
                                     shm_path.unlink(missing_ok=True)
-                                shm_path = None
+                                    shm_path = None
+                                except PermissionError:
+                                    # On Windows NTFS, unlink fails while mmap handles remain open;
+                                    # retain shm_path so teardown retries immediately after shm_mm.close().
+                                    pass
+                                except OSError:
+                                    shm_path = None
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
                     break
         finally:
@@ -1378,11 +1364,15 @@ class VoipManager:
                     shm_mm.close()
                 shm_mm = None
             if shm_path is not None:
-                with contextlib.suppress(OSError):
+                try:
                     shm_path.unlink(missing_ok=True)
+                except PermissionError:
+                    self._pending_unlink_shm.add(shm_path)
+                except OSError:
+                    pass
                 shm_path = None
+            self._drain_pending_unlink_shm()
             if self._active_ws is ws:
                 self._active_ws = None
-            _trim_process_memory()
 
         return ws

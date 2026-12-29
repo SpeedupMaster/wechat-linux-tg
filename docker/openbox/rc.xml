@@ -119,6 +119,60 @@
       <focus>yes</focus>
     </application>
 
+    <!-- Prevent standalone secondary WeChat windows (Moments, image/video viewers) from maximizing over the main chat window -->
+    <application class="wechat*" title="*朋友圈*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Moments*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*图片查看*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*视频*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+
     <!-- Keep modal dialogs (login, security verification, file confirmations) centered and focused -->
     <application class="wechat*" type="dialog">
       <decor>no</decor>

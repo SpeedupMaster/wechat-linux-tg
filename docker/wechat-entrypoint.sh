@@ -7,8 +7,8 @@ unset LD_AUDIT
 
 WECHAT_HOME="${WECHAT_HOME:-/var/lib/wechat}"
 mkdir -p "${WECHAT_HOME}/.config/openbox" "${WECHAT_HOME}/.local/share"
-if [ ! -f "${WECHAT_HOME}/.config/openbox/rc.xml" ] && [ -f /etc/xdg/openbox/rc.xml ]; then
-    cp /etc/xdg/openbox/rc.xml "${WECHAT_HOME}/.config/openbox/rc.xml"
+if [ -f /etc/xdg/openbox/rc.xml ]; then
+    cp -f /etc/xdg/openbox/rc.xml "${WECHAT_HOME}/.config/openbox/rc.xml"
 fi
 
 export HOME="${WECHAT_HOME}"
