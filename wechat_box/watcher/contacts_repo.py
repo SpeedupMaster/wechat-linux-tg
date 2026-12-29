@@ -693,11 +693,25 @@ class ContactsRepository:
         if not expected_titles:
             expected_titles.append(thread_id)
 
+        primary_display = remark or nickname
+        unique_display_title = ""
+        if primary_display:
+            total_hits = sum(
+                1
+                for c in all_contacts
+                if (c["remark"] or c["nickname"]) == primary_display
+                or c["remark"] == primary_display
+                or c["nickname"] == primary_display
+            )
+            if total_hits == 1:
+                unique_display_title = primary_display
+
         return {
             "thread_id": thread_id,
             "search_term": search_term,
             "expected_titles": expected_titles,
             "is_group": is_group,
+            "unique_display_title": unique_display_title,
         }
 
     def get_group_members(self, room_id: str) -> dict[str, Any] | None:

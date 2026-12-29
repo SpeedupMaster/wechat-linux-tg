@@ -750,39 +750,74 @@ class Store:
             return False
         return self.db.execute("SELECT 1 FROM msgmap WHERE wx_msg=? LIMIT 1", (norm,)).fetchone() is not None
 
-    def add_sent(self, wx_thread: str, wx_server: str | int | None) -> None:
-        norm = self._norm_id(wx_server)
-        if not norm:
+    def add_sent(
+        self,
+        wx_thread: str,
+        wx_server: str | int | None,
+        wx_msg: str | None = None,
+    ) -> None:
+        norm_srv = self._norm_id(wx_server)
+        norm_msg = self._norm_id(wx_msg)
+        if not norm_srv and not norm_msg:
             return
-        self.db.execute("INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)", (wx_thread, norm))
+        if norm_srv:
+            self.db.execute("INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)", (wx_thread, norm_srv))
+        if norm_msg:
+            self.db.execute(
+                "INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)",
+                (wx_thread, f"uid:{norm_msg}"),
+            )
         self._maybe_prune()
 
-    def is_sent(self, wx_thread: str, wx_server: str | int | None) -> bool:
-        norm = self._norm_id(wx_server)
-        if not norm:
-            return False
-        return (
-            self.db.execute("SELECT 1 FROM sent WHERE wx_thread=? AND wx_server=?", (wx_thread, norm)).fetchone()
+    def is_sent(
+        self,
+        wx_thread: str,
+        wx_server: str | int | None,
+        wx_msg: str | None = None,
+    ) -> bool:
+        norm_srv = self._norm_id(wx_server)
+        if norm_srv and (
+            self.db.execute("SELECT 1 FROM sent WHERE wx_thread=? AND wx_server=?", (wx_thread, norm_srv)).fetchone()
             is not None
-        )
+        ):
+            return True
+        norm_msg = self._norm_id(wx_msg)
+        if norm_msg and (
+            self.db.execute(
+                "SELECT 1 FROM sent WHERE wx_thread=? AND wx_server=?",
+                (wx_thread, f"uid:{norm_msg}"),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        return False
 
     def claim_echo(self, wx_thread: str, wx_server: str | int | None, wx_msg: str | None = None) -> bool:
-        """Return True if this outgoing WeChat message originated from Telegram."""
+        """Return True if this outgoing WeChat message originated from Telegram (by `svr_id` or `msg_uid`)."""
         norm_srv = self._norm_id(wx_server)
-        if not norm_srv:
-            return False
-        if not self.is_sent(wx_thread, norm_srv):
-            return False
         norm_msg = self._norm_id(wx_msg)
-        if norm_msg:
+        if not norm_srv and not norm_msg:
+            return False
+        if not self.is_sent(wx_thread, norm_srv, norm_msg):
+            return False
+        if norm_srv and norm_msg:
             with self._tx():
+                self.db.execute("INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)", (wx_thread, norm_srv))
                 self.db.execute(
                     "UPDATE msgmap SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
                     (norm_msg, wx_thread, norm_srv),
                 )
                 self.db.execute(
+                    "UPDATE msgmap SET wx_server=? WHERE wx_thread=? AND wx_msg=? AND wx_server IS NULL",
+                    (norm_srv, wx_thread, norm_msg),
+                )
+                self.db.execute(
                     "UPDATE tg_fwd_index SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
                     (norm_msg, wx_thread, norm_srv),
+                )
+                self.db.execute(
+                    "UPDATE tg_fwd_index SET wx_server=? WHERE wx_thread=? AND wx_msg=? AND wx_server IS NULL",
+                    (norm_srv, wx_thread, norm_msg),
                 )
         return True
 

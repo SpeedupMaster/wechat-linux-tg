@@ -409,6 +409,10 @@ async def run_bridge(config: BridgeConfig) -> None:
             return
 
         if not event.is_private:
+            tg_chat_id = int(event.chat_id)
+            topic_id_chk, _ = extract_topic_and_reply(event.message)
+            if core.user_ready and -1000000000000 < tg_chat_id < 0 and topic_id_chk == 0:
+                return
             await core.handle_telethon_outgoing_event(event, via_bot=True)
 
     @user.on(events.NewMessage(outgoing=True))
@@ -478,6 +482,10 @@ async def run_bridge(config: BridgeConfig) -> None:
     @bot.on(events.MessageEdited())
     async def _on_bot_edited(event: events.MessageEdited.Event) -> None:
         if event.is_private:
+            return
+        tg_chat_id = int(event.chat_id)
+        topic_id_chk, _ = extract_topic_and_reply(event.message)
+        if core.user_ready and -1000000000000 < tg_chat_id < 0 and topic_id_chk == 0:
             return
         await core.handle_telethon_edit_event(event, via_bot=True)
 

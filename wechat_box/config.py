@@ -37,9 +37,9 @@ class DaemonConfig:
     token_file: Path = Path("/run/wxbridge/token")
     staging_dir: Path = Path("/run/wxbridge/staging")
     db_keys_path: Path | None = None
-    jitter_min_ms: float = 35.0
-    jitter_max_ms: float = 110.0
-    switch_settle_sec: float = 0.25
+    jitter_min_ms: float = 25.0
+    jitter_max_ms: float = 55.0
+    switch_settle_sec: float = 0.22
     mention_settle_sec: float = 0.20
     strict_title_verify: bool = True
     title_verify_retries: int = 3
@@ -162,12 +162,12 @@ def load_daemon_config(
     db_keys_path = Path(db_keys_raw) if db_keys_raw else None
 
     jitter_min = float(
-        source.get("UI_JITTER_MIN_MS", _pick_first(ui_cfg, ("min_jitter_ms", "jitter_min_ms"), 35.0))
+        source.get("UI_JITTER_MIN_MS", _pick_first(ui_cfg, ("min_jitter_ms", "jitter_min_ms"), 25.0))
     )
     jitter_max = float(
-        source.get("UI_JITTER_MAX_MS", _pick_first(ui_cfg, ("max_jitter_ms", "jitter_max_ms"), 110.0))
+        source.get("UI_JITTER_MAX_MS", _pick_first(ui_cfg, ("max_jitter_ms", "jitter_max_ms"), 55.0))
     )
-    switch_settle_sec = float(_pick_first(ui_cfg, ("search_wait_ms",), 250.0)) / 1000.0
+    switch_settle_sec = float(_pick_first(ui_cfg, ("search_wait_ms",), 220.0)) / 1000.0
     mention_settle_sec = float(_pick_first(ui_cfg, ("mention_popup_wait_ms",), 200.0)) / 1000.0
     strict_title_verify = _parse_bool(
         source.get("UI_STRICT_TITLE_VERIFY", _pick_first(ui_cfg, ("strict_title_verify",), True)),

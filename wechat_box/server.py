@@ -26,7 +26,7 @@ from aiohttp import web
 
 from wechat_box.atspi_tree import (
     AtspiBackend,
-    async_get_wechat_root,
+    async_get_chat_workspace_root,
     detect_login_state,
     detect_logout_reason,
 )
@@ -235,6 +235,9 @@ class WeChatdServer:
         self._status_provider = status_provider
         self._started_at = time.monotonic()
         self._shutdown_event = asyncio.Event()
+        self._cached_atspi_root: Any = None
+        self._cached_atspi_at: float = 0.0
+        self._daemon_atspi_pushed_at: float = 0.0
 
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
@@ -363,13 +366,27 @@ class WeChatdServer:
             ),
         }
 
+    def update_cached_atspi_root(self, root: Any) -> None:
+        """Update cached AT-SPI workspace snapshot from background auth poller."""
+        now = time.monotonic()
+        self._cached_atspi_root = root
+        self._cached_atspi_at = now
+        self._daemon_atspi_pushed_at = now
+
     def _compute_status(self) -> dict[str, Any]:
         if self._status_provider is not None:
             return self._status_provider()
         sup = self._supervisor
         wechat_pid = getattr(sup, "wechat_pid", None) if sup is not None else None
         wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
-        root = self._atspi.get_wechat_root() if wechat_running else None
+        if not wechat_running:
+            root = None
+        elif self._ui_queue.queue_depth > 0:
+            root = self._cached_atspi_root or getattr(self._ui_queue, "last_root", None)
+        else:
+            root = self._atspi.get_wechat_root()
+            self._cached_atspi_root = root
+            self._cached_atspi_at = time.monotonic()
         return self._build_status_payload(root, wechat_running)
 
     async def _compute_status_async(self) -> dict[str, Any]:
@@ -378,7 +395,21 @@ class WeChatdServer:
         sup = self._supervisor
         wechat_pid = getattr(sup, "wechat_pid", None) if sup is not None else None
         wechat_running = bool(getattr(sup, "is_wechat_running", wechat_pid is not None)) if sup is not None else True
-        root = await async_get_wechat_root(self._atspi) if wechat_running else None
+        now = time.monotonic()
+        if not wechat_running:
+            root = None
+        elif self._ui_queue.queue_depth > 0:
+            root = self._cached_atspi_root or getattr(self._ui_queue, "last_root", None)
+        elif self._daemon_atspi_pushed_at > 0 and (now - self._daemon_atspi_pushed_at) < 3.0:
+            root = self._cached_atspi_root
+        else:
+            root = await async_get_chat_workspace_root(
+                self._atspi,
+                include_messages=False,
+                include_chats_list=False,
+            )
+            self._cached_atspi_root = root
+            self._cached_atspi_at = time.monotonic()
         return await asyncio.to_thread(self._build_status_payload, root, wechat_running)
 
     async def _handle_status(self, _request: web.Request) -> web.Response:
@@ -1492,7 +1523,7 @@ class WeChatdServer:
         """Bind and start serving on Unix Domain Socket (if configured) or TCP host:port."""
         self._shutdown_event.clear()
         await asyncio.to_thread(self._sweep_orphan_staging_dirs)
-        self._runner = web.AppRunner(self.app, access_log=None)
+        self._runner = web.AppRunner(self.app, access_log=None, handler_cancellation=True)
         await self._runner.setup()
 
         if self.sock_path is not None:

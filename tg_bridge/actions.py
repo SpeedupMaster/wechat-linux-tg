@@ -1400,7 +1400,7 @@ class ActionsMixin:
             thread_id = mapped_thread
         wx_msg = str(wx_msg_opt or "")
         wx_svr = str(wx_svr_opt or "")
-        if not wx_svr or not self.store.is_sent(thread_id, wx_svr):
+        if not self.store.is_sent(thread_id, wx_svr, wx_msg):
             return {"status": "not_sender"}
 
         norm_new = self._normalize_outgoing_text(new_text)
@@ -1500,6 +1500,8 @@ class ActionsMixin:
             for attr in ("photo", "video", "document", "voice", "sticker", "geo")
         )
         tg_topic, reply_to_msg_id = extract_topic_and_reply(msg)
+        if via_bot and self.user_ready and -1000000000000 < tg_chat < 0 and tg_topic == 0:
+            return {"status": "ignored"}
 
         return await self.handle_tg_edit(
             tg_chat=tg_chat,

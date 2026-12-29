@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import threading
+import time
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -110,6 +111,8 @@ def _get_libx11() -> Any:
         libx11 = ctypes.CDLL("libX11.so.6")
         libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        libx11.XDefaultScreen.restype = ctypes.c_int
         libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         libx11.XDefaultRootWindow.restype = ctypes.c_ulong
         libx11.XGetWindowAttributes.argtypes = [
@@ -129,6 +132,14 @@ def _get_libx11() -> Any:
             ctypes.c_int,
         ]
         libx11.XGetImage.restype = ctypes.POINTER(_XImage)
+        libx11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        libx11.XStringToKeysym.restype = ctypes.c_ulong
+        libx11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        libx11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        libx11.XFlush.argtypes = [ctypes.c_void_p]
+        libx11.XFlush.restype = ctypes.c_int
+        libx11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        libx11.XSync.restype = ctypes.c_int
         libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
         libx11.XCloseDisplay.restype = ctypes.c_int
         libx11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
@@ -137,18 +148,367 @@ def _get_libx11() -> Any:
         return libx11
 
 
+_LIBXTST_LOCK = threading.Lock()
+_LIBXTST_CACHE: Any = None
+_LIBXTST_UNAVAILABLE = False
+
+_KEYSYM_NAMES: dict[str, str] = {
+    "ctrl": "Control_L",
+    "alt": "Alt_L",
+    "shift": "Shift_L",
+    "super": "Super_L",
+    "Return": "Return",
+    "Escape": "Escape",
+    "Tab": "Tab",
+    "space": "space",
+    "BackSpace": "BackSpace",
+    "Delete": "Delete",
+    "Home": "Home",
+    "End": "End",
+    "Up": "Up",
+    "Down": "Down",
+    "Left": "Left",
+    "Right": "Right",
+}
+
+_ASCII_CHAR_KEYSYMS: dict[str, tuple[str, bool]] = {
+    " ": ("space", False),
+    "@": ("at", False),
+    ".": ("period", False),
+    ",": ("comma", False),
+    "-": ("minus", False),
+    "_": ("underscore", False),
+    "/": ("slash", False),
+    "\\": ("backslash", False),
+    ":": ("colon", False),
+    ";": ("semicolon", False),
+    "'": ("apostrophe", False),
+    '"': ("quotedbl", False),
+    "+": ("plus", False),
+    "=": ("equal", False),
+    "(": ("parenleft", False),
+    ")": ("parenright", False),
+    "[": ("bracketleft", False),
+    "]": ("bracketright", False),
+}
+
+
+def _get_libxtst() -> Any | None:
+    """Lazily load and cache libXtst.so.6 for XTestFake* input events, or None if unavailable."""
+    global _LIBXTST_CACHE, _LIBXTST_UNAVAILABLE
+    if _LIBXTST_UNAVAILABLE:
+        return None
+    if _LIBXTST_CACHE is not None:
+        return _LIBXTST_CACHE
+    with _LIBXTST_LOCK:
+        if _LIBXTST_UNAVAILABLE:
+            return None
+        if _LIBXTST_CACHE is not None:
+            return _LIBXTST_CACHE
+        try:
+            libxtst = ctypes.CDLL("libXtst.so.6")
+            libxtst.XTestFakeMotionEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_ulong,
+            ]
+            libxtst.XTestFakeMotionEvent.restype = ctypes.c_int
+            libxtst.XTestFakeButtonEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_ulong,
+            ]
+            libxtst.XTestFakeButtonEvent.restype = ctypes.c_int
+            libxtst.XTestFakeKeyEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_ulong,
+            ]
+            libxtst.XTestFakeKeyEvent.restype = ctypes.c_int
+            _LIBXTST_CACHE = libxtst
+            return libxtst
+        except OSError:
+            _LIBXTST_UNAVAILABLE = True
+            return None
+
+
+def parse_geometry_viewport(geometry: str, *, default: tuple[int, int] = (1280, 800)) -> tuple[int, int]:
+    """Parse an `'WxH'` geometry string (e.g. `'1280x800'`) into `(width, height)`."""
+    raw = (geometry or "").strip().lower()
+    if "x" not in raw:
+        return default
+    w_s, _, h_s = raw.partition("x")
+    h_s = h_s.split("+", 1)[0].split("-", 1)[0]
+    try:
+        w = int(w_s.strip())
+        h = int(h_s.strip())
+        if w > 0 and h > 0:
+            return (w, h)
+    except ValueError:
+        pass
+    return default
+
+
+def clamp_viewport_coords(x: int, y: int, viewport: tuple[int, int]) -> tuple[int, int]:
+    """Clamp `(x, y)` strictly within `[0..width-1, 0..height-1]` to prevent X11 sync deadlocks."""
+    max_x = max(1, int(viewport[0])) - 1
+    max_y = max(1, int(viewport[1])) - 1
+    return (max(0, min(int(x), max_x)), max(0, min(int(y), max_y)))
+
+
+class _XTestDriver:
+    """Thread-safe in-process X11 XTEST driver eliminating `xdotool` subprocess forks & `--sync` hangs."""
+
+    def __init__(self, display: str, *, fallback_viewport: tuple[int, int] = (1280, 800)) -> None:
+        self._display = display
+        self._fallback_viewport = fallback_viewport
+        self._lock = threading.Lock()
+        self._dpy: int | None = None
+        self._screen: int = 0
+        self._viewport: tuple[int, int] = fallback_viewport
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        if self._dpy:
+            with contextlib.suppress(Exception):
+                _get_libx11().XCloseDisplay(self._dpy)
+            self._dpy = None
+
+    def _ensure_open_locked(self) -> tuple[Any, Any, int] | None:
+        libxtst = _get_libxtst()
+        if libxtst is None:
+            return None
+        try:
+            libx11 = _get_libx11()
+        except OSError:
+            return None
+        if not self._dpy:
+            dpy = libx11.XOpenDisplay(self._display.encode("utf-8"))
+            if not dpy:
+                return None
+            self._dpy = int(dpy)
+            self._screen = int(libx11.XDefaultScreen(self._dpy))
+            root = libx11.XDefaultRootWindow(self._dpy)
+            attrs = _XWindowAttributes()
+            if libx11.XGetWindowAttributes(self._dpy, root, ctypes.byref(attrs)):
+                if attrs.width > 0 and attrs.height > 0:
+                    self._viewport = (int(attrs.width), int(attrs.height))
+        return libx11, libxtst, self._dpy
+
+    def get_viewport(self) -> tuple[int, int]:
+        with self._lock:
+            if self._ensure_open_locked() is not None:
+                return self._viewport
+            return self._fallback_viewport
+
+    def _resolve_keycode_locked(self, libx11: Any, dpy: int, key: str) -> tuple[int, bool]:
+        mapped = normalize_key_name(key)
+        sym_name = _KEYSYM_NAMES.get(mapped)
+        need_shift = False
+        if sym_name is None:
+            if len(mapped) == 1 and mapped.isascii():
+                if mapped.isupper():
+                    sym_name = mapped.lower()
+                    need_shift = True
+                elif mapped.isalnum():
+                    sym_name = mapped
+                elif mapped in _ASCII_CHAR_KEYSYMS:
+                    sym_name, need_shift = _ASCII_CHAR_KEYSYMS[mapped]
+                else:
+                    sym_name = mapped
+            else:
+                sym_name = mapped
+        keysym = int(libx11.XStringToKeysym(sym_name.encode("ascii", errors="ignore")))
+        if keysym == 0:
+            return 0, False
+        keycode = int(libx11.XKeysymToKeycode(dpy, keysym))
+        if keycode == 0 and mapped in _ASCII_CHAR_KEYSYMS and len(mapped) == 1:
+            # Some X keymaps bind '@'/'_' as Shifted digit/minus; let caller fallback cleanly if needed
+            return 0, False
+        return keycode, need_shift
+
+    def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> bool:
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            cx, cy = clamp_viewport_coords(x, y, self._viewport)
+            btn = max(1, int(button))
+            reps = max(1, int(clicks))
+            try:
+                if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
+                    return False
+                for idx in range(reps):
+                    if not libxtst.XTestFakeButtonEvent(dpy, btn, 1, 0):
+                        return False
+                    if not libxtst.XTestFakeButtonEvent(dpy, btn, 0, 0):
+                        return False
+                    if idx + 1 < reps:
+                        libx11.XFlush(dpy)
+                        time.sleep(0.015)
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def mouse_down(self, x: int, y: int, *, button: int = 1) -> bool:
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            cx, cy = clamp_viewport_coords(x, y, self._viewport)
+            try:
+                if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
+                    return False
+                if not libxtst.XTestFakeButtonEvent(dpy, max(1, int(button)), 1, 0):
+                    return False
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def mouse_up(self, *, button: int = 1) -> bool:
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            try:
+                if not libxtst.XTestFakeButtonEvent(dpy, max(1, int(button)), 0, 0):
+                    return False
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def key_press(self, key: str) -> bool:
+        return self.hotkey([key])
+
+    def key_down(self, key: str) -> bool:
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            kc, _ = self._resolve_keycode_locked(libx11, dpy, key)
+            if kc == 0:
+                return False
+            try:
+                if not libxtst.XTestFakeKeyEvent(dpy, kc, 1, 0):
+                    return False
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def key_up(self, key: str) -> bool:
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            kc, _ = self._resolve_keycode_locked(libx11, dpy, key)
+            if kc == 0:
+                return False
+            try:
+                if not libxtst.XTestFakeKeyEvent(dpy, kc, 0, 0):
+                    return False
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def hotkey(self, keys: Sequence[str]) -> bool:
+        clean_keys = [normalize_key_name(k) for k in keys if k.strip()]
+        if not clean_keys:
+            return True
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            keycodes: list[int] = []
+            shift_kc, _ = self._resolve_keycode_locked(libx11, dpy, "shift")
+            for k in clean_keys:
+                kc, need_shift = self._resolve_keycode_locked(libx11, dpy, k)
+                if kc == 0:
+                    return False
+                if need_shift and shift_kc and shift_kc not in keycodes:
+                    keycodes.append(shift_kc)
+                keycodes.append(kc)
+            try:
+                for kc in keycodes:
+                    if not libxtst.XTestFakeKeyEvent(dpy, kc, 1, 0):
+                        return False
+                for kc in reversed(keycodes):
+                    if not libxtst.XTestFakeKeyEvent(dpy, kc, 0, 0):
+                        return False
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def type_text(self, text: str, *, delay_ms: int = 18) -> bool:
+        if not text or not text.isascii():
+            return False
+        with self._lock:
+            handles = self._ensure_open_locked()
+            if handles is None:
+                return False
+            libx11, libxtst, dpy = handles
+            shift_kc, _ = self._resolve_keycode_locked(libx11, dpy, "shift")
+            plan: list[tuple[int, bool]] = []
+            for ch in text:
+                kc, need_shift = self._resolve_keycode_locked(libx11, dpy, ch)
+                if kc == 0 or (need_shift and shift_kc == 0):
+                    return False
+                plan.append((kc, need_shift))
+            step_delay = max(0.0, float(delay_ms) / 1000.0)
+            try:
+                for idx, (kc, need_shift) in enumerate(plan):
+                    if need_shift:
+                        libxtst.XTestFakeKeyEvent(dpy, shift_kc, 1, 0)
+                    libxtst.XTestFakeKeyEvent(dpy, kc, 1, 0)
+                    libxtst.XTestFakeKeyEvent(dpy, kc, 0, 0)
+                    if need_shift:
+                        libxtst.XTestFakeKeyEvent(dpy, shift_kc, 0, 0)
+                    libx11.XFlush(dpy)
+                    if idx + 1 < len(plan) and step_delay > 0:
+                        time.sleep(step_delay)
+                libx11.XSync(dpy, 0)
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+
 @dataclass(frozen=True)
 class JitterConfig:
-    """Human-like micro-jitter delay parameters in milliseconds."""
+    """Human-like single-layer micro-jitter delay parameters in milliseconds."""
 
-    min_ms: float = 35.0
-    max_ms: float = 110.0
+    min_ms: float = 25.0
+    max_ms: float = 55.0
     enabled: bool = True
 
 
 async def micro_jitter(
-    min_ms: float = 35.0,
-    max_ms: float = 110.0,
+    min_ms: float = 25.0,
+    max_ms: float = 55.0,
     *,
     enabled: bool = True,
 ) -> float:
@@ -243,7 +603,7 @@ async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
 
 
 class LinuxX11Backend:
-    """Linux X11 backend using xdotool, xclip, and libX11/Pillow screenshot capture."""
+    """Linux X11 backend using in-process `libXtst` (with `xdotool` fallback), `xclip`, and `libX11` screenshots."""
 
     def __init__(
         self,
@@ -252,11 +612,41 @@ class LinuxX11Backend:
         jitter: JitterConfig | None = None,
         type_delay_ms: int = 18,
         cmd_timeout: float = 5.0,
+        viewport: tuple[int, int] = (1280, 800),
+        use_xtest: bool = True,
+        xtest_driver: Any | None = None,
     ) -> None:
         self.display = display
         self.jitter = jitter or JitterConfig()
         self.type_delay_ms = type_delay_ms
         self.cmd_timeout = max(0.05, float(cmd_timeout))
+        self.viewport = (max(1, int(viewport[0])), max(1, int(viewport[1])))
+        if xtest_driver is not None:
+            self._xtest: Any | None = xtest_driver
+        elif use_xtest:
+            self._xtest = _XTestDriver(display, fallback_viewport=self.viewport)
+        else:
+            self._xtest = None
+
+    def close(self) -> None:
+        if self._xtest is not None and hasattr(self._xtest, "close"):
+            with contextlib.suppress(Exception):
+                self._xtest.close()
+
+    def _effective_viewport(self) -> tuple[int, int]:
+        if self._xtest is not None and hasattr(self._xtest, "get_viewport"):
+            with contextlib.suppress(Exception):
+                vp = self._xtest.get_viewport()
+                if isinstance(vp, tuple) and len(vp) == 2 and vp[0] > 0 and vp[1] > 0:
+                    return (int(vp[0]), int(vp[1]))
+        return self.viewport
+
+    def _clamp_coords(self, x: int, y: int) -> tuple[int, int]:
+        vp = self._effective_viewport()
+        cx, cy = clamp_viewport_coords(x, y, vp)
+        if (cx, cy) != (int(x), int(y)):
+            logger.debug("Clamped X11 target coords (%d, %d) -> (%d, %d) within viewport %s", x, y, cx, cy, vp)
+        return cx, cy
 
     def _env(self) -> dict[str, str]:
         env = dict(os.environ)
@@ -349,64 +739,109 @@ class LinuxX11Backend:
         await self._set_xclip("text/uri-list", payloads["text/uri-list"], selection="clipboard")
 
     async def hotkey(self, *keys: str) -> None:
-        combo = "+".join(normalize_key_name(k) for k in keys if k.strip())
-        if not combo:
+        clean = [normalize_key_name(k) for k in keys if k.strip()]
+        if not clean:
             return
-        await self._run_cmd(["xdotool", "key", "--clearmodifiers", combo])
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.hotkey, clean))
+        if not used_xtest:
+            combo = "+".join(clean)
+            await self._run_cmd(["xdotool", "key", "--clearmodifiers", combo])
         await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
 
     async def key_press(self, key: str) -> None:
         mapped = normalize_key_name(key)
-        await self._run_cmd(["xdotool", "key", "--clearmodifiers", mapped])
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.key_press, mapped))
+        if not used_xtest:
+            await self._run_cmd(["xdotool", "key", "--clearmodifiers", mapped])
         await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
 
     async def type_text(self, text: str) -> None:
         if not text:
             return
-        await self._run_cmd(
-            ["xdotool", "type", "--clearmodifiers", "--delay", str(self.type_delay_ms), "--", text]
-        )
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(
+                await asyncio.to_thread(self._xtest.type_text, text, delay_ms=self.type_delay_ms)
+            )
+        if not used_xtest:
+            await self._run_cmd(
+                ["xdotool", "type", "--clearmodifiers", "--delay", str(self.type_delay_ms), "--", text]
+            )
         await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
 
     async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
-        await self._run_cmd(
-            [
-                "xdotool",
-                "mousemove",
-                "--sync",
-                str(int(x)),
-                str(int(y)),
-                "click",
-                "--repeat",
-                str(max(1, int(clicks))),
-                str(int(button)),
-            ]
-        )
+        cx, cy = self._clamp_coords(x, y)
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(
+                await asyncio.to_thread(
+                    self._xtest.click,
+                    cx,
+                    cy,
+                    button=int(button),
+                    clicks=max(1, int(clicks)),
+                )
+            )
+        if not used_xtest:
+            await self._run_cmd(
+                [
+                    "xdotool",
+                    "mousemove",
+                    "--sync",
+                    str(cx),
+                    str(cy),
+                    "click",
+                    "--repeat",
+                    str(max(1, int(clicks))),
+                    str(int(button)),
+                ]
+            )
         await micro_jitter(self.jitter.min_ms, self.jitter.max_ms, enabled=self.jitter.enabled)
 
     async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
-        await self._run_cmd(
-            [
-                "xdotool",
-                "mousemove",
-                "--sync",
-                str(int(x)),
-                str(int(y)),
-                "mousedown",
-                str(int(button)),
-            ]
-        )
+        cx, cy = self._clamp_coords(x, y)
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.mouse_down, cx, cy, button=int(button)))
+        if not used_xtest:
+            await self._run_cmd(
+                [
+                    "xdotool",
+                    "mousemove",
+                    "--sync",
+                    str(cx),
+                    str(cy),
+                    "mousedown",
+                    str(int(button)),
+                ]
+            )
 
     async def mouse_up(self, *, button: int = 1) -> None:
-        await self._run_cmd(["xdotool", "mouseup", str(int(button))])
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.mouse_up, button=int(button)))
+        if not used_xtest:
+            await self._run_cmd(["xdotool", "mouseup", str(int(button))])
 
     async def key_down(self, key: str) -> None:
         mapped = normalize_key_name(key)
-        await self._run_cmd(["xdotool", "keydown", mapped])
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.key_down, mapped))
+        if not used_xtest:
+            await self._run_cmd(["xdotool", "keydown", mapped])
 
     async def key_up(self, key: str) -> None:
         mapped = normalize_key_name(key)
-        await self._run_cmd(["xdotool", "keyup", mapped])
+        used_xtest = False
+        if self._xtest is not None:
+            used_xtest = bool(await asyncio.to_thread(self._xtest.key_up, mapped))
+        if not used_xtest:
+            await self._run_cmd(["xdotool", "keyup", mapped])
 
     async def capture_screen_png(self) -> bytes:
         if shutil.which("import"):
@@ -482,9 +917,11 @@ __all__ = [
     "PulseAudioPlayer",
     "X11Backend",
     "build_file_clipboard_payloads",
+    "clamp_viewport_coords",
     "format_gnome_copied_files",
     "format_uri_list",
     "micro_jitter",
     "normalize_key_name",
+    "parse_geometry_viewport",
     "path_to_file_uri",
 ]

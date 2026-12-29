@@ -858,10 +858,21 @@ class CommandRouter:
         thread_id = self.core.resolve_thread_for_tg(chat_id, 0)
         if not thread_id:
             return await self._reply(chat_id, "当前群组尚未绑定微信会话。", topic_id=0)
-        ok = await self.core._sync_chat_avatar(chat_id, thread_id, force=True)
+        sync_with_reason = getattr(self.core, "_sync_chat_avatar_with_reason", None)
+        if callable(sync_with_reason):
+            ok, reason = await sync_with_reason(chat_id, thread_id, force=True)
+        else:
+            ok = await self.core._sync_chat_avatar(chat_id, thread_id, force=True)
+            reason = "updated" if ok else "no_avatar"
         if ok:
             return await self._reply(chat_id, "✅ 已同步最新微信头像。")
-        return await self._reply(chat_id, "⚠️ 暂未获取到可用的微信头像（或机器人缺少修改群信息权限）。")
+        if reason.startswith("rpc_error:"):
+            err_detail = escape_html(reason.split(":", 1)[1].strip()[:120] or "RPC error")
+            return await self._reply(
+                chat_id,
+                f"❌ 设置 Telegram 群头像失败：<code>{err_detail}</code>（请检查账号或机器人修改群信息权限）。",
+            )
+        return await self._reply(chat_id, "⚠️ 暂未获取到可用的微信头像。")
 
     # --- Routing modes & interactive binding ------------------------------
     async def _cmd_mode(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:

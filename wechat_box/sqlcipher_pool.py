@@ -355,6 +355,7 @@ class SQLCipherPool:
         self._max_open_handles = max(1, int(max_open_handles))
         self._lock = threading.RLock()
         self._cache: OrderedDict[str, _CachedDBHandle] = OrderedDict()
+        self._db_list_cache: tuple[float, int, list[str]] | None = None
         self._temp_dir = Path(tempfile.mkdtemp(prefix="wxbox_sqlcipher_"))
         if keys:
             self.update_keys(keys)
@@ -364,12 +365,14 @@ class SQLCipherPool:
         new_dir = Path(db_storage_dir)
         with self._lock:
             self.db_storage_dir = new_dir
+            self._db_list_cache = None
             for rel in list(self._cache.keys()):
                 self._close_handle(rel)
 
     def update_keys(self, keys: dict[str, str]) -> None:
         """Update raw hex keys `{db_rel_path: hex64}` and invalidate affected handles."""
         with self._lock:
+            self._db_list_cache = None
             for k, v in keys.items():
                 rel = k.replace("\\", "/")
                 norm = v.strip().lower()
@@ -381,13 +384,27 @@ class SQLCipherPool:
         """Return sorted POSIX relative paths of all `.db` files under `db_storage_dir`."""
         with self._lock:
             storage_dir = self.db_storage_dir
+            cached = self._db_list_cache
         if not storage_dir.exists():
             return []
+        try:
+            root_mtime = storage_dir.stat().st_mtime_ns
+            msg_dir = storage_dir / "message"
+            if msg_dir.is_dir():
+                root_mtime ^= msg_dir.stat().st_mtime_ns
+        except OSError:
+            root_mtime = 0
+        now = time.monotonic()
+        if cached is not None and cached[1] == root_mtime and (now - cached[0]) < 1.0:
+            return list(cached[2])
         result: list[str] = []
         for path in sorted(storage_dir.rglob("*.db")):
             if path.is_file():
                 result.append(path.relative_to(storage_dir).as_posix())
-        return result
+        with self._lock:
+            if self.db_storage_dir == storage_dir:
+                self._db_list_cache = (now, root_mtime, result)
+        return list(result)
 
     def query(
         self,

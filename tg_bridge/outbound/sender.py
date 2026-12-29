@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 from telethon.tl import types
 
 from ..client import TargetMismatchError, VoiceUnavailableError, WeChatdError
@@ -209,8 +210,8 @@ class OutboundSenderMixin:
         text: str = "",
     ) -> None:
         with self.store._tx():
-            if svr_id:
-                self.store.add_sent(thread_id, svr_id)
+            if svr_id or msg_uid:
+                self.store.add_sent(thread_id, svr_id, wx_msg=msg_uid)
             self.store.map_message(tg_chat, side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
             if int(tg_chat) < -1000000000000:
                 other_side = "bot" if side == "user" else "user"
@@ -394,6 +395,15 @@ class OutboundSenderMixin:
                 parse_mode="html",
             )
             return None
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            log.warning("Timed out sending outgoing TG message %s:%s -> %s: %s", tg_chat, tg_msg_id, thread_id, exc)
+            await self.bot.send_message(
+                tg_chat,
+                "⏱️ 发送到微信超时（已自动取消排队请求），请确认微信桌面状态后按需重发。",
+                reply_to=tg_msg_id,
+                parse_mode="html",
+            )
+            return None
         except WeChatdError as exc:
             await self.bot.send_message(
                 tg_chat,
@@ -439,8 +449,9 @@ class OutboundSenderMixin:
                         )
                         sent_any_segment = True
                         seg_svr = str(seg_res.get("svr_id") or "")
-                        if seg_svr:
-                            self.store.add_sent(thread_id, seg_svr)
+                        seg_uid = str(seg_res.get("msg_uid") or "")
+                        if seg_svr or seg_uid:
+                            self.store.add_sent(thread_id, seg_svr, wx_msg=seg_uid)
                         last_res = seg_res
 
                     if caption.strip():
@@ -449,8 +460,9 @@ class OutboundSenderMixin:
                             self._normalize_outgoing_text(caption.strip()),
                         )
                         cap_svr = str(cap_res.get("svr_id") or "")
-                        if cap_svr:
-                            self.store.add_sent(thread_id, cap_svr)
+                        cap_uid = str(cap_res.get("msg_uid") or "")
+                        if cap_svr or cap_uid:
+                            self.store.add_sent(thread_id, cap_svr, wx_msg=cap_uid)
 
                     if last_res is not None:
                         return last_res
@@ -532,12 +544,31 @@ class OutboundSenderMixin:
         if fwd_info is None and (text.startswith("/") or text.lstrip().startswith("//")):
             return None
 
+        tg_topic, reply_to_msg_id = extract_topic_and_reply(msg)
+        # In Basic Groups (`-1000000000000 < tg_chat < 0`), `user` and `bot` have separate msg_id spaces.
+        # When `user_ready` is True, `user` is the sole outgoing listener for Basic Groups.
+        if via_bot and self.user_ready and -1000000000000 < tg_chat < 0 and tg_topic == 0:
+            return None
+
         if not self._claim_tg_msg(tg_chat, tg_msg_id):
             return None
 
-        tg_topic, reply_to_msg_id = extract_topic_and_reply(msg)
-        downloader = self.bot if via_bot else (self.user or self.bot)
         side = "bot" if via_bot else "user"
+        if -1000000000000 < tg_chat < 0:
+            fp_media = extract_tg_media_uid(msg)
+            fp_text = self.store.normalize_fwd_text_hash(text)
+            fp_gid = str(getattr(msg, "grouped_id", "") or "")
+            fp = f"{fp_media}|{fp_text}|{fp_gid}"
+            if (fp_media or fp_text or fp_gid) and not self._claim_basic_group_cross_side(
+                tg_chat=tg_chat,
+                side=side,
+                sender_id=int(sender_id) if sender_id is not None else None,
+                tg_date=extract_tg_msg_date(msg),
+                fingerprint=fp,
+            ):
+                return None
+
+        downloader = self.bot if via_bot else (self.user or self.bot)
         dl_kw = self._download_fast_kwargs()
 
         if fwd_info is not None:

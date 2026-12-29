@@ -19,6 +19,7 @@ import functools
 import io
 import logging
 import shutil
+import struct
 import tempfile
 import time
 import wave
@@ -29,8 +30,13 @@ from typing import Any
 from PIL import Image, UnidentifiedImageError
 
 from wechat_box.protocols import AtspiBackend, AudioPlayerBackend, X11Backend
-from wechat_box.ui.atspi_driver import async_click_node, async_get_wechat_root
+from wechat_box.ui.atspi_driver import (
+    async_click_node,
+    async_get_chat_workspace_root,
+    async_get_wechat_root,
+)
 from wechat_box.ui.locators_chat import (
+    _WINDOW_CONTROL_LABELS,
     detect_file_chooser_dialog,
     detect_login_state,
     detect_logout_reason,
@@ -50,6 +56,7 @@ from wechat_box.ui.locators_chat import (
     find_search_candidates,
     find_search_input,
     find_send_button,
+    find_visible_session_item,
     find_voice_button,
     find_voice_message_bubble,
     inspect_friend_accept_dialog,
@@ -143,15 +150,60 @@ class UIQueueError(RuntimeError):
         self.details = details or {}
 
 
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _probe_static_png_bytes(raw: bytes) -> bool | None:
+    """Fast O(chunks) PNG header check: returns True if static PNG, False if animated APNG, None if malformed."""
+    if len(raw) < 33 or raw[:8] != _PNG_MAGIC:
+        return None
+    offset = 8
+    saw_ihdr = False
+    total = len(raw)
+    while offset + 8 <= total:
+        length = struct.unpack_from(">I", raw, offset)[0]
+        ctype = raw[offset + 4 : offset + 8]
+        chunk_end = offset + 12 + length
+        if chunk_end > total:
+            return None
+        if ctype == b"IHDR":
+            if length != 13:
+                return None
+            w, h = struct.unpack_from(">II", raw, offset + 8)
+            if w <= 0 or h <= 0:
+                return None
+            saw_ihdr = True
+        elif ctype == b"acTL":
+            return False
+        elif ctype == b"IDAT":
+            return True if saw_ihdr else None
+        elif ctype == b"IEND":
+            return saw_ihdr
+        offset = chunk_end
+    return None
+
+
 def _is_static_image_to_png(file_path: Path) -> bytes | None:
-    """If file_path is a static image readable by Pillow, return PNG bytes; else None."""
+    """If file_path is a static image readable by Pillow, return PNG bytes (zero-copy for static PNG); else None."""
     try:
-        with Image.open(file_path) as img:
+        raw = file_path.read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw[:8] == _PNG_MAGIC:
+        png_state = _probe_static_png_bytes(raw)
+        if png_state is True:
+            return raw
+        if png_state is False:
+            return None
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
             is_animated = bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1)) > 1
             if is_animated:
                 return None
             out = io.BytesIO()
-            img.save(out, format="PNG")
+            img.save(out, format="PNG", compress_level=1)
             return out.getvalue()
     except (UnidentifiedImageError, OSError):
         return None
@@ -271,10 +323,16 @@ class UIQueue:
         self._lock = asyncio.Lock()
         self._queued_count = 0
         self._active_op_started_at: float | None = None
+        self._last_root: AtspiNode | None = None
+        self._last_root_at: float = 0.0
 
     @property
     def queue_depth(self) -> int:
         return self._queued_count
+
+    @property
+    def last_root(self) -> AtspiNode | None:
+        return self._last_root
 
     def is_wedged(self, max_age_sec: float | None = None) -> bool:
         """Return True when the active serialized UI operation has held the lock too long."""
@@ -290,10 +348,29 @@ class UIQueue:
     async def _settle(self, seconds: float) -> None:
         if seconds > 0:
             await asyncio.sleep(seconds)
-        await self._jitter_sleep()
 
     async def _get_root(self) -> AtspiNode | None:
-        return await async_get_wechat_root(self._atspi)
+        root = await async_get_wechat_root(self._atspi)
+        if root is not None:
+            self._last_root = root
+            self._last_root_at = time.monotonic()
+        return root
+
+    async def _get_workspace_root(
+        self,
+        *,
+        include_messages: bool = False,
+        include_chats_list: bool = True,
+    ) -> AtspiNode | None:
+        root = await async_get_chat_workspace_root(
+            self._atspi,
+            include_messages=include_messages,
+            include_chats_list=include_chats_list,
+        )
+        if root is not None:
+            self._last_root = root
+            self._last_root_at = time.monotonic()
+        return root
 
     async def _require_root(self) -> AtspiNode:
         if not self._wechat_running_fn():
@@ -303,12 +380,58 @@ class UIQueue:
             raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
         return root
 
+    async def _require_workspace_root(
+        self,
+        *,
+        include_messages: bool = False,
+        include_chats_list: bool = True,
+    ) -> AtspiNode:
+        if not self._wechat_running_fn():
+            raise UIQueueError("wechat_offline", "WeChat process is not running")
+        root = await self._get_workspace_root(
+            include_messages=include_messages,
+            include_chats_list=include_chats_list,
+        )
+        if root is None:
+            raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
+        return root
+
+    @staticmethod
+    def _is_forbidden_window_control(node: AtspiNode) -> bool:
+        first_line = node.display_text.splitlines()[0].strip().lower() if node.display_text else ""
+        if first_line in _WINDOW_CONTROL_LABELS:
+            return True
+        if node.has_bounds and node.center[1] < 36:
+            return True
+        return False
+
     async def _click_node_or_coords(self, node: AtspiNode) -> bool:
+        first_line = node.display_text.splitlines()[0].strip() if node.display_text else ""
+        if self._is_forbidden_window_control(node):
+            logger.warning(
+                "Blocked UI click in top window-control exclusion zone: role=%s label=%r bounds=%s",
+                node.role,
+                first_line,
+                node.bounds,
+            )
+            return False
         if await async_click_node(self._atspi, node):
-            await self._jitter_sleep()
+            logger.info(
+                "UI click via AT-SPI action: role=%s label=%r bounds=%s",
+                node.role,
+                first_line,
+                node.bounds,
+            )
             return True
         if node.has_bounds:
             cx, cy = node.center
+            logger.info(
+                "UI click via X11 coords: role=%s label=%r coords=(%d, %d)",
+                node.role,
+                first_line,
+                cx,
+                cy,
+            )
             await self._x11.click(cx, cy)
             return True
         return False
@@ -321,19 +444,50 @@ class UIQueue:
     ) -> AtspiNode | None:
         if not candidates:
             return None
+
+        def _cand_title(node: AtspiNode) -> str:
+            raw = node.display_text
+            return raw.splitlines()[0].strip() if raw else ""
+
         for cand in candidates:
-            if titles_match(cand.display_text, expected_titles):
+            title = _cand_title(cand)
+            if title and titles_match(title, expected_titles):
                 return cand
         term_l = search_term.strip().lower()
         for cand in candidates:
-            txt_l = cand.display_text.lower()
-            if term_l and term_l in txt_l:
+            title_l = _cand_title(cand).lower()
+            if not title_l:
+                continue
+            if term_l and term_l in title_l:
                 return cand
-            if any(exp.strip().lower() in txt_l for exp in expected_titles if exp.strip()):
+            if any(exp.strip().lower() in title_l for exp in expected_titles if exp.strip()):
                 return cand
         return None
 
-    async def _ensure_active_chat(self, target: dict[str, Any]) -> AtspiNode:
+    async def _poll_header_match(
+        self,
+        expected_titles: Sequence[str],
+        *,
+        max_wait_sec: float,
+        poll_step_sec: float = 0.035,
+    ) -> tuple[AtspiNode, str | None, bool]:
+        deadline = time.monotonic() + max(0.0, max_wait_sec)
+        while True:
+            root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
+            actual = read_active_chat_title(root)
+            if titles_match(actual, expected_titles):
+                return root, actual, True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return root, actual, False
+            await asyncio.sleep(min(poll_step_sec, remaining))
+
+    async def _ensure_active_chat(
+        self,
+        target: dict[str, Any],
+        *,
+        include_messages: bool = False,
+    ) -> AtspiNode:
         """Switch to the target chat if needed and enforce mandatory top-bar verification with retries."""
         expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
         search_term = str(target.get("search_term") or "").strip()
@@ -342,25 +496,52 @@ class UIQueue:
         if not search_term and expected_titles:
             search_term = expected_titles[0]
 
-        root = await self._require_root()
+        root = await self._require_workspace_root(
+            include_messages=include_messages,
+            include_chats_list=True,
+        )
         current_title = read_active_chat_title(root)
 
-        if not titles_match(current_title, expected_titles):
+        if titles_match(current_title, expected_titles):
+            return root
+
+        switched_via_session = False
+        unique_title = str(target.get("unique_display_title") or "").strip()
+        if unique_title:
+            sess_item = find_visible_session_item(root, unique_title)
+            if sess_item is not None and await self._click_node_or_coords(sess_item):
+                root, actual_after_click, matched = await self._poll_header_match(
+                    expected_titles,
+                    max_wait_sec=self._switch_settle_sec,
+                )
+                if matched:
+                    switched_via_session = True
+                    current_title = actual_after_click
+
+        if not switched_via_session:
             await self._x11.hotkey("ctrl", "f")
 
-            root = await self._require_root()
+            root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
             search_box = find_search_input(root)
             if search_box is not None and search_box.has_bounds:
                 await self._x11.click(*search_box.center)
 
             await self._x11.set_clipboard_text(search_term)
-            await self._jitter_sleep()
             await self._x11.hotkey("ctrl", "a")
             await self._x11.hotkey("ctrl", "v")
-            await self._settle(self._switch_settle_sec)
 
-            root = await self._require_root()
-            candidates = find_search_candidates(root)
+            cand_deadline = time.monotonic() + max(0.0, self._switch_settle_sec)
+            candidates: list[AtspiNode] = []
+            while True:
+                root = await self._require_workspace_root(include_messages=False, include_chats_list=True)
+                candidates = find_search_candidates(root)
+                if candidates:
+                    break
+                rem = cand_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                await asyncio.sleep(min(0.035, rem))
+
             chosen = self._pick_search_candidate(candidates, expected_titles, search_term)
             if chosen is not None:
                 clicked = await self._click_node_or_coords(chosen)
@@ -369,14 +550,18 @@ class UIQueue:
             else:
                 await self._x11.key_press("Return")
 
-            await self._settle(self._switch_settle_sec)
+            if self._switch_settle_sec > 0:
+                await self._poll_header_match(expected_titles, max_wait_sec=self._switch_settle_sec)
 
         # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK with retry loop for Qt header repaint lag:
         retries = self._title_verify_retries if self._strict_title_verify else 1
         interval_sec = self._title_verify_interval_ms / 1000.0
         actual_title: str | None = None
         for attempt in range(retries):
-            root = await self._require_root()
+            root = await self._require_workspace_root(
+                include_messages=include_messages,
+                include_chats_list=False,
+            )
             actual_title = read_active_chat_title(root)
             if titles_match(actual_title, expected_titles):
                 return root
@@ -398,10 +583,30 @@ class UIQueue:
             details={"actual_title": actual_title, "expected_titles": expected_titles},
         )
 
-    async def _focus_chat_input(self, root: AtspiNode) -> None:
+    async def _focus_chat_input(
+        self,
+        root: AtspiNode,
+        *,
+        expected_titles: Sequence[str] | None = None,
+    ) -> None:
+        if expected_titles and self._strict_title_verify:
+            actual_title = read_active_chat_title(root)
+            if not titles_match(actual_title, expected_titles):
+                await self._x11.key_press("Escape")
+                raise UIQueueError(
+                    "target_mismatch",
+                    f"Pre-paste chat title {actual_title!r} does not match expected {list(expected_titles)!r}",
+                    details={"actual_title": actual_title, "expected_titles": list(expected_titles)},
+                )
+
         input_box = find_chat_input_box(root)
-        if input_box is not None and input_box.has_bounds:
-            await self._x11.click(*input_box.center)
+        if input_box is None or not input_box.has_bounds:
+            await self._x11.key_press("Escape")
+            raise UIQueueError(
+                "target_mismatch",
+                "Active chat composer input box is unavailable or has zero bounds; aborting paste",
+            )
+        await self._x11.click(*input_box.center)
 
     async def _trigger_send_key(self, root: AtspiNode) -> None:
         _ = find_send_button(root)
@@ -489,7 +694,7 @@ class UIQueue:
             )
 
         before_local_id = int(self._watcher.get_max_local_id(clean_tid))
-        root = await self._ensure_active_chat(target)
+        root = await self._ensure_active_chat(target, include_messages=True)
 
         bubble_node = find_outgoing_message_bubble(
             root,
@@ -761,6 +966,7 @@ class UIQueue:
         return await self._send_text_locked(
             thread_id,
             text,
+            enqueued_at=time.monotonic(),
             quote_prefix=quote_prefix,
             mentions=mentions,
             reply_msg_uid=reply_msg_uid,
@@ -773,11 +979,20 @@ class UIQueue:
         thread_id: str,
         text: str,
         *,
+        enqueued_at: float | None = None,
         quote_prefix: str = "",
         mentions: list[dict[str, str]] | None = None,
         reply_msg_uid: str = "",
         reply_svr_id: str = "",
     ) -> dict[str, Any]:
+        remaining = self._send_timeout_s
+        if enqueued_at is not None:
+            remaining = self._send_timeout_s - (time.monotonic() - enqueued_at)
+            if remaining <= 0:
+                raise UIQueueError(
+                    "ui_timeout",
+                    f"send_text expired while queued after {self._send_timeout_s:.1f}s on {thread_id}",
+                )
         try:
             return await asyncio.wait_for(
                 self._do_send_text(
@@ -788,7 +1003,7 @@ class UIQueue:
                     reply_msg_uid=reply_msg_uid,
                     reply_svr_id=reply_svr_id,
                 ),
-                timeout=self._send_timeout_s,
+                timeout=remaining,
             )
         except TimeoutError:
             raise UIQueueError(
@@ -811,10 +1026,11 @@ class UIQueue:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
 
         before_local_id = int(self._watcher.get_max_local_id(thread_id))
-        root = await self._ensure_active_chat(target)
+        need_messages = bool(reply_msg_uid or reply_svr_id)
+        root = await self._ensure_active_chat(target, include_messages=need_messages)
 
         native_quoted = False
-        if reply_msg_uid or reply_svr_id:
+        if need_messages:
             native_quoted = await self._try_activate_native_quote(
                 root,
                 thread_id,
@@ -822,9 +1038,9 @@ class UIQueue:
                 reply_svr_id=reply_svr_id,
             )
             if native_quoted:
-                root = await self._require_root()
+                root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
 
-        await self._focus_chat_input(root)
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
 
         is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
         confirmed = await self._paste_and_send_text_in_active_chat(
@@ -912,7 +1128,6 @@ class UIQueue:
 
         if body:
             await self._x11.set_clipboard_text(body)
-            await self._jitter_sleep()
             await self._x11.hotkey("ctrl", "v")
 
         await self._trigger_send_key(root)
@@ -969,8 +1184,8 @@ class UIQueue:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
 
         cursor_local_id = int(self._watcher.get_max_local_id(thread_id))
-        root = await self._ensure_active_chat(target)
-        await self._focus_chat_input(root)
+        root = await self._ensure_active_chat(target, include_messages=False)
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
 
         confirmed_items: list[dict[str, Any]] = []
         partial = False
@@ -978,7 +1193,6 @@ class UIQueue:
         for start in range(0, len(resolved_paths), MAX_FILES_PER_PASTE):
             chunk = resolved_paths[start : start + MAX_FILES_PER_PASTE]
             await self._x11.set_clipboard_files(chunk)
-            await self._jitter_sleep()
             await self._x11.hotkey("ctrl", "v")
             await self._trigger_send_key(root)
 
@@ -1051,7 +1265,13 @@ class UIQueue:
             raise UIQueueError("media_not_found", f"Media file does not exist: {path}")
 
         norm_kind = (kind or "file").strip().lower()
-        return await self._send_media_locked(thread_id, norm_kind, path, caption=caption)
+        return await self._send_media_locked(
+            thread_id,
+            norm_kind,
+            path,
+            enqueued_at=time.monotonic(),
+            caption=caption,
+        )
 
     @serialized_ui_op
     async def _send_media_locked(
@@ -1060,12 +1280,21 @@ class UIQueue:
         norm_kind: str,
         path: Path,
         *,
+        enqueued_at: float | None = None,
         caption: str = "",
     ) -> dict[str, Any]:
+        remaining = self._send_timeout_s
+        if enqueued_at is not None:
+            remaining = self._send_timeout_s - (time.monotonic() - enqueued_at)
+            if remaining <= 0:
+                raise UIQueueError(
+                    "ui_timeout",
+                    f"send_media expired while queued after {self._send_timeout_s:.1f}s on {thread_id}",
+                )
         try:
             return await asyncio.wait_for(
                 self._do_send_media(thread_id, norm_kind, path, caption=caption),
-                timeout=self._send_timeout_s,
+                timeout=remaining,
             )
         except TimeoutError:
             raise UIQueueError(
@@ -1086,8 +1315,8 @@ class UIQueue:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
 
         before_local_id = int(self._watcher.get_max_local_id(thread_id))
-        root = await self._ensure_active_chat(target)
-        await self._focus_chat_input(root)
+        root = await self._ensure_active_chat(target, include_messages=False)
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
 
         png_bytes: bytes | None = None
         if norm_kind in {"image", "sticker"}:
@@ -1098,7 +1327,6 @@ class UIQueue:
         else:
             await self._x11.set_clipboard_files([path.resolve()])
 
-        await self._jitter_sleep()
         await self._x11.hotkey("ctrl", "v")
         await self._trigger_send_key(root)
 
@@ -1121,7 +1349,6 @@ class UIQueue:
         if caption_clean:
             after_media_local_id = max(before_local_id, local_id)
             await self._x11.set_clipboard_text(caption_clean)
-            await self._jitter_sleep()
             await self._x11.hotkey("ctrl", "v")
             await self._trigger_send_key(root)
             await self._watcher.wait_for_outbound_message(
@@ -1314,7 +1541,7 @@ class UIQueue:
             )
 
         before_local_id = int(self._watcher.get_max_local_id(clean_tid))
-        root = await self._ensure_active_chat(target)
+        root = await self._ensure_active_chat(target, include_messages=True)
 
         bubble_node = find_payment_bubble(root, kind=norm_kind, hint_texts=hint_texts)
         bubble_coords: tuple[int, int] | None = (
@@ -1542,7 +1769,7 @@ class UIQueue:
                 "该语音消息已被过多新消息滚出当前聊天可视区，请在手机微信查看",
             )
 
-        root = await self._ensure_active_chat(target)
+        root = await self._ensure_active_chat(target, include_messages=True)
 
         bubble_node = find_voice_message_bubble(
             root,
@@ -2298,7 +2525,7 @@ class UIQueue:
         if target is None:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
 
-        root = await self._ensure_active_chat(target)
+        root = await self._ensure_active_chat(target, include_messages=True)
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("filename") or meta.get("text") or "").strip()
         _bubble, coords = await self._locate_chat_bubble_coords(
@@ -2392,7 +2619,7 @@ class UIQueue:
             )
 
         before_local_id = int(self._watcher.get_max_local_id(clean_tid))
-        root = await self._ensure_active_chat(target)
+        root = await self._ensure_active_chat(target, include_messages=True)
 
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("text") or meta.get("filename") or "").strip()

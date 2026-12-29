@@ -8,10 +8,11 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from telethon.errors import ChatNotModifiedError
 from telethon.tl import functions, types
 
-from .formatting import fetch_link_cover_photo
 from .media import normalize_avatar_jpeg
+from .webapp.net import stream_public_http
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -365,19 +366,66 @@ class RoutingMixin:
         await self._sync_chat_avatar(chat_id, thread_id)
         return chat_id
 
-    async def _fetch_contact_avatar_bytes(self, wx_id: str, fallback_url: str = "") -> bytes | None:
+    async def _fetch_contact_avatar_bytes(
+        self,
+        wx_id: str,
+        fallback_url: str = "",
+        *,
+        normalize_for_tg: bool = False,
+    ) -> bytes | None:
         clean_id = (wx_id or "").strip()
+        if clean_id and not self._contacts:
+            await self.refresh_contacts_if_empty()
+
+        url = (fallback_url or str((self._contacts.get(clean_id) or {}).get("avatar_url") or "")).strip()
+        ffmpeg_bin = getattr(self, "ffmpeg_bin", "ffmpeg")
+
+        def _validate_or_normalize(raw_bytes: bytes) -> bytes:
+            if normalize_for_tg:
+                return normalize_avatar_jpeg(raw_bytes, ffmpeg_bin=ffmpeg_bin)
+            if (len(raw_bytes) >= 4 and raw_bytes[:4] == b"wxgf") or (
+                len(raw_bytes) >= 8 and raw_bytes[1:5] == b"wxgf"
+            ):
+                from .media import MediaConversionError, transcode_wxgf_to_png_or_gif
+
+                wxgf_raw = raw_bytes if raw_bytes[:4] == b"wxgf" else raw_bytes[1:]
+                conv = transcode_wxgf_to_png_or_gif(wxgf_raw, ffmpeg_bin=ffmpeg_bin)
+                if conv is None:
+                    raise MediaConversionError("Failed to transcode WXGF avatar")
+                return conv[0]
+            import io
+
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                img.verify()
+            return raw_bytes
+
+        # 1. Prefer high-resolution `contact.db` `big_head_url` (`640x640`) when available and valid
+        if url.startswith(("http://", "https://")):
+            got = await stream_public_http(
+                url,
+                http_client=self._get_http_client(),
+                max_bytes=4 * 1024 * 1024,
+                timeout=6.0,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+                abort_on_overflow=True,
+            )
+            if got is not None and got[0]:
+                try:
+                    return await asyncio.to_thread(_validate_or_normalize, got[0])
+                except Exception:
+                    log.debug("Avatar URL decode failed for %s (%s); falling back to head_image.db", clean_id, url)
+
+        # 2. Fall back to `GET /v1/avatars/{wx_id}` (`head_image.db` for `filehelper`, group mosaics, offline)
         if clean_id:
             with contextlib.suppress(Exception):
                 raw_avatar = await self.wechat.avatar(clean_id)
                 if raw_avatar:
-                    return raw_avatar
-        url = (fallback_url or str((self._contacts.get(clean_id) or {}).get("avatar_url") or "")).strip()
-        if url.startswith(("http://", "https://")):
-            cover_client = self._get_http_client()
-            hit = await fetch_link_cover_photo(url, http_client=cover_client)
-            if hit is not None:
-                return hit[0]
+                    try:
+                        return await asyncio.to_thread(_validate_or_normalize, raw_avatar)
+                    except Exception:
+                        log.warning("Failed decoding WeChat head_image avatar for %s", clean_id, exc_info=True)
         return None
 
     def _avatar_hash_key(self, chat_id: int) -> str:
@@ -396,26 +444,34 @@ class RoutingMixin:
         self._avatar_hashes[int(chat_id)] = digest
         self.store.set(self._avatar_hash_key(chat_id), digest)
 
-    async def _sync_chat_avatar(self, chat_id: int, wx_id: str, *, force: bool = False) -> bool:
-        raw_avatar = await self._fetch_contact_avatar_bytes(wx_id)
-        if not raw_avatar:
-            return False
+    async def _sync_chat_avatar_with_reason(
+        self,
+        chat_id: int,
+        wx_id: str,
+        *,
+        force: bool = False,
+    ) -> tuple[bool, str]:
+        jpeg_bytes = await self._fetch_contact_avatar_bytes(wx_id, normalize_for_tg=True)
+        if not jpeg_bytes:
+            return False, "no_avatar"
 
-        digest = hashlib.sha256(raw_avatar).hexdigest()
+        digest = hashlib.sha256(jpeg_bytes).hexdigest()
         if not force and self._get_synced_avatar_hash(chat_id) == digest:
-            return False
-
-        try:
-            jpeg_bytes = await asyncio.to_thread(normalize_avatar_jpeg, raw_avatar)
-        except Exception:
-            jpeg_bytes = raw_avatar
+            return False, "unchanged"
 
         client = self.bot if hasattr(self.bot, "set_chat_photo") else (self.user or self.bot)
         helper = getattr(client, "set_chat_photo", None)
         if callable(helper):
-            await helper(chat_id, jpeg_bytes)
-            self._set_synced_avatar_hash(chat_id, digest)
-            return True
+            try:
+                await helper(chat_id, jpeg_bytes)
+                self._set_synced_avatar_hash(chat_id, digest)
+                return True, "updated"
+            except ChatNotModifiedError:
+                self._set_synced_avatar_hash(chat_id, digest)
+                return True, "unchanged"
+            except Exception as exc:
+                log.warning("Failed to update photo for chat %s (%s): %s", chat_id, wx_id, exc)
+                return False, f"rpc_error:{exc}"
 
         try:
             uploaded = await client.upload_file(jpeg_bytes, file_name="avatar.jpg")
@@ -435,10 +491,17 @@ class RoutingMixin:
                     )
                 )
             self._set_synced_avatar_hash(chat_id, digest)
-            return True
-        except Exception:
-            log.debug("Failed to update photo for chat %s (%s)", chat_id, wx_id, exc_info=True)
-            return False
+            return True, "updated"
+        except ChatNotModifiedError:
+            self._set_synced_avatar_hash(chat_id, digest)
+            return True, "unchanged"
+        except Exception as exc:
+            log.warning("Failed to update photo for chat %s (%s): %s", chat_id, wx_id, exc)
+            return False, f"rpc_error:{exc}"
+
+    async def _sync_chat_avatar(self, chat_id: int, wx_id: str, *, force: bool = False) -> bool:
+        ok, _reason = await self._sync_chat_avatar_with_reason(chat_id, wx_id, force=force)
+        return ok
 
     async def _edit_chat_title(self, chat_id: int, title: str, *, topic_id: int = 0) -> None:
         clean_title = title[:128]

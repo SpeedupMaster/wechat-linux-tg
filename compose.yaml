@@ -51,6 +51,7 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     environment:
+      NOVNC_HOST: "${NOVNC_HOST:-0.0.0.0}"
       WECHAT_PROXY: ${WECHAT_PROXY:-}
       WECHAT_V4L2_DEVICE: ${WECHAT_V4L2_DEVICE:-}
       WECHAT_DAT_AES_KEY: ${WECHAT_DAT_AES_KEY:-}

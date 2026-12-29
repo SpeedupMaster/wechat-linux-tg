@@ -215,6 +215,8 @@ class BridgeCore(
         # Bounded dedupe cache for outgoing (tg_chat, tg_msg_id) seen by both `user` and `bot`
         self._handled_tg_msgs: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._handled_tg_msgs_cap = 2000
+        # Cross-side dedupe cache for Basic Groups where `user` and `bot` have separate msg_id spaces
+        self._basic_group_cross_claims: OrderedDict[tuple[int, int, int, str], tuple[str, float]] = OrderedDict()
 
         # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer) & per-thread flush locks
         self._album_buffers: dict[str, _AlbumBuffer] = {}
@@ -402,6 +404,37 @@ class BridgeCore(
             self._handled_tg_msgs.popitem(last=False)
         return True
 
+    def _claim_basic_group_cross_side(
+        self,
+        *,
+        tg_chat: int,
+        side: str,
+        sender_id: int | None,
+        tg_date: int,
+        fingerprint: str,
+        window_sec: float = 10.0,
+    ) -> bool:
+        """Secondary cross-side dedup for Basic Groups (`-1000000000000 < tg_chat < 0`) with dual msg_id spaces.
+
+        Suppresses a message ONLY if the exact same `(tg_chat, sender_id, tg_date, fingerprint)` was already
+        claimed by the *other* side (`'user'` vs `'bot'`) within `window_sec`. Same-side consecutive messages
+        (e.g. user sending `'收到'` twice in 1 second) are never suppressed.
+        """
+        cid = int(tg_chat)
+        if not (-1000000000000 < cid < 0) or not fingerprint:
+            return True
+        now = time.monotonic()
+        key = (cid, int(sender_id or 0), int(tg_date), fingerprint)
+        existing = self._basic_group_cross_claims.get(key)
+        if existing is not None:
+            prev_side, ts = existing
+            if (now - ts) <= window_sec and prev_side != side:
+                return False
+        self._basic_group_cross_claims[key] = (side, now)
+        while len(self._basic_group_cross_claims) > 1000:
+            self._basic_group_cross_claims.popitem(last=False)
+        return True
+
     # --- SSE event dispatch -----------------------------------------------
     async def handle_event(self, event: dict[str, Any], *, from_outbox: bool = False) -> None:
         ev_type = str(event.get("type") or "")
@@ -426,6 +459,8 @@ class BridgeCore(
                     self.moments.self_wxid = str(data["wxid"]).strip()
                 if data.get("nickname"):
                     self.moments.self_nickname = str(data["nickname"]).strip()
+                if data.get("login_state") == "online" and not self._contacts:
+                    self._spawn_bg_task(self.refresh_contacts_if_empty(), name="contacts-on-online")
                 await self.wx_login.on_auth_changed(data)
             elif ev_type == "call.offered":
                 ev_ts = int(event.get("timestamp") or 0)
@@ -484,11 +519,11 @@ class BridgeCore(
         if msg_type in ("ignored", "message.ignored"):
             return
 
-        # Self-sent deduplication (including concurrent SSE-before-HTTP-return race guard!)
+        # Self-sent deduplication (including concurrent SSE-before-HTTP-return & svr_id="0" msg_uid guard!)
         if is_sender:
             await self._wait_inflight_sends(thread_id)
-            if svr_id and self.store.claim_echo(thread_id, svr_id, msg_uid):
-                log.debug("Suppressed TG-originated echo thread=%s svr_id=%s", thread_id, svr_id)
+            if (svr_id or msg_uid) and self.store.claim_echo(thread_id, svr_id, msg_uid):
+                log.debug("Suppressed TG-originated echo thread=%s svr_id=%s msg_uid=%s", thread_id, svr_id, msg_uid)
                 return
 
         # Skip already-delivered messages on cursor replay

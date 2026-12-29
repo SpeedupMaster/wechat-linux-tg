@@ -11,12 +11,31 @@ from typing import Any
 
 from wechat_box.protocols import AtspiBackend
 from wechat_box.ui.locators_voip import _has_voip_control_button
-from wechat_box.ui.models import _INPUT_ROLES, AtspiNode
+from wechat_box.ui.models import _CLICKABLE_ITEM_ROLES, _INPUT_ROLES, AtspiNode
 
 logger = logging.getLogger(__name__)
 
 _MAIN_CHAT_WINDOW_NAMES: frozenset[str] = frozenset({"微信", "wechat", "weixin"})
 _NON_VOIP_WINDOW_NAMES: frozenset[str] = frozenset({"朋友圈", "moments"})
+_MESSAGES_LIST_NAMES: frozenset[str] = frozenset({"messages", "消息", "消息列表", "chat messages"})
+_CHATS_LIST_NAMES: frozenset[str] = frozenset({"chats", "会话", "会话列表", "聊天", "chat list"})
+_PURE_LAYOUT_ROLES: frozenset[str] = frozenset(
+    {
+        "application",
+        "frame",
+        "window",
+        "panel",
+        "scroll pane",
+        "tool bar",
+        "filler",
+        "layered pane",
+        "split pane",
+        "viewport",
+        "list",
+        "table",
+        "tree",
+    }
+)
 _VOIP_TOP_WINDOW_NAME_HINTS: tuple[str, ...] = (
     "voip",
     "语音通话",
@@ -27,6 +46,35 @@ _VOIP_TOP_WINDOW_NAME_HINTS: tuple[str, ...] = (
     "video call",
     "通话",
 )
+
+
+def _extract_state_name(st: Any, atspi: Any) -> str:
+    """Extract normalized lowercase AT-SPI state name from PyGObject `Atspi.StateType` or test doubles."""
+    nick = getattr(st, "value_nick", None)
+    if isinstance(nick, str) and nick:
+        return nick.strip().lower()
+    fn = getattr(atspi, "state_get_name", None)
+    if callable(fn):
+        name = fn(st)
+        if isinstance(name, str) and name:
+            return name.strip().lower()
+    val_name = getattr(st, "value_name", None) or getattr(st, "name", None)
+    if isinstance(val_name, str) and val_name:
+        low = val_name.strip().lower()
+        for prefix in ("atspi_state_", "state_"):
+            if low.startswith(prefix):
+                low = low[len(prefix) :]
+        return low.replace("_", "-")
+    return str(st).strip().lower()
+
+
+def _is_state_set_visible(states: frozenset[str]) -> bool:
+    """Return True if a populated AT-SPI state set represents a visible/showing accessible."""
+    if not states:
+        return True
+    if "invisible" in states or "defunct" in states:
+        return False
+    return "showing" in states or "visible" in states
 
 
 class LinuxAtspiBackend:
@@ -69,6 +117,25 @@ class LinuxAtspiBackend:
     async def async_get_wechat_root(self) -> AtspiNode | None:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._get_executor(), self.get_wechat_root)
+
+    async def async_get_chat_workspace_root(
+        self,
+        *,
+        include_messages: bool = False,
+        include_chats_list: bool = True,
+        max_depth: int = 20,
+        max_nodes: int = 2000,
+    ) -> AtspiNode | None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._get_executor(),
+            lambda: self.get_chat_workspace_root(
+                include_messages=include_messages,
+                include_chats_list=include_chats_list,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+            ),
+        )
 
     async def async_get_voip_window_root(
         self,
@@ -182,7 +249,7 @@ class LinuxAtspiBackend:
                         atspi,
                         include_text_and_actions=False,
                     )
-                    if "invisible" in c_states or "defunct" in c_states:
+                    if not _is_state_set_visible(c_states):
                         continue
                     visible_child_count += 1
                     c_name_l = c_name.strip().lower()
@@ -299,9 +366,9 @@ class LinuxAtspiBackend:
             state_set = acc.get_state_set()
             if state_set is not None:
                 for st in state_set.get_states():
-                    st_name = atspi.state_get_name(st)
+                    st_name = _extract_state_name(st, atspi)
                     if st_name:
-                        states.add(st_name.lower())
+                        states.add(st_name)
         except Exception:
             pass
         try:
@@ -343,8 +410,8 @@ class LinuxAtspiBackend:
 
         limit_depth = self._max_depth if max_depth is None else max_depth
         children: list[AtspiNode] = []
-        # Prune defunct subtrees BEFORE recursing into children.
-        if "defunct" not in states and depth < limit_depth and budget[0] > 0:
+        # Prune defunct or hidden subtrees BEFORE recursing into children.
+        if _is_state_set_visible(states) and depth < limit_depth and budget[0] > 0:
             try:
                 child_count = acc.get_child_count()
                 for i in range(child_count):
@@ -359,6 +426,179 @@ class LinuxAtspiBackend:
                                 depth=depth + 1,
                                 budget=budget,
                                 max_depth=max_depth,
+                            )
+                        )
+            except Exception:
+                pass
+
+        return AtspiNode(
+            role=role,
+            name=name,
+            text=text,
+            states=states,
+            bounds=bounds,
+            actions=actions,
+            children=children,
+            _native=acc,
+        )
+
+    def get_chat_workspace_root(
+        self,
+        *,
+        include_messages: bool = False,
+        include_chats_list: bool = True,
+        max_depth: int = 20,
+        max_nodes: int = 2000,
+    ) -> AtspiNode | None:
+        """Pruned AT-SPI2 snapshot for active chat workspace, header verification, and popups.
+
+        Skips hidden top-level windows, prunes all non-showing subtrees, omits large `Messages`
+        history bubbles unless `include_messages=True`, and skips `text`/`action` IPC on pure
+        layout containers.
+        """
+        with self._lock:
+            try:
+                atspi = self._ensure_atspi()
+            except Exception as exc:
+                logger.debug("AT-SPI2 unavailable: %s", exc)
+                return None
+
+            try:
+                app = self._find_wechat_app(atspi)
+                if app is None:
+                    return None
+
+                app_role, app_name, _, app_states, app_bounds, _ = self._read_accessible_meta(
+                    app,
+                    atspi,
+                    include_text_and_actions=False,
+                )
+                budget = [max(1, int(max_nodes))]
+                snapped_children: list[AtspiNode] = []
+                child_count = app.get_child_count()
+
+                for i in range(child_count):
+                    if budget[0] <= 0:
+                        break
+                    child_acc = app.get_child_at_index(i)
+                    if child_acc is None:
+                        continue
+                    c_role, c_name, _, c_states, _c_bounds, _ = self._read_accessible_meta(
+                        child_acc,
+                        atspi,
+                        include_text_and_actions=False,
+                    )
+                    if not _is_state_set_visible(c_states):
+                        continue
+                    c_name_l = c_name.strip().lower()
+                    if c_role in {"frame", "window"} and c_name_l in _NON_VOIP_WINDOW_NAMES:
+                        continue
+                    if c_role in {"frame", "window"} and any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS):
+                        continue
+                    snapped_children.append(
+                        self._snapshot_workspace(
+                            child_acc,
+                            atspi,
+                            depth=1,
+                            budget=budget,
+                            max_depth=max(1, int(max_depth)),
+                            include_messages=include_messages,
+                            include_chats_list=include_chats_list,
+                        )
+                    )
+
+                return AtspiNode(
+                    role=app_role,
+                    name=app_name,
+                    states=app_states,
+                    bounds=app_bounds,
+                    children=snapped_children,
+                    _native=app,
+                )
+            except Exception:
+                logger.exception("Failed reading pruned AT-SPI2 workspace tree")
+            return None
+
+    def _snapshot_workspace(
+        self,
+        acc: Any,
+        atspi: Any,
+        *,
+        depth: int,
+        budget: list[int],
+        max_depth: int,
+        include_messages: bool,
+        include_chats_list: bool,
+    ) -> AtspiNode:
+        budget[0] -= 1
+        role, name, _, states, bounds, _ = self._read_accessible_meta(
+            acc,
+            atspi,
+            include_text_and_actions=False,
+        )
+        name_l = name.strip().lower()
+        text = ""
+        actions: list[str] = []
+
+        is_visible = _is_state_set_visible(states)
+        if is_visible:
+            need_text = (
+                role not in _PURE_LAYOUT_ROLES
+                or "editable" in states
+                or any(k in name_l for k in ("chat_title", "chat-title", "chat title", "聊天标题", "会话标题"))
+            )
+            if need_text:
+                try:
+                    text_iface = acc.get_text_iface()
+                    if text_iface is not None:
+                        char_count = text_iface.get_character_count()
+                        if char_count > 0:
+                            text = text_iface.get_text(0, min(char_count, 512)) or ""
+                except Exception:
+                    text = ""
+
+            need_actions = role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button"}
+            if need_actions:
+                try:
+                    act = acc.get_action_iface()
+                    if act is not None:
+                        n_actions = act.get_n_actions()
+                        for i in range(n_actions):
+                            aname = act.get_action_name(i)
+                            if aname:
+                                actions.append(aname.lower())
+                except Exception:
+                    pass
+
+        prune_messages = (
+            not include_messages
+            and role in {"list", "table", "scroll pane"}
+            and name_l in _MESSAGES_LIST_NAMES
+        )
+        prune_chats = (
+            not include_chats_list
+            and role in {"list", "table", "scroll pane"}
+            and name_l in _CHATS_LIST_NAMES
+        )
+
+        children: list[AtspiNode] = []
+        if is_visible and not prune_messages and not prune_chats and depth < max_depth and budget[0] > 0:
+            try:
+                child_count = acc.get_child_count()
+                for i in range(child_count):
+                    if budget[0] <= 0:
+                        break
+                    child_acc = acc.get_child_at_index(i)
+                    if child_acc is not None:
+                        children.append(
+                            self._snapshot_workspace(
+                                child_acc,
+                                atspi,
+                                depth=depth + 1,
+                                budget=budget,
+                                max_depth=max_depth,
+                                include_messages=include_messages,
+                                include_chats_list=include_chats_list,
                             )
                         )
             except Exception:
@@ -404,6 +644,34 @@ async def async_get_wechat_root(backend: AtspiBackend) -> AtspiNode | None:
     return backend.get_wechat_root()
 
 
+async def async_get_chat_workspace_root(
+    backend: AtspiBackend,
+    *,
+    include_messages: bool = False,
+    include_chats_list: bool = True,
+    max_depth: int = 20,
+    max_nodes: int = 2000,
+) -> AtspiNode | None:
+    """Invoke pruned `get_chat_workspace_root` when supported, falling back to `async_get_wechat_root`."""
+    async_fn = getattr(backend, "async_get_chat_workspace_root", None)
+    if callable(async_fn):
+        return await async_fn(
+            include_messages=include_messages,
+            include_chats_list=include_chats_list,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
+    sync_fn = getattr(backend, "get_chat_workspace_root", None)
+    if callable(sync_fn):
+        return sync_fn(
+            include_messages=include_messages,
+            include_chats_list=include_chats_list,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
+    return await async_get_wechat_root(backend)
+
+
 async def async_get_voip_window_root(
     backend: AtspiBackend,
     *,
@@ -431,6 +699,7 @@ async def async_click_node(backend: AtspiBackend, node: AtspiNode) -> bool:
 __all__ = [
     "LinuxAtspiBackend",
     "async_click_node",
+    "async_get_chat_workspace_root",
     "async_get_voip_window_root",
     "async_get_wechat_root",
 ]

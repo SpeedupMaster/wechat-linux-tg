@@ -5,6 +5,7 @@ from __future__ import annotations
 from wechat_box.ui.atspi_driver import (
     LinuxAtspiBackend,
     async_click_node,
+    async_get_chat_workspace_root,
     async_get_voip_window_root,
     async_get_wechat_root,
 )
@@ -28,6 +29,7 @@ from wechat_box.ui.locators_chat import (
     find_search_candidates,
     find_search_input,
     find_send_button,
+    find_visible_session_item,
     find_voice_button,
     find_voice_message_bubble,
     inspect_friend_accept_dialog,
@@ -87,6 +89,7 @@ __all__ = [
     "_find_voip_container",
     "_has_voip_control_button",
     "async_click_node",
+    "async_get_chat_workspace_root",
     "async_get_voip_window_root",
     "async_get_wechat_root",
     "child_in_chat_pane",
@@ -121,6 +124,7 @@ __all__ = [
     "find_search_candidates",
     "find_search_input",
     "find_send_button",
+    "find_visible_session_item",
     "find_voice_bubble_pillow",
     "find_voice_button",
     "find_voice_message_bubble",

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 from telethon import Button
 
 from ..client import TargetMismatchError, WeChatdError
@@ -307,8 +308,12 @@ class OutboundAlbumMixin:
                 )
 
             cap_res = res.get("caption_result")
-            if isinstance(cap_res, dict) and cap_res.get("svr_id"):
-                self.store.add_sent(thread_id, str(cap_res["svr_id"]))
+            if isinstance(cap_res, dict) and (cap_res.get("svr_id") or cap_res.get("msg_uid")):
+                self.store.add_sent(
+                    thread_id,
+                    str(cap_res.get("svr_id") or ""),
+                    wx_msg=str(cap_res.get("msg_uid") or "") or None,
+                )
 
             confirmed_n = len(confirmed)
             total_n = len(entries)
@@ -341,6 +346,29 @@ class OutboundAlbumMixin:
                 tg_chat,
                 f"⛔ 相册发送已中止（防发错群校验未通过）：<code>{escape_html(exc.message)}</code>",
                 reply_to=first_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            log.warning("Timed out sending TG album batch %s -> %s: %s", tg_chat, thread_id, exc)
+            rem_count = len(batch_items)
+            tok = self._register_album_retry(
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                thread_id=thread_id,
+                entries=entries,
+                batch_items=batch_items,
+                caption=caption,
+                quote_prefix=quote_prefix,
+                mentions=mentions,
+            )
+            await self.bot.send_message(
+                tg_chat,
+                "⏱️ 相册发送到微信超时（已自动取消排队请求），请确认微信状态后按需点击重试。",
+                reply_to=first_msg_id,
+                buttons=[
+                    [Button.inline(f"🔄 重试发送相册 ({rem_count})", f"{_core_mod.ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]
+                ],
                 parse_mode="html",
             )
             return None
@@ -429,8 +457,12 @@ class OutboundAlbumMixin:
                     text=entry.text,
                 )
             cap_res = res.get("caption_result")
-            if isinstance(cap_res, dict) and cap_res.get("svr_id"):
-                self.store.add_sent(thread_id, str(cap_res["svr_id"]))
+            if isinstance(cap_res, dict) and (cap_res.get("svr_id") or cap_res.get("msg_uid")):
+                self.store.add_sent(
+                    thread_id,
+                    str(cap_res.get("svr_id") or ""),
+                    wx_msg=str(cap_res.get("msg_uid") or "") or None,
+                )
 
             confirmed_n = len(confirmed)
             total_n = len(entries)
@@ -464,6 +496,8 @@ class OutboundAlbumMixin:
                         parse_mode="html",
                     )
             return {"status": "partial", "toast": f"⚠️ 仍余 {rem_left} 项未确认"}
+        except (httpx.TimeoutException, TimeoutError):
+            return {"status": "error", "toast": "⏱️ 重试发送超时，请稍后再试", "alert": True}
         except WeChatdError as exc:
             return {"status": "error", "toast": f"❌ 重试失败：{exc.message[:40]}", "alert": True}
         finally:

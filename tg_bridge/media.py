@@ -498,11 +498,49 @@ async def tg_sticker_to_png_or_gif(
         raise MediaConversionError(f"Sticker image conversion failed: {exc}") from exc
 
 
-def normalize_avatar_jpeg(data: bytes) -> bytes:
-    """Re-encode arbitrary avatar bytes into a clean RGB JPEG suitable for Telegram chat photos."""
-    with Image.open(io.BytesIO(data)) as img:
+def normalize_avatar_jpeg(
+    data: bytes,
+    *,
+    min_size: int = 512,
+    ffmpeg_bin: str = "ffmpeg",
+) -> bytes:
+    """Normalize arbitrary avatar bytes (including WeChat `wxgf` and `132x132` thumbnails) into a `>= 512px` RGB JPEG.
+
+    Telegram `EditChatPhotoRequest` / `EditPhotoRequest` rejects images `< 160x160` (`PHOTO_CROP_SIZE_SMALL`).
+    Upscaling small thumbnails with `LANCZOS` to at least `512px` and compositing RGBA over white ensures
+    clean acceptance by Telegram across all chat types.
+    """
+    if not data:
+        raise MediaConversionError("Empty avatar payload")
+    payload = data
+    if (len(payload) >= 4 and payload[:4] == b"wxgf") or (len(payload) >= 8 and payload[1:5] == b"wxgf"):
+        wxgf_raw = payload if payload[:4] == b"wxgf" else payload[1:]
+        conv = transcode_wxgf_to_png_or_gif(wxgf_raw, ffmpeg_bin=ffmpeg_bin)
+        if conv is None:
+            raise MediaConversionError("Failed to transcode WXGF avatar payload")
+        payload = conv[0]
+
+    with Image.open(io.BytesIO(payload)) as img:
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            raise MediaConversionError("Invalid avatar dimensions")
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            rgb = bg
+        else:
+            rgb = img.convert("RGB")
+
+        target_min = max(160, int(min_size))
+        if min(w, h) < target_min:
+            scale = float(target_min) / float(min(w, h))
+            new_w = max(target_min, int(round(w * scale)))
+            new_h = max(target_min, int(round(h * scale)))
+            rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
         buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="JPEG", quality=90)
+        rgb.save(buf, format="JPEG", quality=92)
         return buf.getvalue()
 
 

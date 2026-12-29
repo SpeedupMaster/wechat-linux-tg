@@ -14,7 +14,7 @@ from typing import Any
 
 from wechat_box.atspi_tree import (
     LinuxAtspiBackend,
-    async_get_wechat_root,
+    async_get_chat_workspace_root,
     detect_login_state,
     detect_logout_reason,
 )
@@ -28,7 +28,12 @@ from wechat_box.process import ProcessSupervisor, SupervisorConfig
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
 from wechat_box.voip import VoipManager
-from wechat_box.x11_input import JitterConfig, LinuxX11Backend, PulseAudioPlayer
+from wechat_box.x11_input import (
+    JitterConfig,
+    LinuxX11Backend,
+    PulseAudioPlayer,
+    parse_geometry_viewport,
+)
 
 logger = logging.getLogger("wechat_box")
 
@@ -57,7 +62,11 @@ class WeChatBoxDaemon:
         )
         self.atspi = LinuxAtspiBackend()
         self.jitter = JitterConfig(min_ms=config.jitter_min_ms, max_ms=config.jitter_max_ms)
-        self.x11 = LinuxX11Backend(display=config.display, jitter=self.jitter)
+        self.x11 = LinuxX11Backend(
+            display=config.display,
+            jitter=self.jitter,
+            viewport=parse_geometry_viewport(config.vnc_geometry),
+        )
         self.audio_player = PulseAudioPlayer(sink_name=self.supervisor.config.pulse_sink_name)
 
         self._pool: Any = None
@@ -122,11 +131,12 @@ class WeChatBoxDaemon:
             self.config.wechat_home / "xwechat_files"
         )
         initial_dat_aes_key = parse_v4_aes_key(os.environ.get("WECHAT_DAT_AES_KEY", ""))
+        initial_dat_xor_key: int | None = None
         if initial_dat_aes_key is None:
-            initial_dat_aes_key = KeyExtractor(
+            initial_dat_aes_key, initial_dat_xor_key = KeyExtractor(
                 db_storage_dir=initial_db_dir,
                 keys_cache_path=self._keys_cache_path,
-            ).load_cached_dat_aes_key()
+            ).load_cached_dat_keys()
 
         self._pool = SQLCipherPool(db_storage_dir=initial_db_dir, keys={})
         watcher_kwargs: dict[str, Any] = {
@@ -136,6 +146,7 @@ class WeChatBoxDaemon:
             "poll_interval": self.config.wal_poll_interval,
             "media_wait_timeout": self.config.media_wait_timeout,
             "max_events": self.config.event_ring_capacity,
+            "dat_xor_key": initial_dat_xor_key,
             "dat_aes_key": initial_dat_aes_key,
             "ensure_dat_aes_key_fn": self._ensure_dat_aes_key,
         }
@@ -164,11 +175,14 @@ class WeChatBoxDaemon:
                 return None
             extractor = KeyExtractor(db_storage_dir=db_dir, keys_cache_path=self._keys_cache_path)
             if pid is None:
-                key = extractor.load_cached_dat_aes_key()
+                key, xor_key = extractor.load_cached_dat_keys()
             else:
                 key = extractor.extract_dat_aes_key_for_pid(pid, media_root=db_dir.parent)
+                _, xor_key = extractor.load_cached_dat_keys()
             if key is not None and self._watcher is not None:
                 self._watcher.dat_aes_key = key
+                if xor_key is not None and self._watcher.dat_xor_key is None:
+                    self._watcher.dat_xor_key = xor_key
             return key
 
     @staticmethod
@@ -281,10 +295,19 @@ class WeChatBoxDaemon:
     async def _auth_poll_loop(self) -> None:
         last_signature: tuple[str, str, str, str] | None = None
         while not self._stop_event.is_set():
-            if not self.voip.has_active_call:
+            if not self.voip.has_active_call and self.ui_queue.queue_depth == 0:
                 try:
                     running = self.supervisor.is_wechat_running
-                    root = await async_get_wechat_root(self.atspi) if running else None
+                    root = (
+                        await async_get_chat_workspace_root(
+                            self.atspi,
+                            include_messages=False,
+                            include_chats_list=False,
+                        )
+                        if running
+                        else None
+                    )
+                    self.server.update_cached_atspi_root(root)
                     state = detect_login_state(root, running)
                     logout_reason = detect_logout_reason(root)
                     wxid = str(getattr(self._watcher, "self_wxid", "") or "")
@@ -338,6 +361,9 @@ class WeChatBoxDaemon:
             with contextlib.suppress(Exception):
                 self._pool.close()
         await self.supervisor.stop()
+        if hasattr(self.x11, "close"):
+            with contextlib.suppress(Exception):
+                self.x11.close()
         if hasattr(self.atspi, "close"):
             with contextlib.suppress(Exception):
                 self.atspi.close()

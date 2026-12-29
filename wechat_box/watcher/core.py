@@ -244,6 +244,7 @@ class DBWatcher:
                 self._table_cols_cache.clear()
                 self._db_sigs.clear()
                 self._last_fs_sig.clear()
+                self._inspector.clear_caches()
                 self._event_store.reset_account_state()
 
     # ------------------------------------------------------------------

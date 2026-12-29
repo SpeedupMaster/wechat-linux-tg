@@ -58,6 +58,8 @@ SQLCIPHER4_MAC_SALT_MASK = 0x3A
 _RAW_LITERAL_RE = re.compile(rb"x'([0-9a-fA-F]{64})(?:([0-9a-fA-F]{32}))?'")
 _HEX32_TOKEN_RE = re.compile(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
 _HEX16_LOWER_TOKEN_RE = re.compile(rb"(?<![0-9a-fA-F])[0-9a-f]{16}(?![0-9a-fA-F])")
+_ASCII_UIN_RE = re.compile(rb"(?<!\d)-?[1-9]\d{4,10}(?!\d)")
+_ACCOUNT_DIR_SUFFIX_RE = re.compile(r"^(.+)_([0-9a-fA-F]{4})$")
 _MAPS_LINE_RE = re.compile(
     r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+([rwxps-]{4})\s+([0-9a-fA-F]+)\s+\S+\s+\d+\s*(.*)$"
 )
@@ -422,6 +424,128 @@ def recover_masked_keyspec(b_spec: bytes, salt: bytes) -> tuple[bytes, bytes] | 
     return None
 
 
+def parse_account_dir_username_suffix(path: Path) -> tuple[str, str] | None:
+    """Parse `(username, suffix4_lower)` from a WeChat 4.x `<username>_<4hex>` account directory."""
+    for cand in (path, path.parent, path.parent.parent):
+        name = cand.name.strip()
+        if not name or name.lower() in {"db_storage", "xwechat_files", "msg", "config", "all_users"}:
+            continue
+        m = _ACCOUNT_DIR_SUFFIX_RE.match(name)
+        if m and m.group(1):
+            return m.group(1), m.group(2).lower()
+    return None
+
+
+def derive_v4_v2_keys_from_uin(uin: int | str, username: str) -> tuple[bytes, int]:
+    """Deterministically derive WeChat 4.1.13+ V4 V2 `(aes_key_16b, xor_key_u8)` from `(uin, username)`."""
+    uin_str = str(uin).strip()
+    aes_key = hashlib.md5(f"{uin_str}{username}".encode()).hexdigest()[:16].encode("ascii")
+    uin_u32 = int(uin_str, 10) & 0xFFFFFFFF
+    xor_key = next(((uin_u32 >> (8 * s)) & 0xFF for s in range(4) if ((uin_u32 >> (8 * s)) & 0xFF) != 0), 0)
+    return aes_key, xor_key
+
+
+def _iter_protobuf_varint_u32s(buf: bytes) -> list[int]:
+    """Extract plausible 32-bit unsigned integer values from protobuf varint fields (wire_type == 0)."""
+    out: list[int] = []
+    n = len(buf)
+    idx = 0
+    while idx < n:
+        tag = buf[idx]
+        idx += 1
+        if (tag & 0x07) != 0 or (tag >> 3) == 0:
+            continue
+        val = 0
+        shift = 0
+        ok = False
+        while idx < n and shift <= 35:
+            b = buf[idx]
+            idx += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                ok = True
+                break
+            shift += 7
+        if ok and 10000 <= (val & 0xFFFFFFFF) <= 0xFFFFFFFF:
+            out.append(val & 0xFFFFFFFF)
+    return out
+
+
+def scan_blob_v4_v2_uin_keys(
+    blob: bytes,
+    *,
+    username: str,
+    suffix_2b: bytes,
+    samples: list[bytes],
+    tested_uins: set[int],
+    full_binary_scan: bool = False,
+) -> tuple[bytes, int] | None:
+    """Scan a read-only config or memory buffer for `uin` matching `md5(str(uin))[:4]` and `.dat` samples."""
+    if not blob or not username or len(suffix_2b) != 2 or not samples:
+        return None
+
+    def _try_u32(raw_u: int) -> tuple[bytes, int] | None:
+        u32 = raw_u & 0xFFFFFFFF
+        if u32 < 10000 or u32 in tested_uins:
+            return None
+        tested_uins.add(u32)
+        candidates_s = [str(u32)]
+        if u32 >= 0x80000000:
+            candidates_s.append(str(u32 - 0x100000000))
+        for u_str in candidates_s:
+            if hashlib.md5(u_str.encode("ascii")).digest()[:2] != suffix_2b:
+                continue
+            aes_key, xor_key = derive_v4_v2_keys_from_uin(u_str, username)
+            if verify_v4_v2_aes_key_against_samples(samples, aes_key):
+                return aes_key, xor_key
+        return None
+
+    # 1. Binary uint32 / varint fields in structs within +/-512B of `username`
+    uname_b = username.encode("utf-8")
+    pos = 0
+    while True:
+        hit_idx = blob.find(uname_b, pos)
+        if hit_idx == -1:
+            break
+        pos = hit_idx + 1
+        w_start = max(0, hit_idx - 512)
+        w_end = min(len(blob), hit_idx + len(uname_b) + 512)
+        win = blob[w_start:w_end]
+        for off in range(0, max(0, len(win) - 3)):
+            u_val = struct.unpack_from("<I", win, off)[0]
+            res = _try_u32(u_val)
+            if res is not None:
+                return res
+        for v_val in _iter_protobuf_varint_u32s(win):
+            res = _try_u32(v_val)
+            if res is not None:
+                return res
+
+    # 2. ASCII decimal UIN tokens anywhere in the buffer
+    for m in _ASCII_UIN_RE.finditer(blob):
+        try:
+            parsed_int = int(m.group(0).decode("ascii"), 10)
+        except ValueError:
+            continue
+        res = _try_u32(parsed_int)
+        if res is not None:
+            return res
+
+    # 3. For small config files (`login_configv2`), also scan protobuf varints and 4-byte uint32s
+    if full_binary_scan:
+        for v_val in _iter_protobuf_varint_u32s(blob):
+            res = _try_u32(v_val)
+            if res is not None:
+                return res
+        for off in range(0, max(0, len(blob) - 3)):
+            u_val = struct.unpack_from("<I", blob, off)[0]
+            res = _try_u32(u_val)
+            if res is not None:
+                return res
+
+    return None
+
+
 def discover_v4_v2_dat_samples(media_root: Path, *, max_samples: int = 8) -> list[bytes]:
     """Collect up to `max_samples` distinct V4 V2 `.dat` file headers/AES payloads under `media_root`."""
     samples: list[bytes] = []
@@ -430,7 +554,12 @@ def discover_v4_v2_dat_samples(media_root: Path, *, max_samples: int = 8) -> lis
     if not root.is_dir():
         return samples
 
-    for path in sorted(root.rglob("*.dat")):
+    def _sample_priority(p: Path) -> tuple[int, str]:
+        low = p.name.lower()
+        is_img_hint = "_t." in low or "thumb" in low or "image" in p.as_posix().lower()
+        return (0 if is_img_hint else 1, p.as_posix())
+
+    for path in sorted(root.rglob("*.dat"), key=_sample_priority):
         if len(samples) >= max_samples:
             break
         if not path.is_file():
@@ -454,17 +583,15 @@ def discover_v4_v2_dat_samples(media_root: Path, *, max_samples: int = 8) -> lis
 
 
 def verify_v4_v2_aes_key_against_samples(samples: list[bytes], aes_key: bytes) -> bool:
-    """Verify a candidate 16-byte V4 V2 AES key across discovered `.dat` samples."""
+    """Verify a candidate 16-byte V4 V2 AES key across discovered `.dat` samples without `samples[0]` veto."""
     if not samples or len(aes_key) != 16:
         return False
-    if not verify_v4_v2_aes_key(samples[0], aes_key):
+    matches = sum(1 for sample in samples if verify_v4_v2_aes_key(sample, aes_key))
+    if matches <= 0:
         return False
-    if len(samples) == 1:
-        return True
-    matches = 1 + sum(1 for sample in samples[1:] if verify_v4_v2_aes_key(sample, aes_key))
-    if len(samples) == 2:
-        return matches == 2
-    return matches >= max(2, (len(samples) + 1) // 2)
+    if len(samples) <= 2:
+        return matches >= 1
+    return matches >= max(1, len(samples) // 2)
 
 
 def scan_chunk_v4_v2_aes_key(
@@ -659,28 +786,44 @@ class KeyExtractor:
                 pass
             raise
 
-    def load_cached_dat_aes_key(self) -> bytes | None:
-        """Load persisted 16-byte V4 V2 `.dat` AES-128-ECB key from `dat_aes_cache_path`."""
+    def load_cached_dat_keys(self) -> tuple[bytes | None, int | None]:
+        """Load persisted `(v4_v2_aes_key, optional_v4_v2_xor_key)` from `dat_aes_cache_path`."""
         if not self.dat_aes_cache_path.exists():
-            return None
+            return None, None
         try:
             raw = json.loads(self.dat_aes_cache_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("Failed to load .dat AES key cache %s: %s", self.dat_aes_cache_path, exc)
-            return None
+            return None, None
         if not isinstance(raw, dict):
-            return None
+            return None, None
         val = raw.get("v4_v2_aes_key")
-        if not isinstance(val, str):
-            return None
-        return parse_v4_aes_key(val)
+        aes_key = parse_v4_aes_key(val) if isinstance(val, str) else None
+        raw_xor = raw.get("v4_v2_xor_key")
+        xor_key: int | None = None
+        if isinstance(raw_xor, int) and not isinstance(raw_xor, bool):
+            xor_key = raw_xor & 0xFF
+        elif isinstance(raw_xor, str) and raw_xor.strip():
+            try:
+                xor_key = int(raw_xor.strip(), 0) & 0xFF
+            except ValueError:
+                xor_key = None
+        return aes_key, xor_key
 
-    def save_cached_dat_aes_key(self, aes_key: bytes) -> None:
-        """Atomically persist 16-byte V4 V2 `.dat` AES key to `dat_aes_cache_path` with `0o600` permissions."""
+    def load_cached_dat_aes_key(self) -> bytes | None:
+        """Load persisted 16-byte V4 V2 `.dat` AES-128-ECB key from `dat_aes_cache_path`."""
+        aes_key, _xor_key = self.load_cached_dat_keys()
+        return aes_key
+
+    def save_cached_dat_keys(self, aes_key: bytes, xor_key: int | None = None) -> None:
+        """Atomically persist V4 V2 `.dat` AES key (and optional XOR tail byte) with `0o600` permissions."""
         if len(aes_key) != 16:
             raise ValueError(f"Expected 16-byte .dat AES key, got {len(aes_key)}")
         self.dat_aes_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"v4_v2_aes_key": aes_key.hex()}, indent=2, sort_keys=True) + "\n"
+        record: dict[str, str | int] = {"v4_v2_aes_key": aes_key.hex()}
+        if xor_key is not None:
+            record["v4_v2_xor_key"] = int(xor_key) & 0xFF
+        payload = json.dumps(record, indent=2, sort_keys=True) + "\n"
 
         fd, tmp_name = tempfile.mkstemp(
             prefix=".dat_aes_key.",
@@ -705,17 +848,78 @@ class KeyExtractor:
                 pass
             raise
 
+    def save_cached_dat_aes_key(self, aes_key: bytes) -> None:
+        """Atomically persist 16-byte V4 V2 `.dat` AES key to `dat_aes_cache_path` with `0o600` permissions."""
+        _, existing_xor = self.load_cached_dat_keys()
+        self.save_cached_dat_keys(aes_key, xor_key=existing_xor)
+
+    def _try_derive_dat_keys_from_disk_configs(
+        self,
+        *,
+        acct_root: Path,
+        username: str,
+        suffix_2b: bytes,
+        samples: list[bytes],
+        tested_uins: set[int],
+    ) -> tuple[bytes, int] | None:
+        config_dirs = [
+            acct_root / "config",
+            acct_root.parent / "all_users" / "config",
+            acct_root.parent / "config",
+        ]
+        candidate_files: list[Path] = []
+        seen_files: set[Path] = set()
+        for cdir in config_dirs:
+            if not cdir.is_dir():
+                continue
+            try:
+                entries = sorted(
+                    cdir.rglob("*"),
+                    key=lambda p: (0 if "login_config" in p.name.lower() else 1, p.as_posix()),
+                )
+            except OSError:
+                continue
+            for p in entries:
+                if p in seen_files or not p.is_file():
+                    continue
+                try:
+                    sz = p.stat().st_size
+                except OSError:
+                    continue
+                if 0 < sz <= 512 * 1024:
+                    seen_files.add(p)
+                    candidate_files.append(p)
+
+        for cfg_file in candidate_files[:24]:
+            try:
+                blob = cfg_file.read_bytes()
+            except OSError:
+                continue
+            hit = scan_blob_v4_v2_uin_keys(
+                blob,
+                username=username,
+                suffix_2b=suffix_2b,
+                samples=samples,
+                tested_uins=tested_uins,
+                full_binary_scan=(len(blob) <= 128 * 1024),
+            )
+            if hit is not None:
+                return hit
+        return None
+
     def extract_dat_aes_key_for_pid(
         self,
         pid: int,
         *,
         media_root: Path | None = None,
     ) -> bytes | None:
-        """Extract V4 V2 `.dat` 16-byte AES-128-ECB key from `/proc/<pid>/mem` (read-only).
+        """Extract V4 V2 `.dat` 16-byte AES-128-ECB key (and XOR tail key) read-only.
 
-        Checks `WECHAT_DAT_AES_KEY` env override and `dat_aes_cache_path` first; falls back to
-        scanning `/proc/<pid>/mem` verified against V4 V2 `.dat` samples on disk, then atomically
-        persists the verified key with `0o600` permissions.
+        Order:
+        1. `WECHAT_DAT_AES_KEY` env override
+        2. Validated `dat_aes_cache_path` cache
+        3. Deterministic `(uin, username)` derivation from `<acct_dir>/config/*` (`md5(str(uin))[:4] == suffix4`)
+        4. Read-only `/proc/<pid>/mem` scan combining `(uin, username)` derivation and hex token scan
         """
         env_key = parse_v4_aes_key(os.environ.get("WECHAT_DAT_AES_KEY", ""))
         if env_key is not None:
@@ -724,7 +928,7 @@ class KeyExtractor:
         scan_root = Path(media_root) if media_root is not None else self.db_storage_dir.parent
         samples = discover_v4_v2_dat_samples(scan_root)
 
-        cached = self.load_cached_dat_aes_key()
+        cached, cached_xor = self.load_cached_dat_keys()
         if cached is not None:
             if not samples or verify_v4_v2_aes_key_against_samples(samples, cached):
                 return cached
@@ -732,8 +936,33 @@ class KeyExtractor:
         if not samples:
             return None
 
+        acct_info = parse_account_dir_username_suffix(scan_root) or parse_account_dir_username_suffix(
+            self.db_storage_dir.parent
+        )
+        tested_uins: set[int] = set()
+        username = ""
+        suffix_2b = b""
+        if acct_info is not None:
+            username, suffix4 = acct_info
+            suffix_2b = bytes.fromhex(suffix4)
+            disk_hit = self._try_derive_dat_keys_from_disk_configs(
+                acct_root=scan_root,
+                username=username,
+                suffix_2b=suffix_2b,
+                samples=samples,
+                tested_uins=tested_uins,
+            )
+            if disk_hit is not None:
+                found_aes, found_xor = disk_hit
+                if found_aes != cached or found_xor != cached_xor:
+                    self.save_cached_dat_keys(found_aes, xor_key=found_xor)
+                return found_aes
+
         maps_path = self.proc_root / str(pid) / "maps"
         mem_path = self.proc_root / str(pid) / "mem"
+        if not maps_path.exists() or not mem_path.exists():
+            return None
+
         maps_fd = os.open(str(maps_path), os.O_RDONLY)
         try:
             with os.fdopen(maps_fd, "r", encoding="utf-8", errors="replace") as fh:
@@ -752,9 +981,22 @@ class KeyExtractor:
         mem_fd = os.open(str(mem_path), open_flags)
         seen: set[bytes] = set()
         found: bytes | None = None
+        found_xor: int | None = None
         try:
             for region in regions:
                 for chunk in self._iter_region_chunks(mem_fd, region):
+                    if username and len(suffix_2b) == 2:
+                        uin_hit = scan_blob_v4_v2_uin_keys(
+                            chunk,
+                            username=username,
+                            suffix_2b=suffix_2b,
+                            samples=samples,
+                            tested_uins=tested_uins,
+                            full_binary_scan=False,
+                        )
+                        if uin_hit is not None:
+                            found, found_xor = uin_hit
+                            break
                     found = scan_chunk_v4_v2_aes_key(chunk, samples, seen=seen)
                     if found is not None:
                         break
@@ -763,8 +1005,8 @@ class KeyExtractor:
         finally:
             os.close(mem_fd)
 
-        if found is not None and found != cached:
-            self.save_cached_dat_aes_key(found)
+        if found is not None and (found != cached or (found_xor is not None and found_xor != cached_xor)):
+            self.save_cached_dat_keys(found, xor_key=found_xor)
         return found
 
     def extract_for_pid(self, pid: int, *, ignore_backoff: bool = False) -> dict[str, str]:

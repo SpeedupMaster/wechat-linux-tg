@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from telethon import types, utils
 
 from .client import TargetMismatchError, WeChatdError
@@ -875,6 +876,14 @@ class ForwardAggregator:
                 parse_mode="html",
             )
             return None
+        except (httpx.TimeoutException, TimeoutError):
+            await self.core.bot.send_message(
+                tg_chat,
+                "⏱️ 转发到微信超时（已自动取消排队请求），请确认微信状态后按需重发。",
+                reply_to=entry.tg_msg_id,
+                parse_mode="html",
+            )
+            return None
         except WeChatdError as exc:
             await self.core.bot.send_message(
                 tg_chat,
@@ -994,8 +1003,8 @@ class ForwardAggregator:
                     last_res = t_res
                     svr = str(t_res.get("svr_id") or "")
                     uid = str(t_res.get("msg_uid") or "")
-                    if svr:
-                        self.core.store.add_sent(dest_tid, svr)
+                    if svr or uid:
+                        self.core.store.add_sent(dest_tid, svr, wx_msg=uid or None)
                     if chunk_idx == 0:
                         for r in resolved_list:
                             if r["kind"] != "media":
@@ -1028,6 +1037,14 @@ class ForwardAggregator:
             await self.core.bot.send_message(
                 tg_chat,
                 f"⛔ 合并转发已中止（防发错群校验未通过）：<code>{escape_html(exc.message)}</code>",
+                reply_to=first_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except (httpx.TimeoutException, TimeoutError):
+            await self.core.bot.send_message(
+                tg_chat,
+                "⏱️ 合并转发到微信超时（已自动取消排队请求），请确认微信状态后按需重发。",
                 reply_to=first_msg_id,
                 parse_mode="html",
             )

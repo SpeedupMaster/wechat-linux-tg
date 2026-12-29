@@ -1320,6 +1320,7 @@ class InboundHandlersMixin:
         streamed_path: Path | None = None
         tmp_dir: str | None = None
         used_thumb_fallback = False
+        decrypt_error_msg = ""
 
         try:
             if msg_uid and available:
@@ -1332,13 +1333,29 @@ class InboundHandlersMixin:
                     dest = Path(tmp_dir) / safe_base
                     try:
                         streamed_path, _mime = await self.wechat.download_media_to_file(msg_uid, dest, tier="full")
-                    except WeChatdError:
+                    except WeChatdError as exc:
                         streamed_path = None
+                        if exc.status_code >= 500:
+                            decrypt_error_msg = exc.message
+                            log.warning(
+                                "WeChat media full stream failed for %s (HTTP %s): %s",
+                                msg_uid,
+                                exc.status_code,
+                                exc.message,
+                            )
                 else:
                     try:
                         raw, _mime = await self.wechat.download_media(msg_uid, tier="full")
-                    except WeChatdError:
+                    except WeChatdError as exc:
                         raw = None
+                        if exc.status_code >= 500:
+                            decrypt_error_msg = exc.message
+                            log.warning(
+                                "WeChat media full download failed for %s (HTTP %s): %s",
+                                msg_uid,
+                                exc.status_code,
+                                exc.message,
+                            )
 
             if raw is None and streamed_path is None and msg_uid and has_thumb:
                 try:
@@ -1348,8 +1365,16 @@ class InboundHandlersMixin:
                     fname = "thumb.jpg"
                     force_document = False
                     used_thumb_fallback = True
-                except WeChatdError:
+                except WeChatdError as exc:
                     raw = None
+                    if exc.status_code >= 500:
+                        decrypt_error_msg = decrypt_error_msg or exc.message
+                        log.warning(
+                            "WeChat media thumb download failed for %s (HTTP %s): %s",
+                            msg_uid,
+                            exc.status_code,
+                            exc.message,
+                        )
 
             fetch_buttons = (
                 [[Button.inline("📥 让微信下载并回传", f"{_core_mod.MEDIA_FETCH_CALLBACK_PREFIX}run")]]
@@ -1365,7 +1390,11 @@ class InboundHandlersMixin:
                     size_hint = f" ({declared_size} B)"
                 else:
                     size_hint = ""
-                notice = f"{caption}\n{fallback_label} {escape_html(orig_fname)}{size_hint}（未下载）".strip()
+                if decrypt_error_msg:
+                    reason_tag = f"（解密失败：{escape_html(decrypt_error_msg[:80])}）"
+                else:
+                    reason_tag = "（未下载）"
+                notice = f"{caption}\n{fallback_label} {escape_html(orig_fname)}{size_hint}{reason_tag}".strip()
                 fb_kw = dict(send_kw)
                 if fetch_buttons is not None:
                     fb_kw["buttons"] = fetch_buttons

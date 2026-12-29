@@ -100,9 +100,7 @@ class AtspiNode:
             return True
         if "invisible" in self.states or "defunct" in self.states:
             return False
-        if "showing" in self.states or "visible" in self.states:
-            return True
-        return True
+        return "showing" in self.states or "visible" in self.states
 
     def iter_descendants(self, *, include_self: bool = True) -> Iterator[AtspiNode]:
         if include_self:

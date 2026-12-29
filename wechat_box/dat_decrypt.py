@@ -226,6 +226,17 @@ def verify_v4_v2_aes_key(sample_data: bytes, aes_key: bytes) -> bool:
 
     payload = sample_data[V4_HEADER_SIZE:]
     cipher = Cipher(algorithms.AES(aes_key), modes.ECB())
+
+    # Linux WeChat 4.1.13+ appends a full 16-byte PKCS7 padding block (`0x10 * 16`) immediately after
+    # `aes_size` when `aes_size % 16 == 0` (e.g. `aes_size == 1024`). Matching all 16 bytes (`2^-128`)
+    # cryptographically validates ANY V4 V2 `.dat` file regardless of inner media header format.
+    rem = aes_size % 16
+    if rem == 0 and aes_size >= 16 and len(payload) >= aes_size + 16:
+        dec_pad = cipher.decryptor()
+        extra_block = dec_pad.update(payload[aes_size : aes_size + 16]) + dec_pad.finalize()
+        if extra_block == b"\x10" * 16:
+            return True
+
     dec0 = cipher.decryptor()
     block0 = dec0.update(payload[:16]) + dec0.finalize()
 
@@ -241,7 +252,6 @@ def verify_v4_v2_aes_key(sample_data: bytes, aes_key: bytes) -> bool:
         return False
 
     # When aes_size is not a multiple of 16 and the full AES section is present, verify PKCS7 padding.
-    rem = aes_size % 16
     if rem != 0:
         aligned_len = ((aes_size // 16) + 1) * 16
         pad_len = 16 - rem

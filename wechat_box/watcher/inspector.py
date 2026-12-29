@@ -31,6 +31,10 @@ class MessageInspector:
 
     def __init__(self, watcher: DBWatcher) -> None:
         self._w = watcher
+        self._thread_table_cache: dict[str, tuple[str, str]] = {}
+
+    def clear_caches(self) -> None:
+        self._thread_table_cache.clear()
 
     # ------------------------------------------------------------------
     # Unified async poller replacing 8 duplicated `wait_for_*` loops
@@ -41,33 +45,37 @@ class MessageInspector:
         probe_fn: Callable[[], _T | None],
         *,
         timeout: float,
+        poll_interval: float | None = 0.05,
+        use_media_backoff: bool = False,
         is_complete: Callable[[_T], bool] | None = None,
         on_timeout_return: Callable[[_T | None], _T | None] | None = None,
     ) -> _T | None:
-        """Wait on `_wal_waiters` (with optional `wait_backoff_s` or `poll_interval`) until `probe_fn` succeeds."""
-        last_val = probe_fn()
+        """Wait on `_wal_waiters` (with fast `50ms` default poll or optional media backoff) until `probe_fn` succeeds."""
+        last_val = await asyncio.to_thread(probe_fn)
         if last_val is not None and (is_complete is None or is_complete(last_val)):
             return last_val
 
         deadline = time.monotonic() + max(0.0, float(timeout))
-        backoff_seq: Sequence[float] | None = self._w.wait_backoff_s
+        backoff_seq: Sequence[float] | None = self._w.wait_backoff_s if use_media_backoff else None
         step_idx = 0
 
         while True:
             waiter = asyncio.Event()
             self._w._wal_waiters.append(waiter)
             try:
-                last_val = probe_fn()
+                last_val = await asyncio.to_thread(probe_fn)
                 if last_val is not None and (is_complete is None or is_complete(last_val)):
                     return last_val
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if on_timeout_return is not None:
-                        return on_timeout_return(last_val)
+                        return await asyncio.to_thread(on_timeout_return, last_val)
                     return last_val if is_complete is not None else None
                 if backoff_seq:
                     interval = float(backoff_seq[min(step_idx, len(backoff_seq) - 1)])
                     step_idx += 1
+                elif poll_interval is not None:
+                    interval = float(poll_interval)
                 else:
                     interval = self._w.poll_interval
                 wait_s = min(max(0.005, interval), remaining)
@@ -86,6 +94,9 @@ class MessageInspector:
     # ------------------------------------------------------------------
 
     def find_thread_table(self, thread_id: str) -> tuple[str, str] | None:
+        cached = self._thread_table_cache.get(thread_id)
+        if cached is not None:
+            return cached
         expected_table = f"msg_{hashlib.md5(thread_id.encode('utf-8')).hexdigest().lower()}"
         for db_rel in self._w._list_message_dbs():
             try:
@@ -95,7 +106,9 @@ class MessageInspector:
                     (expected_table,),
                 )
                 if rows:
-                    return db_rel, str(rows[0]["name"])
+                    found = (db_rel, str(rows[0]["name"]))
+                    self._thread_table_cache[thread_id] = found
+                    return found
             except Exception:
                 continue
         return None
@@ -966,6 +979,8 @@ class MessageInspector:
         res = await self.poll_until(
             _stable_probe,
             timeout=timeout,
+            poll_interval=0.20,
+            use_media_backoff=True,
             on_timeout_return=lambda _: _probe_once(),
         )
         return res

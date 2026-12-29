@@ -1085,9 +1085,9 @@ def test_load_daemon_config_reads_config_example_toml_and_env_overrides() -> Non
     assert cfg.token_file == Path("/run/wxbridge/token")
     assert cfg.staging_dir == Path("/run/wxbridge/staging")
     assert cfg.db_keys_path == Path("/var/lib/wechat/db_keys.json")
-    assert cfg.jitter_min_ms == 60.0
-    assert cfg.jitter_max_ms == 180.0
-    assert cfg.switch_settle_sec == pytest.approx(0.35)
+    assert cfg.jitter_min_ms == 25.0
+    assert cfg.jitter_max_ms == 55.0
+    assert cfg.switch_settle_sec == pytest.approx(0.22)
     assert cfg.mention_settle_sec == pytest.approx(0.25)
     assert cfg.db_confirm_timeout == 12.0
     assert cfg.media_wait_timeout == 15.0
@@ -1099,14 +1099,14 @@ def test_load_daemon_config_reads_config_example_toml_and_env_overrides() -> Non
         env={
             "WXBRIDGE_CONFIG": str(example_path),
             "VNC_GEOMETRY": "1440x900",
-            "UI_JITTER_MIN_MS": "25",
+            "UI_JITTER_MIN_MS": "15",
             "UI_DB_CONFIRM_TIMEOUT": "20",
             "MEDIA_WAIT_TIMEOUT": "5",
             "LOG_LEVEL": "debug",
         }
     )
     assert overridden.vnc_geometry == "1440x900"
-    assert overridden.jitter_min_ms == 25.0
+    assert overridden.jitter_min_ms == 15.0
     assert overridden.db_confirm_timeout == 20.0
     assert overridden.media_wait_timeout == 5.0
     assert overridden.log_level == "DEBUG"
