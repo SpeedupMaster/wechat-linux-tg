@@ -16,6 +16,8 @@ from .client import WeChatdClient
 from .commands import UI_CALLBACK_PREFIX
 from .core import (
     ALBUM_RETRY_CALLBACK_PREFIX,
+    FRIEND_REQ_CALLBACK_PREFIX,
+    MEDIA_FETCH_CALLBACK_PREFIX,
     PAY_CALLBACK_PREFIX,
     VOICE_STT_CALLBACK_PREFIX,
     BridgeConfig,
@@ -203,6 +205,28 @@ async def run_bridge(config: BridgeConfig) -> None:
         with contextlib.suppress(Exception):
             await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
 
+    @bot.on(events.CallbackQuery(pattern=rf"^{MEDIA_FETCH_CALLBACK_PREFIX}"))
+    async def _on_media_fetch(event: events.CallbackQuery.Event) -> None:
+        res = await core.handle_media_fetch_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+
+    @bot.on(events.CallbackQuery(pattern=rf"^{FRIEND_REQ_CALLBACK_PREFIX}"))
+    async def _on_friend_req(event: events.CallbackQuery.Event) -> None:
+        res = await core.handle_friend_request_callback(
+            event.data,
+            sender_id=event.sender_id,
+            chat_id=int(event.chat_id),
+            msg_id=int(event.message_id),
+        )
+        with contextlib.suppress(Exception):
+            await event.answer(str(res.get("toast") or ""), alert=bool(res.get("alert")))
+
     def _extract_topic_and_reply(message: Any) -> tuple[int, int | None]:
         reply_hdr = getattr(message, "reply_to", None)
         topic_id = 0
@@ -278,6 +302,14 @@ async def run_bridge(config: BridgeConfig) -> None:
             await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
             return
 
+        if event.is_private and raw_text and not raw_text.startswith("/"):
+            if await core.handle_private_friend_remark_input(
+                sender_id=event.sender_id,
+                chat_id=int(event.chat_id),
+                text=raw_text,
+            ):
+                return
+
         is_forwarded = getattr(event.message, "fwd_from", None) is not None
         if not is_forwarded and raw_text.startswith("/") and not raw_text.startswith("//"):
             topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
@@ -338,6 +370,15 @@ async def run_bridge(config: BridgeConfig) -> None:
                     reply_to_msg_id=reply_msg_id,
                     side="user",
                 )
+            elif cmd_token == "/pat":
+                topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
+                await core.handle_pat_command(
+                    tg_chat=int(event.chat_id),
+                    cmd_msg_id=int(event.message.id),
+                    tg_topic=topic_id,
+                    reply_to_msg_id=reply_msg_id,
+                    side="user",
+                )
             elif cmd_token in ("/moments", "/pyq"):
                 topic_id, reply_msg_id = _extract_topic_and_reply(event.message)
                 parts = raw_text.split(maxsplit=1)
@@ -367,6 +408,58 @@ async def run_bridge(config: BridgeConfig) -> None:
             chat_id=getattr(event, "chat_id", None),
             side="bot" if not core.user_ready else "user",
         )
+
+    @user.on(events.MessageEdited(outgoing=True))
+    async def _on_user_edited(event: events.MessageEdited.Event) -> None:
+        if event.is_private:
+            return
+        await core.handle_telethon_edit_event(event, via_bot=False)
+
+    @bot.on(events.MessageEdited())
+    async def _on_bot_edited(event: events.MessageEdited.Event) -> None:
+        if event.is_private:
+            return
+        await core.handle_telethon_edit_event(event, via_bot=True)
+
+    async def _dispatch_reaction_update(upd: Any) -> None:
+        if not isinstance(upd, types.UpdateMessageReactions):
+            return
+        peer = getattr(upd, "peer", None)
+        msg_id = int(getattr(upd, "msg_id", 0) or 0)
+        if peer is None or msg_id <= 0:
+            return
+        from telethon import utils as tl_utils
+
+        try:
+            tg_chat = int(tl_utils.get_peer_id(peer))
+        except Exception:
+            return
+        reactions_obj = getattr(upd, "reactions", None)
+        recent = getattr(reactions_obj, "recent_reactions", None) or []
+        for r_item in recent:
+            r_val = getattr(r_item, "reaction", None)
+            emoticon = str(getattr(r_val, "emoticon", "") or "")
+            if emoticon == "👋":
+                p_id = getattr(r_item, "peer_id", None)
+                try:
+                    actor_id = int(tl_utils.get_peer_id(p_id)) if p_id is not None else core.store.owner
+                except Exception:
+                    actor_id = core.store.owner
+                await core.handle_tg_reaction(
+                    tg_chat=tg_chat,
+                    tg_msg_id=msg_id,
+                    emoji=emoticon,
+                    sender_id=actor_id,
+                )
+                return
+
+    @user.on(events.Raw(types.UpdateMessageReactions))
+    async def _on_user_reaction(upd: Any) -> None:
+        await _dispatch_reaction_update(upd)
+
+    @bot.on(events.Raw(types.UpdateMessageReactions))
+    async def _on_bot_reaction(upd: Any) -> None:
+        await _dispatch_reaction_update(upd)
 
     stop_ev = asyncio.Event()
 

@@ -336,6 +336,44 @@ class WeChatdClient:
         content_type = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
         return resp.content, content_type
 
+    async def channels_media(
+        self,
+        msg_uid: str,
+        index: int = 0,
+        *,
+        tier: str = "full",
+    ) -> tuple[bytes, str]:
+        """Download an ISAAC-64 decrypted `49/51` Video Channels media item via `GET /v1/channels/{msg_uid}/media/{index}`."""
+        encoded = quote(str(msg_uid).strip(), safe="")
+        resp = await self._client.get(
+            f"/v1/channels/{encoded}/media/{int(index)}",
+            params={"tier": tier},
+            headers=self._auth_headers(),
+            timeout=120.0,
+        )
+        if resp.status_code >= 400:
+            self._raise_for_payload(resp)
+        mime = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
+        return resp.content, mime
+
+    async def fetch_media(
+        self,
+        msg_uid: str,
+        *,
+        thread_id: str = "",
+        svr_id: str = "",
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Trigger on-demand WeChat download for an unlanded media item via `POST /v1/media/{msg_uid}/fetch`."""
+        encoded = quote(str(msg_uid).strip(), safe="")
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "svr_id": svr_id,
+            "timeout": float(timeout),
+        }
+        http_timeout = max(45.0, float(timeout) + 15.0)
+        return await self._request_json("POST", f"/v1/media/{encoded}/fetch", json_body=body, timeout=http_timeout)
+
     async def iter_media(
         self,
         msg_uid: str,
@@ -415,6 +453,8 @@ class WeChatdClient:
         *,
         quote_prefix: str = "",
         mentions: list[dict[str, str]] | None = None,
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "thread_id": thread_id,
@@ -422,6 +462,10 @@ class WeChatdClient:
             "quote_prefix": quote_prefix,
             "mentions": mentions or [],
         }
+        if reply_msg_uid:
+            body["reply_msg_uid"] = reply_msg_uid
+        if reply_svr_id:
+            body["reply_svr_id"] = reply_svr_id
         return await self._request_json("POST", "/v1/send/text", json_body=body, timeout=60.0)
 
     def _can_use_staging(self) -> bool:
@@ -640,6 +684,67 @@ class WeChatdClient:
             "svr_id": svr_id,
         }
         return await self._request_json("POST", "/v1/revoke", json_body=body, timeout=45.0)
+
+    async def accept_friend(
+        self,
+        *,
+        request_id: str = "",
+        wxid: str = "",
+        nickname: str = "",
+        greeting: str = "",
+        remark: str = "",
+    ) -> dict[str, Any]:
+        """Accept a pending WeChat friend verification request via `POST /v1/friends/accept`."""
+        body: dict[str, Any] = {
+            "request_id": request_id,
+            "wxid": wxid,
+            "nickname": nickname,
+            "greeting": greeting,
+            "remark": remark,
+        }
+        return await self._request_json("POST", "/v1/friends/accept", json_body=body, timeout=45.0)
+
+    async def pat_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any]:
+        """Trigger WeChat native '拍一拍' via `POST /v1/pat`."""
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "msg_uid": msg_uid,
+            "svr_id": svr_id,
+        }
+        return await self._request_json("POST", "/v1/pat", json_body=body, timeout=45.0)
+
+    async def replace_text(
+        self,
+        thread_id: str,
+        text: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        quote_prefix: str = "",
+        reply_msg_uid: str = "",
+        reply_svr_id: str = "",
+        mentions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically recall an eligible self-sent WeChat text message and send `text` via `POST /v1/replace_text`."""
+        body: dict[str, Any] = {
+            "thread_id": thread_id,
+            "msg_uid": msg_uid,
+            "svr_id": svr_id,
+            "text": text,
+            "quote_prefix": quote_prefix,
+            "mentions": mentions or [],
+        }
+        if reply_msg_uid:
+            body["reply_msg_uid"] = reply_msg_uid
+        if reply_svr_id:
+            body["reply_svr_id"] = reply_svr_id
+        return await self._request_json("POST", "/v1/replace_text", json_body=body, timeout=60.0)
 
     async def transcribe_voice(
         self,

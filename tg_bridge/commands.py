@@ -25,6 +25,7 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
     ("chats", "查看已绑定的微信会话列表与跳转链接"),
+    ("accept", "通过微信好友申请：/accept <申请码|wxid> [备注]"),
     ("call", "向指定单聊微信好友发起实时语音通话（支持拼音检索）"),
     ("vcall", "向指定单聊微信好友发起实时视频通话（支持拼音检索）"),
     ("hangup", "挂断当前正在进行的微信单聊音视频通话"),
@@ -45,6 +46,7 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("wx", "查看当前群/话题绑定的微信会话详情"),
     ("pyq", "查看好友朋友圈或回复链接消息转发到朋友圈"),
     ("members", "列出微信群成员（点击即可复制 @昵称）"),
+    ("pat", "回复消息拍一拍对方（单聊可直接发送 /pat）"),
     ("recall", "回复自己发出的消息撤回对应微信消息"),
     ("addsticker", "回复表情/图片收藏到专属 Telegram 贴纸包"),
     ("rename", "同步最新微信备注/群名为当前群或话题标题"),
@@ -79,7 +81,9 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • /rename — 刷新当前群/话题标题为最新微信备注或群名（别名 /title）
 • /avatar — 刷新当前独立群的微信头像
 • /sync — 批量同步全部已绑定会话的标题与头像
-• /recall — 回复自己发出的消息撤回微信消息（直接删单条消息也会自动联动撤回）
+• /recall — 回复自己发出的消息撤回微信消息（直接删单条消息也会自动联动撤回；编辑文本自动撤回重发）
+• /pat — 回复某人消息触发微信原生「拍一拍」（单聊可直接发送，也可给消息点 👋 表情触发）
+• /accept &lt;申请码|wxid&gt; [备注] — 通过新的微信好友验证申请并设置备注
 • /addsticker [包名] [Emoji] — 回复表情/图片收藏到 Telegram 贴纸包
 • <i>提示：群/话题内以 <code>//</code> 开头的消息仅作内部备忘，不会发往微信</i>
 
@@ -196,8 +200,34 @@ class CommandRouter:
             )
             return str(res.get("status") or "ok")
 
+        if cmd_token == "/pat":
+            if is_private:
+                return await self._reply(
+                    chat_id,
+                    "请在已绑定微信会话的群组或话题内回复对方消息发送 <code>/pat</code>（单聊会话内可直接发送 <code>/pat</code>，或给对方消息贴 👋 表情）。",
+                    topic_id=topic_id,
+                )
+            pat_res = await self.core.handle_pat_command(
+                tg_chat=chat_id,
+                cmd_msg_id=cmd_msg_id,
+                tg_topic=topic_id,
+                reply_to_msg_id=reply_to_msg_id,
+                side="bot" if not self.core.user_ready else "user",
+            )
+            return str(pat_res.get("status") or "ok")
+
+        if cmd_token == "/cancel" and is_private:
+            consumed = await self.core.handle_private_friend_remark_input(
+                sender_id=sender_id,
+                chat_id=chat_id,
+                text="/cancel",
+            )
+            if consumed:
+                return "cancelled"
+
         handlers = {
             "/help": self._cmd_help,
+            "/accept": self._cmd_accept,
             "/login": self._cmd_login,
             "/wxlogin": self._cmd_wxlogin,
             "/screen": self._cmd_screen,
@@ -1151,5 +1181,12 @@ class CommandRouter:
 
     async def _cmd_hangup(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         _ok, msg = await self.core.calls.hangup_active_call()
+        return await self._reply(chat_id, msg, topic_id=topic_id)
+
+    async def _cmd_accept(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        parts = arg.strip().split(maxsplit=1)
+        key = parts[0].strip() if parts else ""
+        remark = parts[1].strip() if len(parts) > 1 else ""
+        msg = await self.core.accept_friend_by_command(key=key, remark=remark, chat_id=chat_id)
         return await self._reply(chat_id, msg, topic_id=topic_id)
 

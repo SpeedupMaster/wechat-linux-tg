@@ -424,13 +424,26 @@ def build_sns_media_url(
     clean_tok = _clean_meta_attr(token)
     query = parts.query
     if clean_tok:
-        existing_keys = {k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)}
-        if "token" not in existing_keys:
-            tok_qs = urlencode([("token", clean_tok), ("idx", "1")])
-            if is_video:
-                query = f"{tok_qs}&{query}" if query else tok_qs
-            else:
-                query = f"{query}&{tok_qs}" if query else tok_qs
+        if clean_tok.startswith(("?", "&")) or ("=" in clean_tok and ("token=" in clean_tok or "encfilekey=" in clean_tok)):
+            frag = clean_tok.lstrip("?&")
+            if frag:
+                existing_pairs = set(parse_qsl(query, keep_blank_values=True))
+                new_pairs = [
+                    (k, v)
+                    for k, v in parse_qsl(frag, keep_blank_values=True)
+                    if (k, v) not in existing_pairs
+                ]
+                if new_pairs:
+                    extra_qs = urlencode(new_pairs)
+                    query = f"{query}&{extra_qs}" if query else extra_qs
+        else:
+            existing_keys = {k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)}
+            if "token" not in existing_keys:
+                tok_qs = urlencode([("token", clean_tok), ("idx", "1")])
+                if is_video:
+                    query = f"{tok_qs}&{query}" if query else tok_qs
+                else:
+                    query = f"{query}&{tok_qs}" if query else tok_qs
 
     return urlunsplit((scheme, parts.netloc, path, query, ""))
 
@@ -1708,6 +1721,46 @@ class SnsManager:
             encrypted_hint=is_enc,
         )
 
+    async def resolve_cdn_media_file(
+        self,
+        *,
+        cache_id: str,
+        raw_url: str,
+        token: str = "",
+        key: str = "",
+        is_video: bool = False,
+        variant: str = "full",
+        encrypted_hint: bool = False,
+    ) -> tuple[Path, str]:
+        """Download, ISAAC-64-decrypt, and disk-cache a WeChat CDN media file `(file_path, mime)`."""
+        norm_var = "thumb" if variant == "thumb" else "full"
+        cache_key = normalize_sns_cache_key(f"{cache_id}:{raw_url}", norm_var)
+        if cached := self._get_cached_disk_media(cache_key):
+            return cached
+
+        lock = self._media_locks.get(cache_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._media_locks[cache_key] = lock
+
+        try:
+            async with lock:
+                if cached := self._get_cached_disk_media(cache_key):
+                    return cached
+                raw, mime = await self._download_and_decrypt_cdn(
+                    raw_url=raw_url,
+                    token=token,
+                    key=key,
+                    is_video=is_video,
+                    variant=norm_var,
+                    encrypted_hint=encrypted_hint,
+                )
+                path = self._put_cached_disk_media(cache_key, raw, mime)
+                return path, mime
+        finally:
+            if not lock.locked():
+                self._media_locks.pop(cache_key, None)
+
     async def resolve_moment_media_file(
         self,
         moment_id: str,
@@ -1754,32 +1807,15 @@ class SnsManager:
             is_video = bool(cdn.get("is_video"))
             enc_hint = bool(cdn.get("full_enc"))
 
-        cache_key = normalize_sns_cache_key(f"{moment_id}:{index}:{raw_url}", norm_var)
-        if cached := self._get_cached_disk_media(cache_key):
-            return cached
-
-        lock = self._media_locks.get(cache_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._media_locks[cache_key] = lock
-
-        try:
-            async with lock:
-                if cached := self._get_cached_disk_media(cache_key):
-                    return cached
-                raw, mime = await self._download_and_decrypt_cdn(
-                    raw_url=raw_url,
-                    token=token,
-                    key=key,
-                    is_video=is_video,
-                    variant=norm_var,
-                    encrypted_hint=enc_hint,
-                )
-                path = self._put_cached_disk_media(cache_key, raw, mime)
-                return path, mime
-        finally:
-            if not lock.locked():
-                self._media_locks.pop(cache_key, None)
+        return await self.resolve_cdn_media_file(
+            cache_id=f"{moment_id}:{index}",
+            raw_url=raw_url,
+            token=token,
+            key=key,
+            is_video=is_video,
+            variant=norm_var,
+            encrypted_hint=enc_hint,
+        )
 
     # ------------------------------------------------------------------
     # Composer upload staging (`POST /v1/moments/uploads` -> `publish_moment`)

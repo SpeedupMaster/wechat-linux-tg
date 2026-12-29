@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import mimetypes
@@ -167,6 +168,8 @@ class WeChatdServer:
         app.router.add_get("/v1/groups/{room_id}/members", self._handle_group_members)
         app.router.add_get("/v1/avatars/{wx_id}", self._handle_avatar)
         app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
+        app.router.add_post("/v1/media/{msg_uid}/fetch", self._handle_media_fetch)
+        app.router.add_get("/v1/channels/{msg_uid}/media/{index}", self._handle_channels_media)
         app.router.add_get("/v1/history/{msg_uid}/items/{item_id}/media", self._handle_history_item_media)
         app.router.add_get("/v1/messages/item", self._handle_get_message_item)
         app.router.add_post("/v1/send/text", self._handle_send_text)
@@ -174,6 +177,9 @@ class WeChatdServer:
         app.router.add_post("/v1/send/media_batch", self._handle_send_media_batch)
         app.router.add_post("/v1/send/voice", self._handle_send_voice)
         app.router.add_post("/v1/pay/claim", self._handle_pay_claim)
+        app.router.add_post("/v1/friends/accept", self._handle_friends_accept)
+        app.router.add_post("/v1/pat", self._handle_pat)
+        app.router.add_post("/v1/replace_text", self._handle_replace_text)
         app.router.add_post("/v1/revoke", self._handle_revoke)
         app.router.add_post("/v1/voice/transcribe", self._handle_voice_transcribe)
         app.router.add_get("/v1/calls/current", self._handle_calls_current)
@@ -364,7 +370,8 @@ class WeChatdServer:
 
     async def _handle_avatar(self, request: web.Request) -> web.Response:
         wx_id = request.match_info["wx_id"]
-        result = await self._watcher.get_avatar(wx_id) if asyncio.iscoroutinefunction(getattr(self._watcher, "get_avatar", None)) else self._watcher.get_avatar(wx_id)
+        avatar_fn = getattr(self._watcher, "get_avatar", None)
+        result = await avatar_fn(wx_id) if inspect.iscoroutinefunction(avatar_fn) else self._watcher.get_avatar(wx_id)
         if result is None:
             return _error_response("not_found", f"Avatar for {wx_id!r} not found", 404)
         raw_bytes, mime = result
@@ -394,6 +401,71 @@ class WeChatdServer:
         if info is None:
             return _error_response("media_not_found", f"Media not found for {msg_uid!r} (tier={tier})", 404)
         return await self._serve_resolved_media(request, info, label=msg_uid)
+
+    async def _handle_channels_media(self, request: web.Request) -> web.StreamResponse:
+        msg_uid = (request.match_info.get("msg_uid") or "").strip()
+        idx_s = (request.match_info.get("index") or "").strip()
+        if not msg_uid or not idx_s.isdigit():
+            return _error_response("bad_request", "Valid msg_uid and integer media index are required", 400)
+        tier = (request.query.get("tier") or "full").strip().lower()
+        if tier not in {"thumb", "full"}:
+            return _error_response("bad_request", f"Invalid tier {tier!r}; expected 'thumb' or 'full'", 400)
+        fn = getattr(self._watcher, "resolve_channels_media", None)
+        if not callable(fn):
+            return _error_response("media_not_found", "Channels media resolver unavailable", 404)
+        info = await fn(msg_uid, int(idx_s), tier=tier) if inspect.iscoroutinefunction(fn) else fn(msg_uid, int(idx_s), tier=tier)
+        if info is None:
+            return _error_response(
+                "media_not_found",
+                f"Channels media not found for {msg_uid!r}[{idx_s}] (tier={tier})",
+                404,
+            )
+        return await self._serve_resolved_media(request, info, label=f"{msg_uid}[{idx_s}]")
+
+    async def _handle_media_fetch(self, request: web.Request) -> web.Response:
+        msg_uid = (request.match_info.get("msg_uid") or "").strip()
+        body = await self._read_optional_json_dict(request)
+        thread_id = str(body.get("thread_id") or "").strip()
+        if not thread_id and ":" in msg_uid:
+            thread_id = msg_uid.rpartition(":")[0]
+        svr_id = str(body.get("svr_id") or "").strip()
+        raw_timeout = body.get("timeout")
+        wait_timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else 120.0
+
+        trig = await self._ui_queue.trigger_media_download(
+            thread_id=thread_id,
+            msg_uid=msg_uid,
+            svr_id=svr_id,
+        )
+        effective_uid = str(trig.get("msg_uid") or msg_uid)
+
+        wait_fn = getattr(self._watcher, "wait_for_media_landing", None)
+        if not callable(wait_fn):
+            return _error_response("db_not_ready", "DBWatcher does not support media landing polling", 503)
+
+        info = await wait_fn(
+            thread_id,
+            msg_uid=effective_uid,
+            svr_id=svr_id,
+            timeout=wait_timeout,
+        )
+        if info is None:
+            return _error_response(
+                "media_download_timeout",
+                "等待微信下载原文件落盘超时，请稍后重试或在手机微信查看",
+                504,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "status": "ready",
+                "msg_uid": effective_uid,
+                "triggered": bool(trig.get("triggered")),
+                "filename": str(info.get("filename") or ""),
+                "mime": str(info.get("mime") or "application/octet-stream"),
+                "size": int(info.get("size") or 0),
+            }
+        )
 
     async def _handle_history_item_media(self, request: web.Request) -> web.StreamResponse:
         msg_uid = request.match_info["msg_uid"]
@@ -555,6 +627,8 @@ class WeChatdServer:
         thread_id = str(body.get("thread_id") or "").strip()
         text = str(body.get("text") or "")
         quote_prefix = str(body.get("quote_prefix") or "")
+        reply_msg_uid = str(body.get("reply_msg_uid") or "").strip()
+        reply_svr_id = str(body.get("reply_svr_id") or "").strip()
         mentions_raw = body.get("mentions")
         mentions: list[dict[str, str]] | None = None
         if mentions_raw is not None:
@@ -562,11 +636,18 @@ class WeChatdServer:
                 return _error_response("bad_request", "mentions must be a list", 400)
             mentions = [m for m in mentions_raw if isinstance(m, dict)]
 
+        send_kw: dict[str, Any] = {}
+        if reply_msg_uid:
+            send_kw["reply_msg_uid"] = reply_msg_uid
+        if reply_svr_id:
+            send_kw["reply_svr_id"] = reply_svr_id
+
         result = await self._ui_queue.send_text(
             thread_id=thread_id,
             text=text,
             quote_prefix=quote_prefix,
             mentions=mentions,
+            **send_kw,
         )
         return web.json_response(result)
 
@@ -859,6 +940,47 @@ class WeChatdServer:
             kind=kind,
             svr_id=svr_id,
             hint_texts=hints,
+        )
+        return web.json_response(result)
+
+    async def _handle_friends_accept(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        result = await self._ui_queue.accept_friend_request(
+            request_id=str(body.get("request_id") or "").strip(),
+            wxid=str(body.get("wxid") or "").strip(),
+            nickname=str(body.get("nickname") or "").strip(),
+            greeting=str(body.get("greeting") or "").strip(),
+            remark=str(body.get("remark") or "").strip(),
+        )
+        return web.json_response(result)
+
+    async def _handle_pat(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        result = await self._ui_queue.pat_message(
+            thread_id=str(body.get("thread_id") or "").strip(),
+            msg_uid=str(body.get("msg_uid") or "").strip(),
+            svr_id=str(body.get("svr_id") or "").strip(),
+        )
+        return web.json_response(result)
+
+    async def _handle_replace_text(self, request: web.Request) -> web.Response:
+        body = await self._read_optional_json_dict(request)
+        mentions_raw = body.get("mentions")
+        mentions: list[dict[str, str]] | None = None
+        if mentions_raw is not None:
+            if not isinstance(mentions_raw, list):
+                return _error_response("bad_request", "mentions must be a list", 400)
+            mentions = [m for m in mentions_raw if isinstance(m, dict)]
+
+        result = await self._ui_queue.replace_text_message(
+            thread_id=str(body.get("thread_id") or "").strip(),
+            msg_uid=str(body.get("msg_uid") or "").strip(),
+            svr_id=str(body.get("svr_id") or "").strip(),
+            new_text=str(body.get("text") or ""),
+            quote_prefix=str(body.get("quote_prefix") or ""),
+            reply_msg_uid=str(body.get("reply_msg_uid") or "").strip(),
+            reply_svr_id=str(body.get("reply_svr_id") or "").strip(),
+            mentions=mentions,
         )
         return web.json_response(result)
 

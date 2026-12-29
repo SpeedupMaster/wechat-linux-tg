@@ -6,6 +6,7 @@ and `message.ignored` event payloads expected by `wechatd` and `tg-bridge`.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import mimetypes
 import re
@@ -30,6 +31,7 @@ _WECHAT_TYPE_NAMES: dict[int, str] = {
     1: "text",
     3: "image",
     34: "voice",
+    37: "friend_request",
     42: "card",
     43: "video",
     47: "sticker",
@@ -42,6 +44,93 @@ _WECHAT_TYPE_NAMES: dict[int, str] = {
     10000: "system",
     10002: "system",
 }
+
+_FRIEND_SCENE_LABELS: dict[int, str] = {
+    1: "QQ号搜索",
+    2: "邮箱搜索",
+    3: "微信号搜索",
+    4: "QQ好友",
+    6: "单向好友添加",
+    8: "群聊添加",
+    10: "手机通讯录",
+    13: "手机通讯录",
+    14: "群聊添加",
+    15: "手机号搜索",
+    17: "名片分享",
+    18: "附近的人",
+    22: "摇一摇",
+    25: "漂流瓶",
+    30: "扫一扫",
+}
+
+
+def parse_friend_request_xml(
+    xml_text: str,
+    *,
+    local_id: int = 0,
+    svr_id: str = "",
+    create_time: int = 0,
+    fallback_wxid: str = "",
+) -> dict[str, Any] | None:
+    """Parse WeChat `local_type=37` / `fmessage_msginfo` friend verification `<msg .../>` XML."""
+    root = safe_parse_xml(xml_text)
+    if root is None:
+        return None
+    attrib = root.attrib if root.tag == "msg" else (root.find("msg").attrib if root.find("msg") is not None else {})
+    if not attrib:
+        return None
+
+    opcode = _safe_int(attrib.get("opcode"), 2)
+    # opcode 2 (or 0/unset) = incoming friend verification request; opcode 1/3 = outbound/already-added notice
+    if opcode not in (0, 2):
+        return None
+
+    wxid = (attrib.get("fromusername") or fallback_wxid or "").strip()
+    enc_user = (attrib.get("encryptusername") or "").strip()
+    ticket = (attrib.get("ticket") or "").strip()
+    if not wxid and not enc_user:
+        return None
+    effective_wxid = wxid or enc_user
+
+    nickname = (attrib.get("fromnickname") or attrib.get("nickname") or effective_wxid).strip()
+    alias = (attrib.get("alias") or "").strip()
+    greeting = (attrib.get("content") or "").strip()
+    scene = _safe_int(attrib.get("scene"), 0)
+    scene_label = _FRIEND_SCENE_LABELS.get(scene, f"场景 {scene}" if scene > 0 else "好友申请")
+    region = _format_region(
+        attrib.get("country", ""),
+        attrib.get("province", ""),
+        attrib.get("city", ""),
+    )
+    signature = (attrib.get("sign") or "").strip()
+    avatar_url = (attrib.get("bigheadimgurl") or attrib.get("smallheadimgurl") or "").strip()
+    chatroom_wxid = (attrib.get("chatroomusername") or "").strip()
+
+    dedup_basis = f"{effective_wxid}:{ticket or svr_id or create_time or local_id}"
+    req_id = f"fr_{hashlib.sha256(dedup_basis.encode('utf-8')).hexdigest()[:16]}"
+
+    out: dict[str, Any] = {
+        "request_id": req_id,
+        "dedup_key": dedup_basis,
+        "wxid": effective_wxid,
+        "alias": alias,
+        "nickname": nickname,
+        "greeting": greeting,
+        "scene": scene,
+        "scene_label": scene_label,
+        "region": region,
+        "signature": signature,
+        "avatar_url": avatar_url,
+        "ticket": ticket,
+        "encrypt_username": enc_user,
+        "opcode": opcode,
+        "local_id": int(local_id),
+        "svr_id": str(svr_id),
+        "create_time": int(create_time),
+    }
+    if chatroom_wxid:
+        out["chatroom_wxid"] = chatroom_wxid
+    return out
 
 _RECORD_DATATYPE_NAMES: dict[str, str] = {
     "1": "text",
@@ -1255,6 +1344,30 @@ def parse_wcdb_message(
         )
         return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 
+    # Type 37: Friend verification request (<msg fromusername=... ticket=... opcode="2"/>)
+    if base_type == 37:
+        if not is_sender:
+            fr = parse_friend_request_xml(
+                body,
+                local_id=local_id,
+                svr_id=svr_id,
+                create_time=create_time,
+            )
+            if fr is not None:
+                return {"event_type": "friend_request.created", "data": fr, "media_hints": media_hints}
+        payload = _base_payload(
+            thread_id=thread_id,
+            local_id=local_id,
+            svr_id=svr_id,
+            create_time=create_time,
+            is_sender=is_sender,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            msg_type="friend_request",
+            mentions=mentions,
+        )
+        return {"event_type": "message.ignored", "data": payload, "media_hints": media_hints}
+
     # Type 42 / 66 / 67: Contact / Official Account / WeCom OpenIM / Customer Service Card
     if base_type in (42, 66, 67):
         root = safe_parse_xml(body)
@@ -1646,25 +1759,69 @@ def parse_wcdb_message(
             fdesc = _xml_text(feed, "desc") or title or des
             obj_id = _xml_text(feed, "objectId")
             avatar = _xml_text(feed, "avatar") or _xml_text(feed, "headUrl")
-            first_media = feed.find(".//mediaList/media") if feed is not None else None
-            thumb_url = (
-                _xml_text(first_media, "thumbUrl")
-                or _xml_text(first_media, "coverUrl")
-                or _xml_text(appmsg, "thumburl")
-            )
-            video_url = _xml_text(first_media, "url")
-            duration_sec = _safe_float(
-                _xml_text(first_media, "videoPlayLen") or _xml_text(first_media, "videoPlayDuration"),
-                0.0,
-            )
+            media_nodes = feed.findall(".//mediaList/media") if feed is not None else []
+            media_items: list[dict[str, Any]] = []
+            for idx, mnode in enumerate(media_nodes):
+                m_type_num = _safe_int(_xml_text(mnode, "mediaType"), 0)
+                m_url = _xml_text(mnode, "url")
+                m_url_tok = _xml_text(mnode, "urlToken")
+                m_thumb = _xml_text(mnode, "thumbUrl") or _xml_text(mnode, "coverUrl")
+                m_thumb_tok = _xml_text(mnode, "thumbUrlToken") or _xml_text(mnode, "coverUrlToken")
+                m_decode_key = _xml_text(mnode, "decodeKey")
+                m_dur = _safe_float(
+                    _xml_text(mnode, "videoPlayLen") or _xml_text(mnode, "videoPlayDuration"),
+                    0.0,
+                )
+                m_width = _safe_int(_xml_text(mnode, "width"), 0)
+                m_height = _safe_int(_xml_text(mnode, "height"), 0)
+                m_size = _safe_int(_xml_text(mnode, "fileSize"), 0)
+                if m_type_num == 4 or (m_type_num == 0 and (m_dur > 0 or "video" in m_url.lower())):
+                    m_kind = "video"
+                else:
+                    m_kind = "image"
+                if m_url or m_thumb:
+                    media_items.append(
+                        {
+                            "index": idx,
+                            "kind": m_kind,
+                            "url": m_url,
+                            "url_token": m_url_tok,
+                            "thumb_url": m_thumb,
+                            "thumb_token": m_thumb_tok,
+                            "decode_key": m_decode_key,
+                            "duration_sec": m_dur,
+                            "width": m_width,
+                            "height": m_height,
+                            "size": m_size,
+                        }
+                    )
+
+            first_item = media_items[0] if media_items else {}
+            thumb_url = str(first_item.get("thumb_url") or _xml_text(appmsg, "thumburl") or "")
+            video_item = next((it for it in media_items if it["kind"] == "video"), None)
+            video_url = str((video_item or first_item).get("url") or "")
+            decode_key = str((video_item or first_item).get("decode_key") or "")
+            duration_sec = float((video_item or first_item).get("duration_sec") or 0.0)
+            if video_item is not None:
+                media_kind = "video"
+            elif len(media_items) >= 2:
+                media_kind = "album"
+            elif len(media_items) == 1:
+                media_kind = "image"
+            else:
+                media_kind = "card"
+
             channels_info = {
                 "object_id": obj_id,
                 "author": author,
                 "title": fdesc,
                 "thumb_url": thumb_url,
                 "video_url": video_url,
+                "decode_key": decode_key,
                 "duration_sec": duration_sec,
                 "avatar": avatar,
+                "media_kind": media_kind,
+                "media_items": media_items,
             }
             summary_txt = f"[视频号] {author}：{fdesc}".strip(" ：") if (author or fdesc) else "[视频号]"
             payload = _base_payload(

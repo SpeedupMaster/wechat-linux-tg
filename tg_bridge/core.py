@@ -120,6 +120,8 @@ TOPIC_COLOR_OFFICIAL = 0xCB86DB
 PAY_CALLBACK_PREFIX = "wxpay:"
 ALBUM_RETRY_CALLBACK_PREFIX = "wxmb:"
 VOICE_STT_CALLBACK_PREFIX = "wxstt:"
+MEDIA_FETCH_CALLBACK_PREFIX = "wxmf:"
+FRIEND_REQ_CALLBACK_PREFIX = "wxfr:"
 
 _TRANSIENT_ERRORS = (FloodWaitError, ConnectionError, TimeoutError, OSError)
 _MENTION_RE = re.compile(r"@([^\s@]+)")
@@ -276,6 +278,13 @@ class BridgeConfig:
     location_map_link: bool = True
     tencent_map_key: str = ""
     amap_key: str = ""
+    channels_video_inline: bool = True
+    channels_max_inline_mb: int = 50
+    sync_wechat_mute: bool = True
+    sync_read_to_tg: bool = True
+    native_quote_reply: bool = True
+    auto_replace_on_edit: bool = True
+    pat_on_reaction: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -588,6 +597,49 @@ def load_config(
         in ("1", "true", "yes", "on"),
         tencent_map_key=_get("TENCENT_MAP_KEY", br_sec.get("tencent_map_key"), "").strip(),
         amap_key=_get("AMAP_KEY", br_sec.get("amap_key"), "").strip(),
+        channels_video_inline=_get(
+            "CHANNELS_VIDEO_INLINE",
+            _first_val(br_sec.get("channels_video_inline"), media_sec.get("channels_video_inline")),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        channels_max_inline_mb=int(
+            _get(
+                "CHANNELS_MAX_INLINE_MB",
+                _first_val(br_sec.get("channels_max_inline_mb"), media_sec.get("channels_max_inline_mb")),
+                "50",
+            )
+        ),
+        sync_wechat_mute=_get(
+            "SYNC_WECHAT_MUTE",
+            br_sec.get("sync_wechat_mute"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        sync_read_to_tg=_get(
+            "SYNC_READ_TO_TG",
+            br_sec.get("sync_read_to_tg"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        native_quote_reply=_get(
+            "NATIVE_QUOTE_REPLY",
+            br_sec.get("native_quote_reply"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        auto_replace_on_edit=_get(
+            "AUTO_REPLACE_ON_EDIT",
+            br_sec.get("auto_replace_on_edit"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        pat_on_reaction=_get(
+            "PAT_ON_REACTION",
+            br_sec.get("pat_on_reaction"),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
     )
 
 
@@ -758,6 +810,15 @@ class BridgeCore:
         self._recent_tg_recall_threads: dict[str, float] = {}
         self._handled_tg_deletes: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._handled_recall_cmds: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._handled_pat_cmds: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._handled_reaction_pats: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._handled_tg_edits: OrderedDict[tuple[int, int, str], None] = OrderedDict()
+        self._outgoing_reply_ctx: OrderedDict[tuple[int, int], tuple[int | None, str, str]] = OrderedDict()
+        self._media_fetch_inflight: set[tuple[int, int]] = set()
+        self._unlanded_media_meta: OrderedDict[tuple[int, int], dict[str, str]] = OrderedDict()
+        self._friend_req_inflight: set[str] = set()
+        self._pending_friend_remark: dict[int, tuple[str, int, int]] = {}
+        self._recent_tg_pats: dict[str, float] = {}
         self._notice_tasks: set[asyncio.Task[Any]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
@@ -840,7 +901,7 @@ class BridgeCore:
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         if not is_group:
             return False
-        self_wxid = (self.store.get("self_wxid") or "").strip()
+        self_wxid = (self.store.get("self_wxid") or getattr(self.moments, "self_wxid", "") or "").strip()
         raw_mentions = data.get("mentions")
         if isinstance(raw_mentions, list):
             for item in raw_mentions:
@@ -855,6 +916,12 @@ class BridgeCore:
         if "@所有人" in text or "@All" in text:
             return True
         return False
+
+    def _is_thread_muted(self, thread_id: str, data: dict[str, Any] | None = None) -> bool:
+        if isinstance(data, dict) and data.get("is_muted") is not None:
+            return bool(data["is_muted"])
+        c = self._contacts.get(thread_id)
+        return bool(c.get("is_muted")) if isinstance(c, dict) else False
 
     def _claim_tg_msg(self, tg_chat: int, tg_msg_id: int) -> bool:
         key = (int(tg_chat), int(tg_msg_id))
@@ -1303,6 +1370,10 @@ class BridgeCore:
                 wxid = str(data.get("wxid") or "").strip()
                 if wxid:
                     self._contacts[wxid] = data
+            elif ev_type == "session.read":
+                await self._handle_session_read(data)
+            elif ev_type == "friend_request.created":
+                await self._handle_friend_request_created(data)
             elif ev_type == "auth.changed":
                 if data.get("wxid"):
                     self.moments.self_wxid = str(data["wxid"]).strip()
@@ -1369,12 +1440,15 @@ class BridgeCore:
         if msg_uid and self.store.seen_wx_msg(msg_uid):
             return
 
-        # Suppress duplicate plain-text local 10000 recall notice right after a TG-initiated recall
+        # Suppress duplicate plain-text local 10000 recall/pat notice right after a TG-initiated action
         if msg_type == "system" and self._recent_tg_recall_threads.get(thread_id, 0.0) > time.monotonic():
             sys_txt = str(data.get("text") or "").lower()
             if any(k in sys_txt for k in ("你撤回了一条消息", "you recalled a message")):
                 self._recent_tg_recall_threads.pop(thread_id, None)
                 return
+        if msg_type == "pat" and self._recent_tg_pats.get(thread_id, 0.0) > time.monotonic():
+            self._recent_tg_pats.pop(thread_id, None)
+            return
 
         # Preserve strict per-thread FIFO if this thread already has pending outbox rows
         if not from_outbox and self.store.outbox_has_session(thread_id):
@@ -1748,8 +1822,9 @@ class BridgeCore:
         send_kw: dict[str, Any] = {"parse_mode": "html"}
         if reply_to:
             send_kw["reply_to"] = reply_to
-        # Mute mobile self-sent sync messages so the user's phone notifications don't double-ring
-        if is_sender and not mentioned_me:
+        # Mute mobile self-sent sync messages AND WeChat muted sessions (unless @me / @all)
+        is_muted_thread = self.config.sync_wechat_mute and self._is_thread_muted(thread_id, data)
+        if (is_sender or is_muted_thread) and not mentioned_me:
             send_kw["silent"] = True
 
         if msg_type == "text":
@@ -2187,9 +2262,64 @@ class BridgeCore:
                 is_sender=is_sender,
                 mentioned_me=mentioned_me,
             )
+            sent: Any = None
+            media_items = ch_info.get("media_items") if isinstance(ch_info.get("media_items"), list) else []
+            if not is_live and self.config.channels_video_inline and msg_uid and media_items:
+                max_bytes = max(1, int(self.config.channels_max_inline_mb)) * 1024 * 1024
+                vid_item = next(
+                    (it for it in media_items if isinstance(it, dict) and it.get("kind") == "video"),
+                    None,
+                )
+                if vid_item is not None:
+                    v_size = int(vid_item.get("size") or 0)
+                    if v_size <= 0 or v_size <= max_bytes:
+                        with contextlib.suppress(WeChatdError, Exception):
+                            v_idx = int(vid_item.get("index", 0))
+                            v_raw, _v_mime = await self.wechat.channels_media(msg_uid, v_idx, tier="full")
+                            if v_raw and len(v_raw) <= max_bytes:
+                                if len(v_raw) > 10 * 1024 * 1024:
+                                    v_file = await upload_file_fast(self.bot, v_raw, file_name="channels.mp4")
+                                else:
+                                    v_file = io.BytesIO(v_raw)
+                                    v_file.name = "channels.mp4"
+                                dur_s = int(round(float(vid_item.get("duration_sec") or ch_info.get("duration_sec") or 0)))
+                                vw = int(vid_item.get("width") or 0)
+                                vh = int(vid_item.get("height") or 0)
+                                attrs = [
+                                    types.DocumentAttributeVideo(
+                                        duration=max(0, dur_s),
+                                        w=max(0, vw),
+                                        h=max(0, vh),
+                                        supports_streaming=True,
+                                    )
+                                ]
+                                sent = await self.bot.send_file(
+                                    tg_chat,
+                                    v_file,
+                                    caption=rendered,
+                                    supports_streaming=True,
+                                    attributes=attrs,
+                                    **send_kw,
+                                )
+                else:
+                    img_items = [it for it in media_items if isinstance(it, dict) and it.get("kind") == "image"][:10]
+                    img_bufs: list[io.BytesIO] = []
+                    for pos, it in enumerate(img_items):
+                        with contextlib.suppress(WeChatdError, Exception):
+                            i_idx = int(it.get("index", pos))
+                            i_raw, _i_mime = await self.wechat.channels_media(msg_uid, i_idx, tier="full")
+                            if i_raw:
+                                bio = io.BytesIO(i_raw)
+                                bio.name = f"channels_{pos + 1}.jpg"
+                                img_bufs.append(bio)
+                    if len(img_bufs) >= 2:
+                        sent_list = await self.bot.send_file(tg_chat, img_bufs, caption=rendered, **send_kw)
+                        sent = sent_list[0] if isinstance(sent_list, list) and sent_list else sent_list
+                    elif len(img_bufs) == 1:
+                        sent = await self.bot.send_file(tg_chat, img_bufs[0], caption=rendered, **send_kw)
+
             thumb_url = str(ch_info.get("thumb_url") or "").strip()
-            sent = None
-            if thumb_url.startswith(("http://", "https://")) and (
+            if sent is None and thumb_url.startswith(("http://", "https://")) and (
                 self.config.oa_cover_photo or self.config.render_image_cards
             ):
                 cover_client = self.link_http_client or (
@@ -2364,9 +2494,13 @@ class BridgeCore:
 
         available = bool(media.get("available", True))
         has_thumb = bool(media.get("has_thumb", False))
-        fname = str(media.get("filename") or f"{msg_uid or 'media'}.bin")
+        orig_fname = str(media.get("filename") or f"{msg_uid or 'media'}.bin")
+        fname = orig_fname
+        msg_type = str(data.get("msg_type") or "file").lower()
+        base_caption = "\n".join(p for p in caption_parts if p)
 
         raw: bytes | None = None
+        used_thumb_fallback = False
         if msg_uid and available:
             try:
                 raw, _mime = await self.wechat.download_media(msg_uid, tier="full")
@@ -2380,16 +2514,34 @@ class BridgeCore:
                 caption_parts.append(f"⚠️ 原文件未落盘，已发送缩略图{size_hint}")
                 fname = "thumb.jpg"
                 force_document = False
+                used_thumb_fallback = True
             except WeChatdError:
                 raw = None
+
+        fetch_buttons = (
+            [[Button.inline("📥 让微信下载并回传", f"{MEDIA_FETCH_CALLBACK_PREFIX}run")]]
+            if (msg_uid and (raw is None or used_thumb_fallback))
+            else None
+        )
 
         caption = "\n".join(p for p in caption_parts if p)
         if raw is None:
             size_bytes = int(media.get("size") or 0)
-            size_hint = f" ({size_bytes} B)" if size_bytes > 0 else ""
-            notice = f"{caption}\n{fallback_label} {escape_html(fname)}{size_hint}（未下载）".strip()
-            sent = await self.bot.send_message(tg_chat, notice, **send_kw)
+            if size_bytes >= 1024 * 1024:
+                size_hint = f" ({size_bytes / (1024 * 1024):.1f} MiB)"
+            elif size_bytes > 0:
+                size_hint = f" ({size_bytes} B)"
+            else:
+                size_hint = ""
+            notice = f"{caption}\n{fallback_label} {escape_html(orig_fname)}{size_hint}（未下载）".strip()
+            fb_kw = dict(send_kw)
+            if fetch_buttons is not None:
+                fb_kw["buttons"] = fetch_buttons
+            sent = await self.bot.send_message(tg_chat, notice, **fb_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
+            sent_id = getattr(sent, "id", None)
+            if sent_id is not None and fetch_buttons is not None:
+                self._remember_unlanded_media(tg_chat, int(sent_id), msg_type=msg_type, filename=orig_fname, base_text=notice)
             return
 
         if len(raw) > 10 * 1024 * 1024:
@@ -2398,17 +2550,23 @@ class BridgeCore:
             file_arg = io.BytesIO(raw)
             file_arg.name = fname
 
+        file_kw = dict(send_kw)
+        if fetch_buttons is not None:
+            file_kw["buttons"] = fetch_buttons
         sent = await self.bot.send_file(
             tg_chat,
             file_arg,
             caption=caption or None,
             force_document=force_document,
-            **send_kw,
+            **file_kw,
         )
         self._record_tg_msg(
             sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id,
             sender_name=sender_name, snippet_text=fallback_label,
         )
+        sent_id = getattr(sent, "id", None)
+        if sent_id is not None and fetch_buttons is not None:
+            self._remember_unlanded_media(tg_chat, int(sent_id), msg_type=msg_type, filename=orig_fname, base_text=base_caption)
 
     def _remember_voice_header(self, tg_chat: int, tg_msg_id: int, header_html: str) -> None:
         key = (int(tg_chat), int(tg_msg_id))
@@ -2896,7 +3054,9 @@ class BridgeCore:
         send_kw: dict[str, Any] = {"parse_mode": "html"}
         if buf.tg_topic > 0:
             send_kw["reply_to"] = buf.tg_topic
-        if is_sender:
+        any_mentioned = any(self._is_mentioned_me(it) for it in valid_items)
+        is_muted_thread = self.config.sync_wechat_mute and self._is_thread_muted(thread_id, first)
+        if (is_sender or is_muted_thread) and not any_mentioned:
             send_kw["silent"] = True
 
         target_chat = buf.tg_chat
@@ -3040,6 +3200,24 @@ class BridgeCore:
         who = (snippet[0] if snippet and snippet[0] else reply_sender_name) or "对方"
         excerpt = (snippet[1] if snippet and snippet[1] else reply_text) or "[消息]"
         return build_wechat_quote_prefix(who, excerpt)
+
+    def _resolve_reply_wx_target(
+        self,
+        tg_chat: int,
+        thread_id: str,
+        reply_to_msg_id: int | None,
+    ) -> tuple[str, str]:
+        """Resolve `(wx_msg_uid, wx_svr_id)` for native WeChat `49/57` quote reply when mapped."""
+        if not reply_to_msg_id or not self.config.native_quote_reply:
+            return ("", "")
+        if self.store.thread_for_topic(tg_chat, int(reply_to_msg_id)) is not None:
+            return ("", "")
+        entry = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side="bot") or self.store.wx_entry_for_tg(
+            tg_chat, int(reply_to_msg_id), side="user"
+        )
+        if not entry or entry[0] != thread_id:
+            return ("", "")
+        return (str(entry[1] or ""), str(entry[2] or ""))
 
     def _normalize_outgoing_text(self, text: str) -> str:
         if self.config.emoji_to_wechat:
@@ -3554,7 +3732,13 @@ class BridgeCore:
                     reply_sender_name=reply_sender_name,
                     reply_text=reply_text,
                 )
-                res = await self.wechat.send_text(thread_id, loc_text, quote_prefix=quote_prefix)
+                r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, reply_to_msg_id)
+                loc_kw: dict[str, Any] = {"quote_prefix": quote_prefix}
+                if r_uid:
+                    loc_kw["reply_msg_uid"] = r_uid
+                if r_svr:
+                    loc_kw["reply_svr_id"] = r_svr
+                res = await self.wechat.send_text(thread_id, loc_text, **loc_kw)
             elif media_kind == "voice" and media_bytes is not None:
                 res = await self._send_outgoing_voice(
                     thread_id,
@@ -3593,13 +3777,29 @@ class BridgeCore:
                     reply_sender_name=reply_sender_name,
                     reply_text=reply_text,
                 )
+                r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, reply_to_msg_id)
                 mentions = await self._extract_group_mentions(thread_id, out_text)
+                txt_kw: dict[str, Any] = {
+                    "quote_prefix": quote_prefix,
+                    "mentions": mentions,
+                }
+                if r_uid:
+                    txt_kw["reply_msg_uid"] = r_uid
+                if r_svr:
+                    txt_kw["reply_svr_id"] = r_svr
                 res = await self.wechat.send_text(
                     thread_id,
                     out_text,
-                    quote_prefix=quote_prefix,
-                    mentions=mentions,
+                    **txt_kw,
                 )
+                if reply_to_msg_id:
+                    self._outgoing_reply_ctx[(int(tg_chat), int(tg_msg_id))] = (
+                        int(reply_to_msg_id),
+                        reply_sender_name,
+                        reply_text,
+                    )
+                    while len(self._outgoing_reply_ctx) > 500:
+                        self._outgoing_reply_ctx.popitem(last=False)
 
             if res:
                 svr_id = str(res.get("svr_id") or "")
@@ -4274,6 +4474,735 @@ class BridgeCore:
 
         await self._report_recall_issue(resolved_chat, info, topic=topic)
         return False
+
+    # --- mobile session.read -> clear TG unread badge ---------------------
+    async def _handle_session_read(self, data: dict[str, Any]) -> None:
+        if not self.config.sync_read_to_tg or not self.user_ready or self.user is None:
+            return
+        thread_id = str(data.get("thread_id") or "").strip()
+        if not thread_id or self.is_skipped_thread(thread_id):
+            return
+
+        is_oa = thread_id.startswith("gh_")
+        topic_hit = self.store.topic_for_thread(thread_id)
+        if topic_hit is not None and topic_hit[1] > 0 and (
+            self.mode == "topics"
+            or (is_oa and self.store.oa_forum_chat == topic_hit[0])
+            or self.store.chat_for_thread(thread_id) is None
+        ):
+            tg_chat, tg_topic = topic_hit
+            if callable(self.user):
+                with contextlib.suppress(Exception):
+                    await self.user(
+                        functions.messages.ReadDiscussionRequest(
+                            peer=tg_chat,
+                            msg_id=tg_topic,
+                            read_max_id=2**31 - 1,
+                        )
+                    )
+                with contextlib.suppress(Exception):
+                    await self.user(
+                        functions.messages.ReadMentionsRequest(
+                            peer=tg_chat,
+                            top_msg_id=tg_topic,
+                        )
+                    )
+            return
+
+        chat_id = self.store.chat_for_thread(thread_id)
+        if chat_id is None and topic_hit is not None and topic_hit[1] == 0:
+            chat_id = topic_hit[0]
+        if chat_id is None:
+            return
+
+        ack_fn = getattr(self.user, "send_read_acknowledge", None)
+        if callable(ack_fn):
+            with contextlib.suppress(Exception):
+                await ack_fn(chat_id, max_id=0, clear_mentions=True)
+                return
+        if callable(self.user):
+            with contextlib.suppress(Exception):
+                await self.user(functions.messages.ReadHistoryRequest(peer=chat_id, max_id=0))
+
+    # --- on-demand unlanded media fetch (`[📥 让微信下载并回传]`) ----------
+    def _remember_unlanded_media(
+        self,
+        tg_chat: int,
+        tg_msg_id: int,
+        *,
+        msg_type: str,
+        filename: str,
+        base_text: str,
+    ) -> None:
+        key = (int(tg_chat), int(tg_msg_id))
+        self._unlanded_media_meta[key] = {
+            "msg_type": msg_type,
+            "filename": filename,
+            "base_text": base_text,
+        }
+        self._unlanded_media_meta.move_to_end(key)
+        while len(self._unlanded_media_meta) > 500:
+            self._unlanded_media_meta.popitem(last=False)
+
+    async def handle_media_fetch_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle `[📥 让微信下载并回传]` button clicks on oversized/unlanded media notices."""
+        raw_cb = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw_cb.startswith(MEDIA_FETCH_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden", "toast": "⛔ 仅主人账号可操作此下载按钮", "alert": True}
+
+        action = raw_cb[len(MEDIA_FETCH_CALLBACK_PREFIX) :].strip()
+        msg_key = (int(chat_id), int(msg_id))
+        if action == "busy" or msg_key in self._media_fetch_inflight:
+            return {"status": "busy", "toast": "⏳ 正在等待微信下载原文件，请稍候…"}
+
+        entry = self.store.wx_entry_for_tg(int(chat_id), int(msg_id), side="bot") or self.store.wx_entry_for_tg(
+            int(chat_id), int(msg_id), side="user"
+        )
+        if not entry:
+            return {"status": "not_found", "toast": "⚠️ 找不到该媒体对应的微信消息记录", "alert": True}
+
+        thread_id, msg_uid_opt, svr_id_opt = entry
+        msg_uid = str(msg_uid_opt or "")
+        svr_id = str(svr_id_opt or "")
+        if not thread_id or (not msg_uid and not svr_id):
+            return {"status": "not_found", "toast": "⚠️ 找不到该媒体的微信消息标识", "alert": True}
+
+        meta = self._unlanded_media_meta.get(msg_key) or {}
+        base_text = str(meta.get("base_text") or "")
+        orig_fname = str(meta.get("filename") or "")
+        msg_type = str(meta.get("msg_type") or "file")
+
+        run_buttons = [[Button.inline("📥 让微信下载并回传", f"{MEDIA_FETCH_CALLBACK_PREFIX}run")]]
+        busy_buttons = [[Button.inline("⏳ 微信下载中…", f"{MEDIA_FETCH_CALLBACK_PREFIX}busy")]]
+        edit_fn = getattr(self.bot, "edit_message", None)
+
+        self._media_fetch_inflight.add(msg_key)
+        try:
+            if callable(edit_fn) and base_text:
+                with contextlib.suppress(Exception):
+                    await edit_fn(chat_id, msg_id, base_text, buttons=busy_buttons, parse_mode="html")
+
+            try:
+                fetch_res = await self.wechat.fetch_media(
+                    msg_uid or f"{thread_id}:0",
+                    thread_id=thread_id,
+                    svr_id=svr_id,
+                    timeout=120.0,
+                )
+                effective_uid = str(fetch_res.get("msg_uid") or msg_uid)
+                raw_bytes, _mime = await self.wechat.download_media(effective_uid, tier="full")
+            except WeChatdError as exc:
+                if callable(edit_fn) and base_text:
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, base_text, buttons=run_buttons, parse_mode="html")
+                return {"status": "error", "error": exc.code, "toast": f"⚠️ {exc.message[:60]}", "alert": True}
+
+            fname = str(fetch_res.get("filename") or orig_fname or f"{effective_uid.rsplit(':', 1)[-1]}.bin")
+            if len(raw_bytes) > 10 * 1024 * 1024:
+                file_arg = await upload_file_fast(self.bot, raw_bytes, file_name=fname)
+            else:
+                file_arg = io.BytesIO(raw_bytes)
+                file_arg.name = fname
+
+            send_kw: dict[str, Any] = {
+                "reply_to": int(msg_id),
+                "parse_mode": "html",
+                "force_document": (msg_type == "file"),
+            }
+            if msg_type == "video":
+                send_kw["supports_streaming"] = True
+
+            sent = await self.bot.send_file(
+                int(chat_id),
+                file_arg,
+                caption=f"📥 <code>{escape_html(fname)}</code>",
+                **send_kw,
+            )
+            self._record_tg_msg(
+                sent,
+                tg_chat=int(chat_id),
+                thread_id=thread_id,
+                msg_uid=effective_uid,
+                svr_id=svr_id,
+                snippet_text=fname,
+            )
+            if callable(edit_fn):
+                done_line = f"{base_text}\n✅ <b>原文件已下载并回传</b>".strip() if base_text else "✅ <b>原文件已下载并回传</b>"
+                with contextlib.suppress(Exception):
+                    await edit_fn(chat_id, msg_id, done_line, buttons=None, parse_mode="html")
+            self._unlanded_media_meta.pop(msg_key, None)
+            return {"status": "delivered", "filename": fname, "toast": "✅ 原文件已回传"}
+        finally:
+            self._media_fetch_inflight.discard(msg_key)
+
+    # --- incoming friend verification requests (`friend_request.created`) -
+    @staticmethod
+    def _format_friend_request_html(rec: dict[str, Any], tok: str, *, status_line: str = "") -> str:
+        nick = escape_html(str(rec.get("nickname") or rec.get("wxid") or "新朋友"))
+        alias = str(rec.get("alias") or "").strip()
+        wxid = str(rec.get("wxid") or "").strip()
+        scene_lbl = escape_html(str(rec.get("scene_label") or "好友申请"))
+        region = escape_html(str(rec.get("region") or "").strip())
+        sign = escape_html(str(rec.get("signature") or "").strip())
+        greeting = escape_html(str(rec.get("greeting") or "").strip())
+
+        lines = [f"👋 <b>新的微信好友申请</b> · <b>{nick}</b>"]
+        id_parts = []
+        if alias:
+            id_parts.append(f"微信号：<code>{escape_html(alias)}</code>")
+        elif wxid and not wxid.startswith("v3_"):
+            id_parts.append(f"ID：<code>{escape_html(wxid)}</code>")
+        id_parts.append(f"来源：{scene_lbl}")
+        if region:
+            id_parts.append(f"地区：{region}")
+        lines.append(" · ".join(id_parts))
+        if sign:
+            lines.append(f"签名：{sign}")
+        if greeting:
+            lines.append(f"<blockquote>💬 {greeting}</blockquote>")
+        if status_line:
+            lines.append(status_line)
+        else:
+            lines.append(f"<i>命令通过：</i><code>/accept {escape_html(tok)} [备注名]</code>")
+        return "\n".join(lines)
+
+    def _build_friend_req_buttons(self, tok: str) -> list[list[Any]]:
+        return [
+            [
+                Button.inline("✅ 通过验证", f"{FRIEND_REQ_CALLBACK_PREFIX}ok:{tok}"),
+                Button.inline("✏️ 通过并设备注", f"{FRIEND_REQ_CALLBACK_PREFIX}rmk:{tok}"),
+            ]
+        ]
+
+    async def _handle_friend_request_created(self, data: dict[str, Any]) -> None:
+        owner = self.store.owner
+        if owner is None:
+            return
+        req_id = str(data.get("request_id") or "").strip()
+        tok = req_id[3:13] if req_id.startswith("fr_") and len(req_id) >= 11 else secrets.token_hex(5)
+        rec = {
+            "tok": tok,
+            "request_id": req_id,
+            "wxid": str(data.get("wxid") or ""),
+            "alias": str(data.get("alias") or ""),
+            "nickname": str(data.get("nickname") or ""),
+            "greeting": str(data.get("greeting") or ""),
+            "scene_label": str(data.get("scene_label") or "好友申请"),
+            "region": str(data.get("region") or ""),
+            "signature": str(data.get("signature") or ""),
+            "avatar_url": str(data.get("avatar_url") or ""),
+            "accepted": False,
+        }
+        self.store.set(f"freq:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+        if req_id:
+            self.store.set(f"freq_id:{req_id}", tok)
+
+        html_text = self._format_friend_request_html(rec, tok)
+        buttons = self._build_friend_req_buttons(tok)
+        avatar_url = rec["avatar_url"]
+        sent = None
+        if avatar_url.startswith(("http://", "https://")):
+            cover_hit = await fetch_link_cover_photo(avatar_url, http_client=self.link_http_client)
+            if cover_hit is not None:
+                av_bytes, av_name = cover_hit
+                buf = io.BytesIO(av_bytes)
+                buf.name = av_name
+                sent = await self.bot.send_file(int(owner), buf, caption=html_text, buttons=buttons, parse_mode="html")
+        if sent is None:
+            sent = await self.bot.send_message(int(owner), html_text, buttons=buttons, parse_mode="html")
+        sent_id = getattr(sent, "id", None)
+        if sent_id is not None:
+            rec["tg_msg_id"] = int(sent_id)
+            self.store.set(f"freq:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+
+    async def _execute_friend_accept(
+        self,
+        tok: str,
+        rec: dict[str, Any],
+        *,
+        remark: str = "",
+        chat_id: int,
+        card_msg_id: int = 0,
+    ) -> dict[str, Any]:
+        if tok in self._friend_req_inflight:
+            return {"status": "busy", "toast": "⏳ 正在微信中通过验证，请稍候…"}
+
+        self._friend_req_inflight.add(tok)
+        try:
+            res = await self.wechat.accept_friend(
+                request_id=str(rec.get("request_id") or ""),
+                wxid=str(rec.get("wxid") or ""),
+                nickname=str(rec.get("nickname") or ""),
+                greeting=str(rec.get("greeting") or ""),
+                remark=remark.strip(),
+            )
+            resolved_wxid = str(res.get("wxid") or rec.get("wxid") or "")
+            final_remark = remark.strip() or str(res.get("remark") or "")
+            rec["accepted"] = True
+            if resolved_wxid:
+                rec["wxid"] = resolved_wxid
+            if final_remark:
+                rec["remark"] = final_remark
+            self.store.set(f"freq:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+
+            rmk_note = f"（备注：<b>{escape_html(final_remark)}</b>）" if final_remark else ""
+            status_html = f"✅ <b>已通过好友验证</b>{rmk_note}"
+            updated_html = self._format_friend_request_html(rec, tok, status_line=status_html)
+
+            open_btns: list[list[Any]] | None = None
+            if resolved_wxid and not resolved_wxid.startswith("v3_"):
+                cb_open = self.commands._register_ui_token({"action": "open", "wxid": resolved_wxid})
+                open_btns = [[Button.inline("💬 创建并打开会话", cb_open)]]
+
+            target_mid = card_msg_id or int(rec.get("tg_msg_id") or 0)
+            edit_fn = getattr(self.bot, "edit_message", None)
+            if callable(edit_fn) and target_mid > 0:
+                with contextlib.suppress(Exception):
+                    await edit_fn(chat_id, target_mid, updated_html, buttons=open_btns, parse_mode="html")
+            return {"status": "accepted", "wxid": resolved_wxid, "remark": final_remark, "toast": "✅ 已通过好友验证"}
+        except WeChatdError as exc:
+            return {"status": "error", "error": exc.code, "message": exc.message, "toast": f"⚠️ {exc.message[:60]}", "alert": True}
+        finally:
+            self._friend_req_inflight.discard(tok)
+
+    async def handle_friend_request_callback(
+        self,
+        callback_data: str | bytes,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        """Handle `[✅ 通过验证]` and `[✏️ 通过并设备注]` button clicks (`wxfr:`)."""
+        raw_cb = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
+        if not raw_cb.startswith(FRIEND_REQ_CALLBACK_PREFIX):
+            return {"status": "ignored", "toast": ""}
+
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden", "toast": "⛔ 无权操作好友验证面板", "alert": True}
+
+        body = raw_cb[len(FRIEND_REQ_CALLBACK_PREFIX) :].strip()
+        action, sep, tok = body.partition(":")
+        if not sep or not tok:
+            return {"status": "invalid", "toast": "⚠️ 无效的操作令牌"}
+
+        raw_rec = self.store.get(f"freq:{tok}")
+        if not raw_rec:
+            return {"status": "expired", "toast": "⚠️ 该好友申请记录不存在或已过期", "alert": True}
+        try:
+            rec = json.loads(raw_rec)
+        except ValueError:
+            return {"status": "expired", "toast": "⚠️ 申请记录损坏", "alert": True}
+
+        if rec.get("accepted"):
+            return {"status": "already_accepted", "toast": "✅ 该好友申请已通过"}
+
+        if action == "ok":
+            self._pending_friend_remark.pop(int(sender_id or owner or 0), None)
+            return await self._execute_friend_accept(tok, rec, remark="", chat_id=chat_id, card_msg_id=msg_id)
+
+        if action == "rmk":
+            uid = int(sender_id or owner or 0)
+            self._pending_friend_remark[uid] = (tok, int(chat_id), int(msg_id))
+            nick = escape_html(str(rec.get("nickname") or rec.get("wxid") or "新朋友"))
+            await self.bot.send_message(
+                chat_id,
+                f"✏️ 请直接发送要为 <b>{nick}</b> 设置的微信备注名（发送 <code>/cancel</code> 取消）：",
+                reply_to=msg_id,
+                parse_mode="html",
+            )
+            return {"status": "awaiting_remark", "toast": "✏️ 请输入备注名"}
+
+        return {"status": "unknown", "toast": ""}
+
+    async def handle_private_friend_remark_input(
+        self,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        text: str,
+    ) -> bool:
+        """Consume plain-text private reply when owner is prompted for a friend-accept remark."""
+        if sender_id is None:
+            return False
+        pending = self._pending_friend_remark.get(int(sender_id))
+        if pending is None:
+            return False
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        if clean.lower() in ("/cancel", "取消"):
+            self._pending_friend_remark.pop(int(sender_id), None)
+            await self.bot.send_message(chat_id, "已取消备注输入，你仍可随时点击原卡片按钮通过验证。")
+            return True
+        if clean.startswith("/"):
+            return False
+
+        self._pending_friend_remark.pop(int(sender_id), None)
+        tok, card_chat, card_mid = pending
+        raw_rec = self.store.get(f"freq:{tok}")
+        if not raw_rec:
+            await self.bot.send_message(chat_id, "⚠️ 该好友申请记录已过期。")
+            return True
+        rec = json.loads(raw_rec)
+        res = await self._execute_friend_accept(tok, rec, remark=clean, chat_id=card_chat, card_msg_id=card_mid)
+        if res.get("status") == "accepted":
+            await self.bot.send_message(
+                chat_id,
+                f"✅ 已通过 <b>{escape_html(str(rec.get('nickname') or ''))}</b> 的好友验证，备注设为：<code>{escape_html(clean)}</code>",
+                parse_mode="html",
+            )
+        else:
+            await self.bot.send_message(
+                chat_id,
+                f"❌ 通过好友申请失败：<code>{escape_html(str(res.get('message') or res.get('toast') or '未知错误'))}</code>",
+                parse_mode="html",
+            )
+        return True
+
+    async def accept_friend_by_command(
+        self,
+        *,
+        key: str,
+        remark: str,
+        chat_id: int,
+    ) -> str:
+        """Accept a friend request via `/accept <tok|request_id|wxid|nickname> [remark]`."""
+        clean_key = (key or "").strip()
+        if not clean_key:
+            return "用法：<code>/accept 申请码 [备注名]</code>（也可以直接点击好友申请卡片上的按钮）"
+
+        tok = clean_key
+        if clean_key.startswith("fr_"):
+            mapped_tok = self.store.get(f"freq_id:{clean_key}")
+            if mapped_tok:
+                tok = mapped_tok
+        raw_rec = self.store.get(f"freq:{tok}")
+        if raw_rec:
+            rec = json.loads(raw_rec)
+            res = await self._execute_friend_accept(tok, rec, remark=remark, chat_id=chat_id)
+            if res.get("status") == "accepted":
+                rmk_s = f"（备注：<code>{escape_html(remark)}</code>）" if remark else ""
+                return f"✅ 已通过 <b>{escape_html(str(rec.get('nickname') or tok))}</b> 的好友验证{rmk_s}"
+            return f"❌ 通过好友申请失败：<code>{escape_html(str(res.get('message') or res.get('toast') or '失败'))}</code>"
+
+        # Fallback: direct wxid or nickname passed to `/accept`
+        try:
+            is_wxid = clean_key.startswith(("wxid_", "v3_"))
+            res = await self.wechat.accept_friend(
+                wxid=clean_key if is_wxid else "",
+                nickname="" if is_wxid else clean_key,
+                remark=remark.strip(),
+            )
+            rmk_s = f"（备注：<code>{escape_html(remark)}</code>）" if remark else ""
+            return f"✅ 已通过 <b>{escape_html(str(res.get('nickname') or clean_key))}</b> 的好友验证{rmk_s}"
+        except WeChatdError as exc:
+            return f"❌ 通过好友申请失败：<code>{escape_html(exc.message)}</code>"
+
+    # --- active WeChat Pat (`/pat` & `👋` Emoji Reaction) ------------------
+    async def handle_pat_command(
+        self,
+        *,
+        tg_chat: int,
+        cmd_msg_id: int,
+        tg_topic: int = 0,
+        reply_to_msg_id: int | None = None,
+        side: str = "user",
+    ) -> dict[str, Any]:
+        """Trigger WeChat native '拍一拍' on the replied message sender (or 1v1 peer)."""
+        if cmd_msg_id > 0 and not self._claim_bounded_pair(self._handled_pat_cmds, tg_chat, cmd_msg_id):
+            return {"status": "duplicate"}
+
+        thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+        if not thread_id:
+            noun = "话题" if tg_topic > 0 else "群"
+            await self.bot.send_message(
+                tg_chat,
+                f"这个{noun}还没有绑定微信会话，发送 <code>/link</code> 绑定。",
+                reply_to=cmd_msg_id if cmd_msg_id > 0 else None,
+                parse_mode="html",
+            )
+            return {"status": "unlinked"}
+
+        effective_reply = (
+            int(reply_to_msg_id)
+            if (reply_to_msg_id is not None and int(reply_to_msg_id) > 0 and int(reply_to_msg_id) != int(tg_topic))
+            else None
+        )
+        wx_msg = ""
+        wx_svr = ""
+        if effective_reply:
+            alt_side = "bot" if side == "user" else "user"
+            entry = self.store.wx_entry_for_tg(tg_chat, effective_reply, side=side) or self.store.wx_entry_for_tg(
+                tg_chat, effective_reply, side=alt_side
+            )
+            if not entry:
+                await self._report_recall_issue(
+                    tg_chat,
+                    "找不到这条消息对应的微信记录，无法拍一拍",
+                    reply_to=cmd_msg_id if cmd_msg_id > 0 else None,
+                    topic=tg_topic,
+                )
+                return {"status": "not_mapped"}
+            wx_msg = str(entry[1] or "")
+            wx_svr = str(entry[2] or "")
+        elif thread_id.endswith("@chatroom"):
+            await self._report_recall_issue(
+                tg_chat,
+                "微信群聊内请先回复要拍一拍的那条群友消息，再发送 /pat",
+                reply_to=cmd_msg_id if cmd_msg_id > 0 else None,
+                topic=tg_topic,
+            )
+            return {"status": "reply_required"}
+
+        self._recent_tg_pats[thread_id] = time.monotonic() + 10.0
+        try:
+            res = await self.wechat.pat_message(thread_id, msg_uid=wx_msg, svr_id=wx_svr)
+        except WeChatdError as exc:
+            self._recent_tg_pats.pop(thread_id, None)
+            await self._report_recall_issue(
+                tg_chat,
+                exc.message,
+                reply_to=cmd_msg_id if cmd_msg_id > 0 else None,
+                topic=tg_topic,
+            )
+            return {"status": "failed", "error": exc.code, "message": exc.message}
+
+        pat_svr = str(res.get("svr_id") or "")
+        if pat_svr:
+            self.store.add_sent(thread_id, pat_svr)
+
+        if cmd_msg_id > 0:
+            if self.user_ready and self.user is not None and hasattr(self.user, "delete_messages"):
+                with contextlib.suppress(Exception):
+                    await self.user.delete_messages(tg_chat, [cmd_msg_id])
+            elif hasattr(self.bot, "delete_messages"):
+                with contextlib.suppress(Exception):
+                    await self.bot.delete_messages(tg_chat, [cmd_msg_id])
+
+        pat_txt = str(res.get("text") or "").strip() or f"拍了拍 {self.contact_display_name(thread_id)}"
+        kw: dict[str, Any] = {"silent": True, "parse_mode": "html"}
+        if effective_reply:
+            kw["reply_to"] = effective_reply
+        elif tg_topic > 0:
+            kw["reply_to"] = tg_topic
+        await self.bot.send_message(tg_chat, format_pat(pat_txt), **kw)
+        return {"status": "patted", "text": pat_txt}
+
+    async def handle_tg_reaction(
+        self,
+        *,
+        tg_chat: int,
+        tg_msg_id: int,
+        emoji: str,
+        sender_id: int | None,
+    ) -> dict[str, Any]:
+        """Trigger WeChat native '拍一拍' when owner adds a `👋` Emoji Reaction to a bridged message."""
+        if not self.config.pat_on_reaction or emoji != "👋":
+            return {"status": "ignored"}
+        owner = self.store.owner
+        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+            return {"status": "forbidden"}
+        if not self._claim_bounded_pair(self._handled_reaction_pats, tg_chat, tg_msg_id):
+            return {"status": "duplicate"}
+
+        entry = self.store.wx_entry_for_tg(tg_chat, tg_msg_id, side="bot") or self.store.wx_entry_for_tg(
+            tg_chat, tg_msg_id, side="user"
+        )
+        if not entry:
+            return {"status": "not_mapped"}
+        thread_id, wx_msg_opt, wx_svr_opt = entry
+        self._recent_tg_pats[thread_id] = time.monotonic() + 10.0
+        try:
+            res = await self.wechat.pat_message(
+                thread_id,
+                msg_uid=str(wx_msg_opt or ""),
+                svr_id=str(wx_svr_opt or ""),
+            )
+            pat_svr = str(res.get("svr_id") or "")
+            if pat_svr:
+                self.store.add_sent(thread_id, pat_svr)
+            return {"status": "patted", "text": str(res.get("text") or "")}
+        except WeChatdError as exc:
+            self._recent_tg_pats.pop(thread_id, None)
+            return {"status": "failed", "error": exc.code, "message": exc.message}
+
+    # --- Telegram MessageEdited -> atomic WeChat recall + resend ----------
+    async def handle_tg_edit(
+        self,
+        *,
+        tg_chat: int,
+        tg_msg_id: int,
+        new_text: str,
+        tg_topic: int = 0,
+        reply_to_msg_id: int | None = None,
+        reply_sender_name: str = "",
+        reply_text: str = "",
+        side: str = "user",
+        has_media: bool = False,
+        is_forwarded: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically recall an eligible self-sent WeChat text message and resend `new_text` on Telegram edit."""
+        if not self.config.auto_replace_on_edit or is_forwarded or has_media:
+            return {"status": "ignored"}
+        raw = (new_text or "").strip()
+        if not raw or raw.startswith("/") or raw.lstrip().startswith("//"):
+            return {"status": "ignored"}
+
+        thread_id = self.resolve_thread_for_tg(tg_chat, tg_topic)
+        if not thread_id:
+            return {"status": "unlinked"}
+
+        alt_side = "bot" if side == "user" else "user"
+        entry = self.store.wx_entry_for_tg(tg_chat, tg_msg_id, side=side) or self.store.wx_entry_for_tg(
+            tg_chat, tg_msg_id, side=alt_side
+        )
+        if not entry:
+            return {"status": "not_mapped"}
+        mapped_thread, wx_msg_opt, wx_svr_opt = entry
+        if mapped_thread != thread_id:
+            thread_id = mapped_thread
+        wx_msg = str(wx_msg_opt or "")
+        wx_svr = str(wx_svr_opt or "")
+        if not wx_svr or not self.store.is_sent(thread_id, wx_svr):
+            return {"status": "not_sender"}
+
+        norm_new = self._normalize_outgoing_text(new_text)
+        prev_snip = self._msg_snippets.get((int(tg_chat), int(tg_msg_id)))
+        if prev_snip is not None and self._normalize_outgoing_text(prev_snip[1]) == norm_new:
+            # Ignore spurious UpdateEditMessage triggered when Telegram attaches a link webpage preview!
+            return {"status": "unchanged"}
+
+        edit_key = (int(tg_chat), int(tg_msg_id), norm_new)
+        if edit_key in self._handled_tg_edits:
+            return {"status": "duplicate"}
+        self._handled_tg_edits[edit_key] = None
+        while len(self._handled_tg_edits) > 1000:
+            self._handled_tg_edits.popitem(last=False)
+
+        saved_ctx = self._outgoing_reply_ctx.get((int(tg_chat), int(tg_msg_id)))
+        eff_reply_id = reply_to_msg_id if reply_to_msg_id is not None else (saved_ctx[0] if saved_ctx else None)
+        eff_reply_sender = reply_sender_name or (saved_ctx[1] if saved_ctx else "")
+        eff_reply_text = reply_text or (saved_ctx[2] if saved_ctx else "")
+
+        quote_prefix = self._build_reply_quote_prefix(
+            tg_chat,
+            eff_reply_id,
+            reply_sender_name=eff_reply_sender,
+            reply_text=eff_reply_text,
+        )
+        r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, eff_reply_id)
+        mentions = await self._extract_group_mentions(thread_id, norm_new)
+
+        tag = (thread_id, wx_svr)
+        if len(self._tg_recalls) > 500:
+            self._tg_recalls.clear()
+        self._tg_recalls.add(tag)
+        self._recent_tg_recall_threads[thread_id] = time.monotonic() + 15.0
+        inflight_ev = self._begin_inflight_send(thread_id)
+        try:
+            res = await self.wechat.replace_text(
+                thread_id,
+                norm_new,
+                msg_uid=wx_msg,
+                svr_id=wx_svr,
+                quote_prefix=quote_prefix,
+                reply_msg_uid=r_uid,
+                reply_svr_id=r_svr,
+                mentions=mentions,
+            )
+            new_svr = str(res.get("svr_id") or "")
+            new_uid = str(res.get("msg_uid") or "")
+            self._record_outgoing_wx_mapping(
+                tg_chat=tg_chat,
+                tg_msg_id=tg_msg_id,
+                side=side,
+                thread_id=thread_id,
+                msg_uid=new_uid,
+                svr_id=new_svr,
+                text=new_text,
+            )
+            await self._send_recall_notice(
+                tg_chat,
+                thread_id,
+                "已撤回原消息并重发修改内容",
+                tg_topic=tg_topic,
+                reply_to=tg_msg_id,
+            )
+            return {"status": "replaced", "svr_id": new_svr, "msg_uid": new_uid}
+        except WeChatdError as exc:
+            self._tg_recalls.discard(tag)
+            self._recent_tg_recall_threads.pop(thread_id, None)
+            if exc.code == "replace_not_text":
+                return {"status": "ignored", "error": exc.code}
+            if exc.code == "recall_window_expired":
+                warn = "已超过微信 2 分钟撤回时限，编辑内容未同步到微信"
+            else:
+                warn = f"编辑撤回重发失败：{exc.message}"
+            await self._report_recall_issue(tg_chat, warn, reply_to=tg_msg_id, topic=tg_topic)
+            return {"status": "failed", "error": exc.code, "message": warn}
+        finally:
+            self._end_inflight_send(thread_id, inflight_ev)
+
+    async def handle_telethon_edit_event(self, event: Any, *, via_bot: bool = False) -> dict[str, Any]:
+        """Adapter converting Telethon `events.MessageEdited.Event` into `handle_tg_edit`."""
+        msg = event.message
+        tg_chat = int(event.chat_id)
+        tg_msg_id = int(msg.id)
+        await self._ensure_bot_identity()
+        sender_id = getattr(msg, "sender_id", None) or getattr(event, "sender_id", None)
+        if self._bot_id is not None and sender_id == self._bot_id:
+            return {"status": "ignored"}
+        if via_bot:
+            owner = self.store.owner
+            if owner is None or sender_id is None or int(sender_id) != int(owner):
+                return {"status": "ignored"}
+
+        is_forwarded = extract_tg_fwd_info(msg) is not None
+        has_media = any(
+            getattr(msg, attr, None) is not None
+            for attr in ("photo", "video", "document", "voice", "sticker", "geo")
+        )
+        reply_hdr = getattr(msg, "reply_to", None)
+        tg_topic = 0
+        reply_to_msg_id: int | None = None
+        if reply_hdr is not None:
+            if getattr(reply_hdr, "forum_topic", False):
+                tg_topic = int(
+                    getattr(reply_hdr, "reply_to_top_id", None)
+                    or getattr(reply_hdr, "reply_to_msg_id", 0)
+                    or 0
+                )
+                raw_reply = getattr(reply_hdr, "reply_to_msg_id", None)
+                if raw_reply and int(raw_reply) != tg_topic:
+                    reply_to_msg_id = int(raw_reply)
+            else:
+                raw_reply = getattr(reply_hdr, "reply_to_msg_id", None)
+                if raw_reply:
+                    reply_to_msg_id = int(raw_reply)
+
+        return await self.handle_tg_edit(
+            tg_chat=tg_chat,
+            tg_msg_id=tg_msg_id,
+            new_text=str(getattr(msg, "raw_text", "") or ""),
+            tg_topic=tg_topic,
+            reply_to_msg_id=reply_to_msg_id,
+            side="bot" if via_bot else "user",
+            has_media=has_media,
+            is_forwarded=is_forwarded,
+        )
 
     @staticmethod
     def _sender_display_name(sender: Any) -> str:

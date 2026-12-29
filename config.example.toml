@@ -104,8 +104,20 @@ sticker_pack_title_prefix = "微信表情"
 sticker_pack_emoji = "😊"
 # 微信语音消息在 Telegram 底部默认附带「📝 转文字」按钮（点击触发官方微信原生右键转文字并监听 WCDB Field 5 回填；已转写语音直接内联展示）
 voice_stt_button = true
+# 视频号（49/51 finderFeed）作品使用 ISAAC-64 实时流式解密，在 Telegram 内直出可播放 MP4 视频与多图相册（超限或过期无损回退封面卡）
+channels_video_inline = true
+channels_max_inline_mb = 50
+# 同步微信「消息免打扰」会话静默投递（群内收到 @我 / @所有人 自动破除静默响铃）与「手机微信已读自动消除 TG 未读红点」（监听 session.db）
+sync_wechat_mute = true
+sync_read_to_tg = true
+# Telegram 回复消息发往微信时优先触发微信原生右键「引用」（生成 49/57 可点击灰色引用块；滚出可视区自动无损降级为文本引用前缀）
+native_quote_reply = true
 # 在 Telegram 中删除单条自发消息（含手机微信发出同步到 TG 的消息）时自动联动撤回微信消息（批量清历史不触发）
 auto_revoke_on_delete = true
+# 在 Telegram 中编辑 2 分钟撤回窗口内的自发纯文本消息时，单锁原子撤回原消息并重发修改后内容（链接预览附加不误触发）
+auto_replace_on_edit = true
+# 给桥接消息点 👋 表情回应（或回复消息发 /pat）自动触发微信原生「拍一拍」
+pat_on_reaction = true
 # 撤回成功「↩️ 已从微信撤回」静默提示自动清理秒数
 recall_notice_ttl_s = 5.0
 # 单聊实时音视频通话：辅助 TG 小号呼叫主人 Telegram 原生电话的响铃等待超时（秒）
