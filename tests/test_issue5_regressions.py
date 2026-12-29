@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from wechat_box.atspi_tree import AtspiNode
 from wechat_box.sqlcipher_pool import SQLCipherPool
 from wechat_box.watcher.contacts_repo import ContactsRepository
 
@@ -364,3 +365,449 @@ def test_contacts_repo_emits_contact_updated_when_new_named_group_enters_cache_a
     assert [(e[0], e[1]["wxid"], e[1]["nickname"]) for e in events] == [
         ("contact.updated", "88888@chatroom", "后补正式群名")
     ]
+
+
+# ==============================================================================
+# Task 2: UI strict unnamed group navigation, member-count verification & retry
+# ==============================================================================
+
+
+def _make_unnamed_group_ui_tree(
+    active_title: str,
+    *,
+    sibling_count_text: str = "",
+    session_items: list[tuple[str, bool]] | None = None,
+    search_candidates: list[str] | None = None,
+) -> AtspiNode:
+    """Build realistic WeChat 4.x 1280x800 workspace tree with optional session list, sibling count, and search list."""
+    children: list[AtspiNode] = [
+        AtspiNode(role="push button", name="聊天", bounds=(10, 80, 40, 40)),
+        AtspiNode(
+            role="entry",
+            name="搜索",
+            bounds=(80, 20, 200, 30),
+            states=frozenset({"visible", "showing", "editable"}),
+        ),
+        AtspiNode(
+            role="label",
+            name=active_title,
+            text=active_title,
+            bounds=(340, 24, 240, 28),
+            states=frozenset({"visible", "showing"}),
+        ),
+        AtspiNode(
+            role="list",
+            name="消息",
+            bounds=(310, 72, 950, 520),
+            states=frozenset({"visible", "showing"}),
+        ),
+        AtspiNode(
+            role="text",
+            name="输入",
+            bounds=(340, 620, 860, 110),
+            states=frozenset({"visible", "showing", "editable"}),
+        ),
+        AtspiNode(
+            role="push button",
+            name="发送(S)",
+            bounds=(1140, 740, 80, 34),
+            states=frozenset({"visible", "showing"}),
+        ),
+    ]
+    if sibling_count_text:
+        children.append(
+            AtspiNode(
+                role="label",
+                name=sibling_count_text,
+                text=sibling_count_text,
+                bounds=(590, 24, 52, 28),
+                states=frozenset({"visible", "showing"}),
+            )
+        )
+    if session_items is not None:
+        s_nodes: list[AtspiNode] = []
+        for idx, (s_title, is_sel) in enumerate(session_items):
+            st = {"visible", "showing"}
+            if is_sel:
+                st.add("selected")
+            s_nodes.append(
+                AtspiNode(
+                    role="list item",
+                    name=f"{s_title}\n最近消息",
+                    text=f"{s_title}\n最近消息",
+                    bounds=(70, 80 + idx * 60, 220, 54),
+                    states=frozenset(st),
+                )
+            )
+        children.append(
+            AtspiNode(
+                role="list",
+                name="会话",
+                bounds=(65, 70, 235, 680),
+                states=frozenset({"visible", "showing"}),
+                children=s_nodes,
+            )
+        )
+    if search_candidates is not None:
+        c_nodes = [
+            AtspiNode(
+                role="list item",
+                name=cand,
+                text=cand,
+                bounds=(75, 90 + idx * 48, 215, 42),
+                states=frozenset({"visible", "showing"}),
+            )
+            for idx, cand in enumerate(search_candidates)
+        ]
+        children.append(
+            AtspiNode(
+                role="list",
+                name="搜索结果",
+                bounds=(70, 65, 230, 500),
+                states=frozenset({"visible", "showing"}),
+                children=c_nodes,
+            )
+        )
+    return AtspiNode(
+        role="frame",
+        name="微信",
+        bounds=(0, 0, 1280, 800),
+        states=frozenset({"visible", "showing", "active"}),
+        children=children,
+    )
+
+
+def test_title_count_extraction_and_member_count_matching() -> None:
+    from wechat_box.ui.locators_chat import read_active_chat_member_count
+    from wechat_box.ui.models import extract_group_title_count, titles_match
+
+    assert extract_group_title_count("甲、乙、丙 (4)") == 4
+    assert extract_group_title_count("甲、乙（12）") == 12
+    assert extract_group_title_count("普通好友") is None
+
+    # Same synthesized title with different group counts MUST be rejected
+    assert titles_match("甲、乙、丙 (6)", ["甲、乙、丙"], expected_member_count=6) is True
+    assert titles_match("甲、乙、丙 (9)", ["甲、乙、丙"], expected_member_count=6) is False
+
+    # Trailing digits inside a member's own nickname ("乙(2)") must not collide with group member count
+    assert titles_match("甲、乙(2) (3)", ["甲、乙(2)"], expected_member_count=3) is True
+    assert titles_match("甲、乙 (3)", ["甲、乙(2)"], expected_member_count=3) is False
+    assert (
+        titles_match(
+            "甲、乙(2)",
+            ["甲、乙(2)"],
+            expected_member_count=3,
+            require_member_count=False,
+        )
+        is True
+    )
+
+    # require_member_count enforces count presence (either inline or via sibling header label)
+    assert (
+        titles_match(
+            "甲、乙、丙",
+            ["甲、乙、丙"],
+            expected_member_count=4,
+            require_member_count=True,
+        )
+        is False
+    )
+    assert (
+        titles_match(
+            "甲、乙、丙",
+            ["甲、乙、丙"],
+            expected_member_count=4,
+            require_member_count=True,
+            actual_member_count=4,
+        )
+        is True
+    )
+
+    # Truncated title in top bar must fail closed
+    assert titles_match("甲、乙、丙... (6)", ["甲、乙、丙、丁、戊"], expected_member_count=6) is False
+
+    # Sibling "(6)" header node detection
+    tree_sibling = _make_unnamed_group_ui_tree("甲、乙、丙、丁、戊", sibling_count_text="(6)")
+    assert read_active_chat_member_count(tree_sibling, "甲、乙、丙、丁、戊") == 6
+
+
+@pytest.mark.asyncio
+async def test_ui_unnamed_group_sends_via_unique_visible_session_and_rejects_count_or_row_mismatch() -> None:
+    from wechat_box.ui_queue import UIQueue, UIQueueError
+    from wechat_box.x11_input import JitterConfig
+
+    temp_title = "甲群名片、乙备注、丙"
+    target_dict: dict[str, Any] = {
+        "thread_id": "11111@chatroom",
+        "search_term": temp_title,
+        "expected_titles": [temp_title],
+        "is_group": True,
+        "unique_display_title": temp_title,
+        "is_temporary_title": True,
+        "expected_member_count": 4,
+        "require_member_count": False,
+        "ambiguous_reason": "",
+    }
+
+    # Case 1: Left-pane unique click -> right-pane header shows "(4)" & selected row matches -> send succeeds
+    ui_state: dict[str, Any] = {
+        "simulate_switch": True,
+        "tree": _make_unnamed_group_ui_tree(
+            "文件传输助手",
+            session_items=[("文件传输助手", True), (temp_title, False)],
+        ),
+    }
+    actions: list[str] = []
+
+    class _X11:
+        async def set_clipboard_text(self, text: str) -> None:
+            actions.append(f"clip:{text}")
+
+        async def hotkey(self, *keys: str) -> None:
+            actions.append("hotkey:" + "+".join(keys))
+
+        async def key_press(self, key: str) -> None:
+            actions.append(f"key:{key}")
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            actions.append(f"click:{x},{y}")
+            # Clicking the second session item (y around 140..194) switches active header to target (4)
+            if ui_state["simulate_switch"] and 65 <= x <= 300 and 130 <= y <= 200:
+                ui_state["tree"] = _make_unnamed_group_ui_tree(
+                    f"{temp_title} (4)",
+                    session_items=[("文件传输助手", False), (temp_title, True)],
+                )
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return ui_state["tree"]
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str, *, force_refresh: bool = False) -> dict[str, Any]:
+            return dict(target_dict)
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 100
+
+        async def wait_for_outbound_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"local_id": 101, "svr_id": "5001", "msg_uid": "11111@chatroom:101"}
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        title_verify_retries=1,
+        title_verify_interval_ms=0.0,
+    )
+    res = await q.send_text("11111@chatroom", "测试临时群发送")
+    assert res["ok"] is True
+    assert "hotkey:ctrl+f" not in actions
+    assert "clip:测试临时群发送" in actions
+
+    # Case 2: Active top-bar shows "(9)" instead of expected "(4)" -> MUST abort without pasting!
+    actions.clear()
+    ui_state["tree"] = _make_unnamed_group_ui_tree(
+        f"{temp_title} (9)",
+        session_items=[(temp_title, True)],
+    )
+    with pytest.raises(UIQueueError) as exc_wrong_cnt:
+        await q.send_text("11111@chatroom", "绝不能发出去")
+    assert exc_wrong_cnt.value.code == "target_mismatch"
+    assert "clip:绝不能发出去" not in actions
+
+    # Case 3: Header matches "(4)" but left-pane selected row remains stuck on ANOTHER session -> MUST abort!
+    actions.clear()
+    ui_state["simulate_switch"] = False
+    ui_state["tree"] = _make_unnamed_group_ui_tree(
+        f"{temp_title} (4)",
+        session_items=[("另一个群", True), (temp_title, False)],
+    )
+    with pytest.raises(UIQueueError) as exc_wrong_sel:
+        await q.send_text("11111@chatroom", "绝不能发出去2")
+    assert exc_wrong_sel.value.code == "target_mismatch"
+    assert "clip:绝不能发出去2" not in actions
+
+
+@pytest.mark.asyncio
+async def test_ui_unnamed_group_blocks_ambiguous_target_and_disables_ctrl_f_substring_or_blind_return() -> None:
+    from wechat_box.ui_queue import UIQueue, UIQueueError
+    from wechat_box.x11_input import JitterConfig
+
+    actions: list[str] = []
+    current_target: dict[str, Any] = {
+        "thread_id": "11111@chatroom",
+        "search_term": "",
+        "expected_titles": [],
+        "is_group": True,
+        "unique_display_title": "",
+        "is_temporary_title": True,
+        "expected_member_count": 3,
+        "require_member_count": True,
+        "ambiguous_reason": "duplicate_temporary_title",
+    }
+    ui_state = {
+        "tree": _make_unnamed_group_ui_tree(
+            "文件传输助手",
+            search_candidates=["张三、李四、王五"],
+        )
+    }
+
+    class _X11:
+        async def set_clipboard_text(self, text: str) -> None:
+            actions.append(f"clip:{text}")
+
+        async def hotkey(self, *keys: str) -> None:
+            actions.append("hotkey:" + "+".join(keys))
+
+        async def key_press(self, key: str) -> None:
+            actions.append(f"key:{key}")
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            actions.append(f"click:{x},{y}")
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return ui_state["tree"]
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str, *, force_refresh: bool = False) -> dict[str, Any]:
+            return dict(current_target)
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 1
+
+        async def wait_for_outbound_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"local_id": 2, "svr_id": "2", "msg_uid": "11111@chatroom:2"}
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        title_verify_retries=1,
+        title_verify_interval_ms=0.0,
+    )
+
+    # Subcase A: ambiguous_reason non-empty -> aborts before touching X11 at all
+    with pytest.raises(UIQueueError) as exc_amb:
+        await q.send_text("11111@chatroom", "msg")
+    assert exc_amb.value.code == "target_mismatch"
+    assert actions == []
+
+    # Subcase B: Ctrl+F search only finds superstring "张三、李四、王五" for "张三、李四"
+    # Must NOT substring-match and must NOT press Return to blindly confirm top search hit!
+    current_target = {
+        "thread_id": "11111@chatroom",
+        "search_term": "张三、李四",
+        "expected_titles": ["张三、李四"],
+        "is_group": True,
+        "unique_display_title": "",
+        "is_temporary_title": True,
+        "expected_member_count": 3,
+        "require_member_count": False,
+        "ambiguous_reason": "",
+    }
+    with pytest.raises(UIQueueError) as exc_sub:
+        await q.send_text("11111@chatroom", "msg")
+    assert exc_sub.value.code == "target_mismatch"
+    assert "key:Return" not in actions
+    assert "clip:msg" not in actions
+
+    # Subcase C: Ctrl+F search finds TWO identical exact candidates "张三、李四" -> ambiguous, no Return/click
+    actions.clear()
+    ui_state["tree"] = _make_unnamed_group_ui_tree(
+        "文件传输助手",
+        search_candidates=["张三、李四", "张三、李四"],
+    )
+    with pytest.raises(UIQueueError) as exc_dup_cand:
+        await q.send_text("11111@chatroom", "msg")
+    assert exc_dup_cand.value.code == "target_mismatch"
+    assert "key:Return" not in actions
+    assert "clip:msg" not in actions
+
+
+@pytest.mark.asyncio
+async def test_ui_unnamed_group_reresolves_once_when_group_was_just_renamed() -> None:
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    resolve_calls: list[bool] = []
+    ui_state = {
+        "tree": _make_unnamed_group_ui_tree(
+            "刚设置的正式群名 (3)",
+            session_items=[("刚设置的正式群名", True)],
+        )
+    }
+    actions: list[str] = []
+
+    class _X11:
+        async def set_clipboard_text(self, text: str) -> None:
+            actions.append(f"clip:{text}")
+
+        async def hotkey(self, *keys: str) -> None:
+            actions.append("hotkey:" + "+".join(keys))
+
+        async def key_press(self, key: str) -> None:
+            actions.append(f"key:{key}")
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            actions.append(f"click:{x},{y}")
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return ui_state["tree"]
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str, *, force_refresh: bool = False) -> dict[str, Any]:
+            resolve_calls.append(force_refresh)
+            if not force_refresh:
+                return {
+                    "thread_id": "11111@chatroom",
+                    "search_term": "张三、李四",
+                    "expected_titles": ["张三、李四"],
+                    "is_group": True,
+                    "unique_display_title": "张三、李四",
+                    "is_temporary_title": True,
+                    "expected_member_count": 3,
+                    "require_member_count": False,
+                    "ambiguous_reason": "",
+                }
+            return {
+                "thread_id": "11111@chatroom",
+                "search_term": "刚设置的正式群名",
+                "expected_titles": ["刚设置的正式群名"],
+                "is_group": True,
+                "unique_display_title": "刚设置的正式群名",
+            }
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 50
+
+        async def wait_for_outbound_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"local_id": 51, "svr_id": "9001", "msg_uid": "11111@chatroom:51"}
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        title_verify_retries=1,
+        title_verify_interval_ms=0.0,
+    )
+    res = await q.send_text("11111@chatroom", "改名后立刻发送成功")
+    assert res["ok"] is True
+    assert resolve_calls == [False, True]
+    assert "clip:改名后立刻发送成功" in actions

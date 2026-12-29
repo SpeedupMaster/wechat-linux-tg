@@ -46,7 +46,10 @@ from wechat_box.ui.locators_chat import (
     is_media_preview_window_open,
     is_search_overlay_active,
     list_chat_message_rows,
+    read_active_chat_member_count,
     read_active_chat_title,
+    read_selected_session_title,
+    read_sibling_header_member_count,
 )
 from wechat_box.ui.locators_moments import (
     find_chats_nav_button,
@@ -74,6 +77,7 @@ from wechat_box.ui.models import (
     _collect_visible_texts,
     _contains_any,
     child_in_chat_pane,
+    extract_group_title_count,
     normalize_chat_title,
     titles_match,
 )
@@ -113,6 +117,7 @@ __all__ = [
     "detect_login_state",
     "detect_logout_reason",
     "detect_messages_viewport_bounds",
+    "extract_group_title_count",
     "find_chat_bubble_pillow",
     "find_chat_input_box",
     "find_chat_message_bubble",
@@ -161,7 +166,10 @@ __all__ = [
     "list_chat_message_rows",
     "match_template_pillow",
     "normalize_chat_title",
+    "read_active_chat_member_count",
     "read_active_chat_title",
+    "read_selected_session_title",
+    "read_sibling_header_member_count",
     "refine_bubble_point_in_rows_pillow",
     "titles_match",
 ]

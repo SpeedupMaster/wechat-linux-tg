@@ -11,6 +11,8 @@ from wechat_box.protocols import AtspiBackend
 
 # Trailing group member count suffix: "项目群 (28)", "测试群(12)", "项目群（28）"
 _GROUP_COUNT_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
+_GROUP_COUNT_CAPTURE_RE = re.compile(r"\s*[\(（]\s*(\d+)\s*[\)）]\s*$")
+_STANDALONE_GROUP_COUNT_RE = re.compile(r"^\s*[\(（]\s*(\d+)\s*[\)）]\s*$")
 
 _INPUT_ROLES: frozenset[str] = frozenset(
     {
@@ -139,20 +141,70 @@ class VoipWindowSnapshot:
     switch_voice_button: AtspiNode | None = None
 
 
+def extract_group_title_count(raw_title: str | None) -> int | None:
+    """Extract trailing group member count `(N)` / `（N）` from a chat header title, if present."""
+    if not raw_title or not raw_title.strip():
+        return None
+    m = _GROUP_COUNT_CAPTURE_RE.search(raw_title.strip())
+    if m is None:
+        return None
+    return int(m.group(1))
+
+
 def normalize_chat_title(raw_title: str) -> str:
     """Strip surrounding whitespace and trailing group member counts like '项目群 (28)'."""
     cleaned = raw_title.strip()
     return _GROUP_COUNT_RE.sub("", cleaned).strip()
 
 
-def titles_match(actual_title: str | None, expected_titles: Sequence[str]) -> bool:
+def titles_match(
+    actual_title: str | None,
+    expected_titles: Sequence[str],
+    *,
+    expected_member_count: int | None = None,
+    require_member_count: bool = False,
+    actual_member_count: int | None = None,
+) -> bool:
     """Compare the active chat top-bar title against expected contact/group titles.
 
     Supports both exact matches ('测试群 (12)') and normalized matches ('测试群').
+    When `expected_member_count` or `require_member_count` is specified (for temporary-title
+    unnamed groups), enforces exact un-normalized expected base matching plus member-count checks.
     """
     if not actual_title or not actual_title.strip():
         return False
     actual_clean = actual_title.strip()
+
+    if expected_member_count is not None or require_member_count:
+        for exp in expected_titles:
+            if not exp or not exp.strip():
+                continue
+            exp_clean = exp.strip()
+            if actual_clean == exp_clean:
+                # No extra trailing `(N)` appended beyond `exp_clean` itself (protects nicknames ending in `(2)`).
+                if actual_member_count is not None:
+                    if expected_member_count is not None and actual_member_count != expected_member_count:
+                        continue
+                    return True
+                if require_member_count:
+                    continue
+                return True
+
+            m = _GROUP_COUNT_CAPTURE_RE.search(actual_clean)
+            if m is None:
+                continue
+            inline_count = int(m.group(1))
+            stripped_base = actual_clean[: m.start()].strip()
+            if stripped_base != exp_clean:
+                continue
+            if expected_member_count is not None:
+                if inline_count != expected_member_count:
+                    continue
+                if actual_member_count is not None and actual_member_count != expected_member_count:
+                    continue
+            return True
+        return False
+
     actual_norm = normalize_chat_title(actual_clean)
     for exp in expected_titles:
         if not exp or not exp.strip():
@@ -198,11 +250,14 @@ __all__ = [
     "AtspiNode",
     "VoipWindowSnapshot",
     "_CLICKABLE_ITEM_ROLES",
+    "_GROUP_COUNT_CAPTURE_RE",
     "_GROUP_COUNT_RE",
     "_INPUT_ROLES",
+    "_STANDALONE_GROUP_COUNT_RE",
     "_collect_visible_texts",
     "_contains_any",
     "child_in_chat_pane",
+    "extract_group_title_count",
     "normalize_chat_title",
     "titles_match",
 ]

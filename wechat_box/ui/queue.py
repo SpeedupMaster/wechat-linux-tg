@@ -73,6 +73,8 @@ from wechat_box.ui.locators_chat import (
     is_context_menu_open,
     list_chat_message_rows,
     read_active_chat_title,
+    read_selected_session_title,
+    read_sibling_header_member_count,
 )
 from wechat_box.ui.locators_moments import (
     find_chats_nav_button,
@@ -716,6 +718,8 @@ class UIQueue:
         candidates: list[AtspiNode],
         expected_titles: list[str],
         search_term: str,
+        *,
+        exact_unique_only: bool = False,
     ) -> AtspiNode | None:
         if not candidates:
             return None
@@ -723,6 +727,15 @@ class UIQueue:
         def _cand_title(node: AtspiNode) -> str:
             raw = node.display_text
             return raw.splitlines()[0].strip() if raw else ""
+
+        if exact_unique_only:
+            exact_hits = [
+                cand
+                for cand in candidates
+                if (t := _cand_title(cand))
+                and any(t == exp.strip() for exp in expected_titles if exp and exp.strip())
+            ]
+            return exact_hits[0] if len(exact_hits) == 1 else None
 
         for cand in candidates:
             title = _cand_title(cand)
@@ -738,6 +751,69 @@ class UIQueue:
             if any(exp.strip().lower() in title_l for exp in expected_titles if exp.strip()):
                 return cand
         return None
+
+    def _target_matches_workspace(
+        self,
+        root: AtspiNode,
+        actual_title: str | None,
+        expected_titles: Sequence[str],
+        *,
+        target: dict[str, Any] | None = None,
+        check_selected_row: bool = True,
+    ) -> bool:
+        is_temp = bool(target and target.get("is_temporary_title"))
+        if not is_temp:
+            return titles_match(actual_title, expected_titles)
+
+        assert target is not None
+        exp_count_raw = target.get("expected_member_count")
+        exp_count = int(exp_count_raw) if isinstance(exp_count_raw, (int, float)) and int(exp_count_raw) > 0 else None
+        req_count = bool(target.get("require_member_count"))
+        sibling_count = read_sibling_header_member_count(root)
+        if not titles_match(
+            actual_title,
+            expected_titles,
+            expected_member_count=exp_count,
+            require_member_count=req_count,
+            actual_member_count=sibling_count,
+        ):
+            return False
+
+        if check_selected_row:
+            selected_row = read_selected_session_title(root)
+            if selected_row and not any(
+                selected_row == exp.strip() for exp in expected_titles if exp and exp.strip()
+            ):
+                return False
+        return True
+
+    def _try_reresolve_temporary_target(self, target: dict[str, Any]) -> bool:
+        """Force-refresh contacts once when an unnamed group was just renamed or changed membership."""
+        thread_id = str(target.get("thread_id") or "").strip()
+        if not thread_id:
+            return False
+        resolve_fn = getattr(self._watcher, "resolve_contact_target", None)
+        if not callable(resolve_fn):
+            return False
+        refresh_fn = getattr(self._watcher, "_refresh_contacts_if_needed", None)
+        try:
+            refreshed = resolve_fn(thread_id, force_refresh=True)
+        except TypeError:
+            if callable(refresh_fn):
+                refresh_fn(force=True)
+            refreshed = resolve_fn(thread_id)
+        if not isinstance(refreshed, dict) or refreshed.get("ambiguous_reason"):
+            return False
+        changed = (
+            refreshed.get("expected_titles") != target.get("expected_titles")
+            or refreshed.get("expected_member_count") != target.get("expected_member_count")
+            or bool(refreshed.get("is_temporary_title")) != bool(target.get("is_temporary_title"))
+        )
+        if not changed:
+            return False
+        target.clear()
+        target.update(refreshed)
+        return True
 
     async def _read_workspace_with_deep_title_fallback(
         self,
@@ -770,21 +846,23 @@ class UIQueue:
         *,
         max_wait_sec: float,
         poll_step_sec: float = 0.035,
+        target: dict[str, Any] | None = None,
     ) -> tuple[AtspiNode, str | None, bool]:
+        need_chats = bool(target and target.get("is_temporary_title"))
         deadline = time.monotonic() + max(0.0, max_wait_sec)
         while True:
-            root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
+            root = await self._require_workspace_root(include_messages=False, include_chats_list=need_chats)
             actual = read_active_chat_title(root)
-            if titles_match(actual, expected_titles):
+            if self._target_matches_workspace(root, actual, expected_titles, target=target):
                 return root, actual, True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if actual is None:
                     root, actual = await self._read_workspace_with_deep_title_fallback(
                         include_messages=False,
-                        include_chats_list=False,
+                        include_chats_list=need_chats,
                     )
-                    if titles_match(actual, expected_titles):
+                    if self._target_matches_workspace(root, actual, expected_titles, target=target):
                         return root, actual, True
                 return root, actual, False
             await asyncio.sleep(min(poll_step_sec, remaining))
@@ -794,8 +872,40 @@ class UIQueue:
         target: dict[str, Any],
         *,
         include_messages: bool = False,
+        _allow_reresolve: bool = True,
     ) -> AtspiNode:
         """Switch to the target chat if needed and enforce mandatory top-bar verification with retries."""
+        was_temp = bool(target.get("is_temporary_title"))
+        try:
+            return await self._ensure_active_chat_once(target, include_messages=include_messages)
+        except UIQueueError as exc:
+            if was_temp and _allow_reresolve and exc.code == "target_mismatch":
+                if self._try_reresolve_temporary_target(target):
+                    return await self._ensure_active_chat(
+                        target,
+                        include_messages=include_messages,
+                        _allow_reresolve=False,
+                    )
+            raise
+
+    async def _ensure_active_chat_once(
+        self,
+        target: dict[str, Any],
+        *,
+        include_messages: bool = False,
+    ) -> AtspiNode:
+        is_temp = bool(target.get("is_temporary_title"))
+        ambiguous_reason = str(target.get("ambiguous_reason") or "").strip()
+        if is_temp and ambiguous_reason and self._strict_title_verify:
+            raise UIQueueError(
+                "target_mismatch",
+                f"Unnamed group target {target.get('thread_id')!r} cannot be safely verified ({ambiguous_reason})",
+                details={
+                    "thread_id": target.get("thread_id"),
+                    "ambiguous_reason": ambiguous_reason,
+                },
+            )
+
         expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
         search_term = str(target.get("search_term") or "").strip()
         if not expected_titles and search_term:
@@ -814,7 +924,7 @@ class UIQueue:
                 include_chats_list=True,
             )
 
-        if titles_match(current_title, expected_titles):
+        if self._target_matches_workspace(root, current_title, expected_titles, target=target):
             return root
 
         retries = self._title_verify_retries if self._strict_title_verify else 1
@@ -827,6 +937,7 @@ class UIQueue:
                 root, actual_after_click, matched = await self._poll_header_match(
                     expected_titles,
                     max_wait_sec=self._switch_settle_sec,
+                    target=target,
                 )
                 if matched:
                     switched_via_session = True
@@ -840,9 +951,9 @@ class UIQueue:
                             await asyncio.sleep(interval_sec)
                         root, actual_after_click = await self._read_workspace_with_deep_title_fallback(
                             include_messages=include_messages,
-                            include_chats_list=False,
+                            include_chats_list=is_temp,
                         )
-                        if titles_match(actual_after_click, expected_titles):
+                        if self._target_matches_workspace(root, actual_after_click, expected_titles, target=target):
                             switched_via_session = True
                             break
 
@@ -903,25 +1014,58 @@ class UIQueue:
                     break
                 await asyncio.sleep(min(0.035, rem))
 
-            chosen = self._pick_search_candidate(candidates, expected_titles, search_term)
+            chosen = self._pick_search_candidate(
+                candidates,
+                expected_titles,
+                search_term,
+                exact_unique_only=is_temp,
+            )
             if chosen is not None:
                 clicked = await self._click_node_or_coords(chosen)
                 if not clicked:
+                    if is_temp:
+                        with contextlib.suppress(UIQueueError):
+                            await self._dismiss_overlay_escape(
+                                reason="abort_unverified_search_overlay",
+                                allowed_contexts=frozenset({"search_overlay", "context_menu"}),
+                                root=root,
+                            )
+                        raise UIQueueError(
+                            "target_mismatch",
+                            f"Failed to click exact search candidate for unnamed group {expected_titles!r}",
+                            details={"expected_titles": expected_titles},
+                        )
                     await self._press_key_audited("Return", reason="confirm_search_candidate", root=root)
+            elif is_temp:
+                with contextlib.suppress(UIQueueError):
+                    await self._dismiss_overlay_escape(
+                        reason="abort_unverified_search_overlay",
+                        allowed_contexts=frozenset({"search_overlay", "context_menu"}),
+                        root=root,
+                    )
+                raise UIQueueError(
+                    "target_mismatch",
+                    f"No unique exact search candidate matched unnamed group {expected_titles!r}",
+                    details={"expected_titles": expected_titles},
+                )
             else:
                 await self._press_key_audited("Return", reason="confirm_search_query", root=root)
 
             if self._switch_settle_sec > 0:
-                await self._poll_header_match(expected_titles, max_wait_sec=self._switch_settle_sec)
+                await self._poll_header_match(
+                    expected_titles,
+                    max_wait_sec=self._switch_settle_sec,
+                    target=target,
+                )
 
         # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK with retry loop for Qt header repaint lag:
         actual_title: str | None = None
         for attempt in range(retries):
             root, actual_title = await self._read_workspace_with_deep_title_fallback(
                 include_messages=include_messages,
-                include_chats_list=False,
+                include_chats_list=is_temp,
             )
-            if titles_match(actual_title, expected_titles):
+            if self._target_matches_workspace(root, actual_title, expected_titles, target=target):
                 return root
             if attempt + 1 < retries and interval_sec > 0:
                 await asyncio.sleep(interval_sec)
@@ -951,15 +1095,26 @@ class UIQueue:
         root: AtspiNode,
         *,
         expected_titles: Sequence[str] | None = None,
+        target: dict[str, Any] | None = None,
     ) -> None:
         self._guard_no_exit_confirm(root)
-        if expected_titles and self._strict_title_verify:
+        eff_expected = (
+            list(expected_titles)
+            if expected_titles is not None
+            else [str(t) for t in (target.get("expected_titles", []) if target else ()) if str(t).strip()]
+        )
+        if eff_expected and self._strict_title_verify:
             actual_title = read_active_chat_title(root)
-            if not titles_match(actual_title, expected_titles):
+            if not self._target_matches_workspace(
+                root,
+                actual_title,
+                eff_expected,
+                target=target,
+            ):
                 raise UIQueueError(
                     "target_mismatch",
-                    f"Pre-paste chat title {actual_title!r} does not match expected {list(expected_titles)!r}",
-                    details={"actual_title": actual_title, "expected_titles": list(expected_titles)},
+                    f"Pre-paste chat title {actual_title!r} does not match expected {eff_expected!r}",
+                    details={"actual_title": actual_title, "expected_titles": eff_expected},
                 )
 
         input_box = find_chat_input_box(root)
@@ -1543,9 +1698,12 @@ class UIQueue:
                 reply_svr_id=reply_svr_id,
             )
             if native_quoted:
-                root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
+                root = await self._require_workspace_root(
+                    include_messages=False,
+                    include_chats_list=bool(target.get("is_temporary_title")),
+                )
 
-        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
 
         is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
         confirmed = await self._paste_and_send_text_in_active_chat(
@@ -1691,7 +1849,7 @@ class UIQueue:
 
         cursor_local_id = int(self._watcher.get_max_local_id(thread_id))
         root = await self._ensure_active_chat(target, include_messages=False)
-        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
 
         confirmed_items: list[dict[str, Any]] = []
         partial = False
@@ -1823,7 +1981,7 @@ class UIQueue:
 
         before_local_id = int(self._watcher.get_max_local_id(thread_id))
         root = await self._ensure_active_chat(target, include_messages=False)
-        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
 
         png_bytes: bytes | None = None
         if norm_kind == "sticker":
@@ -1958,7 +2116,7 @@ class UIQueue:
         pressed = False
         try:
             if use_alt_key:
-                await self._focus_chat_input(root)
+                await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
                 await self._x11.key_down("alt")
             else:
                 assert btn_coords is not None
@@ -3555,7 +3713,7 @@ class UIQueue:
             if native_quoted:
                 root = await self._require_root()
 
-        await self._focus_chat_input(root)
+        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
         is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
         confirmed = await self._paste_and_send_text_in_active_chat(
             root,

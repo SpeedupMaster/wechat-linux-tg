@@ -1763,8 +1763,8 @@ class DBWatcher:
     def get_contacts(self) -> list[dict[str, Any]]:
         return self._contacts.get_contacts()
 
-    def resolve_contact_target(self, thread_id: str) -> dict[str, Any] | None:
-        return self._contacts.resolve_contact_target(thread_id)
+    def resolve_contact_target(self, thread_id: str, *, force_refresh: bool = False) -> dict[str, Any] | None:
+        return self._contacts.resolve_contact_target(thread_id, force_refresh=force_refresh)
 
     def get_group_members(self, room_id: str) -> dict[str, Any] | None:
         return self._contacts.get_group_members(room_id)

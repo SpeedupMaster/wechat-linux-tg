@@ -9,10 +9,12 @@ from typing import Any
 from wechat_box.ui.models import (
     _CLICKABLE_ITEM_ROLES,
     _INPUT_ROLES,
+    _STANDALONE_GROUP_COUNT_RE,
     AtspiNode,
     _collect_visible_texts,
     _contains_any,
     child_in_chat_pane,
+    extract_group_title_count,
     normalize_chat_title,
 )
 
@@ -1144,7 +1146,7 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
         if node.role == "push button" and node.y < min_button_y:
             continue
         txt = node.display_text
-        if not txt or txt.lower() in _HEADER_IGNORE_LABELS:
+        if not txt or txt.lower() in _HEADER_IGNORE_LABELS or _STANDALONE_GROUP_COUNT_RE.match(txt):
             continue
         if node.x >= min_right_x and node.y <= max_header_y:
             role_rank = 0 if node.role in {"heading", "label", "static"} else 1
@@ -1155,6 +1157,78 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
         return scored[0][2]
 
     return None
+
+
+def read_sibling_header_member_count(root: AtspiNode) -> int | None:
+    """Read a standalone `(N)` / `（N）` member count badge in the right-hand chat header bar, if separate."""
+    root_x = root.x if root.has_bounds else 0
+    root_y = root.y if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
+    messages_y = _detect_messages_top_y(root, root_x, root_y)
+    max_header_y = (messages_y - 1) if messages_y is not None else (root_y + 80)
+    voip_ids = _collect_voip_excluded_ids(root)
+
+    for node in root.iter_descendants():
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+            continue
+        if node.role not in {"label", "heading", "static", "text"} or "editable" in node.states:
+            continue
+        if node.x < min_right_x or node.y > max_header_y:
+            continue
+        m = _STANDALONE_GROUP_COUNT_RE.match(node.display_text)
+        if m is not None:
+            return int(m.group(1))
+    return None
+
+
+def read_active_chat_member_count(root: AtspiNode, active_title: str | None = None) -> int | None:
+    """Read the active group's member count from either a standalone header `(N)` node or inline title suffix."""
+    sibling = read_sibling_header_member_count(root)
+    if sibling is not None:
+        return sibling
+    resolved_title = active_title if active_title is not None else read_active_chat_title(root)
+    return extract_group_title_count(resolved_title)
+
+
+def read_selected_session_title(root: AtspiNode) -> str | None:
+    """Read the first-line title of the currently selected row in the left `'会话'` / `'Chats'` list, if exposed."""
+    root_x = root.x if root.has_bounds else 0
+    root_y = root.y if root.has_bounds else 0
+    root_w = root.width if root.has_bounds else 1280
+    root_bottom = root.bottom if root.has_bounds else 800
+    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
+
+    selected_titles: list[str] = []
+    seen_ids: set[int] = set()
+    for container in root.iter_descendants():
+        if not container.is_visible:
+            continue
+        if container.role not in {"list", "table", "scroll pane", "panel"}:
+            continue
+        if container.name.strip().lower() not in _CHATS_SESSION_LIST_NAMES:
+            continue
+        for item in container.iter_descendants(include_self=False):
+            if id(item) in seen_ids or not item.is_visible or not item.has_bounds:
+                continue
+            if item.role not in {"list item", "table cell", "tree item"}:
+                continue
+            if "selected" not in item.states:
+                continue
+            cx, cy = item.center
+            if cx < root_x or cx >= min_right_x:
+                continue
+            if cy < root_y + 40 or cy >= root_bottom - 4:
+                continue
+            raw = item.display_text
+            if not raw:
+                continue
+            first_line = raw.splitlines()[0].strip()
+            if first_line:
+                seen_ids.add(id(item))
+                selected_titles.append(first_line)
+
+    return selected_titles[0] if len(selected_titles) == 1 else None
 
 
 def find_mention_popup_candidates(root: AtspiNode, display_name: str) -> AtspiNode | None:
@@ -2090,5 +2164,8 @@ __all__ = [
     "is_media_preview_window_open",
     "is_search_overlay_active",
     "list_chat_message_rows",
+    "read_active_chat_member_count",
     "read_active_chat_title",
+    "read_selected_session_title",
+    "read_sibling_header_member_count",
 ]
