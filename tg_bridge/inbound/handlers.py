@@ -614,6 +614,23 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
         is_sender=ctx.is_sender,
         mentioned_me=ctx.mentioned_me,
     )
+    if (
+        not ctx.is_group
+        and core.relay_ready
+        and ctx.thread_id
+        and not ctx.thread_id.endswith(("@chatroom", "@im.chatroom"))
+        and not ctx.thread_id.startswith("gh_")
+    ):
+        media = "video" if str(call_info.get("media") or "") == "video" else "voice"
+        peer = ctx.sender_name or core.contact_display_name(ctx.thread_id)
+        cb = core.calls.register_dial_callback(
+            thread_id=ctx.thread_id,
+            peer_name=peer,
+            media=media,
+            topic_id=ctx.tg_topic,
+        )
+        btn_label = "📹 回拨视频" if media == "video" else "📞 回拨语音"
+        ctx.send_kw["buttons"] = [[Button.inline(btn_label, cb)]]
     sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
     core._record_tg_msg(
         sent,

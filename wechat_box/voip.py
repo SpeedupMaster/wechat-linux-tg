@@ -73,11 +73,13 @@ VOIP_SHM_UL_SLOTS: tuple[int, ...] = (4, 5, 6, 7)
 VOIP_SHM_TOTAL_SLOTS = len(VOIP_SHM_DL_SLOTS) + len(VOIP_SHM_UL_SLOTS)  # 8
 VOIP_SHM_STALL_RECOVERY_SEC = 1.0
 
-# 10 ms PCM16LE @ 48 kHz mono = 480 samples = 960 bytes (matches WebRTC/NTgCalls 10 ms frame quantum)
+# 10 ms PCM16LE @ 48 kHz mono = 480 samples = 960 bytes (matches WebRTC/NTgCalls 10 ms frame quantum);
+# downlink reads 20 ms (1920 bytes = 2 x 10 ms) per WebSocket packet to halve cross-process IPC churn.
 VOIP_AUDIO_SAMPLE_RATE = 48000
 VOIP_AUDIO_CHANNELS = 1
 VOIP_AUDIO_FRAME_SAMPLES = VOIP_AUDIO_SAMPLE_RATE // 100
-VOIP_AUDIO_FRAME_BYTES = VOIP_AUDIO_FRAME_SAMPLES * VOIP_AUDIO_CHANNELS * 2  # 960 bytes
+VOIP_AUDIO_FRAME_BYTES = VOIP_AUDIO_FRAME_SAMPLES * VOIP_AUDIO_CHANNELS * 2  # 960 bytes (10 ms)
+VOIP_AUDIO_CHUNK_BYTES = VOIP_AUDIO_FRAME_BYTES * 2  # 1920 bytes (20 ms)
 
 # Default 360p baseline constants (kept for backward compatibility)
 VOIP_VIDEO_WIDTH = 640
@@ -833,7 +835,7 @@ class LinuxVoipMediaBackend:
         self.uplink_orientation = normalize_voip_uplink_orientation(uplink_orientation)
 
         self._audio_tx_proc: asyncio.subprocess.Process | None = None
-        self._audio_tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=25)
+        self._audio_tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=12)
         self._audio_tx_task: asyncio.Task[None] | None = None
 
         self._external_vcam_feeder: VirtualCamFeeder | None = vcam_feeder
@@ -866,31 +868,42 @@ class LinuxVoipMediaBackend:
             logger.warning("pacat not found; VoIP downlink audio capture unavailable")
             return
         monitor_src = f"{self.output_sink}.monitor"
-        proc = await asyncio.create_subprocess_exec(
-            exe,
-            "--record",
-            f"--device={monitor_src}",
-            "--format=s16le",
-            f"--rate={VOIP_AUDIO_SAMPLE_RATE}",
-            f"--channels={VOIP_AUDIO_CHANNELS}",
-            "--raw",
-            "--latency-msec=20",
-            env=self._base_env(),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        self._rx_procs.add(proc)
-        try:
-            assert proc.stdout is not None
-            while not self._closed:
-                chunk = await proc.stdout.readexactly(VOIP_AUDIO_FRAME_BYTES)
-                yield chunk
-        except (asyncio.IncompleteReadError, asyncio.CancelledError):
-            return
-        finally:
-            self._rx_procs.discard(proc)
-            await self._terminate_proc(proc)
+        while not self._closed:
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                "--record",
+                f"--device={monitor_src}",
+                "--format=s16le",
+                f"--rate={VOIP_AUDIO_SAMPLE_RATE}",
+                f"--channels={VOIP_AUDIO_CHANNELS}",
+                "--raw",
+                "--latency-msec=20",
+                "--process-time-msec=10",
+                env=self._base_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            self._rx_procs.add(proc)
+            try:
+                assert proc.stdout is not None
+                while not self._closed:
+                    chunk = await proc.stdout.readexactly(VOIP_AUDIO_CHUNK_BYTES)
+                    yield chunk
+            except asyncio.IncompleteReadError as exc:
+                partial = exc.partial
+                if partial and (len(partial) % VOIP_AUDIO_FRAME_BYTES) == 0 and not self._closed:
+                    yield partial
+                if self._closed:
+                    return
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._rx_procs.discard(proc)
+                await self._terminate_proc(proc)
+
+            if not self._closed:
+                await asyncio.sleep(0.15)
 
     def _ensure_audio_tx_worker(self) -> None:
         if self._audio_tx_task is None or self._audio_tx_task.done():
@@ -916,6 +929,7 @@ class LinuxVoipMediaBackend:
                         f"--channels={VOIP_AUDIO_CHANNELS}",
                         "--raw",
                         "--latency-msec=20",
+                        "--process-time-msec=10",
                         env=self._base_env(),
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.DEVNULL,
@@ -939,8 +953,14 @@ class LinuxVoipMediaBackend:
             return
         self._ensure_audio_tx_worker()
         if self._audio_tx_queue.full():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._audio_tx_queue.get_nowait()
+            # Trim stale jitter backlog down to ~40 ms so uplink latency snaps back immediately
+            while self._audio_tx_queue.qsize() > 4:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    dropped = self._audio_tx_queue.get_nowait()
+                    if dropped is None:
+                        with contextlib.suppress(asyncio.QueueFull):
+                            self._audio_tx_queue.put_nowait(None)
+                        return
         with contextlib.suppress(asyncio.QueueFull):
             self._audio_tx_queue.put_nowait(pcm_bytes)
 

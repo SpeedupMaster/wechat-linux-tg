@@ -17,9 +17,11 @@ import contextlib
 import logging
 import mmap
 import os
+import secrets
 import stat
 import struct
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -448,18 +450,19 @@ class PyTgCallsP2PDriver:
         call_py = await self.ensure_started()
         self.clear_buffers()
 
-        vw = int(video_width) if int(video_width) > 0 else self._default_profile.long_side
-        vh = int(video_height) if int(video_height) > 0 else self._default_profile.short_side
-        vfps = int(video_fps) if int(video_fps) > 0 else self._default_profile.fps
-        vw -= vw % 2
-        vh -= vh % 2
-
         audio_params = AudioParameters(bitrate=VOIP_AUDIO_SAMPLE_RATE, channels=VOIP_AUDIO_CHANNELS)
-        video_params = VideoParameters(
-            width=max(64, vw),
-            height=max(64, vh),
-            frame_rate=max(5, vfps),
-        )
+        video_params: Any = None
+        if video:
+            vw = int(video_width) if int(video_width) > 0 else self._default_profile.long_side
+            vh = int(video_height) if int(video_height) > 0 else self._default_profile.short_side
+            vfps = int(video_fps) if int(video_fps) > 0 else self._default_profile.fps
+            vw -= vw % 2
+            vh -= vh % 2
+            video_params = VideoParameters(
+                width=max(64, vw),
+                height=max(64, vh),
+                frame_rate=max(5, vfps),
+            )
         ext_media = (ExternalMedia.AUDIO | ExternalMedia.VIDEO) if video else ExternalMedia.AUDIO
 
         try:
@@ -607,6 +610,9 @@ class BridgedCallSession:
     shm_dl_consumed_seq: int = 0
     shm_ul_stall_since: float | None = None
     dl_video_task: asyncio.Task[None] | None = None
+    wx_revision: int = 0
+    pending_mute_sync: bool = False
+    card_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
 
 class CallBridgeManager:
@@ -624,12 +630,18 @@ class CallBridgeManager:
         self.core = core
         self._driver: TgP2PCallDriver | None = driver
         self.ring_timeout_sec = max(10, int(ring_timeout_sec))
+        self._stale_ringing_sec = max(75.0, float(self.ring_timeout_sec) + 20.0)
         self.video_profile = resolve_voip_video_profile(video_quality)
         self.auto_orientation = bool(auto_orientation)
         self._session: BridgedCallSession | None = None
         self._lock = asyncio.Lock()
         self._relay_me_cache: Any = None
         self._raw_call_handler_relay: Any = None
+        self._owner_imported_for_relay: Any = None
+        self._last_synced_caller_label: tuple[Any, str] | None = None
+        self._ended_call_ids: OrderedDict[str, float] = OrderedDict()
+        self._dial_tokens: OrderedDict[str, tuple[str, str, str, int]] = OrderedDict()
+        self._card_tasks: set[asyncio.Task[None]] = set()
         if self._driver is not None:
             self._bind_driver(self._driver)
 
@@ -760,6 +772,8 @@ class CallBridgeManager:
             with contextlib.suppress(Exception):
                 await self.core.relay.log_out()
             self._relay_me_cache = None
+            self._owner_imported_for_relay = None
+            self._last_synced_caller_label = None
             return (
                 "检测到你登录的是主人自己的 Telegram 账号！自己无法给自己拨打原生 TG 电话，"
                 "请换用另一个独立的辅助 Telegram 小号。"
@@ -778,38 +792,49 @@ class CallBridgeManager:
         try:
             relay_me = self._relay_me_cache or await asyncio.wait_for(relay.get_me(), timeout=3.0)
             self._relay_me_cache = relay_me
-            owner_me = None
-            if user is not None and self.core.user_ready and callable(user):
-                owner_me = await asyncio.wait_for(user.get_me(), timeout=3.0)
+            need_owner_import = self._owner_imported_for_relay is not relay
+            first_name = (caller_label or "📞 微信通话助手").strip()[:40]
+            need_relay_label = (
+                user is not None
+                and self.core.user_ready
+                and callable(user)
+                and relay_me is not None
+                and self._last_synced_caller_label != (user, first_name)
+            )
+            if not need_owner_import and not need_relay_label:
+                return
 
-            # 1. Help `relay` resolve & cache `owner` so `relay` can always place P2P calls to `owner_id`
-            if owner_me is not None:
-                o_phone = str(getattr(owner_me, "phone", "") or "").strip()
-                o_uname = str(getattr(owner_me, "username", "") or "").strip()
-                if o_phone:
-                    await asyncio.wait_for(
-                        relay(
-                            ImportContactsRequest(
-                                contacts=[
-                                    types.InputPhoneContact(
-                                        client_id=1,
-                                        phone=f"+{o_phone.lstrip('+')}",
-                                        first_name="Owner",
-                                        last_name="",
-                                    )
-                                ]
-                            )
-                        ),
-                        timeout=3.0,
-                    )
-                elif o_uname:
-                    await asyncio.wait_for(relay.get_entity(o_uname), timeout=3.0)
+            # 1. Help `relay` resolve & cache `owner` once per relay client instance
+            if need_owner_import and user is not None and self.core.user_ready and callable(user):
+                owner_me = await asyncio.wait_for(user.get_me(), timeout=3.0)
+                if owner_me is not None:
+                    o_phone = str(getattr(owner_me, "phone", "") or "").strip()
+                    o_uname = str(getattr(owner_me, "username", "") or "").strip()
+                    if o_phone:
+                        await asyncio.wait_for(
+                            relay(
+                                ImportContactsRequest(
+                                    contacts=[
+                                        types.InputPhoneContact(
+                                            client_id=1,
+                                            phone=f"+{o_phone.lstrip('+')}",
+                                            first_name="Owner",
+                                            last_name="",
+                                        )
+                                    ]
+                                )
+                            ),
+                            timeout=3.0,
+                        )
+                        self._owner_imported_for_relay = relay
+                    elif o_uname:
+                        await asyncio.wait_for(relay.get_entity(o_uname), timeout=3.0)
+                        self._owner_imported_for_relay = relay
 
             # 2. Help `owner` trust `relay` (bypassing "Calls: My Contacts") & show dynamic WeChat caller ID!
-            if user is not None and self.core.user_ready and callable(user) and relay_me is not None:
+            if need_relay_label and user is not None and relay_me is not None:
                 r_phone = str(getattr(relay_me, "phone", "") or "").strip()
                 r_uname = str(getattr(relay_me, "username", "") or "").strip()
-                first_name = (caller_label or "📞 微信通话助手").strip()[:40]
                 if r_phone:
                     await asyncio.wait_for(
                         user(
@@ -826,6 +851,7 @@ class CallBridgeManager:
                         ),
                         timeout=2.0,
                     )
+                    self._last_synced_caller_label = (user, first_name)
                 elif r_uname:
                     r_ent = await asyncio.wait_for(user.get_input_entity(r_uname), timeout=2.0)
                     await asyncio.wait_for(
@@ -839,6 +865,7 @@ class CallBridgeManager:
                         ),
                         timeout=2.0,
                     )
+                    self._last_synced_caller_label = (user, first_name)
         except Exception:
             log.debug("Failed to sync mutual call contacts", exc_info=True)
 
@@ -894,6 +921,22 @@ class CallBridgeManager:
             )
         return text, rows
 
+    def register_dial_callback(
+        self,
+        *,
+        thread_id: str,
+        peer_name: str = "",
+        media: str = "voice",
+        topic_id: int = 0,
+    ) -> str:
+        """Register a compact, reusable `wxcall:cb:<tok>` inline callback token for 1-tap call-back."""
+        norm_media = "video" if (media or "").strip().lower() == "video" else "voice"
+        tok = secrets.token_hex(5)
+        self._dial_tokens[tok] = (str(thread_id).strip(), str(peer_name).strip(), norm_media, int(topic_id or 0))
+        while len(self._dial_tokens) > 300:
+            self._dial_tokens.popitem(last=False)
+        return f"{CALL_CALLBACK_PREFIX}cb:{tok}"
+
     async def _send_or_update_card(
         self,
         sess: BridgedCallSession,
@@ -904,41 +947,73 @@ class CallBridgeManager:
     ) -> None:
         if not sess.card_chat_id or self.core.bot is None:
             return
-        text, buttons = self._render_call_card(sess, headline=headline, detail=detail, ended=ended)
-        if sess.card_msg_id is not None:
-            try:
-                await self.core.bot.edit_message(
-                    sess.card_chat_id,
-                    sess.card_msg_id,
-                    text,
-                    buttons=buttons,
-                    parse_mode="html",
-                )
-                return
-            except Exception:
-                if ended:
+        async with sess.card_lock:
+            text, buttons = self._render_call_card(sess, headline=headline, detail=detail, ended=ended)
+            if sess.card_msg_id is not None:
+                try:
+                    await self.core.bot.edit_message(
+                        sess.card_chat_id,
+                        sess.card_msg_id,
+                        text,
+                        buttons=buttons,
+                        parse_mode="html",
+                    )
                     return
-        send_kw: dict[str, Any] = {"parse_mode": "html"}
-        if buttons:
-            send_kw["buttons"] = buttons
-        if sess.card_topic_id:
-            send_kw["reply_to"] = sess.card_topic_id
-        with contextlib.suppress(Exception):
-            sent = await self.core.bot.send_message(sess.card_chat_id, text, **send_kw)
-            sess.card_msg_id = getattr(sent, "id", None)
+                except Exception:
+                    if ended:
+                        return
+            send_kw: dict[str, Any] = {"parse_mode": "html"}
+            if buttons:
+                send_kw["buttons"] = buttons
+            if sess.card_topic_id:
+                send_kw["reply_to"] = sess.card_topic_id
+            with contextlib.suppress(Exception):
+                sent = await self.core.bot.send_message(sess.card_chat_id, text, **send_kw)
+                sess.card_msg_id = getattr(sent, "id", None)
 
-    async def _resolve_notify_target(self, thread_id: str, peer_name: str) -> tuple[int, int]:
+    def _schedule_card_update(
+        self,
+        sess: BridgedCallSession,
+        *,
+        headline: str,
+        detail: str = "",
+        ended: bool = False,
+    ) -> None:
+        """Schedule a non-blocking Telegram call card edit so audio streaming starts with zero lag."""
+        task = asyncio.create_task(
+            self._send_or_update_card(sess, headline=headline, detail=detail, ended=ended),
+            name=f"call-card-{sess.call_id}",
+        )
+        self._card_tasks.add(task)
+        task.add_done_callback(self._card_tasks.discard)
+
+    def _resolve_fast_notify_target(self, thread_id: str) -> tuple[int, int]:
+        """Non-blocking O(1) lookup of an existing bound chat/topic, falling back to owner DM."""
         owner = int(self.core.store.owner or 0)
         if thread_id and not thread_id.endswith(("@chatroom", "@im.chatroom")) and not thread_id.startswith("gh_"):
+            existing_fn = getattr(self.core, "resolve_existing_target", None)
+            if callable(existing_fn):
+                with contextlib.suppress(Exception):
+                    hit = existing_fn(thread_id, is_official_account=False)
+                    if hit and hit[0]:
+                        return int(hit[0]), int(hit[1] or 0)
+        return owner, 0
+
+    async def _resolve_notify_target(self, thread_id: str, peer_name: str) -> tuple[int, int]:
+        chat_id, topic_id = self._resolve_fast_notify_target(thread_id)
+        owner = int(self.core.store.owner or 0)
+        if chat_id and chat_id != owner:
+            return chat_id, topic_id
+        if thread_id and not thread_id.endswith(("@chatroom", "@im.chatroom")) and not thread_id.startswith("gh_"):
             try:
-                chat_id, topic_id = await self.core.resolve_target(
+                resolved_chat, resolved_topic = await self.core.resolve_target(
                     thread_id,
                     is_group=False,
                     is_official_account=False,
                     fallback_name=peer_name or thread_id,
                 )
-                if chat_id:
-                    return int(chat_id), int(topic_id or 0)
+                if resolved_chat:
+                    return int(resolved_chat), int(resolved_topic or 0)
             except Exception:
                 log.debug("Falling back to owner private chat for call card (%s)", thread_id, exc_info=True)
         return owner, 0
@@ -1261,87 +1336,137 @@ class CallBridgeManager:
                 video_queue.put_nowait((width, height, raw_frame))
 
         try:
-            async with self.core.wechat.connect_call_media(sess.call_id) as ws:
-                sess.media_ws = ws
-                async for msg in ws:
-                    if sess.closing or self._session is not sess:
-                        break
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        with contextlib.suppress(Exception):
-                            meta = msg.json()
-                            if isinstance(meta, dict) and meta.get("type") == "media.ready":
-                                vmeta = meta.get("video") if isinstance(meta.get("video"), dict) else {}
-                                sess.virtual_cam_ready = bool(vmeta.get("uplink_enabled", sess.virtual_cam_ready))
-                                if vmeta.get("quality"):
-                                    sess.video_quality = resolve_voip_video_profile(str(vmeta["quality"])).name
-                                if int(vmeta.get("width") or 0) > 0:
-                                    sess.video_width = int(vmeta["width"])
-                                if int(vmeta.get("height") or 0) > 0:
-                                    sess.video_height = int(vmeta["height"])
-                                if int(vmeta.get("fps") or 0) > 0:
-                                    sess.video_fps = int(vmeta["fps"])
-                                await self._maybe_attach_shm(sess, ws, meta.get("shm"))
-                    elif msg.type == aiohttp.WSMsgType.BINARY:
-                        try:
-                            kind, p1, p2, _rot, payload = unpack_voip_frame(msg.data)
-                        except ValueError:
-                            continue
-                        if kind == VOIP_KIND_AUDIO:
-                            await drv.send_audio(sess.owner_id, bytes(payload))
-                        elif kind == VOIP_KIND_VIDEO and sess.media == "video":
-                            _enqueue_video(p1, p2, payload)
-                        elif kind == VOIP_KIND_VIDEO_SHM:
-                            mm = sess.shm_mm
-                            if mm is None:
-                                continue
-                            raw_i420: bytes | None = None
-                            if len(payload) == VOIP_SHM_PTR_V2_STRUCT.size:
-                                offset, frame_len, ptr_seq = VOIP_SHM_PTR_V2_STRUCT.unpack_from(payload, 0)
-                                if sess.media == "video":
-                                    raw_i420 = read_shm_slot_v2(
-                                        mm,
-                                        offset,
-                                        sess.shm_slot_size,
-                                        expected_seq=ptr_seq,
-                                        width=p1,
-                                        height=p2,
-                                        frame_len=frame_len,
-                                        allowed_slots=sess.shm_dl_slots,
-                                    )
-                                slot_valid = (
-                                    ptr_seq > 0
-                                    and sess.shm_slot_size > VOIP_SHM_SLOT_HDR_SIZE
-                                    and (offset % sess.shm_slot_size) == 0
-                                    and (offset // sess.shm_slot_size) in sess.shm_dl_slots
-                                )
-                                if (
-                                    slot_valid
-                                    and sess.shm_version >= VOIP_SHM_PROTOCOL_VERSION
-                                    and ptr_seq > sess.shm_dl_consumed_seq
-                                ):
-                                    sess.shm_dl_consumed_seq = ptr_seq
-                                    write_shm_consumed_seq(mm, sess.shm_ctrl_offset, sess.shm_dl_consumed_seq)
-                            elif len(payload) == VOIP_SHM_PTR_STRUCT.size and sess.media == "video":
-                                offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack_from(payload, 0)
-                                expected = (p1 * p2 * 3) // 2
-                                if p1 > 0 and p2 > 0 and frame_len == expected and offset >= 0 and frame_len > 0:
-                                    with contextlib.suppress(ValueError, BufferError, OSError):
-                                        if offset + frame_len <= len(mm):
-                                            raw_i420 = bytes(mm[offset : offset + frame_len])
-                            if raw_i420 is not None:
-                                _enqueue_video(p1, p2, raw_i420)
-                    elif msg.type in (
-                        aiohttp.WSMsgType.CLOSE,
-                        aiohttp.WSMsgType.CLOSING,
-                        aiohttp.WSMsgType.CLOSED,
-                        aiohttp.WSMsgType.ERROR,
-                    ):
-                        break
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if not sess.closing:
-                log.warning("WeChat VoIP media WebSocket ended (%s): %s", sess.call_id, exc)
+            while not sess.closing and self._session is sess:
+                ws_not_found = False
+                should_check_orphan = False
+                try:
+                    async with self.core.wechat.connect_call_media(sess.call_id) as ws:
+                        sess.media_ws = ws
+                        async for msg in ws:
+                            if sess.closing or self._session is not sess:
+                                break
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                with contextlib.suppress(Exception):
+                                    meta = msg.json()
+                                    if isinstance(meta, dict) and meta.get("type") == "media.ready":
+                                        vmeta = meta.get("video") if isinstance(meta.get("video"), dict) else {}
+                                        sess.virtual_cam_ready = bool(
+                                            vmeta.get("uplink_enabled", sess.virtual_cam_ready)
+                                        )
+                                        if vmeta.get("quality"):
+                                            sess.video_quality = resolve_voip_video_profile(
+                                                str(vmeta["quality"])
+                                            ).name
+                                        if int(vmeta.get("width") or 0) > 0:
+                                            sess.video_width = int(vmeta["width"])
+                                        if int(vmeta.get("height") or 0) > 0:
+                                            sess.video_height = int(vmeta["height"])
+                                        if int(vmeta.get("fps") or 0) > 0:
+                                            sess.video_fps = int(vmeta["fps"])
+                                        await self._maybe_attach_shm(sess, ws, meta.get("shm"))
+                            elif msg.type == aiohttp.WSMsgType.BINARY:
+                                try:
+                                    kind, p1, p2, _rot, payload = unpack_voip_frame(msg.data)
+                                except ValueError:
+                                    continue
+                                if kind == VOIP_KIND_AUDIO:
+                                    await drv.send_audio(sess.owner_id, bytes(payload))
+                                elif kind == VOIP_KIND_VIDEO and sess.media == "video":
+                                    _enqueue_video(p1, p2, payload)
+                                elif kind == VOIP_KIND_VIDEO_SHM:
+                                    mm = sess.shm_mm
+                                    if mm is None:
+                                        continue
+                                    raw_i420: bytes | None = None
+                                    if len(payload) == VOIP_SHM_PTR_V2_STRUCT.size:
+                                        offset, frame_len, ptr_seq = VOIP_SHM_PTR_V2_STRUCT.unpack_from(payload, 0)
+                                        if sess.media == "video":
+                                            raw_i420 = read_shm_slot_v2(
+                                                mm,
+                                                offset,
+                                                sess.shm_slot_size,
+                                                expected_seq=ptr_seq,
+                                                width=p1,
+                                                height=p2,
+                                                frame_len=frame_len,
+                                                allowed_slots=sess.shm_dl_slots,
+                                            )
+                                        slot_valid = (
+                                            ptr_seq > 0
+                                            and sess.shm_slot_size > VOIP_SHM_SLOT_HDR_SIZE
+                                            and (offset % sess.shm_slot_size) == 0
+                                            and (offset // sess.shm_slot_size) in sess.shm_dl_slots
+                                        )
+                                        if (
+                                            slot_valid
+                                            and sess.shm_version >= VOIP_SHM_PROTOCOL_VERSION
+                                            and ptr_seq > sess.shm_dl_consumed_seq
+                                        ):
+                                            sess.shm_dl_consumed_seq = ptr_seq
+                                            write_shm_consumed_seq(
+                                                mm, sess.shm_ctrl_offset, sess.shm_dl_consumed_seq
+                                            )
+                                    elif len(payload) == VOIP_SHM_PTR_STRUCT.size and sess.media == "video":
+                                        offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack_from(payload, 0)
+                                        expected = (p1 * p2 * 3) // 2
+                                        if (
+                                            p1 > 0
+                                            and p2 > 0
+                                            and frame_len == expected
+                                            and offset >= 0
+                                            and frame_len > 0
+                                        ):
+                                            with contextlib.suppress(ValueError, BufferError, OSError):
+                                                if offset + frame_len <= len(mm):
+                                                    raw_i420 = bytes(mm[offset : offset + frame_len])
+                                    if raw_i420 is not None:
+                                        _enqueue_video(p1, p2, raw_i420)
+                            elif msg.type in (
+                                aiohttp.WSMsgType.CLOSE,
+                                aiohttp.WSMsgType.CLOSING,
+                                aiohttp.WSMsgType.CLOSED,
+                                aiohttp.WSMsgType.ERROR,
+                            ):
+                                break
+                    if not sess.closing and self._session is sess:
+                        should_check_orphan = True
+                except asyncio.CancelledError:
+                    raise
+                except aiohttp.WSServerHandshakeError as exc:
+                    if exc.status == 404:
+                        ws_not_found = True
+                    elif not sess.closing:
+                        log.warning("WeChat VoIP media WebSocket handshake failed (%s): %s", sess.call_id, exc)
+                        should_check_orphan = True
+                except Exception as exc:
+                    if not sess.closing:
+                        log.warning("WeChat VoIP media WebSocket ended (%s): %s", sess.call_id, exc)
+                        should_check_orphan = True
+                finally:
+                    if sess.media_ws is not None:
+                        sess.media_ws = None
+                    self._close_session_shm(sess)
+
+                if sess.closing or self._session is not sess:
+                    break
+
+                if not ws_not_found and should_check_orphan:
+                    with contextlib.suppress(Exception):
+                        snap = await self.core.wechat.calls_current()
+                        active = snap.get("active_call")
+                        if not isinstance(active, dict) or str(active.get("call_id") or "") != sess.call_id:
+                            ws_not_found = True
+
+                if ws_not_found:
+                    await self._terminate_both_legs(
+                        sess,
+                        reason="remote_ended",
+                        hangup_wx=False,
+                        hangup_tg=True,
+                    )
+                    return
+
+                await asyncio.sleep(0.15)
         finally:
             if video_task is not None:
                 if not video_task.done():
@@ -1382,7 +1507,7 @@ class CallBridgeManager:
         if outcome == "connected":
             sess.tg_state = "connected"
             try:
-                await self.core.wechat.answer_call(sess.call_id)
+                ans_res = await self.core.wechat.answer_call(sess.call_id)
             except Exception as exc:
                 log.warning("Failed answering WeChat call %s: %s", sess.call_id, exc)
                 await self._terminate_both_legs(
@@ -1394,12 +1519,15 @@ class CallBridgeManager:
                 )
                 return
 
+            ans_call = ans_res.get("call") if isinstance(ans_res, dict) and isinstance(ans_res.get("call"), dict) else {}
+            sess.wx_revision = max(sess.wx_revision, int(ans_call.get("revision") or 0))
             sess.wx_state = "connected"
             sess.connected_at = time.monotonic()
             cam_note = ""
             if sess.media == "video" and not sess.virtual_cam_ready:
                 cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
-            await self._send_or_update_card(sess, headline="微信单聊通话中", detail=cam_note)
+            # Update Telegram card in the background so audio streaming connects immediately with zero first-word clipping
+            self._schedule_card_update(sess, headline="微信单聊通话中", detail=cam_note)
             await self._pump_wechat_media_ws(sess, drv)
             return
 
@@ -1458,7 +1586,7 @@ class CallBridgeManager:
             return
 
         sess.tg_state = "connected"
-        await self._send_or_update_card(
+        self._schedule_card_update(
             sess,
             headline="正在拨打微信好友...",
             detail="已在微信端发起呼叫，请在电话中等待对方接听。",
@@ -1480,6 +1608,7 @@ class CallBridgeManager:
 
         call_obj = res.get("call") if isinstance(res.get("call"), dict) else {}
         sess.call_id = str(call_obj.get("call_id") or sess.call_id)
+        sess.wx_revision = max(sess.wx_revision, int(call_obj.get("revision") or 0))
         sess.wx_state = str(call_obj.get("state") or "dialing_out")
         sess.virtual_cam_ready = bool(call_obj.get("virtual_cam_ready", sess.virtual_cam_ready))
         qname, vw, vh, vfps = self._extract_video_spec(call_obj)
@@ -1489,7 +1618,21 @@ class CallBridgeManager:
         if sess.wx_state == "connected" and sess.connected_at is None:
             sess.connected_at = time.monotonic()
 
-        await self._send_or_update_card(
+        if (sess.pending_mute_sync or sess.muted) and sess.call_id and not sess.call_id.startswith("pending_"):
+            try:
+                mute_res = await self.core.wechat.mute_call(sess.muted, call_id=sess.call_id)
+                mute_call_obj = (
+                    mute_res.get("call")
+                    if isinstance(mute_res, dict) and isinstance(mute_res.get("call"), dict)
+                    else {}
+                )
+                sess.wx_revision = max(sess.wx_revision, int(mute_call_obj.get("revision") or 0))
+            except Exception:
+                log.debug("Failed syncing pre-dial mute state for %s", sess.call_id, exc_info=True)
+            finally:
+                sess.pending_mute_sync = False
+
+        self._schedule_card_update(
             sess,
             headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
         )
@@ -1509,6 +1652,8 @@ class CallBridgeManager:
         if sess.closing:
             return
         sess.closing = True
+        if sess.call_id and not sess.call_id.startswith("pending_"):
+            self._remember_ended_call_id(sess.call_id)
         if self._session is sess:
             self._session = None
 
@@ -1563,6 +1708,62 @@ class CallBridgeManager:
 
     # --- SSE event handlers from wechatd -----------------------------------
 
+    def _remember_ended_call_id(self, call_id: str) -> None:
+        clean = (call_id or "").strip()
+        if not clean:
+            return
+        self._ended_call_ids[clean] = time.monotonic()
+        self._ended_call_ids.move_to_end(clean)
+        while len(self._ended_call_ids) > 64:
+            self._ended_call_ids.popitem(last=False)
+
+    def _pop_stale_ringing_session_locked(self) -> BridgedCallSession | None:
+        cur = self._session
+        if (
+            cur is not None
+            and not cur.closing
+            and cur.wx_state == "ringing_in"
+            and cur.tg_state != "connected"
+            and (time.monotonic() - cur.started_at) >= self._stale_ringing_sec
+        ):
+            self._session = None
+            return cur
+        return None
+
+    async def _send_busy_call_notice(
+        self,
+        *,
+        thread_id: str,
+        peer_name: str,
+        media: str,
+        busy_peer_name: str,
+    ) -> None:
+        if self.core.bot is None:
+            return
+        chat_id, topic_id = self._resolve_fast_notify_target(thread_id)
+        if not chat_id:
+            return
+        icon = "📹" if media == "video" else "📞"
+        kind_label = "视频来电" if media == "video" else "语音来电"
+        text = (
+            f"{icon} 收到来自 <b>{escape_html(peer_name)}</b> 的微信单聊{kind_label}"
+            f"（当前正与 <b>{escape_html(busy_peer_name)}</b> 通话占线中）"
+        )
+        send_kw: dict[str, Any] = {"parse_mode": "html", "silent": True}
+        if topic_id > 0:
+            send_kw["reply_to"] = topic_id
+        if self.core.relay_ready and thread_id:
+            cb = self.register_dial_callback(
+                thread_id=thread_id,
+                peer_name=peer_name,
+                media=media,
+                topic_id=topic_id,
+            )
+            btn_label = "📹 结束后回拨视频" if media == "video" else "📞 结束后回拨语音"
+            send_kw["buttons"] = [[Button.inline(btn_label, cb)]]
+        with contextlib.suppress(Exception):
+            await self.core.bot.send_message(chat_id, text, **send_kw)
+
     async def on_call_offered(self, data: dict[str, Any], *, event_timestamp: int = 0) -> None:
         """Handle `call.offered` SSE event for an incoming 1-on-1 WeChat call."""
         if event_timestamp > 0 and (time.time() - event_timestamp) > 65:
@@ -1584,84 +1785,127 @@ class CallBridgeManager:
         media = "video" if str(data.get("media") or "") == "video" else "voice"
         vcam_ready = bool(data.get("virtual_cam_ready", False))
         qname, vw, vh, vfps = self._extract_video_spec(data)
+        init_rev = int(data.get("revision") or 0)
+
+        stale_sess: BridgedCallSession | None = None
+        busy_peer: str | None = None
+        sess: BridgedCallSession | None = None
 
         async with self._lock:
-            if self._session is not None:
+            if call_id in self._ended_call_ids:
+                return
+            stale_sess = self._pop_stale_ringing_session_locked()
+            if self._session is not None and not self._session.closing:
                 if self._session.call_id == call_id:
                     return
-                # Busy with another call -> ignore duplicate offer
-                return
+                busy_peer = self._session.peer_name or self._session.thread_id or "微信好友"
+            else:
+                chat_id, topic_id = self._resolve_fast_notify_target(thread_id)
+                sess = BridgedCallSession(
+                    call_id=call_id,
+                    thread_id=thread_id,
+                    peer_name=peer_name,
+                    media=media,
+                    direction="inbound",
+                    wx_state="ringing_in",
+                    virtual_cam_ready=vcam_ready,
+                    video_quality=qname,
+                    video_width=vw,
+                    video_height=vh,
+                    video_fps=vfps,
+                    owner_id=owner,
+                    card_chat_id=chat_id,
+                    card_topic_id=topic_id,
+                    wx_revision=init_rev,
+                )
+                self._session = sess
+                if self.core.relay_ready:
+                    sess.worker_task = asyncio.create_task(
+                        self._bridge_inbound_worker(sess),
+                        name=f"call-inbound-{call_id}",
+                    )
 
-            chat_id, topic_id = await self._resolve_notify_target(thread_id, peer_name)
-            sess = BridgedCallSession(
-                call_id=call_id,
+        if stale_sess is not None:
+            await self._terminate_both_legs(
+                stale_sess,
+                reason="cancelled",
+                hangup_wx=False,
+                hangup_tg=True,
+            )
+
+        if busy_peer is not None:
+            await self._send_busy_call_notice(
                 thread_id=thread_id,
                 peer_name=peer_name,
                 media=media,
-                direction="inbound",
-                wx_state="ringing_in",
-                virtual_cam_ready=vcam_ready,
-                video_quality=qname,
-                video_width=vw,
-                video_height=vh,
-                video_fps=vfps,
-                owner_id=owner,
-                card_chat_id=chat_id,
-                card_topic_id=topic_id,
+                busy_peer_name=busy_peer,
             )
-            self._session = sess
+            return
 
-            if self.core.relay_ready:
-                detail = "📲 正在通过辅助号呼叫你的 Telegram，直接接听原生电话即可通话！"
-            else:
-                detail = (
-                    "⚠️ 尚未授权辅助通话 TG 小号（私聊 Bot 发送 <code>/login relay</code> 配置后，"
-                    "微信来电将直接触发手机原生电话响铃）。"
-                )
-            await self._send_or_update_card(sess, headline="收到微信单聊来电", detail=detail)
+        if sess is None or sess.closing:
+            return
 
-            if self.core.relay_ready:
-                sess.worker_task = asyncio.create_task(
-                    self._bridge_inbound_worker(sess),
-                    name=f"call-inbound-{call_id}",
-                )
+        if self.core.relay_ready:
+            detail = "📲 正在通过辅助号呼叫你的 Telegram，直接接听原生电话即可通话！"
+        else:
+            detail = (
+                "⚠️ 尚未授权辅助通话 TG 小号（私聊 Bot 发送 <code>/login relay</code> 配置后，"
+                "微信来电将直接触发手机原生电话响铃）。"
+            )
+        await self._send_or_update_card(sess, headline="收到微信单聊来电", detail=detail)
 
     async def on_call_updated(self, data: dict[str, Any]) -> None:
         """Handle `call.updated` SSE event from `wechatd`."""
         call_id = str(data.get("call_id") or "").strip()
-        sess = self._session
-        if sess is None or sess.closing:
-            return
-        if call_id and not sess.call_id.startswith("pending_") and call_id != sess.call_id:
-            return
+        should_update_card = False
+        cam_note = ""
 
-        new_state = str(data.get("state") or sess.wx_state)
-        sess.wx_state = new_state
-        sess.muted = bool(data.get("muted", sess.muted))
-        if data.get("peer_name"):
-            sess.peer_name = str(data["peer_name"])
-        if data.get("media") in ("voice", "video"):
-            sess.media = str(data["media"])
-        if data.get("video_width") and data.get("video_height"):
-            qname, vw, vh, vfps = self._extract_video_spec(data)
-            sess.video_quality, sess.video_width, sess.video_height, sess.video_fps = qname, vw, vh, vfps
-        if new_state == "connected" and sess.connected_at is None:
-            sess.connected_at = time.monotonic()
+        async with self._lock:
+            sess = self._session
+            if sess is None or sess.closing:
+                return
+            if call_id and not sess.call_id.startswith("pending_") and call_id != sess.call_id:
+                return
 
-        if new_state == "connected":
-            cam_note = ""
-            if sess.media == "video" and not sess.virtual_cam_ready:
-                cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
+            ev_rev = int(data.get("revision") or 0)
+            if ev_rev > 0 and ev_rev < sess.wx_revision:
+                return
+            if ev_rev > sess.wx_revision:
+                sess.wx_revision = ev_rev
+
+            new_state = str(data.get("state") or sess.wx_state)
+            sess.wx_state = new_state
+            if not sess.pending_mute_sync and "muted" in data:
+                sess.muted = bool(data["muted"])
+            if data.get("peer_name"):
+                sess.peer_name = str(data["peer_name"])
+            if data.get("media") in ("voice", "video"):
+                sess.media = str(data["media"])
+            if data.get("video_width") and data.get("video_height"):
+                qname, vw, vh, vfps = self._extract_video_spec(data)
+                sess.video_quality, sess.video_width, sess.video_height, sess.video_fps = qname, vw, vh, vfps
+            if new_state == "connected" and sess.connected_at is None:
+                sess.connected_at = time.monotonic()
+
+            if new_state == "connected":
+                should_update_card = True
+                if sess.media == "video" and not sess.virtual_cam_ready:
+                    cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
+
+        if should_update_card and not sess.closing:
             await self._send_or_update_card(sess, headline="微信单聊通话中", detail=cam_note)
 
     async def on_call_ended(self, data: dict[str, Any]) -> None:
         """Handle `call.ended` SSE event from `wechatd`."""
         call_id = str(data.get("call_id") or "").strip()
-        sess = self._session
-        if sess is None or sess.closing:
-            return
-        if call_id and not sess.call_id.startswith("pending_") and call_id != sess.call_id:
-            return
+        async with self._lock:
+            if call_id:
+                self._remember_ended_call_id(call_id)
+            sess = self._session
+            if sess is None or sess.closing:
+                return
+            if call_id and not sess.call_id.startswith("pending_") and call_id != sess.call_id:
+                return
 
         reason = str(data.get("reason") or "remote_ended")
         dur_raw = data.get("duration_sec")
@@ -1728,8 +1972,10 @@ class CallBridgeManager:
             else (prof.long_side, prof.short_side)
         )
 
+        stale_sess: BridgedCallSession | None = None
         async with self._lock:
-            if self._session is not None:
+            stale_sess = self._pop_stale_ringing_session_locked()
+            if self._session is not None and not self._session.closing:
                 return {"ok": False, "message": "⚠️ 当前已有正在进行的单聊通话，请先挂断。"}
 
             resolved_name = peer_name or self.core.contact_display_name(clean_tid) or clean_tid
@@ -1750,16 +1996,25 @@ class CallBridgeManager:
                 card_topic_id=int(notify_topic_id or 0),
             )
             self._session = sess
-            await self._send_or_update_card(
-                sess,
-                headline="正在呼叫你的 Telegram...",
-                detail="📲 请先接听辅助号打来的 Telegram 原生电话，接通后将立即为你拨打微信好友。",
-            )
             sess.worker_task = asyncio.create_task(
                 self._bridge_outbound_worker(sess),
                 name=f"call-outbound-{clean_tid}",
             )
-            return {"ok": True, "call_id": sess.call_id}
+
+        if stale_sess is not None:
+            await self._terminate_both_legs(
+                stale_sess,
+                reason="cancelled",
+                hangup_wx=False,
+                hangup_tg=True,
+            )
+
+        await self._send_or_update_card(
+            sess,
+            headline="正在呼叫你的 Telegram...",
+            detail="📲 请先接听辅助号打来的 Telegram 原生电话，接通后将立即为你拨打微信好友。",
+        )
+        return {"ok": True, "call_id": sess.call_id}
 
     async def hangup_active_call(self) -> tuple[bool, str]:
         """Hang up any active or ringing 1-on-1 call (from `/hangup`)."""
@@ -1804,6 +2059,34 @@ class CallBridgeManager:
         action = action.strip().lower()
         call_id = call_id.strip()
 
+        if action in {"cb", "dial"}:
+            dial_tid = ""
+            dial_name = ""
+            dial_media = "voice"
+            dial_topic = 0
+            if action == "cb":
+                saved = self._dial_tokens.get(call_id)
+                if saved is None:
+                    dial_tid = self.core.resolve_thread_for_tg(chat_id, 0) or ""
+                else:
+                    dial_tid, dial_name, dial_media, dial_topic = saved
+            else:
+                m_part, _, tid_part = call_id.partition(":")
+                dial_media = "video" if m_part.strip().lower() == "video" else "voice"
+                dial_tid = tid_part.strip()
+            if not dial_tid:
+                return {"toast": "⚠️ 回拨链接已过期，请直接发送 /call", "alert": True}
+            dial_res = await self.start_outbound_call(
+                thread_id=dial_tid,
+                peer_name=dial_name or self.core.contact_display_name(dial_tid),
+                media=dial_media,
+                notify_chat_id=chat_id,
+                notify_topic_id=dial_topic,
+            )
+            if not dial_res.get("ok"):
+                return {"toast": str(dial_res.get("message") or "无法发起通话")[:180], "alert": True}
+            return {"toast": "📲 正在呼叫你的 Telegram...", "alert": False}
+
         sess = self._session
         if sess is None or (call_id and sess.call_id != call_id):
             if action in {"reject", "hangup"} and call_id and not call_id.startswith("pending_"):
@@ -1833,9 +2116,22 @@ class CallBridgeManager:
         if action in {"mute", "unmute"}:
             target_mute = action == "mute"
             sess.muted = target_mute
-            if not sess.call_id.startswith("pending_"):
-                with contextlib.suppress(Exception):
-                    await self.core.wechat.mute_call(target_mute, call_id=sess.call_id)
+            if sess.call_id.startswith("pending_"):
+                sess.pending_mute_sync = True
+            else:
+                sess.pending_mute_sync = True
+                try:
+                    mute_res = await self.core.wechat.mute_call(target_mute, call_id=sess.call_id)
+                    mute_call_obj = (
+                        mute_res.get("call")
+                        if isinstance(mute_res, dict) and isinstance(mute_res.get("call"), dict)
+                        else {}
+                    )
+                    sess.wx_revision = max(sess.wx_revision, int(mute_call_obj.get("revision") or 0))
+                except Exception:
+                    log.debug("Failed toggling mute on wechatd for %s", sess.call_id, exc_info=True)
+                finally:
+                    sess.pending_mute_sync = False
             await self._send_or_update_card(
                 sess,
                 headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
@@ -1864,6 +2160,11 @@ class CallBridgeManager:
                 hangup_wx=False,
                 hangup_tg=True,
             )
+        for task in list(self._card_tasks):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._card_tasks.clear()
         old_relay = self._raw_call_handler_relay
         self._raw_call_handler_relay = None
         if old_relay is not None and hasattr(old_relay, "remove_event_handler"):

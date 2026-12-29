@@ -75,8 +75,11 @@ class SSEDispatcher:
             self.core.store.set_wechatd_cursor(new_cursor)
 
     @staticmethod
-    def _is_priority(ev_type: str) -> bool:
-        return ev_type.startswith(PRIORITY_EVENT_PREFIXES)
+    def _priority_lane_key(ev_type: str) -> str | None:
+        for prefix in PRIORITY_EVENT_PREFIXES:
+            if ev_type.startswith(prefix):
+                return f"prio:{prefix.rstrip('.')}"
+        return None
 
     @staticmethod
     def _lane_key(event: dict[str, Any]) -> str:
@@ -91,22 +94,16 @@ class SSEDispatcher:
         return f"global:{ev_type or 'default'}"
 
     async def submit(self, event: dict[str, Any]) -> None:
-        """Register `event` in the watermark and schedule it onto the priority or per-thread lane."""
+        """Register `event` in the watermark and schedule it onto the priority FIFO or per-thread lane."""
         ev_id = event.get("id")
         if isinstance(ev_id, int):
             self.watermark.register(ev_id)
 
         ev_type = str(event.get("type") or "")
-        if self._is_priority(ev_type):
-            task = asyncio.create_task(
-                self._run_single(event, use_semaphore=False),
-                name=f"sse-prio-{ev_type}-{ev_id}",
-            )
-            self._priority_tasks.add(task)
-            task.add_done_callback(self._priority_tasks.discard)
-            return
+        prio_lane = self._priority_lane_key(ev_type)
+        use_sem = prio_lane is None
+        lane = prio_lane if prio_lane is not None else self._lane_key(event)
 
-        lane = self._lane_key(event)
         q = self._queues.get(lane)
         if q is None:
             q = asyncio.Queue()
@@ -115,10 +112,13 @@ class SSEDispatcher:
 
         worker = self._workers.get(lane)
         if worker is None or worker.done():
-            w = asyncio.create_task(self._lane_worker(lane), name=f"sse-lane-{lane[:48]}")
+            w = asyncio.create_task(
+                self._lane_worker(lane, use_semaphore=use_sem),
+                name=f"sse-lane-{lane[:48]}",
+            )
             self._workers[lane] = w
 
-    async def _lane_worker(self, lane: str) -> None:
+    async def _lane_worker(self, lane: str, *, use_semaphore: bool = True) -> None:
         try:
             while True:
                 q = self._queues.get(lane)
@@ -126,7 +126,7 @@ class SSEDispatcher:
                     break
                 ev = q.get_nowait()
                 try:
-                    await self._run_single(ev, use_semaphore=True)
+                    await self._run_single(ev, use_semaphore=use_semaphore)
                 finally:
                     q.task_done()
         except asyncio.CancelledError:
@@ -139,7 +139,10 @@ class SSEDispatcher:
                     self._workers.pop(lane, None)
             elif q is not None and not q.empty() and not self.core._stop_event.is_set():
                 # Guard against tiny race where an item arrived right before worker exited
-                w = asyncio.create_task(self._lane_worker(lane), name=f"sse-lane-{lane[:48]}")
+                w = asyncio.create_task(
+                    self._lane_worker(lane, use_semaphore=use_semaphore),
+                    name=f"sse-lane-{lane[:48]}",
+                )
                 self._workers[lane] = w
 
     async def _run_single(self, event: dict[str, Any], *, use_semaphore: bool) -> None:

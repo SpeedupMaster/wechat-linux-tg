@@ -33,6 +33,7 @@ from wechat_box.protocols import AtspiBackend, AudioPlayerBackend, X11Backend
 from wechat_box.ui.atspi_driver import (
     async_click_node,
     async_get_chat_workspace_root,
+    async_get_voip_window_root,
     async_get_wechat_root,
 )
 from wechat_box.ui.locators_chat import (
@@ -355,6 +356,10 @@ class UIQueue:
             self._last_root = root
             self._last_root_at = time.monotonic()
         return root
+
+    async def _get_voip_root(self) -> AtspiNode | None:
+        """Fetch shallow VoIP candidate window tree without traversing 15,000+ chat history nodes."""
+        return await async_get_voip_window_root(self._atspi)
 
     async def _get_workspace_root(
         self,
@@ -1732,25 +1737,48 @@ class UIQueue:
         if cached_hit is not None:
             return cached_hit
 
-        return await self._transcribe_voice_locked(
+        wait_fn = getattr(self._watcher, "wait_for_voice_transcript", None)
+        if not callable(wait_fn):
+            raise UIQueueError("db_not_ready", "DBWatcher does not support voice transcript waiting")
+
+        target_local_id, resolved_svr, lock_cached = await self._trigger_voice_transcribe_ui_locked(
             clean_tid,
             clean_svr=clean_svr,
             validate_fn=_validate_or_cached,
-            timeout=timeout,
         )
+        if lock_cached is not None:
+            return lock_cached
+
+        wait_timeout = (
+            float(timeout)
+            if (timeout is not None and timeout > 0)
+            else max(self._db_confirm_timeout * 2.0, 25.0)
+        )
+        tr_res = await wait_fn(clean_tid, target_local_id, timeout=wait_timeout)
+        if tr_res is None:
+            raise UIQueueError("voice_transcription_timeout", "微信语音转文字等待超时，请稍后重试")
+
+        return {
+            "ok": True,
+            "thread_id": clean_tid,
+            "local_id": target_local_id,
+            "svr_id": resolved_svr,
+            "status": str(tr_res.get("status") or "failed"),
+            "text": str(tr_res.get("text") or ""),
+            "cached": False,
+        }
 
     @serialized_ui_op
-    async def _transcribe_voice_locked(
+    async def _trigger_voice_transcribe_ui_locked(
         self,
         clean_tid: str,
         *,
         clean_svr: str,
         validate_fn: Callable[[], tuple[dict[str, Any], dict[str, Any] | None]],
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[int, str, dict[str, Any] | None]:
         meta, cached_hit = validate_fn()
         if cached_hit is not None:
-            return cached_hit
+            return 0, "", cached_hit
 
         target = self._watcher.resolve_contact_target(clean_tid)
         if target is None:
@@ -1816,28 +1844,7 @@ class UIQueue:
                 await self._x11.key_press("Escape")
             raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
 
-        wait_fn = getattr(self._watcher, "wait_for_voice_transcript", None)
-        if not callable(wait_fn):
-            raise UIQueueError("db_not_ready", "DBWatcher does not support voice transcript waiting")
-
-        wait_timeout = (
-            float(timeout)
-            if (timeout is not None and timeout > 0)
-            else max(self._db_confirm_timeout * 2.0, 25.0)
-        )
-        tr_res = await wait_fn(clean_tid, target_local_id, timeout=wait_timeout)
-        if tr_res is None:
-            raise UIQueueError("voice_transcription_timeout", "微信语音转文字等待超时，请稍后重试")
-
-        return {
-            "ok": True,
-            "thread_id": clean_tid,
-            "local_id": target_local_id,
-            "svr_id": resolved_svr,
-            "status": str(tr_res.get("status") or "failed"),
-            "text": str(tr_res.get("text") or ""),
-            "cached": False,
-        }
+        return target_local_id, resolved_svr, None
 
     def set_voip_active_fn(self, fn: Callable[[], bool]) -> None:
         """Bind VoipManager active-call predicate so hold-to-talk avoids mic contention."""
@@ -1878,7 +1885,7 @@ class UIQueue:
             raise UIQueueError("voip_ui_failed", "未能点击单聊通话发起按钮")
 
         await self._settle(self._switch_settle_sec)
-        after_root = await self._get_root()
+        after_root = await self._get_voip_root()
         snap = inspect_voip_window(after_root)
         expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
         peer_name = snap.peer_name or (expected_titles[0] if expected_titles else clean_tid)
@@ -1900,7 +1907,13 @@ class UIQueue:
 
     @serialized_ui_op
     async def _click_voip_control_locked(self, norm_action: str) -> dict[str, Any]:
-        root = await self._require_root()
+        if not self._wechat_running_fn():
+            raise UIQueueError("wechat_offline", "WeChat process is not running")
+        root = await self._get_voip_root()
+        if root is None:
+            ws_root = await self._get_workspace_root(include_messages=False, include_chats_list=False)
+            if ws_root is None:
+                raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
         snap = inspect_voip_window(root)
         node_map = {
             "answer": snap.answer_button,

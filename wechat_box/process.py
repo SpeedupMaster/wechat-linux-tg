@@ -79,6 +79,9 @@ def build_pulseaudio_setup_commands(
             "load-module",
             "module-null-sink",
             f"sink_name={sink_name}",
+            "format=s16le",
+            "rate=48000",
+            "channels=1",
             "sink_properties=device.description=WeChatVirtualMicFeed",
         ],
         [
@@ -87,6 +90,9 @@ def build_pulseaudio_setup_commands(
             "module-remap-source",
             f"master={sink_name}.monitor",
             f"source_name={source_name}",
+            "rate=48000",
+            "channels=1",
+            "remix=no",
             "source_properties=device.description=WeChatVirtualMic",
         ],
     ]
@@ -98,6 +104,9 @@ def build_pulseaudio_setup_commands(
                 "load-module",
                 "module-null-sink",
                 f"sink_name={effective_out_sink}",
+                "format=s16le",
+                "rate=48000",
+                "channels=1",
                 "sink_properties=device.description=WeChatVirtualSpeaker",
             ]
         )

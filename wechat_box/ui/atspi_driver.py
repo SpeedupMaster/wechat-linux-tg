@@ -353,6 +353,13 @@ class LinuxAtspiBackend:
             name = acc.get_name() or ""
         except Exception:
             name = ""
+        if not name and include_text_and_actions:
+            try:
+                desc_fn = getattr(acc, "get_description", None)
+                if callable(desc_fn):
+                    name = desc_fn() or ""
+            except Exception:
+                name = ""
         if include_text_and_actions:
             try:
                 text_iface = acc.get_text_iface()
@@ -542,6 +549,14 @@ class LinuxAtspiBackend:
 
         is_visible = _is_state_set_visible(states)
         if is_visible:
+            if not name and (role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button", "icon"}):
+                try:
+                    desc_fn = getattr(acc, "get_description", None)
+                    if callable(desc_fn):
+                        name = desc_fn() or ""
+                        name_l = name.strip().lower()
+                except Exception:
+                    pass
             need_text = (
                 role not in _PURE_LAYOUT_ROLES
                 or "editable" in states

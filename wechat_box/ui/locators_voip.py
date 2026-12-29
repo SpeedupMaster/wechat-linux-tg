@@ -241,6 +241,35 @@ def _match_voip_button(node: AtspiNode, labels: Sequence[str]) -> bool:
     return False
 
 
+_VOIP_PEER_EXCLUDE_SUBSTRINGS: tuple[str, ...] = (
+    "语音通话",
+    "视频通话",
+    "语音聊天",
+    "视频聊天",
+    "通话窗口",
+    "通话中",
+    "等待对方",
+    "正在呼叫",
+    "连接中",
+    "通话时长",
+    "网络质量",
+    "网络不佳",
+    "信号不佳",
+    "摄像头",
+    "麦克风",
+    "已静音",
+    "取消静音",
+    "扬声器",
+    "免提",
+    "浮窗",
+    "切到语音",
+    "切换语音",
+    "切换到语音",
+    "voice call",
+    "video call",
+)
+
+
 def _extract_voip_peer_name(texts: Sequence[str]) -> str:
     """Extract the remote contact's display name from VoIP window text nodes."""
     for raw in texts:
@@ -264,7 +293,7 @@ def _extract_voip_peer_name(texts: Sequence[str]) -> str:
                     return prefix
         if any(k in low for k in (*_VOIP_INCOMING_KEYWORDS, *_VOIP_DIALING_KEYWORDS, *_VOIP_GROUP_CALL_KEYWORDS)):
             continue
-        if any(k in low for k in ("等待对方", "正在呼叫", "连接中", "通话时长", "网络质量", "摄像头", "麦克风")):
+        if any(k in low for k in _VOIP_PEER_EXCLUDE_SUBSTRINGS):
             continue
         if 1 <= len(txt) <= 48:
             return txt
@@ -386,7 +415,10 @@ def inspect_voip_window(root: AtspiNode | None) -> VoipWindowSnapshot:
     if hangup_btn is None:
         hangup_btn = reject_btn
 
-    peer_name = _extract_voip_peer_name(texts)
+    child_texts: list[str] = []
+    for child in container.children:
+        child_texts.extend(_collect_visible_texts(child))
+    peer_name = _extract_voip_peer_name(child_texts or texts)
     return VoipWindowSnapshot(
         state=state,
         media=media,
