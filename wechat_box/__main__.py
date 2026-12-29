@@ -101,6 +101,7 @@ class WeChatBoxDaemon:
             poll_interval=config.voip_poll_interval,
             video_quality=config.voip_video_quality,
             auto_orientation=config.voip_auto_orientation,
+            uplink_fit=config.voip_uplink_fit,
             shm_dir=config.sock_path.parent if config.sock_path is not None else None,
         )
         self.ui_queue.set_voip_active_fn(lambda: self.voip.has_active_call)

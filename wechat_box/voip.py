@@ -145,6 +145,21 @@ def resolve_voip_video_profile(quality: str | VoipVideoProfile | None = "360p") 
     return VOIP_VIDEO_PRESETS[key]
 
 
+def normalize_voip_uplink_fit(fit: str | None) -> str:
+    """Normalize uplink virtual-camera aspect-fit mode to `'crop'` (default) or `'pad'`."""
+    return "pad" if str(fit or "").strip().lower() == "pad" else "crop"
+
+
+def make_i420_placeholder(width: int, height: int, *, luma: int = 16) -> bytes:
+    """Build a valid I420 (yuv420p) solid placeholder frame (studio-black Y=16, neutral UV=128)."""
+    w = max(2, int(width) - (int(width) % 2))
+    h = max(2, int(height) - (int(height) % 2))
+    y_size = w * h
+    uv_size = y_size // 2
+    y_val = max(0, min(255, int(luma)))
+    return bytes([y_val]) * y_size + b"\x80" * uv_size
+
+
 def resolve_voip_video_dimensions(
     grab_width: int,
     grab_height: int,
@@ -152,12 +167,28 @@ def resolve_voip_video_dimensions(
     quality: str | VoipVideoProfile | None = "360p",
     auto_orientation: bool = True,
 ) -> tuple[int, int]:
-    """Choose even `(out_width, out_height)` matching the VoIP window's portrait vs landscape aspect."""
+    """Choose even `(out_width, out_height)` (>=64) fitting within both the profile and grab region."""
     profile = resolve_voip_video_profile(quality)
-    if auto_orientation and int(grab_height) > int(grab_width):
+    gw = int(grab_width)
+    gh = int(grab_height)
+    if auto_orientation and gh > gw:
         w, h = profile.short_side, profile.long_side
     else:
         w, h = profile.long_side, profile.short_side
+
+    if gw > 0 and gh > 0:
+        max_w = max(64, gw - (gw % 2))
+        max_h = max(64, gh - (gh % 2))
+        if w > max_w or h > max_h:
+            scale = min(max_w / w, max_h / h)
+            w = int(round(w * scale))
+            h = int(round(h * scale))
+        w = min(max_w, max(64, w - (w % 2)))
+        h = min(max_h, max(64, h - (h % 2)))
+    else:
+        w = max(64, w - (w % 2))
+        h = max(64, h - (h % 2))
+
     # Enforce even dimensions required by I420 (yuv420p) 4:2:0 chroma subsampling
     return (w - (w % 2), h - (h % 2))
 
@@ -174,7 +205,15 @@ def _build_downlink_video_vf(in_w: int, in_h: int, out_w: int, out_h: int) -> st
     )
 
 
-def _build_uplink_video_vf(in_w: int, in_h: int, rotation: int, out_w: int, out_h: int) -> str:
+def _build_uplink_video_vf(
+    in_w: int,
+    in_h: int,
+    rotation: int,
+    out_w: int,
+    out_h: int,
+    *,
+    fit: str = "crop",
+) -> str:
     """Build minimal FFmpeg `-vf` filtergraph for uplink v4l2 rotation/scaling (empty string if no-op)."""
     filters: list[str] = []
     eff_w, eff_h = in_w, in_h
@@ -190,11 +229,16 @@ def _build_uplink_video_vf(in_w: int, in_h: int, rotation: int, out_w: int, out_
     if eff_w != out_w or eff_h != out_h:
         if eff_w * out_h == eff_h * out_w:
             filters.append(f"scale={out_w}:{out_h}:flags=fast_bilinear")
-        else:
+        elif normalize_voip_uplink_fit(fit) == "pad":
             filters.append(
                 f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
             )
             filters.append(f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2")
+        else:
+            filters.append(
+                f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=fast_bilinear"
+            )
+            filters.append(f"crop={out_w}:{out_h}")
 
     return ",".join(filters)
 
@@ -290,6 +334,325 @@ def parse_geometry_wh(geometry: str) -> tuple[int, int]:
     return (1280, 800)
 
 
+class VirtualCamFeeder:
+    """Persistent V4L2 loopback producer with replaceable input scaler and placeholder fallback.
+
+    Decouples the long-lived V4L2 output sink from variable Telegram camera geometry:
+    - Persistent writer (`ffmpeg -f rawvideo -s WxH -i pipe:0 -f v4l2 <dev>`): stays alive for
+      the entire video call so WeChat (`v4l2loopback exclusive_caps=1`) always sees a producer.
+    - Replaceable scaler (`ffmpeg -f rawvideo -s in_w x in_h -i pipe:0 -vf ... -f rawvideo pipe:1`):
+      only spawned when `(in_w, in_h, rotation) != (W, H, 0)` and replaced independently on
+      rotation or resolution changes without interrupting the V4L2 writer.
+    - Placeholder frames: pushed at low `placeholder_fps` (default 4 fps) before real frames
+      arrive and automatically resumed when no real frame arrives for `stale_timeout_sec` (1.0 s).
+    """
+
+    def __init__(
+        self,
+        *,
+        device: str,
+        width: int,
+        height: int,
+        fps: int = 15,
+        fit: str = "crop",
+        display: str = ":1",
+        placeholder_fps: float = 4.0,
+        stale_timeout_sec: float = 1.0,
+        scaler_timeout_sec: float = 2.0,
+    ) -> None:
+        self.device = (device or "").strip()
+        self.width = max(64, int(width) - (int(width) % 2))
+        self.height = max(64, int(height) - (int(height) % 2))
+        self.fps = max(1, int(fps))
+        self.fit = normalize_voip_uplink_fit(fit)
+        self.display = display
+        self.placeholder_fps = max(0.5, float(placeholder_fps))
+        self.stale_timeout_sec = max(0.05, float(stale_timeout_sec))
+        self.scaler_timeout_sec = max(0.2, float(scaler_timeout_sec))
+
+        self._out_frame_bytes = (self.width * self.height * 3) // 2
+        self._placeholder_frame = make_i420_placeholder(self.width, self.height)
+
+        self._running = False
+        self._task: asyncio.Task[None] | None = None
+        self._writer_proc: asyncio.subprocess.Process | None = None
+        self._scaler_proc: asyncio.subprocess.Process | None = None
+        self._scaler_spec: tuple[int, int, int] | None = None
+        self._frame_queue: asyncio.Queue[tuple[int, int, int, bytes] | None] = asyncio.Queue(maxsize=2)
+        self._last_real_frame_at: float | None = None
+
+        self.placeholder_frames_written = 0
+        self.real_frames_written = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self._running and self._task is not None and not self._task.done()
+
+    def _base_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        return env
+
+    async def _terminate_proc(self, proc: asyncio.subprocess.Process | None) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+
+    async def _ensure_writer(self, exe: str) -> asyncio.subprocess.Process:
+        if self._writer_proc is not None and self._writer_proc.returncode is None:
+            return self._writer_proc
+        cmd: list[str] = [
+            exe,
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-fflags",
+            "nobuffer",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            f"{self.width}x{self.height}",
+            "-r",
+            str(self.fps),
+            "-i",
+            "pipe:0",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "v4l2",
+            self.device,
+        ]
+        self._writer_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=self._base_env(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        return self._writer_proc
+
+    async def _write_to_writer(self, exe: str, frame_bytes: bytes) -> bool:
+        try:
+            proc = await self._ensure_writer(exe)
+            if proc.stdin is None:
+                return False
+            proc.stdin.write(frame_bytes)
+            await proc.stdin.drain()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            await self._terminate_proc(self._writer_proc)
+            self._writer_proc = None
+            return False
+
+    async def _ensure_scaler(
+        self,
+        exe: str,
+        in_w: int,
+        in_h: int,
+        rotation: int,
+        vf: str,
+    ) -> asyncio.subprocess.Process:
+        spec = (in_w, in_h, rotation)
+        if self._scaler_proc is not None and self._scaler_proc.returncode is None and self._scaler_spec == spec:
+            return self._scaler_proc
+        await self._terminate_proc(self._scaler_proc)
+        cmd: list[str] = [
+            exe,
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-fflags",
+            "nobuffer",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            f"{in_w}x{in_h}",
+            "-i",
+            "pipe:0",
+            "-vf",
+            vf,
+            "-pix_fmt",
+            "yuv420p",
+            "-flush_packets",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+        self._scaler_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=self._base_env(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            limit=max(262144, self._out_frame_bytes * 2),
+        )
+        self._scaler_spec = spec
+        return self._scaler_proc
+
+    async def _scale_frame(
+        self,
+        exe: str,
+        in_w: int,
+        in_h: int,
+        rotation: int,
+        i420_bytes: bytes,
+    ) -> bytes | None:
+        vf = _build_uplink_video_vf(in_w, in_h, rotation, self.width, self.height, fit=self.fit)
+        if not vf:
+            if self._scaler_proc is not None:
+                await self._terminate_proc(self._scaler_proc)
+                self._scaler_proc = None
+                self._scaler_spec = None
+            return i420_bytes if len(i420_bytes) == self._out_frame_bytes else None
+
+        try:
+            proc = await self._ensure_scaler(exe, in_w, in_h, rotation, vf)
+            if proc.stdin is None or proc.stdout is None:
+                return None
+
+            async def _write_in() -> None:
+                assert proc.stdin is not None
+                proc.stdin.write(i420_bytes)
+                await proc.stdin.drain()
+
+            async def _read_out() -> bytes:
+                assert proc.stdout is not None
+                return await proc.stdout.readexactly(self._out_frame_bytes)
+
+            _, out_bytes = await asyncio.wait_for(
+                asyncio.gather(_write_in(), _read_out()),
+                timeout=self.scaler_timeout_sec,
+            )
+            return out_bytes
+        except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError, TimeoutError, OSError):
+            await self._terminate_proc(self._scaler_proc)
+            self._scaler_proc = None
+            self._scaler_spec = None
+            return None
+
+    async def _loop(self) -> None:
+        exe = shutil.which("ffmpeg")
+        if exe is None or not self.device:
+            logger.debug("VirtualCamFeeder unavailable (ffmpeg=%s, device=%r)", exe is not None, self.device)
+            self._running = False
+            return
+
+        placeholder_interval = 1.0 / self.placeholder_fps
+        try:
+            # Immediately push one placeholder frame so v4l2loopback advertises a live producer
+            if await self._write_to_writer(exe, self._placeholder_frame):
+                self.placeholder_frames_written += 1
+
+            while self._running:
+                now = time.monotonic()
+                if self._last_real_frame_at is None:
+                    wait_sec = placeholder_interval
+                else:
+                    elapsed = now - self._last_real_frame_at
+                    if elapsed >= self.stale_timeout_sec:
+                        self._last_real_frame_at = None
+                        wait_sec = placeholder_interval
+                    else:
+                        wait_sec = max(0.01, self.stale_timeout_sec - elapsed)
+
+                try:
+                    item = await asyncio.wait_for(self._frame_queue.get(), timeout=wait_sec)
+                except TimeoutError:
+                    if not self._running:
+                        break
+                    if self._last_real_frame_at is not None:
+                        self._last_real_frame_at = None
+                    if await self._write_to_writer(exe, self._placeholder_frame):
+                        self.placeholder_frames_written += 1
+                    else:
+                        await asyncio.sleep(min(0.5, placeholder_interval))
+                    continue
+
+                if item is None:
+                    break
+
+                in_w, in_h, rotation, i420_bytes = item
+                expected_in = (in_w * in_h * 3) // 2
+                if in_w <= 0 or in_h <= 0 or len(i420_bytes) != expected_in:
+                    continue
+
+                out_frame = await self._scale_frame(exe, in_w, in_h, rotation, i420_bytes)
+                if out_frame is None or len(out_frame) != self._out_frame_bytes:
+                    continue
+
+                if await self._write_to_writer(exe, out_frame):
+                    self._last_real_frame_at = time.monotonic()
+                    self.real_frames_written += 1
+                else:
+                    await asyncio.sleep(min(0.5, placeholder_interval))
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._running = False
+            await self._terminate_proc(self._scaler_proc)
+            self._scaler_proc = None
+            self._scaler_spec = None
+            await self._terminate_proc(self._writer_proc)
+            self._writer_proc = None
+
+    async def start(self) -> None:
+        if self.is_running or not self.device:
+            return
+        while not self._frame_queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._frame_queue.get_nowait()
+        self._last_real_frame_at = None
+        self._running = True
+        self._task = asyncio.create_task(self._loop(), name="voip-vcam-feeder")
+
+    async def push_frame(
+        self,
+        width: int,
+        height: int,
+        rotation: int,
+        i420_bytes: bytes,
+    ) -> None:
+        if not self._running or not i420_bytes:
+            return
+        if self._frame_queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._frame_queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            self._frame_queue.put_nowait((width, height, rotation, i420_bytes))
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            with contextlib.suppress(asyncio.QueueFull):
+                self._frame_queue.put_nowait(None)
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        await self._terminate_proc(self._scaler_proc)
+        self._scaler_proc = None
+        self._scaler_spec = None
+        await self._terminate_proc(self._writer_proc)
+        self._writer_proc = None
+
+
 class LinuxVoipMediaBackend:
     """Production PulseAudio (`pacat`) + FFmpeg (`x11grab` / optional `v4l2`) VoIP media backend."""
 
@@ -303,6 +666,8 @@ class LinuxVoipMediaBackend:
         v4l2_device_fn: Callable[[], str] | None = None,
         video_quality: str | VoipVideoProfile = "360p",
         auto_orientation: bool = True,
+        uplink_fit: str = "crop",
+        vcam_feeder: VirtualCamFeeder | None = None,
     ) -> None:
         self.display = display
         self.screen_size = parse_geometry_wh(screen_geometry)
@@ -311,15 +676,14 @@ class LinuxVoipMediaBackend:
         self._v4l2_device_fn = v4l2_device_fn or (lambda: "")
         self.video_profile = resolve_voip_video_profile(video_quality)
         self.auto_orientation = bool(auto_orientation)
+        self.uplink_fit = normalize_voip_uplink_fit(uplink_fit)
 
         self._audio_tx_proc: asyncio.subprocess.Process | None = None
         self._audio_tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=25)
         self._audio_tx_task: asyncio.Task[None] | None = None
 
-        self._video_tx_proc: asyncio.subprocess.Process | None = None
-        self._video_tx_spec: tuple[int, int, int, str] | None = None
-        self._video_tx_queue: asyncio.Queue[tuple[int, int, int, bytes] | None] = asyncio.Queue(maxsize=2)
-        self._video_tx_task: asyncio.Task[None] | None = None
+        self._external_vcam_feeder: VirtualCamFeeder | None = vcam_feeder
+        self._owned_vcam_feeder: VirtualCamFeeder | None = None
 
         self._rx_procs: set[asyncio.subprocess.Process] = set()
         self._closed = False
@@ -525,86 +889,6 @@ class LinuxVoipMediaBackend:
             if not reconfigure:
                 return
 
-    def _ensure_video_tx_worker(self) -> None:
-        if self._video_tx_task is None or self._video_tx_task.done():
-            self._video_tx_task = asyncio.create_task(self._video_tx_loop(), name="voip-video-uplink")
-
-    async def _video_tx_loop(self) -> None:
-        exe = shutil.which("ffmpeg")
-        if exe is None:
-            return
-        ul_w = self.video_profile.uplink_width
-        ul_h = self.video_profile.uplink_height
-        ul_fps = self.video_profile.fps
-        try:
-            while not self._closed:
-                item = await self._video_tx_queue.get()
-                if item is None:
-                    break
-                width, height, rotation, i420_bytes = item
-                dev = (self._v4l2_device_fn() or "").strip()
-                if not dev:
-                    continue
-                spec = (width, height, rotation, dev)
-                if self._video_tx_proc is None or self._video_tx_proc.returncode is not None or self._video_tx_spec != spec:
-                    await self._terminate_proc(self._video_tx_proc)
-                    vf = _build_uplink_video_vf(width, height, rotation, ul_w, ul_h)
-                    cmd: list[str] = [
-                        exe,
-                        "-loglevel",
-                        "error",
-                        "-threads",
-                        "1",
-                        "-filter_threads",
-                        "1",
-                        "-fflags",
-                        "nobuffer",
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-s",
-                        f"{width}x{height}",
-                        "-r",
-                        str(ul_fps),
-                        "-i",
-                        "pipe:0",
-                    ]
-                    if vf:
-                        cmd.extend(["-vf", vf])
-                    cmd.extend(
-                        [
-                            "-pix_fmt",
-                            "yuv420p",
-                            "-f",
-                            "v4l2",
-                            dev,
-                        ]
-                    )
-                    self._video_tx_proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        env=self._base_env(),
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    self._video_tx_spec = spec
-
-                if self._video_tx_proc.stdin is not None:
-                    try:
-                        self._video_tx_proc.stdin.write(i420_bytes)
-                        await self._video_tx_proc.stdin.drain()
-                    except (BrokenPipeError, ConnectionResetError):
-                        await self._terminate_proc(self._video_tx_proc)
-                        self._video_tx_proc = None
-                        self._video_tx_spec = None
-        except asyncio.CancelledError:
-            pass
-        finally:
-            await self._terminate_proc(self._video_tx_proc)
-            self._video_tx_proc = None
-            self._video_tx_spec = None
-
     async def write_uplink_video(
         self,
         width: int,
@@ -612,14 +896,25 @@ class LinuxVoipMediaBackend:
         rotation: int,
         i420_bytes: bytes,
     ) -> None:
-        if self._closed or not i420_bytes or not (self._v4l2_device_fn() or "").strip():
+        if self._closed or not i420_bytes:
             return
-        self._ensure_video_tx_worker()
-        if self._video_tx_queue.full():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._video_tx_queue.get_nowait()
-        with contextlib.suppress(asyncio.QueueFull):
-            self._video_tx_queue.put_nowait((width, height, rotation, i420_bytes))
+        feeder = self._external_vcam_feeder
+        if feeder is None:
+            dev = (self._v4l2_device_fn() or "").strip()
+            if not dev:
+                return
+            if self._owned_vcam_feeder is None or not self._owned_vcam_feeder.is_running:
+                self._owned_vcam_feeder = VirtualCamFeeder(
+                    device=dev,
+                    width=self.video_profile.uplink_width,
+                    height=self.video_profile.uplink_height,
+                    fps=self.video_profile.fps,
+                    fit=self.uplink_fit,
+                    display=self.display,
+                )
+                await self._owned_vcam_feeder.start()
+            feeder = self._owned_vcam_feeder
+        await feeder.push_frame(width, height, rotation, i420_bytes)
 
     async def close(self) -> None:
         self._closed = True
@@ -637,15 +932,9 @@ class LinuxVoipMediaBackend:
         await self._terminate_proc(self._audio_tx_proc)
         self._audio_tx_proc = None
 
-        if self._video_tx_task is not None:
-            with contextlib.suppress(asyncio.QueueFull):
-                self._video_tx_queue.put_nowait(None)
-            self._video_tx_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._video_tx_task
-            self._video_tx_task = None
-        await self._terminate_proc(self._video_tx_proc)
-        self._video_tx_proc = None
+        if self._owned_vcam_feeder is not None:
+            await self._owned_vcam_feeder.stop()
+            self._owned_vcam_feeder = None
 
 
 @dataclass
@@ -718,11 +1007,13 @@ class VoipManager:
         watcher: Any,
         supervisor: Any | None = None,
         media_backend_factory: Callable[[], VoipMediaBackend] | None = None,
+        vcam_feeder_factory: Callable[[], VirtualCamFeeder] | None = None,
         poll_interval: float = 0.4,
         idle_miss_threshold: int = 3,
         dial_grace_sec: float = 6.0,
         video_quality: str | VoipVideoProfile = "360p",
         auto_orientation: bool = True,
+        uplink_fit: str = "crop",
         shm_dir: Path | str | None = None,
     ) -> None:
         self._atspi = atspi
@@ -734,11 +1025,14 @@ class VoipManager:
         self._dial_grace_sec = max(0.5, float(dial_grace_sec))
         self._video_profile = resolve_voip_video_profile(video_quality)
         self._auto_orientation = bool(auto_orientation)
+        self._uplink_fit = normalize_voip_uplink_fit(uplink_fit)
         self._shm_dir: Path | None = Path(shm_dir) if shm_dir is not None else None
         self._media_backend_factory = media_backend_factory or self._default_media_backend
+        self._vcam_feeder_factory = vcam_feeder_factory
 
         self._current: VoipCall | None = None
         self._active_ws: web.WebSocketResponse | None = None
+        self._vcam_feeder: VirtualCamFeeder | None = None
         self._stop_event = asyncio.Event()
         self._poll_task: asyncio.Task[None] | None = None
         self._op_lock = asyncio.Lock()
@@ -777,6 +1071,10 @@ class VoipManager:
         return self._auto_orientation
 
     @property
+    def uplink_fit(self) -> str:
+        return self._uplink_fit
+
+    @property
     def _screen_size(self) -> tuple[int, int]:
         cfg = getattr(self._supervisor, "config", None)
         geometry = str(getattr(cfg, "vnc_geometry", "1280x800") or "1280x800")
@@ -789,6 +1087,39 @@ class VoipManager:
             auto_orientation=self._auto_orientation,
             screen_size=self._screen_size,
         )
+
+    def _default_vcam_feeder(self) -> VirtualCamFeeder:
+        sup = self._supervisor
+        cfg = getattr(sup, "config", None)
+        display = str(getattr(cfg, "display", ":1") or ":1")
+        dev = str(getattr(sup, "resolved_v4l2_device", "") or "").strip()
+        return VirtualCamFeeder(
+            device=dev,
+            width=self._video_profile.uplink_width,
+            height=self._video_profile.uplink_height,
+            fps=self._video_profile.fps,
+            fit=self._uplink_fit,
+            display=display,
+        )
+
+    async def _ensure_vcam_feeder(self) -> VirtualCamFeeder | None:
+        if not self.virtual_cam_ready:
+            return None
+        if self._vcam_feeder is not None and self._vcam_feeder.is_running:
+            return self._vcam_feeder
+        factory = self._vcam_feeder_factory or self._default_vcam_feeder
+        feeder = factory()
+        if not feeder.device:
+            return None
+        await feeder.start()
+        self._vcam_feeder = feeder
+        return feeder
+
+    async def _stop_vcam_feeder(self) -> None:
+        feeder = self._vcam_feeder
+        self._vcam_feeder = None
+        if feeder is not None:
+            await feeder.stop()
 
     def _default_media_backend(self) -> VoipMediaBackend:
         sup = self._supervisor
@@ -808,6 +1139,8 @@ class VoipManager:
             v4l2_device_fn=lambda: str(getattr(sup, "resolved_v4l2_device", "") or ""),
             video_quality=self._video_profile,
             auto_orientation=self._auto_orientation,
+            uplink_fit=self._uplink_fit,
+            vcam_feeder=self._vcam_feeder,
         )
 
     @property
@@ -842,6 +1175,7 @@ class VoipManager:
             "video_quality": self._video_profile.name,
             "video_fps": self._video_profile.fps,
             "auto_orientation": self._auto_orientation,
+            "uplink_fit": self._uplink_fit,
             "active_call": self._call_dict(self._current) if self._current is not None else None,
         }
 
@@ -911,6 +1245,7 @@ class VoipManager:
         self._current = None
         call.revision += 1
         await self._close_active_ws()
+        await self._stop_vcam_feeder()
         snap = self._call_dict(call)
         snap["state"] = "ended"
         snap["reason"] = reason
@@ -983,6 +1318,8 @@ class VoipManager:
                     window_bounds=snap.window_bounds,
                 )
                 self._current = call
+                if call.media == "video":
+                    await self._ensure_vcam_feeder()
                 payload = self._call_dict(call)
                 self._emit("call.offered", payload)
                 logger.info(
@@ -1023,6 +1360,10 @@ class VoipManager:
                 # E.g. video call switched down to voice-only mid-call
                 call.media = snap.media
                 changed = True
+                if call.media == "video":
+                    await self._ensure_vcam_feeder()
+                else:
+                    await self._stop_vcam_feeder()
             if call.media == "video" and self._auto_orientation and new_portrait != prev_portrait:
                 changed = True
             if snap.duration_text and snap.duration_text != call.duration_text:
@@ -1066,6 +1407,7 @@ class VoipManager:
                 await self._poll_task
             self._poll_task = None
         await self._close_active_ws()
+        await self._stop_vcam_feeder()
         self._current = None
         self._drain_pending_unlink_shm()
 
@@ -1083,7 +1425,13 @@ class VoipManager:
             if self._current is not None:
                 raise UIQueueError("call_busy", "当前已有正在进行的单聊通话，请先挂断")
 
-            res = await self._ui_queue.dial_voip_call(thread_id, media=norm_media)
+            if norm_media == "video":
+                await self._ensure_vcam_feeder()
+            try:
+                res = await self._ui_queue.dial_voip_call(thread_id, media=norm_media)
+            except Exception:
+                await self._stop_vcam_feeder()
+                raise
             now = time.monotonic()
             win_state = str(res.get("window_state") or "idle")
             init_state = "connected" if win_state == "connected" else "dialing_out"
@@ -1110,6 +1458,8 @@ class VoipManager:
         """Answer an incoming 1-on-1 WeChat call."""
         async with self._op_lock:
             call = self._require_matching_call(call_id)
+            if call.media == "video":
+                await self._ensure_vcam_feeder()
             if call.state == "ringing_in":
                 await self._ui_queue.click_voip_control("answer")
                 call.state = "connected"

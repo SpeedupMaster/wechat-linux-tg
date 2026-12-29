@@ -942,15 +942,15 @@ async def test_voip_video_quality_presets_portrait_adaptation_and_midcall_rotati
     assert tg_resolve_prof("hd").name == "720p"
     assert tg_resolve_prof("invalid-tier").name == "360p"
 
-    # Portrait WeChat window (480x640, mobile caller) -> 9:16 portrait output without side black bars
+    # Portrait WeChat window (480x640, mobile caller) -> 9:16 portrait output without upscaling past grab
     assert resolve_voip_video_dimensions(480, 640, quality="360p", auto_orientation=True) == (360, 640)
-    assert resolve_voip_video_dimensions(480, 640, quality="480p", auto_orientation=True) == (480, 854)
-    assert resolve_voip_video_dimensions(480, 640, quality="720p", auto_orientation=True) == (720, 1280)
+    assert resolve_voip_video_dimensions(480, 640, quality="480p", auto_orientation=True) == (360, 640)
+    assert resolve_voip_video_dimensions(480, 640, quality="720p", auto_orientation=True) == (360, 640)
     assert tg_resolve_dims(480, 640, quality="480p", auto_orientation=True) == (480, 854)
 
-    # Landscape WeChat window (860x540, desktop caller) or auto_orientation=False -> 16:9 landscape output
+    # Landscape WeChat window (860x540, desktop caller) or auto_orientation=False -> 16:9 landscape output (no upscale)
     assert resolve_voip_video_dimensions(860, 540, quality="480p", auto_orientation=True) == (854, 480)
-    assert resolve_voip_video_dimensions(480, 640, quality="720p", auto_orientation=False) == (1280, 720)
+    assert resolve_voip_video_dimensions(480, 640, quality="720p", auto_orientation=False) == (480, 270)
 
     # 2. Config loader parity across both containers
     d_cfg = load_daemon_config(
@@ -1072,9 +1072,9 @@ async def test_voip_video_quality_presets_portrait_adaptation_and_midcall_rotati
         await voip.poll_once()
         await asyncio.wait_for(p2p_driver.connected_event.wait(), timeout=3.0)
 
-        # Verify Telegram P2P call initialized directly in 480p portrait (480x854 @ 20fps)!
-        assert p2p_driver.connect_calls[0]["video_width"] == 480
-        assert p2p_driver.connect_calls[0]["video_height"] == 854
+        # Verify Telegram P2P call initialized in 480p portrait clamped to grab bounds (382x680 @ 20fps, no upscale)!
+        assert p2p_driver.connect_calls[0]["video_width"] == 382
+        assert p2p_driver.connect_calls[0]["video_height"] == 680
         assert p2p_driver.connect_calls[0]["video_fps"] == 20
 
         # Wait for both portrait and rotated landscape frames to arrive on Telegram P2P driver
@@ -1136,7 +1136,7 @@ def test_voip_240p_eco_profile_ffmpeg_vf_and_infra_guards() -> None:
 
     assert resolve_voip_video_dimensions(360, 640, quality="eco", auto_orientation=True) == (240, 426)
     assert resolve_voip_video_dimensions(800, 450, quality="240p", auto_orientation=True) == (426, 240)
-    assert resolve_voip_video_dimensions(360, 640, quality="240p", auto_orientation=False) == (426, 240)
+    assert resolve_voip_video_dimensions(360, 640, quality="240p", auto_orientation=False) == (360, 202)
     assert tg_resolve_dims(360, 640, quality="eco", auto_orientation=True) == (240, 426)
     assert tg_resolve_dims(800, 450, quality="240p", auto_orientation=True) == (426, 240)
     assert tg_resolve_dims(360, 640, quality="240p", auto_orientation=False) == (426, 240)
@@ -1151,7 +1151,9 @@ def test_voip_240p_eco_profile_ffmpeg_vf_and_infra_guards() -> None:
     assert _build_uplink_video_vf(1280, 720, 0, 640, 360) == "scale=640:360:flags=fast_bilinear"
     ul_rot = _build_uplink_video_vf(240, 426, 90, 426, 240)
     assert ul_rot == "transpose=1"
-    ul_rot_pad = _build_uplink_video_vf(480, 640, 180, 426, 240)
+    ul_rot_crop = _build_uplink_video_vf(480, 640, 180, 426, 240)
+    assert ul_rot_crop.startswith("hflip,vflip,scale=426:240:") and "crop=426:240" in ul_rot_crop
+    ul_rot_pad = _build_uplink_video_vf(480, 640, 180, 426, 240, fit="pad")
     assert ul_rot_pad.startswith("hflip,vflip,scale=426:240:") and "pad=426:240:" in ul_rot_pad
 
     # 3. Mesa llvmpipe thread cap in sanitize_wechat_env (default 2, respects caller override)

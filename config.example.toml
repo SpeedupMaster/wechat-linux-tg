@@ -58,6 +58,8 @@ native_voice_max_s = 120.0
 voip_video_quality = "360p"
 # 视频通话横竖屏自动适配：true 时自动跟随微信通话窗口切换 9:16 竖屏（如 240×426 / 360×640 / 480×854 / 720×1280）与 16:9 横屏，消除手机接看两侧黑边
 voip_video_auto_orientation = true
+# Telegram 上行摄像头画面适配虚拟摄像头分辨率策略："crop"（默认，等比放大并居中裁切填满，无黑边）或 "pad"（等比缩放加黑边保留全画面）
+voip_uplink_fit = "crop"
 
 [bridge]
 # 路由模式：groups（独立普通群，不占 500 超级群配额，支持升级超级群自动迁移）或 topics（单超级群多话题）
