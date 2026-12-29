@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from wechat_box.dat_decrypt import detect_media_mime
 from wechat_box.parser import extract_voice_transcript, parse_wcdb_message
+from wechat_box.watcher.media_locator import evaluate_landed_media_quality
 
 if TYPE_CHECKING:
     from wechat_box.watcher.core import DBWatcher
@@ -623,6 +624,7 @@ class MessageInspector:
         msg_uid: str = "",
         svr_id: str = "",
         media_msg_types: frozenset[str],
+        force_refresh: bool = False,
     ) -> dict[str, Any] | None:
         clean_tid = (thread_id or "").strip()
         clean_uid = (msg_uid or "").strip()
@@ -681,13 +683,28 @@ class MessageInspector:
 
         if data.get("msg_type") in media_msg_types:
             self._w._enrich_sticker_cdn_meta(data, media_hints)
-            full_path, thumb_path = self._w._locate_media_files(data, media_hints)
+            full_path, thumb_path = self._w._locate_media_files(
+                data,
+                media_hints,
+                force_refresh=force_refresh,
+            )
             media = dict(data.get("media") or {})
+            msg_type = str(data.get("msg_type") or "")
+            quality, is_original, declared_size, local_size = evaluate_landed_media_quality(
+                full_path,
+                thumb_path,
+                msg_type=msg_type,
+                media_meta=media,
+            )
             media["available"] = full_path is not None
             media["has_thumb"] = thumb_path is not None
+            media["declared_size"] = declared_size
+            media["local_size"] = local_size
+            media["quality"] = quality
+            media["is_original"] = is_original
             if full_path is not None:
+                media["size"] = local_size
                 try:
-                    media["size"] = full_path.stat().st_size
                     if not self._w._is_dat_file(full_path):
                         with full_path.open("rb") as fh:
                             magic_mime = detect_media_mime(fh.read(16))
@@ -695,7 +712,7 @@ class MessageInspector:
                             media["mime"] = magic_mime
                 except OSError:
                     pass
-            elif data.get("msg_type") == "sticker" and not media.get("cdn_url"):
+            elif msg_type == "sticker" and not media.get("cdn_url"):
                 emo = self._w.lookup_emoticon(str(media.get("md5") or ""))
                 if emo:
                     cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
@@ -938,6 +955,8 @@ class MessageInspector:
         msg_uid: str = "",
         svr_id: str = "",
         timeout: float = 120.0,
+        require_original: bool = False,
+        min_better_than_size: int = 0,
     ) -> dict[str, Any] | None:
         clean_tid = (thread_id or "").strip()
         clean_uid = (msg_uid or "").strip()
@@ -947,8 +966,13 @@ class MessageInspector:
         if not clean_tid:
             return None
 
-        def _probe_once() -> dict[str, Any] | None:
-            item = self._w.get_message_item(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        def _probe_once(*, force_refresh: bool = False) -> dict[str, Any] | None:
+            item = self._w.get_message_item(
+                clean_tid,
+                msg_uid=clean_uid,
+                svr_id=clean_svr,
+                force_refresh=force_refresh,
+            )
             if not isinstance(item, dict):
                 return None
             resolved_uid = str(item.get("msg_uid") or clean_uid)
@@ -956,21 +980,35 @@ class MessageInspector:
                 return None
             return self._w.resolve_media(resolved_uid, tier="full")
 
-        # Fast-path: already landed on disk
-        immediate = _probe_once()
-        if immediate is not None:
+        def _satisfies_goal(hit: dict[str, Any] | None) -> bool:
+            if hit is None:
+                return False
+            cur_size = int(hit.get("size") or 0)
+            if cur_size <= 0:
+                return False
+            is_orig = bool(hit.get("is_original", True))
+            if require_original and not is_orig:
+                return False
+            if min_better_than_size > 0 and not is_orig and cur_size <= min_better_than_size:
+                return False
+            return True
+
+        # Fast-path: check current disk state (forcing mtime refresh when caller actively waits)
+        immediate = _probe_once(force_refresh=(timeout > 0 or require_original or min_better_than_size > 0))
+        if timeout <= 0:
+            return immediate
+        if _satisfies_goal(immediate):
             return immediate
 
         last_seen_size = -1
 
         def _stable_probe() -> dict[str, Any] | None:
             nonlocal last_seen_size
-            hit = _probe_once()
-            if hit is None:
+            hit = _probe_once(force_refresh=True)
+            if not _satisfies_goal(hit):
                 return None
+            assert hit is not None
             cur_size = int(hit.get("size") or 0)
-            if cur_size <= 0:
-                return None
             if last_seen_size == cur_size or timeout <= 0.2:
                 return hit
             last_seen_size = cur_size
@@ -981,7 +1019,7 @@ class MessageInspector:
             timeout=timeout,
             poll_interval=0.20,
             use_media_backoff=True,
-            on_timeout_return=lambda _: _probe_once(),
+            on_timeout_return=lambda _: _probe_once(force_refresh=True),
         )
         return res
 

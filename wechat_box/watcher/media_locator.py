@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +32,148 @@ def _is_nonempty_file(path: Path) -> bool:
 
 def _is_thumb_name(name_low: str) -> bool:
     return "_t." in name_low or "thumb" in name_low or name_low.endswith("_t")
+
+
+_QUALITY_TIER_RANK: dict[str, int] = {
+    "thumb": 0,
+    "preview": 1,
+    "attach": 2,
+    "hd": 3,
+}
+
+
+def _strip_variant_stem(stem: str) -> list[str]:
+    out: list[str] = []
+    for suffix in ("_thumb", "_hd", "_t", "_b", "_h"):
+        if stem.endswith(suffix) and len(stem) > len(suffix):
+            cand = stem[: -len(suffix)]
+            if cand not in out:
+                out.append(cand)
+    if "." in stem:
+        inner = stem.rsplit(".", 1)[0]
+        if inner and inner not in out:
+            out.append(inner)
+        for suffix in ("_thumb", "_hd", "_t", "_b", "_h"):
+            if inner.endswith(suffix) and len(inner) > len(suffix):
+                cand2 = inner[: -len(suffix)]
+                if cand2 not in out:
+                    out.append(cand2)
+    return out
+
+
+def _is_wechat_cache_subpath(path: Path, roots: Sequence[Path] = ()) -> bool:
+    """Return True if `path` resides under WeChat's `cache/` or `temp/` subdirectory (ignoring OS `/tmp` or `AppData/Local/Temp`)."""
+    if roots:
+        for r in roots:
+            try:
+                rel = path.relative_to(r)
+            except ValueError:
+                continue
+            r_name = r.name.lower()
+            if r_name in {"cache", "temp"}:
+                return True
+            rel_dirs = tuple(seg.lower() for seg in rel.parts[:-1])
+            if "cache" in rel_dirs or "temp" in rel_dirs:
+                return True
+        return False
+
+    dir_parts = tuple(seg.lower() for seg in path.parts[:-1])
+    if "xwechat_files" in dir_parts:
+        idx = dir_parts.index("xwechat_files")
+        sub_dirs = dir_parts[idx + 2 :]
+        return "cache" in sub_dirs or "temp" in sub_dirs
+
+    # Fallback when called without `roots` outside standard `xwechat_files/<acct>` layout:
+    # require explicit WeChat `cache/.../message` structure so OS temp dirs never match!
+    for i, seg in enumerate(dir_parts):
+        if seg == "cache" and "message" in dir_parts[i + 1 :]:
+            return True
+    return False
+
+
+def classify_media_candidate(path: Path, *, roots: Sequence[Path] = ()) -> str:
+    """Classify a local WeChat media file into `'thumb'`, `'preview'`, `'attach'`, or `'hd'`."""
+    name_low = path.name.lower()
+    stem_low = path.stem.lower()
+    inner_stem = stem_low.rsplit(".", 1)[0] if "." in stem_low else stem_low
+    if (
+        _is_thumb_name(name_low)
+        or stem_low.endswith(("_t", "_thumb"))
+        or inner_stem.endswith(("_t", "_thumb"))
+    ):
+        return "thumb"
+
+    if (
+        "_b." in name_low
+        or stem_low.endswith("_b")
+        or inner_stem.endswith("_b")
+        or _is_wechat_cache_subpath(path, roots)
+    ):
+        return "preview"
+
+    if (
+        "_h." in name_low
+        or "_hd." in name_low
+        or stem_low.endswith(("_h", "_hd"))
+        or inner_stem.endswith(("_h", "_hd"))
+    ):
+        return "hd"
+
+    return "attach"
+
+
+def media_candidate_rank(path: Path, *, roots: Sequence[Path] = ()) -> tuple[int, int, int]:
+    """Return `(tier_rank, byte_size, mtime_ns)` for non-empty files, or `(-1, 0, 0)` if invalid."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (-1, 0, 0)
+    if st.st_size <= 0:
+        return (-1, 0, 0)
+    tier = classify_media_candidate(path, roots=roots)
+    return (_QUALITY_TIER_RANK.get(tier, 1), int(st.st_size), int(st.st_mtime_ns))
+
+
+def evaluate_landed_media_quality(
+    full_path: Path | None,
+    thumb_path: Path | None,
+    *,
+    msg_type: str,
+    media_meta: dict[str, object],
+) -> tuple[str, bool, int, int]:
+    """Compute `(quality, is_original, declared_size, local_size)` preserving declared & local byte sizes."""
+    raw_hd = media_meta.get("hd_size")
+    hd_size = int(raw_hd) if isinstance(raw_hd, (int, float)) else 0
+    raw_decl = media_meta.get("declared_size")
+    if not isinstance(raw_decl, (int, float)) or int(raw_decl) <= 0:
+        raw_decl = media_meta.get("size")
+    declared_size = int(raw_decl) if isinstance(raw_decl, (int, float)) else 0
+    if hd_size > declared_size:
+        declared_size = hd_size
+
+    if full_path is None:
+        return ("thumb" if thumb_path is not None else "none", False, declared_size, 0)
+
+    try:
+        local_size = int(full_path.stat().st_size)
+    except OSError:
+        return ("thumb" if thumb_path is not None else "none", False, declared_size, 0)
+
+    if local_size <= 0:
+        return ("thumb" if thumb_path is not None else "none", False, declared_size, 0)
+
+    tier = classify_media_candidate(full_path)
+    if tier in {"preview", "thumb"}:
+        return ("preview", False, declared_size, local_size)
+    if tier == "hd":
+        return ("original", True, declared_size, local_size)
+
+    if (msg_type or "").strip().lower() == "image":
+        target_orig = hd_size or declared_size
+        if target_orig > 0 and local_size < int(target_orig * 0.90):
+            return ("attach", False, declared_size, local_size)
+
+    return ("original", True, declared_size, local_size)
 
 
 class MediaFileLocator:
@@ -61,15 +204,8 @@ class MediaFileLocator:
 
         stem = path.stem.lower()
         self._by_stem.setdefault(stem, set()).add(path)
-        if stem.endswith("_t") and len(stem) > 2:
-            self._by_stem.setdefault(stem[:-2], set()).add(path)
-        elif stem.endswith("_thumb") and len(stem) > 6:
-            self._by_stem.setdefault(stem[:-6], set()).add(path)
-        # Handle double extensions like `<md5>.jpg.dat`
-        if "." in stem:
-            inner_stem = stem.rsplit(".", 1)[0]
-            if inner_stem:
-                self._by_stem.setdefault(inner_stem, set()).add(path)
+        for alt_stem in _strip_variant_stem(stem):
+            self._by_stem.setdefault(alt_stem, set()).add(path)
 
         for md5_tok in _HEX32_RE.findall(name_low):
             self._by_md5.setdefault(md5_tok, set()).add(path)
@@ -89,17 +225,12 @@ class MediaFileLocator:
                     bucket_map.pop(key, None)
 
         stem = path.stem.lower()
-        for alt_stem in (
-            stem[:-2] if stem.endswith("_t") and len(stem) > 2 else "",
-            stem[:-6] if stem.endswith("_thumb") and len(stem) > 6 else "",
-            stem.rsplit(".", 1)[0] if "." in stem else "",
-        ):
-            if alt_stem:
-                s = self._by_stem.get(alt_stem)
-                if s is not None:
-                    s.discard(path)
-                    if not s:
-                        self._by_stem.pop(alt_stem, None)
+        for alt_stem in _strip_variant_stem(stem):
+            s = self._by_stem.get(alt_stem)
+            if s is not None:
+                s.discard(path)
+                if not s:
+                    self._by_stem.pop(alt_stem, None)
 
         for md5_tok in _HEX32_RE.findall(name_low):
             s = self._by_md5.get(md5_tok)
@@ -226,23 +357,32 @@ class MediaFileLocator:
         *,
         full_path: Path | None = None,
         thumb_path: Path | None = None,
+        force_refresh: bool = False,
     ) -> tuple[Path | None, Path | None]:
-        """Locate `(full_path, thumb_path)` matching `search_tokens` under `roots`."""
+        """Locate highest-quality `(full_path, thumb_path)` matching `search_tokens` under `roots`."""
         valid_roots = [r for r in roots if r.is_dir()]
         if not valid_roots or not search_tokens:
             return full_path, thumb_path
 
         def _pick(cands: list[Path], cur_full: Path | None, cur_thumb: Path | None) -> tuple[Path | None, Path | None]:
+            best_full: Path | None = cur_full if (cur_full is not None and _is_nonempty_file(cur_full)) else None
+            best_full_rank = media_candidate_rank(best_full, roots=valid_roots) if best_full is not None else (-1, 0, 0)
+            best_thumb: Path | None = cur_thumb if (cur_thumb is not None and _is_nonempty_file(cur_thumb)) else None
+            best_thumb_size = best_thumb.stat().st_size if best_thumb is not None else 0
+
             for cand in cands:
-                if not _is_nonempty_file(cand):
+                rank = media_candidate_rank(cand, roots=valid_roots)
+                if rank[0] < 0:
                     continue
-                if _is_thumb_name(cand.name.lower()):
-                    cur_thumb = cur_thumb or cand
+                if rank[0] == 0:  # thumb
+                    if best_thumb is None or rank[1] > best_thumb_size:
+                        best_thumb = cand
+                        best_thumb_size = rank[1]
                 else:
-                    cur_full = cur_full or cand
-                if cur_full is not None and cur_thumb is not None:
-                    break
-            return cur_full, cur_thumb
+                    if best_full is None or rank > best_full_rank:
+                        best_full = cand
+                        best_full_rank = rank
+            return best_full, best_thumb
 
         with self._lock:
             # Ensure roots have been indexed at least once
@@ -250,12 +390,17 @@ class MediaFileLocator:
             if unindexed:
                 self.refresh(unindexed, force_recent=False)
 
-            cands = self._lookup_candidates_in_memory(search_tokens, valid_roots)
-            full_path, thumb_path = _pick(cands, full_path, thumb_path)
-            if full_path is not None and thumb_path is not None:
-                return full_path, thumb_path
+            if not force_refresh:
+                cands = self._lookup_candidates_in_memory(search_tokens, valid_roots)
+                full_path, thumb_path = _pick(cands, full_path, thumb_path)
+                if (
+                    full_path is not None
+                    and thumb_path is not None
+                    and classify_media_candidate(full_path, roots=valid_roots) in {"attach", "hd"}
+                ):
+                    return full_path, thumb_path
 
-            # Incremental mtime-based refresh only when still missing full or thumb
+            # Incremental mtime-based refresh when forced, missing full/thumb, or only cache preview exists
             self.refresh(valid_roots, force_recent=True)
             cands = self._lookup_candidates_in_memory(search_tokens, valid_roots)
             return _pick(cands, full_path, thumb_path)

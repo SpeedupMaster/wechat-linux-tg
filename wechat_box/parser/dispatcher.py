@@ -112,7 +112,9 @@ def parse_wcdb_message(
         img = root.find("img") if root is not None else None
         attrib = img.attrib if img is not None else {}
         md5 = attrib.get("md5", "") or media_hints["md5"]
-        size = _safe_int(attrib.get("hdlength") or attrib.get("length"), 0)
+        hd_size = _safe_int(attrib.get("hdlength"), 0)
+        std_size = _safe_int(attrib.get("length"), 0)
+        size = hd_size or std_size
         width = _safe_int(attrib.get("cdnthumbwidth"), 0)
         height = _safe_int(attrib.get("cdnthumbheight"), 0)
         if md5 and not media_hints["md5"]:
@@ -123,6 +125,9 @@ def parse_wcdb_message(
             "filename": f"{md5 or local_id}.jpg",
             "mime": "image/jpeg",
             "size": size,
+            "declared_size": size,
+            "hd_size": hd_size,
+            "std_size": std_size,
             "duration_sec": 0.0,
             "width": width,
             "height": height,

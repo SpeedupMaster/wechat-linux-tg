@@ -38,6 +38,8 @@ from wechat_box.ui.atspi_driver import (
 )
 from wechat_box.ui.locators_chat import (
     _WINDOW_CONTROL_LABELS,
+    classify_ui_window_context,
+    detect_exit_confirm_dialog,
     detect_file_chooser_dialog,
     detect_login_state,
     detect_logout_reason,
@@ -107,6 +109,7 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "moment_not_found": 404,
     "friend_request_not_found": 404,
     "target_mismatch": 409,
+    "wechat_exit_prompt": 409,
     "call_busy": 409,
     "needs_review": 409,
     "revoke_ui_failed": 422,
@@ -350,6 +353,62 @@ class UIQueue:
         if seconds > 0:
             await asyncio.sleep(seconds)
 
+    def _guard_no_exit_confirm(self, root: AtspiNode | None) -> None:
+        """Halt all automated keyboard/mouse operations if WeChat's '是否退出微信' dialog is open."""
+        if detect_exit_confirm_dialog(root):
+            logger.warning("Halting UIQueue operation: WeChat exit confirmation dialog is active")
+            raise UIQueueError(
+                "wechat_exit_prompt",
+                "检测到微信「是否退出微信」确认框，已暂停自动化键鼠操作防止误退出",
+            )
+
+    async def _press_key_audited(
+        self,
+        key: str,
+        *,
+        reason: str,
+        root: AtspiNode | None = None,
+    ) -> None:
+        effective_root = root if root is not None else self._last_root
+        self._guard_no_exit_confirm(effective_root)
+        win_type = classify_ui_window_context(effective_root)
+        if key in {"Escape", "Return"}:
+            logger.info("UI key action: key=%s reason=%s window_type=%s", key, reason, win_type)
+        await self._x11.key_press(key)
+
+    async def _hotkey_audited(
+        self,
+        *keys: str,
+        reason: str,
+        root: AtspiNode | None = None,
+    ) -> None:
+        effective_root = root if root is not None else self._last_root
+        self._guard_no_exit_confirm(effective_root)
+        combo = "+".join(k.strip().lower() for k in keys if k.strip())
+        if combo == "ctrl+f":
+            win_type = classify_ui_window_context(effective_root)
+            logger.info("UI key action: key=%s reason=%s window_type=%s", combo, reason, win_type)
+        await self._x11.hotkey(*keys)
+
+    async def _dismiss_overlay_escape(
+        self,
+        *,
+        reason: str,
+        allowed_contexts: frozenset[str],
+        root: AtspiNode | None = None,
+        refresh_root: bool = False,
+    ) -> bool:
+        """Send Escape ONLY when an allowed overlay/menu/preview is confirmed open; never hit main_window."""
+        effective_root = await self._get_root() if (refresh_root or root is None) else root
+        self._guard_no_exit_confirm(effective_root)
+        win_type = classify_ui_window_context(effective_root)
+        if win_type in allowed_contexts:
+            logger.info("UI key action: key=Escape reason=%s window_type=%s", reason, win_type)
+            await self._x11.key_press("Escape")
+            return True
+        logger.info("UI key skipped: key=Escape reason=%s window_type=%s", reason, win_type)
+        return False
+
     async def _get_root(self) -> AtspiNode | None:
         root = await async_get_wechat_root(self._atspi)
         if root is not None:
@@ -366,11 +425,13 @@ class UIQueue:
         *,
         include_messages: bool = False,
         include_chats_list: bool = True,
+        max_depth: int = 32,
     ) -> AtspiNode | None:
         root = await async_get_chat_workspace_root(
             self._atspi,
             include_messages=include_messages,
             include_chats_list=include_chats_list,
+            max_depth=max_depth,
         )
         if root is not None:
             self._last_root = root
@@ -383,6 +444,7 @@ class UIQueue:
         root = await self._get_root()
         if root is None:
             raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
+        self._guard_no_exit_confirm(root)
         return root
 
     async def _require_workspace_root(
@@ -390,15 +452,18 @@ class UIQueue:
         *,
         include_messages: bool = False,
         include_chats_list: bool = True,
+        max_depth: int = 32,
     ) -> AtspiNode:
         if not self._wechat_running_fn():
             raise UIQueueError("wechat_offline", "WeChat process is not running")
         root = await self._get_workspace_root(
             include_messages=include_messages,
             include_chats_list=include_chats_list,
+            max_depth=max_depth,
         )
         if root is None:
             raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
+        self._guard_no_exit_confirm(root)
         return root
 
     @staticmethod
@@ -469,6 +534,31 @@ class UIQueue:
                 return cand
         return None
 
+    async def _read_workspace_with_deep_title_fallback(
+        self,
+        *,
+        include_messages: bool = False,
+        include_chats_list: bool = False,
+    ) -> tuple[AtspiNode, str | None]:
+        """Read workspace snapshot (`max_depth=32`), escalating to `max_depth=48` if top-bar title is None."""
+        root = await self._require_workspace_root(
+            include_messages=include_messages,
+            include_chats_list=include_chats_list,
+            max_depth=32,
+        )
+        actual = read_active_chat_title(root)
+        if actual is None:
+            deeper = await self._get_workspace_root(
+                include_messages=include_messages,
+                include_chats_list=include_chats_list,
+                max_depth=48,
+            )
+            if deeper is not None:
+                self._guard_no_exit_confirm(deeper)
+                root = deeper
+                actual = read_active_chat_title(deeper)
+        return root, actual
+
     async def _poll_header_match(
         self,
         expected_titles: Sequence[str],
@@ -484,6 +574,13 @@ class UIQueue:
                 return root, actual, True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if actual is None:
+                    root, actual = await self._read_workspace_with_deep_title_fallback(
+                        include_messages=False,
+                        include_chats_list=False,
+                    )
+                    if titles_match(actual, expected_titles):
+                        return root, actual, True
                 return root, actual, False
             await asyncio.sleep(min(poll_step_sec, remaining))
 
@@ -506,10 +603,17 @@ class UIQueue:
             include_chats_list=True,
         )
         current_title = read_active_chat_title(root)
+        if current_title is None:
+            root, current_title = await self._read_workspace_with_deep_title_fallback(
+                include_messages=include_messages,
+                include_chats_list=True,
+            )
 
         if titles_match(current_title, expected_titles):
             return root
 
+        retries = self._title_verify_retries if self._strict_title_verify else 1
+        interval_sec = self._title_verify_interval_ms / 1000.0
         switched_via_session = False
         unique_title = str(target.get("unique_display_title") or "").strip()
         if unique_title:
@@ -521,10 +625,43 @@ class UIQueue:
                 )
                 if matched:
                     switched_via_session = True
-                    current_title = actual_after_click
+                else:
+                    # Wait & deepen re-read if header is temporarily None; only fall back to Ctrl+F
+                    # when header explicitly shows ANOTHER session's non-empty title!
+                    for _attempt in range(retries):
+                        if actual_after_click is not None:
+                            break
+                        if interval_sec > 0:
+                            await asyncio.sleep(interval_sec)
+                        root, actual_after_click = await self._read_workspace_with_deep_title_fallback(
+                            include_messages=include_messages,
+                            include_chats_list=False,
+                        )
+                        if titles_match(actual_after_click, expected_titles):
+                            switched_via_session = True
+                            break
+
+                    if not switched_via_session and actual_after_click is None:
+                        if not self._strict_title_verify:
+                            logger.warning(
+                                "strict_title_verify=False: header remained None after clicking session; proceeding"
+                            )
+                            return (
+                                await self._require_workspace_root(
+                                    include_messages=include_messages,
+                                    include_chats_list=False,
+                                )
+                                if include_messages
+                                else root
+                            )
+                        raise UIQueueError(
+                            "target_mismatch",
+                            f"Active chat title {actual_after_click!r} unreadable after session click for {expected_titles!r}",
+                            details={"actual_title": actual_after_click, "expected_titles": expected_titles},
+                        )
 
         if not switched_via_session:
-            await self._x11.hotkey("ctrl", "f")
+            await self._hotkey_audited("ctrl", "f", reason="search_contact_fallback", root=root)
 
             root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
             search_box = find_search_input(root)
@@ -551,23 +688,20 @@ class UIQueue:
             if chosen is not None:
                 clicked = await self._click_node_or_coords(chosen)
                 if not clicked:
-                    await self._x11.key_press("Return")
+                    await self._press_key_audited("Return", reason="confirm_search_candidate", root=root)
             else:
-                await self._x11.key_press("Return")
+                await self._press_key_audited("Return", reason="confirm_search_query", root=root)
 
             if self._switch_settle_sec > 0:
                 await self._poll_header_match(expected_titles, max_wait_sec=self._switch_settle_sec)
 
         # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK with retry loop for Qt header repaint lag:
-        retries = self._title_verify_retries if self._strict_title_verify else 1
-        interval_sec = self._title_verify_interval_ms / 1000.0
         actual_title: str | None = None
         for attempt in range(retries):
-            root = await self._require_workspace_root(
+            root, actual_title = await self._read_workspace_with_deep_title_fallback(
                 include_messages=include_messages,
                 include_chats_list=False,
             )
-            actual_title = read_active_chat_title(root)
             if titles_match(actual_title, expected_titles):
                 return root
             if attempt + 1 < retries and interval_sec > 0:
@@ -581,7 +715,12 @@ class UIQueue:
             )
             return root
 
-        await self._x11.key_press("Escape")
+        with contextlib.suppress(UIQueueError):
+            await self._dismiss_overlay_escape(
+                reason="abort_unverified_search_overlay",
+                allowed_contexts=frozenset({"search_overlay", "context_menu"}),
+                root=root,
+            )
         raise UIQueueError(
             "target_mismatch",
             f"Active chat title {actual_title!r} does not match expected {expected_titles!r}",
@@ -594,10 +733,10 @@ class UIQueue:
         *,
         expected_titles: Sequence[str] | None = None,
     ) -> None:
+        self._guard_no_exit_confirm(root)
         if expected_titles and self._strict_title_verify:
             actual_title = read_active_chat_title(root)
             if not titles_match(actual_title, expected_titles):
-                await self._x11.key_press("Escape")
                 raise UIQueueError(
                     "target_mismatch",
                     f"Pre-paste chat title {actual_title!r} does not match expected {list(expected_titles)!r}",
@@ -606,7 +745,6 @@ class UIQueue:
 
         input_box = find_chat_input_box(root)
         if input_box is None or not input_box.has_bounds:
-            await self._x11.key_press("Escape")
             raise UIQueueError(
                 "target_mismatch",
                 "Active chat composer input box is unavailable or has zero bounds; aborting paste",
@@ -615,7 +753,7 @@ class UIQueue:
 
     async def _trigger_send_key(self, root: AtspiNode) -> None:
         _ = find_send_button(root)
-        await self._x11.key_press("Return")
+        await self._press_key_audited("Return", reason="submit_chat_composer", root=root)
 
     async def _type_group_mentions(self, mentions: Sequence[dict[str, str]]) -> None:
         """Type `@display_name` and select each real mention from WeChat's group popup."""
@@ -725,7 +863,11 @@ class UIQueue:
         revoke_item = find_context_menu_revoke_item(menu_root)
         if revoke_item is None:
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_revoke_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             raise UIQueueError(
                 "recall_window_expired",
                 "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
@@ -733,7 +875,11 @@ class UIQueue:
 
         if not await self._click_node_or_coords(revoke_item):
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_revoke_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
 
         await self._settle(self._switch_settle_sec)
@@ -942,12 +1088,20 @@ class UIQueue:
         quote_item = find_context_menu_item(menu_root, ("引用", "quote"))
         if quote_item is None:
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_quote_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             return False
 
         if not await self._click_node_or_coords(quote_item):
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_quote_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             return False
 
         await self._settle(min(self._switch_settle_sec, 0.15))
@@ -1324,7 +1478,7 @@ class UIQueue:
         await self._focus_chat_input(root, expected_titles=target.get("expected_titles"))
 
         png_bytes: bytes | None = None
-        if norm_kind in {"image", "sticker"}:
+        if norm_kind == "sticker":
             png_bytes = await asyncio.to_thread(_is_static_image_to_png, path)
 
         if png_bytes is not None:
@@ -1652,7 +1806,11 @@ class UIQueue:
             }
         finally:
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_payment_modal",
+                    allowed_contexts=frozenset({"modal_dialog", "media_preview_window"}),
+                    refresh_root=True,
+                )
 
     async def revoke_message(
         self,
@@ -1833,15 +1991,27 @@ class UIQueue:
             clicked = await self._click_node_or_coords(transcribe_item)
             if not clicked:
                 with contextlib.suppress(Exception):
-                    await self._x11.key_press("Escape")
+                    await self._dismiss_overlay_escape(
+                        reason="close_voice_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
                 raise UIQueueError("voice_transcribe_ui_failed", "未能点击右键菜单「转文字」项")
             await self._settle(self._switch_settle_sec)
         elif menu_info["state"] == "already_expanded":
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_voice_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
         else:
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_voice_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
 
         return target_local_id, resolved_svr, None
@@ -2244,7 +2414,11 @@ class UIQueue:
                 who_row = find_moments_clickable_by_labels(comp_root, ("谁可以看", "公开", "privacy", "who can see"))
                 if who_row is None or not await self._click_node_or_coords(who_row):
                     with contextlib.suppress(Exception):
-                        await self._x11.key_press("Escape")
+                        await self._dismiss_overlay_escape(
+                            reason="abort_moments_privacy_picker",
+                            allowed_contexts=frozenset({"moments_window", "modal_dialog"}),
+                            root=comp_root,
+                        )
                     raise UIQueueError(
                         "moments_privacy_unsupported",
                         "未能在朋友圈发布页定位到「谁可以看」选项，为保护隐私已取消发表",
@@ -2254,7 +2428,11 @@ class UIQueue:
                 priv_opt = find_moments_clickable_by_labels(priv_root, ("私密", "仅自己可见", "private", "only me"))
                 if priv_opt is None or not await self._click_node_or_coords(priv_opt):
                     with contextlib.suppress(Exception):
-                        await self._x11.key_press("Escape")
+                        await self._dismiss_overlay_escape(
+                            reason="abort_moments_privacy_option",
+                            allowed_contexts=frozenset({"moments_window", "modal_dialog"}),
+                            root=priv_root,
+                        )
                     raise UIQueueError(
                         "moments_privacy_unsupported",
                         "未能选中「私密（仅自己可见）」，为保护隐私已取消发表",
@@ -2279,7 +2457,11 @@ class UIQueue:
             submit_btn = find_moments_submit_button(comp_root)
             if submit_btn is None:
                 with contextlib.suppress(Exception):
-                    await self._x11.key_press("Escape")
+                    await self._dismiss_overlay_escape(
+                        reason="abort_moments_composer_missing_submit",
+                        allowed_contexts=frozenset({"moments_window", "modal_dialog"}),
+                        root=comp_root,
+                    )
                 raise UIQueueError(
                     "moments_ui_unavailable",
                     "未能在朋友圈编辑页定位到「发表」提交按钮",
@@ -2287,7 +2469,11 @@ class UIQueue:
 
             if not await self._click_node_or_coords(submit_btn):
                 with contextlib.suppress(Exception):
-                    await self._x11.key_press("Escape")
+                    await self._dismiss_overlay_escape(
+                        reason="abort_moments_composer_click_failed",
+                        allowed_contexts=frozenset({"moments_window", "modal_dialog"}),
+                        root=comp_root,
+                    )
                 raise UIQueueError("moments_ui_unavailable", "未能点击朋友圈「发表」提交按钮")
 
             submitted = True
@@ -2492,8 +2678,14 @@ class UIQueue:
         wait_land_fn = getattr(self._watcher, "wait_for_media_landing", None)
         if callable(wait_land_fn):
             existing = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
-            if existing is not None:
-                return {"ok": True, "triggered": False, "already_ready": True, "msg_uid": clean_uid}
+            if existing is not None and bool(existing.get("is_original", True)):
+                return {
+                    "ok": True,
+                    "triggered": False,
+                    "already_ready": True,
+                    "msg_uid": str(existing.get("msg_uid") or clean_uid),
+                    "baseline_size": int(existing.get("size") or 0),
+                }
 
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
         if not callable(inspect_fn):
@@ -2517,10 +2709,19 @@ class UIQueue:
         wait_land_fn: Any,
         inspect_fn: Any,
     ) -> dict[str, Any]:
+        baseline_size = 0
         if callable(wait_land_fn):
             existing = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
             if existing is not None:
-                return {"ok": True, "triggered": False, "already_ready": True, "msg_uid": clean_uid}
+                if bool(existing.get("is_original", True)):
+                    return {
+                        "ok": True,
+                        "triggered": False,
+                        "already_ready": True,
+                        "msg_uid": str(existing.get("msg_uid") or clean_uid),
+                        "baseline_size": int(existing.get("size") or 0),
+                    }
+                baseline_size = int(existing.get("size") or 0)
 
         meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
         if meta is None:
@@ -2564,23 +2765,33 @@ class UIQueue:
             await self._settle(min(self._switch_settle_sec, 0.15))
         else:
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_media_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             await self._x11.click(coords[0], coords[1], button=1)
             await self._settle(min(self._switch_settle_sec, 0.2))
             preview_root = await self._get_root()
+            self._guard_no_exit_confirm(preview_root)
             orig_btn = find_context_menu_item(preview_root, ("查看原图", "下载", "view full image"))
             if orig_btn is not None:
                 await self._click_node_or_coords(orig_btn)
                 await self._settle(min(self._switch_settle_sec, 0.15))
             if str(meta.get("msg_type") or "") in {"image", "video"}:
                 with contextlib.suppress(Exception):
-                    await self._x11.key_press("Escape")
+                    await self._dismiss_overlay_escape(
+                        reason="close_media_preview_window",
+                        allowed_contexts=frozenset({"media_preview_window"}),
+                        refresh_root=True,
+                    )
 
         return {
             "ok": True,
             "triggered": True,
             "already_ready": False,
             "msg_uid": str(meta.get("msg_uid") or clean_uid),
+            "baseline_size": baseline_size,
         }
 
     async def pat_message(
@@ -2660,12 +2871,20 @@ class UIQueue:
         pat_item = find_context_menu_item(menu_root, ("拍一拍", "pat", "nudge"))
         if pat_item is None:
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_pat_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             raise UIQueueError("pat_ui_failed", "右键头像菜单未找到「拍一拍」选项")
 
         if not await self._click_node_or_coords(pat_item):
             with contextlib.suppress(Exception):
-                await self._x11.key_press("Escape")
+                await self._dismiss_overlay_escape(
+                    reason="close_pat_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
             raise UIQueueError("pat_ui_failed", "未能点击右键菜单「拍一拍」项")
 
         await self._settle(self._switch_settle_sec)

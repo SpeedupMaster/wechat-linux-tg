@@ -1130,6 +1130,700 @@ def test_telethon_socks5_proxy_parse_and_compose_novnc_container_bind() -> None:
     assert load_daemon_config(env={"NOVNC_HOST": "0.0.0.0"}).novnc_host == "0.0.0.0"
 
 
+# ===========================================================================
+# Issue #3 Follow-up (#issuecomment-8175677331) + Bidirectional Original Image
+# ===========================================================================
+
+
+def _build_depth22_wechat_app(
+    active_title_holder: dict[str, str | None],
+    *,
+    session_titles: tuple[str, ...] = ("目标好友",),
+    extra_top_windows: list[_FakePyGObjectAcc] | None = None,
+) -> _FakePyGObjectAcc:
+    """Build a real 23-layer WeChat 4.1.13.29 AT-SPI tree where header label sits at depth=22."""
+
+    class _DynamicHeaderAcc(_FakePyGObjectAcc):
+        def get_name(self) -> str:
+            return active_title_holder.get("title") or ""
+
+    header_label_d22 = _DynamicHeaderAcc(
+        "label",
+        "",
+        bounds=(317, 47, 96, 18),
+    )
+    # depth=1 is main `frame` ("微信"); header_label must sit at depth=22 (21 hops below frame)
+    # depth=20 is `filler (317, 37, 844, 39)`, depth=21 is inner `panel`, depth=22 is `label`.
+    d21 = _FakePyGObjectAcc("panel", "", bounds=(317, 40, 200, 30), children=[header_label_d22])
+    node = _FakePyGObjectAcc("filler", "", bounds=(317, 37, 844, 39), children=[d21])  # depth 20
+    for _depth in range(19, 1, -1):
+        node = _FakePyGObjectAcc("panel", "", bounds=(301, 37, 978, 760), children=[node])
+
+    session_items = [
+        _FakePyGObjectAcc(
+            "list item",
+            f"{title}\n最近一条消息",
+            bounds=(61, 81 + idx * 64, 240, 64),
+        )
+        for idx, title in enumerate(session_titles)
+    ]
+    chats_list = _FakePyGObjectAcc("list", "会话", bounds=(61, 81, 240, 718), children=session_items)
+    messages_list = _FakePyGObjectAcc(
+        "list",
+        "消息",
+        bounds=(301, 81, 978, 578),
+        children=[_FakePyGObjectAcc("panel", "图片气泡", bounds=(360, 260, 140, 120))],
+    )
+    search_entry = _FakePyGObjectAcc(
+        "entry",
+        "搜索",
+        states=("enabled", "sensitive", "editable", "showing", "visible"),
+        bounds=(61, 38, 220, 32),
+    )
+    input_box = _FakePyGObjectAcc(
+        "text",
+        "输入",
+        states=("enabled", "sensitive", "editable", "showing", "visible"),
+        bounds=(320, 660, 920, 100),
+    )
+    send_btn = _FakePyGObjectAcc("push button", "发送(S)", bounds=(1160, 740, 80, 32))
+
+    main_frame = _FakePyGObjectAcc(
+        "frame",
+        "微信",
+        states=("enabled", "active", "showing", "visible"),
+        bounds=(0, 0, 1280, 800),
+        children=[search_entry, chats_list, messages_list, node, input_box, send_btn],
+    )
+    top_children = [main_frame, *(extra_top_windows or [])]
+    return _FakePyGObjectAcc("application", "wechat", bounds=(0, 0, 1280, 800), children=top_children)
+
+
+async def test_workspace_depth_22_header_switches_once_without_ctrl_f_and_skips_same_chat() -> None:
+    """Follow-up 1: Depth-22 header must be readable in workspace snapshot; click left session once, 0 Ctrl+F, 0 Esc."""
+    title_state: dict[str, str | None] = {"title": "旧联系人"}
+    app = _build_depth22_wechat_app(title_state, session_titles=("目标好友", "旧联系人"))
+    backend = LinuxAtspiBackend()
+    backend._atspi = _FakePyGObjectAtspiModule(app)
+
+    # Pruned workspace snapshot default depth must reach depth=22 header while still pruning Messages
+    snap = await backend.async_get_chat_workspace_root(include_messages=False)
+    assert snap is not None
+    assert read_active_chat_title(snap) == "旧联系人"
+
+    ops: list[tuple[Any, ...]] = []
+    switch_on_left_click = {"enabled": True}
+
+    class _SimX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            ops.append(("click", x, y, button))
+            # Left session row 0 center is (181, 113)
+            if switch_on_left_click["enabled"] and x < 301 and 81 <= y <= 145:
+                title_state["title"] = "目标好友"
+
+        async def hotkey(self, *keys: str) -> None:
+            ops.append(("hotkey", tuple(keys)))
+
+        async def key_press(self, key: str) -> None:
+            ops.append(("key", key))
+
+        async def set_clipboard_text(self, text: str) -> None:
+            ops.append(("clip_text", text))
+
+    class _SimWatcher:
+        def __init__(self) -> None:
+            self.lid = 10
+
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "wxid_target",
+                "search_term": "目标好友",
+                "expected_titles": ["目标好友"],
+                "unique_display_title": "目标好友",
+                "is_group": False,
+            }
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return self.lid
+
+        async def wait_for_outbound_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            self.lid += 1
+            return {"local_id": self.lid, "svr_id": f"svr_{self.lid}", "msg_uid": f"wxid_target:{self.lid}"}
+
+    q = UIQueue(
+        atspi=backend,
+        x11=_SimX11(),  # type: ignore[arg-type]
+        watcher=_SimWatcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.02,
+        strict_title_verify=True,
+        title_verify_retries=2,
+        title_verify_interval_ms=10.0,
+    )
+
+    # 1. Switch from "旧联系人" -> "目标好友" via left session click: 1 left click, 0 Ctrl+F, 0 Escape
+    res1 = await q.send_text("wxid_target", "第一条消息")
+    assert res1["ok"] is True
+    left_clicks_1 = [op for op in ops if op[0] == "click" and op[1] < 301]
+    assert len(left_clicks_1) == 1
+    assert ("hotkey", ("ctrl", "f")) not in ops
+    assert ("key", "Escape") not in ops
+
+    # 2. Consecutive send to same active chat: 0 left clicks, 0 Ctrl+F, 0 Escape
+    ops.clear()
+    res2 = await q.send_text("wxid_target", "第二条同会话消息")
+    assert res2["ok"] is True
+    left_clicks_2 = [op for op in ops if op[0] == "click" and op[1] < 301]
+    assert len(left_clicks_2) == 0
+    assert ("hotkey", ("ctrl", "f")) not in ops
+    assert ("key", "Escape") not in ops
+
+    # 3. Left session clicked, but header stays None even after deepened re-read -> safe abort, 0 Ctrl+F, 0 Escape!
+    ops.clear()
+    title_state["title"] = None
+    switch_on_left_click["enabled"] = False
+    with pytest.raises(UIQueueError) as exc_info:
+        await q.send_text("wxid_target", "标题不可读时绝不盲发")
+    assert exc_info.value.code == "target_mismatch"
+    assert ("hotkey", ("ctrl", "f")) not in ops
+    assert ("key", "Escape") not in ops
+    assert ("hotkey", ("ctrl", "v")) not in ops
+    assert ("key", "Return") not in ops
+
+
+async def test_scoped_escape_never_hits_main_window_and_exit_confirm_dialog_halts_ui(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Follow-up 2: Never send Escape to main window; dismiss real menus/previews; halt if '是否退出微信' dialog appears."""
+    import logging
+
+    title_state: dict[str, str | None] = {"title": "目标好友"}
+    extra_windows: list[_FakePyGObjectAcc] = []
+
+    def _rebuild_backend() -> LinuxAtspiBackend:
+        app = _build_depth22_wechat_app(title_state, session_titles=("目标好友",), extra_top_windows=extra_windows)
+        b = LinuxAtspiBackend()
+        b._atspi = _FakePyGObjectAtspiModule(app)
+        return b
+
+    ops: list[tuple[Any, ...]] = []
+    on_click_hook: dict[str, Any] = {"fn": None}
+
+    class _SimX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            ops.append(("click", x, y, button))
+            if callable(on_click_hook["fn"]):
+                on_click_hook["fn"](x, y, button)
+
+        async def hotkey(self, *keys: str) -> None:
+            ops.append(("hotkey", tuple(keys)))
+
+        async def key_press(self, key: str) -> None:
+            ops.append(("key", key))
+
+        async def set_clipboard_text(self, text: str) -> None:
+            ops.append(("clip_text", text))
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    class _DynamicAtspi:
+        def get_wechat_root(self) -> AtspiNode | None:
+            return _rebuild_backend().get_wechat_root()
+
+        def get_chat_workspace_root(self, **kw: Any) -> AtspiNode | None:
+            return _rebuild_backend().get_chat_workspace_root(**kw)
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _MediaWatcher:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "wxid_target",
+                "search_term": "目标好友",
+                "expected_titles": ["目标好友"],
+                "unique_display_title": "目标好友",
+                "is_group": False,
+            }
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 10
+
+        def inspect_target_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "local_id": 9,
+                "svr_id": "555",
+                "msg_uid": "wxid_target:9",
+                "msg_type": "image",
+                "is_outbound": False,
+                "side_offset": 0,
+                "total_offset": 0,
+                "filename": "img9.jpg",
+                "text": "",
+            }
+
+        async def wait_for_media_landing(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    q = UIQueue(
+        atspi=_DynamicAtspi(),  # type: ignore[arg-type]
+        x11=_SimX11(),  # type: ignore[arg-type]
+        watcher=_MediaWatcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.01,
+        strict_title_verify=True,
+        title_verify_retries=1,
+        title_verify_interval_ms=0.0,
+    )
+
+    # A. trigger_media_download when neither right-click menu nor left-click preview window opens -> 0 Escape!
+    res_dl = await q.trigger_media_download("wxid_target", msg_uid="wxid_target:9")
+    assert res_dl["triggered"] is True
+    assert ("key", "Escape") not in ops
+
+    # B. When left-click DOES open a separate image preview window, Escape IS sent once and audit-logged cleanly
+    ops.clear()
+
+    def _open_preview_on_left_click(_x: int, _y: int, button: int) -> None:
+        if button == 1:
+            extra_windows.clear()
+            extra_windows.append(
+                _FakePyGObjectAcc(
+                    "frame",
+                    "图片查看",
+                    states=("enabled", "active", "showing", "visible"),
+                    bounds=(100, 60, 1080, 680),
+                    children=[_FakePyGObjectAcc("push button", "查看原图", bounds=(580, 690, 100, 32))],
+                )
+            )
+
+    on_click_hook["fn"] = _open_preview_on_left_click
+    with caplog.at_level(logging.INFO):
+        res_dl2 = await q.trigger_media_download("wxid_target", msg_uid="wxid_target:9")
+    assert res_dl2["triggered"] is True
+    assert ops.count(("key", "Escape")) == 1
+    assert any("Escape" in rec.message and "window_type=" in rec.message for rec in caplog.records)
+    assert all("目标好友" not in rec.message for rec in caplog.records if "UI key action" in rec.message)
+
+    # C. If '是否退出微信' confirmation dialog is visible, UIQueue halts immediately with 0 Return / 0 Escape / 0 clicks!
+    ops.clear()
+    on_click_hook["fn"] = None
+    extra_windows.clear()
+    extra_windows.append(
+        _FakePyGObjectAcc(
+            "dialog",
+            "提示",
+            states=("enabled", "active", "showing", "visible"),
+            bounds=(440, 300, 400, 200),
+            children=[
+                _FakePyGObjectAcc("label", "是否退出微信？", bounds=(480, 340, 240, 28)),
+                _FakePyGObjectAcc("push button", "取消", bounds=(520, 430, 80, 32)),
+                _FakePyGObjectAcc("push button", "确定", bounds=(640, 430, 80, 32)),
+            ],
+        )
+    )
+    with pytest.raises(UIQueueError) as exit_exc:
+        await q.send_text("wxid_target", "测试")
+    assert exit_exc.value.code == "wechat_exit_prompt"
+    assert ops == []
+
+
+async def test_media_locator_prefers_attach_and_hd_over_cache_b_dat_regardless_of_root_order(
+    tmp_path: Any,
+) -> None:
+    """Follow-up 3: Prefer attach & HD original over `cache/*_b.dat` in any root order; preserve declared_size & upgrade index."""
+    import hashlib
+    import os
+    import sqlite3
+    from pathlib import Path
+
+    from wechat_box.db_watcher import DBWatcher
+    from wechat_box.sqlcipher_pool import SQLCipherPool
+    from wechat_box.watcher.media_locator import MediaFileLocator
+
+    acct_root = tmp_path / "xwechat_files" / "wxid_me_1234"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    attach_dir = acct_root / "msg" / "attach" / "99aabbcc" / "2026-12" / "Img"
+    cache_dir = acct_root / "cache" / "2026-12" / "Message" / "99aabbcc"
+    attach_dir.mkdir(parents=True)
+    cache_dir.mkdir(parents=True)
+
+    file_id = "227_1735440500"
+    thumb_f = attach_dir / f"{file_id}_t.dat"
+    cache_b_f = cache_dir / f"{file_id}_b.dat"
+    attach_std_f = attach_dir / f"{file_id}.dat"
+
+    thumb_f.write_bytes(b"T" * 10_066)
+    cache_b_f.write_bytes(b"B" * 83_566)
+    attach_std_f.write_bytes(b"A" * 326_085)
+
+    # 1. Regardless of `[acct_root/msg, acct_root/cache]` vs `[acct_root/cache, acct_root/msg]`,
+    #    MediaFileLocator MUST pick `msg/attach/.../<id>.dat` (326KB), NEVER `cache/.../<id>_b.dat` (83KB)!
+    loc1 = MediaFileLocator()
+    f1, t1 = loc1.locate([acct_root / "msg", acct_root / "cache"], [file_id])
+    assert f1 == attach_std_f
+    assert t1 == thumb_f
+
+    loc2 = MediaFileLocator()
+    f2, t2 = loc2.locate([acct_root / "cache", acct_root / "msg"], [file_id])
+    assert f2 == attach_std_f
+    assert t2 == thumb_f
+
+    # 2. Sequential landing + declared_size preservation + non-short-circuit `trigger_media_download`
+    attach_std_f.unlink()
+    msg_db = db_storage / "message" / "message_0.db"
+    tid = "wxid_friend"
+    tname = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+    img_md5 = "1234567890abcdef1234567890abcdef"
+    img_xml = f'<msg><img md5="{img_md5}" hdlength="1258512" length="326054" cdnthumbwidth="96" cdnthumbheight="210" /></msg>'
+
+    # Re-create with MD5 files sequentially: first `_t.dat` + `cache/_b.dat`
+    md5_thumb = attach_dir / f"{img_md5}_t.dat"
+    md5_cache_b = cache_dir / f"{img_md5}_b.dat"
+    md5_attach_std = attach_dir / f"{img_md5}.dat"
+    md5_attach_hd = attach_dir / f"{img_md5}_h.dat"
+
+    md5_thumb.write_bytes(b"\xff\xd8\xff\xe0" + b"T" * 10_062)
+    md5_cache_b.write_bytes(b"\xff\xd8\xff\xe0" + b"B" * 83_562)
+
+    conn = sqlite3.connect(msg_db)
+    conn.execute(
+        f'CREATE TABLE "{tname}" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, is_sender INTEGER, message_content TEXT)'
+    )
+    conn.execute(f'INSERT INTO "{tname}" VALUES (5, 90005, 3, 0, ?)', (img_xml,))
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        bootstrap_from_zero=True,
+        media_wait_timeout=0.0,
+    )
+    try:
+        await watcher.poll_once(force=True)
+        events = watcher.get_events_after(0)
+        img_ev = next(e for e in events if e["type"] == "message.created")
+        ev_media = img_ev["data"]["media"]
+        # Both declared_size (1,258,512) and local_size (83,566) are preserved, and preview is NOT marked original!
+        assert ev_media["declared_size"] == 1_258_512
+        assert ev_media["local_size"] == 83_566
+        assert ev_media["quality"] == "preview"
+        assert ev_media["is_original"] is False
+
+        # Even though `_b.dat` is indexed as `full_path`, `trigger_media_download` MUST NOT return `already_ready=True`!
+        title_state: dict[str, str | None] = {"title": "好友甲"}
+        app = _build_depth22_wechat_app(title_state, session_titles=("好友甲",))
+        atspi = LinuxAtspiBackend()
+        atspi._atspi = _FakePyGObjectAtspiModule(app)
+        watcher._contacts_cache[tid] = {
+            "wxid": tid,
+            "alias": "",
+            "nickname": "好友甲",
+            "remark": "",
+            "is_group": False,
+        }
+
+        class _NoopX11:
+            async def click(self, *_a: Any, **_kw: Any) -> None:
+                # Simulate WeChat writing HD original when bubble is clicked!
+                md5_attach_std.write_bytes(b"\xff\xd8\xff\xe0" + b"A" * 326_081)
+                md5_attach_hd.write_bytes(b"\xff\xd8\xff\xe0" + b"H" * 1_258_508)
+                st = attach_dir.stat()
+                os.utime(attach_dir, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+            async def hotkey(self, *_a: Any) -> None:
+                pass
+
+            async def key_press(self, *_a: Any) -> None:
+                pass
+
+            async def capture_screen_png(self) -> bytes:
+                return b""
+
+        q = UIQueue(
+            atspi=atspi,
+            x11=_NoopX11(),  # type: ignore[arg-type]
+            watcher=watcher,
+            jitter=JitterConfig(enabled=False),
+            switch_settle_sec=0.0,
+        )
+        trig = await q.trigger_media_download(tid, msg_uid=f"{tid}:5")
+        assert trig["already_ready"] is False
+        assert trig["triggered"] is True
+
+        landed = await watcher.wait_for_media_landing(tid, msg_uid=f"{tid}:5", timeout=1.0)
+        assert landed is not None
+        assert Path(landed["path"]) == md5_attach_hd
+        assert landed["is_original"] is True
+        assert landed["quality"] == "original"
+    finally:
+        watcher._event_store.close()
+        pool.close()
+
+
+async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direct_file_to_wechat(
+    tmp_path: Any,
+) -> None:
+    """Bidirectional original images: WeChat->TG auto-fetches original & uses force_document=True; TG->WeChat pastes raw file."""
+    import io
+
+    import httpx
+    from PIL import Image
+
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import MEDIA_FETCH_CALLBACK_PREFIX, BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+
+    # Build a 229x500 preview JPEG and a 1080x2356 original JPEG
+    prev_buf = io.BytesIO()
+    Image.new("RGB", (229, 500), (80, 120, 200)).save(prev_buf, format="JPEG")
+    preview_jpg = prev_buf.getvalue()
+
+    orig_buf = io.BytesIO()
+    Image.new("RGB", (1080, 2356), (20, 180, 90)).save(orig_buf, format="JPEG", quality=95)
+    orig_jpg = orig_buf.getvalue()
+
+    state = {"auto_hd_succeeds": True, "fetch_calls": 0}
+
+    def _wx_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path in (
+            "/v1/media/wxid_alice:101/fetch",
+            "/v1/media/wxid_alice:201/fetch",
+            "/v1/media/wxid_alice:202/fetch",
+        ):
+            state["fetch_calls"] += 1
+            uid_hit = req.url.path.split("/")[3]
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "status": "ready",
+                    "msg_uid": uid_hit,
+                    "triggered": True,
+                    "filename": f"{uid_hit.replace(':', '_')}.jpg",
+                    "mime": "image/jpeg",
+                    "size": len(orig_jpg),
+                    "declared_size": len(orig_jpg),
+                    "quality": "original",
+                    "is_original": True,
+                },
+            )
+        if req.url.path in (
+            "/v1/media/wxid_alice:101",
+            "/v1/media/wxid_alice:201",
+            "/v1/media/wxid_alice:202",
+        ):
+            return httpx.Response(200, content=orig_jpg, headers={"Content-Type": "image/jpeg"})
+        if req.url.path == "/v1/media/wxid_alice:102/fetch":
+            state["fetch_calls"] += 1
+            # Simulate case where WeChat only yielded 229x500 preview (not confirmed original)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "status": "ready",
+                    "msg_uid": "wxid_alice:102",
+                    "triggered": True,
+                    "filename": "img102.jpg",
+                    "mime": "image/jpeg",
+                    "size": len(preview_jpg),
+                    "declared_size": 1_258_512,
+                    "quality": "preview",
+                    "is_original": False,
+                },
+            )
+        if req.url.path == "/v1/media/wxid_alice:102":
+            return httpx.Response(200, content=preview_jpg, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    sent_files: list[dict[str, Any]] = []
+    edited_msgs: list[dict[str, Any]] = []
+
+    class _BotStub:
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            if isinstance(file, list):
+                raws = [f.getvalue() if hasattr(f, "getvalue") else b"" for f in file]
+                sent_files.append({"chat_id": chat_id, "raws": raws, "count": len(file), **kw})
+                return [SimpleNamespace(id=len(sent_files) * 10 + i) for i in range(len(file))]
+            raw = file.getvalue() if hasattr(file, "getvalue") else b""
+            sent_files.append({"chat_id": chat_id, "raw": raw, "name": getattr(file, "name", ""), **kw})
+            return SimpleNamespace(id=len(sent_files))
+
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> Any:
+            return SimpleNamespace(id=900, chat_id=chat_id, text=text, **kw)
+
+        async def edit_message(self, chat_id: int, msg_id: int, text: str, **kw: Any) -> Any:
+            edited_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kw})
+            return SimpleNamespace(id=msg_id)
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="groups",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path,
+        album_window_sec=0.0,
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.link("wxid_alice", -100777888, "Alice")
+
+    wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_handler))
+    core = BridgeCore(cfg, store, wechat, _BotStub(), None)
+    try:
+        # 1. WeChat -> TG: Incoming image with only preview on disk auto-fetches original & sends with force_document=True!
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "wxid_alice",
+                    "msg_uid": "wxid_alice:101",
+                    "svr_id": "70101",
+                    "is_sender": False,
+                    "is_group": False,
+                    "sender_name": "Alice",
+                    "msg_type": "image",
+                    "media": {
+                        "available": True,
+                        "has_thumb": True,
+                        "filename": "img101.jpg",
+                        "size": len(preview_jpg),
+                        "declared_size": len(orig_jpg),
+                        "hd_size": len(orig_jpg),
+                        "quality": "preview",
+                        "is_original": False,
+                    },
+                },
+            }
+        )
+        assert state["fetch_calls"] == 1
+        assert len(sent_files) == 1
+        assert sent_files[0]["force_document"] is True
+        assert sent_files[0]["raw"] == orig_jpg
+        assert not sent_files[0].get("buttons")
+
+        # 2. Manual callback when WeChat still only has 229x500 preview: sends as force_document=True,
+        #    reports "当前可用版本" + "229×500", and KEEPS retry button!
+        core._remember_unlanded_media(
+            -100777888,
+            55,
+            msg_type="image",
+            filename="img102.jpg",
+            base_text="Alice",
+        )
+        store.map_message(-100777888, "bot", 55, "wxid_alice", "wxid_alice:102", "70102")
+        cb_res = await core.handle_media_fetch_callback(
+            f"{MEDIA_FETCH_CALLBACK_PREFIX}run",
+            sender_id=42,
+            chat_id=-100777888,
+            msg_id=55,
+        )
+        assert cb_res["status"] == "delivered"
+        assert sent_files[-1]["force_document"] is True
+        assert sent_files[-1]["raw"] == preview_jpg
+        assert "当前可用版本" in edited_msgs[-1]["text"]
+        assert "229×500" in edited_msgs[-1]["text"]
+        assert edited_msgs[-1].get("buttons") is not None
+
+        # 2b. WeChat -> TG multi-image album also auto-fetches & delivers uncompressed Document Album (force_document=True)
+        core.config.album_window_sec = 5.0
+        sent_files.clear()
+        for idx, uid in enumerate(("wxid_alice:201", "wxid_alice:202"), start=10):
+            await core.handle_event(
+                {
+                    "id": idx,
+                    "type": "message.created",
+                    "data": {
+                        "thread_id": "wxid_alice",
+                        "msg_uid": uid,
+                        "svr_id": f"70{idx}",
+                        "is_sender": False,
+                        "is_group": False,
+                        "sender_name": "Alice",
+                        "msg_type": "image",
+                        "media": {
+                            "available": True,
+                            "has_thumb": True,
+                            "filename": f"alb_{idx}.jpg",
+                            "declared_size": len(orig_jpg),
+                            "is_original": False,
+                        },
+                    },
+                }
+            )
+        await core.flush_album("wxid_alice")
+        assert len(sent_files) == 1
+        assert sent_files[0]["count"] == 2
+        assert sent_files[0]["force_document"] is True
+        assert sent_files[0]["raws"] == [orig_jpg, orig_jpg]
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+    # 3. TG -> WeChat: `UIQueue.send_media(..., "image", jpg_path)` pastes raw file via `set_clipboard_files` (0 PNG re-encode!)
+    jpg_file = tmp_path / "camera_orig.jpg"
+    jpg_file.write_bytes(orig_jpg)
+    title_holder: dict[str, str | None] = {"title": "Alice"}
+    app = _build_depth22_wechat_app(title_holder, session_titles=("Alice",))
+    atspi = LinuxAtspiBackend()
+    atspi._atspi = _FakePyGObjectAtspiModule(app)
+    x11_calls: list[tuple[str, Any]] = []
+
+    class _RecClipX11:
+        async def set_clipboard_png(self, data: bytes) -> None:
+            x11_calls.append(("png", len(data)))
+
+        async def set_clipboard_files(self, paths: Any) -> None:
+            x11_calls.append(("files", [str(p) for p in paths]))
+
+        async def set_clipboard_text(self, text: str) -> None:
+            x11_calls.append(("text", text))
+
+        async def click(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def hotkey(self, *keys: str) -> None:
+            x11_calls.append(("hotkey", tuple(keys)))
+
+        async def key_press(self, key: str) -> None:
+            x11_calls.append(("key", key))
+
+    class _SimpleW:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {"thread_id": "wxid_alice", "search_term": "Alice", "expected_titles": ["Alice"], "is_group": False}
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 1
+
+        async def wait_for_outbound_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"local_id": 2, "svr_id": "8802", "msg_uid": "wxid_alice:2"}
+
+    q_out = UIQueue(
+        atspi=atspi,
+        x11=_RecClipX11(),  # type: ignore[arg-type]
+        watcher=_SimpleW(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+    out_ok = await q_out.send_media("wxid_alice", "image", jpg_file)
+    assert out_ok["ok"] is True
+    assert not any(kind == "png" for kind, _ in x11_calls)
+    assert ("files", [str(jpg_file.resolve())]) in x11_calls
+
+
+
 
 
 

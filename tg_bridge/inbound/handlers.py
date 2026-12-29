@@ -59,7 +59,13 @@ from ..formatting import (
     render_chat_history_html,
 )
 from ..forwards import extract_tg_media_uid, extract_tg_msg_date
-from ..media import MediaConversionError, animated_to_webm_sticker
+from ..media import (
+    MediaConversionError,
+    animated_to_webm_sticker,
+    format_human_bytes,
+    normalize_image_bytes_and_filename,
+    probe_image_dimensions,
+)
 from ..social import (
     clean_tracking_url,
     is_bili_video_url,
@@ -152,6 +158,7 @@ async def _handle_image(core: BridgeCore, ctx: InboundMessageContext) -> None:
         tg_chat=ctx.tg_chat,
         send_kw=ctx.send_kw,
         fallback_label="[图片]",
+        force_document=True,
         quote_mapped=ctx.quote_mapped,
         mentioned_me=ctx.mentioned_me,
     )
@@ -1327,19 +1334,57 @@ class InboundHandlersMixin:
 
         available = bool(media.get("available", True))
         has_thumb = bool(media.get("has_thumb", False))
-        declared_size = int(media.get("size") or 0)
+        declared_size = int(media.get("declared_size") or media.get("size") or 0)
         orig_fname = str(media.get("filename") or f"{msg_uid or 'media'}.bin")
         fname = orig_fname
         msg_type = str(data.get("msg_type") or "file").lower()
+        if msg_type in {"file", "image"}:
+            force_document = True
         base_caption = "\n".join(p for p in caption_parts if p)
 
         raw: bytes | None = None
+        dl_mime = ""
         streamed_path: Path | None = None
         tmp_dir: str | None = None
         used_thumb_fallback = False
         decrypt_error_msg = ""
+        has_original_flag = "is_original" in media
+        is_original_confirmed = bool(media.get("is_original", True)) if available else False
 
         try:
+            # Automatically trigger WeChat native "查看原图" for incoming images when original HD file hasn't landed yet
+            if (
+                msg_type == "image"
+                and not is_sender
+                and msg_uid
+                and (not available or (has_original_flag and not is_original_confirmed))
+                and callable(getattr(self.wechat, "fetch_media", None))
+            ):
+                try:
+                    auto_fetch_res = await self.wechat.fetch_media(
+                        msg_uid,
+                        thread_id=thread_id,
+                        svr_id=svr_id,
+                        timeout=45.0,
+                    )
+                    if isinstance(auto_fetch_res, dict) and auto_fetch_res.get("ok", True):
+                        msg_uid = str(auto_fetch_res.get("msg_uid") or msg_uid)
+                        available = True
+                        has_original_flag = True
+                        is_original_confirmed = bool(auto_fetch_res.get("is_original", True))
+                        declared_size = int(auto_fetch_res.get("declared_size") or declared_size)
+                        fetched_sz = int(auto_fetch_res.get("size") or 0)
+                        if fetched_sz > declared_size and declared_size <= 0:
+                            declared_size = fetched_sz
+                        if auto_fetch_res.get("filename"):
+                            orig_fname = str(auto_fetch_res["filename"])
+                            fname = orig_fname
+                except WeChatdError as exc:
+                    if exc.status_code >= 500:
+                        decrypt_error_msg = exc.message
+                except Exception as exc:
+                    log.debug("Auto-fetch original image skipped for %s: %s", msg_uid, exc)
+
             if msg_uid and available:
                 if (
                     declared_size > STREAM_MEDIA_THRESHOLD_BYTES
@@ -1349,7 +1394,7 @@ class InboundHandlersMixin:
                     safe_base = Path(fname).name or "media.bin"
                     dest = Path(tmp_dir) / safe_base
                     try:
-                        streamed_path, _mime = await self.wechat.download_media_to_file(msg_uid, dest, tier="full")
+                        streamed_path, dl_mime = await self.wechat.download_media_to_file(msg_uid, dest, tier="full")
                     except WeChatdError as exc:
                         streamed_path = None
                         if exc.status_code >= 500:
@@ -1362,7 +1407,7 @@ class InboundHandlersMixin:
                             )
                 else:
                     try:
-                        raw, _mime = await self.wechat.download_media(msg_uid, tier="full")
+                        raw, dl_mime = await self.wechat.download_media(msg_uid, tier="full")
                     except WeChatdError as exc:
                         raw = None
                         if exc.status_code >= 500:
@@ -1374,9 +1419,26 @@ class InboundHandlersMixin:
                                 exc.message,
                             )
 
+            if msg_type == "image" and raw is not None and not used_thumb_fallback:
+                raw, dl_mime, fname = await asyncio.to_thread(
+                    normalize_image_bytes_and_filename,
+                    raw,
+                    dl_mime,
+                    fname,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                )
+
             if raw is None and streamed_path is None and msg_uid and has_thumb:
                 try:
-                    raw, _mime = await self.wechat.download_media(msg_uid, tier="thumb")
+                    raw, dl_mime = await self.wechat.download_media(msg_uid, tier="thumb")
+                    if msg_type == "image" and raw is not None:
+                        raw, dl_mime, _ = await asyncio.to_thread(
+                            normalize_image_bytes_and_filename,
+                            raw,
+                            dl_mime,
+                            "thumb.jpg",
+                            ffmpeg_bin=self.ffmpeg_bin,
+                        )
                     size_hint = f" ({declared_size / (1024 * 1024):.1f} MiB)" if declared_size > 0 else ""
                     caption_parts.append(f"⚠️ 原文件未落盘，已发送缩略图{size_hint}")
                     fname = "thumb.jpg"
@@ -1393,9 +1455,34 @@ class InboundHandlersMixin:
                             exc.message,
                         )
 
+            need_retry_btn = bool(
+                msg_uid
+                and (
+                    (raw is None and streamed_path is None)
+                    or used_thumb_fallback
+                    or (msg_type == "image" and has_original_flag and not is_original_confirmed)
+                )
+            )
+            if (
+                msg_type == "image"
+                and (raw is not None or streamed_path is not None)
+                and not used_thumb_fallback
+                and has_original_flag
+                and not is_original_confirmed
+            ):
+                dims = await asyncio.to_thread(probe_image_dimensions, streamed_path or raw)
+                actual_sz = streamed_path.stat().st_size if streamed_path is not None else len(raw or b"")
+                detail_parts: list[str] = []
+                if dims is not None:
+                    detail_parts.append(f"{dims[0]}×{dims[1]}")
+                if actual_sz > 0:
+                    detail_parts.append(format_human_bytes(actual_sz))
+                detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
+                caption_parts.append(f"⚠️ 已回传当前可用版本{detail_s}")
+
             fetch_buttons = (
                 [[Button.inline("📥 让微信下载并回传", f"{_core_mod.MEDIA_FETCH_CALLBACK_PREFIX}run")]]
-                if (msg_uid and ((raw is None and streamed_path is None) or used_thumb_fallback))
+                if need_retry_btn
                 else None
             )
 

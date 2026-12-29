@@ -123,7 +123,7 @@ class LinuxAtspiBackend:
         *,
         include_messages: bool = False,
         include_chats_list: bool = True,
-        max_depth: int = 20,
+        max_depth: int = 32,
         max_nodes: int = 2000,
     ) -> AtspiNode | None:
         loop = asyncio.get_running_loop()
@@ -454,7 +454,7 @@ class LinuxAtspiBackend:
         *,
         include_messages: bool = False,
         include_chats_list: bool = True,
-        max_depth: int = 20,
+        max_depth: int = 32,
         max_nodes: int = 2000,
     ) -> AtspiNode | None:
         """Pruned AT-SPI2 snapshot for active chat workspace, header verification, and popups.
@@ -664,7 +664,7 @@ async def async_get_chat_workspace_root(
     *,
     include_messages: bool = False,
     include_chats_list: bool = True,
-    max_depth: int = 20,
+    max_depth: int = 32,
     max_nodes: int = 2000,
 ) -> AtspiNode | None:
     """Invoke pruned `get_chat_workspace_root` when supported, falling back to `async_get_wechat_root`."""

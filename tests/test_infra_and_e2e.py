@@ -945,7 +945,7 @@ async def test_e2e_outbound_text_media_db_confirm_and_self_echo_dedup(tmp_path: 
         await core.handle_event(phone_events[0])
         assert any("sent from phone" in m["text"] for m in bot.sent_messages)
 
-        # 4. Outbound image via POST /v1/send/media (shared staging_dir JSON) -> image/png clipboard + DB confirm
+        # 4. Outbound image via POST /v1/send/media (shared staging_dir JSON) -> direct original file clipboard + DB confirm
         out_png = _make_e2e_png(24, 24, (10, 200, 120))
         res_media = await core.handle_tg_outgoing(
             tg_chat=tg_chat,
@@ -958,7 +958,8 @@ async def test_e2e_outbound_text_media_db_confirm_and_self_echo_dedup(tmp_path: 
         assert res_media["ok"] is True
         assert res_media["svr_id"] == "88011"
         assert store.is_sent("wxid_alice", "88011") is True
-        assert len(x11.clipboard_pngs) == 1
+        assert len(x11.clipboard_pngs) == 0
+        assert x11.clipboard_files[-1][0].name == "e2e.png"
         assert list(staging_dir.iterdir()) == []
 
         # 5. Outbound Chinese document filename via shared staging_dir preserves exact basename & leaves staging empty
@@ -1285,12 +1286,21 @@ async def test_e2e_manual_1v1_transfer_claim_closed_loop(tmp_path: Path) -> None
 
     orig_click = x11.click
 
+    orig_key_press = x11.key_press
+
+    async def _pay_key_press(key: str) -> None:
+        await orig_key_press(key)
+        if key == "Escape":
+            atspi.modal_open = False
+
+    x11.key_press = _pay_key_press  # type: ignore[method-assign]
+
     async def _pay_click(x: int, y: int, button: int = 1, clicks: int = 1) -> None:
         await orig_click(x, y, button)
         if (x, y) == (525, 461):
             atspi.modal_open = True
         elif (x, y) == (640, 529):
-            atspi.modal_open = False
+            # In WeChat 4.x, clicking '确认收款' transitions the modal to receipt view until Escape closes it
             conn = sqlite3.connect(msg_db)
             receipt_xml = (
                 "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>3</paysubtype>"

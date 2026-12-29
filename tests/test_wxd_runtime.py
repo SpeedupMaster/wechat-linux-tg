@@ -696,12 +696,13 @@ async def test_ui_queue_media_clipboard_routing_image_vs_animated_vs_video(tmp_p
         switch_settle_sec=0.0,
     )
 
-    # 1. Static JPEG -> converted to PNG and routed via set_clipboard_png (+ caption in same lock)
+    # 1. Static JPEG image -> pasted directly via set_clipboard_files (no Pillow PNG bitmap re-encoding!) + caption
     jpg_path = tmp_path / "photo.jpg"
     Image.new("RGB", (40, 40), (10, 20, 200)).save(jpg_path, format="JPEG")
     res_img = await queue.send_media("wxid_zs", "image", jpg_path, caption="看图")
     assert res_img["ok"] is True
-    assert x11.last_png is not None and x11.last_png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert x11.last_png is None
+    assert x11.last_files == [jpg_path.resolve()]
     assert ("clipboard_text", "看图") in x11.events
 
     # 2. Animated GIF sticker -> routed via set_clipboard_files (never flattened to static PNG)
@@ -1037,7 +1038,8 @@ async def test_server_send_text_and_send_media_json_and_multipart(wechatd_env: d
             body = await r.json()
             assert body["ok"] is True
             assert body["local_id"] == 2
-            assert x11.last_png is not None
+            assert x11.last_png is None
+            assert x11.last_files == [staged_png.resolve()]
 
         # 3. POST /v1/send/media multipart/form-data mode -> exact Chinese/Unicode basename & zero staging leak
         form = aiohttp.FormData()

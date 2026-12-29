@@ -10,6 +10,8 @@ from wechat_box.ui.atspi_driver import (
     async_get_wechat_root,
 )
 from wechat_box.ui.locators_chat import (
+    classify_ui_window_context,
+    detect_exit_confirm_dialog,
     detect_file_chooser_dialog,
     detect_login_state,
     detect_logout_reason,
@@ -35,6 +37,9 @@ from wechat_box.ui.locators_chat import (
     inspect_friend_accept_dialog,
     inspect_payment_modal,
     inspect_voice_context_menu,
+    is_context_menu_open,
+    is_media_preview_window_open,
+    is_search_overlay_active,
     read_active_chat_title,
 )
 from wechat_box.ui.locators_moments import (
@@ -93,6 +98,8 @@ __all__ = [
     "async_get_voip_window_root",
     "async_get_wechat_root",
     "child_in_chat_pane",
+    "classify_ui_window_context",
+    "detect_exit_confirm_dialog",
     "detect_file_chooser_dialog",
     "detect_login_state",
     "detect_logout_reason",
@@ -134,6 +141,9 @@ __all__ = [
     "inspect_payment_modal",
     "inspect_voice_context_menu",
     "inspect_voip_window",
+    "is_context_menu_open",
+    "is_media_preview_window_open",
+    "is_search_overlay_active",
     "match_template_pillow",
     "normalize_chat_title",
     "read_active_chat_title",

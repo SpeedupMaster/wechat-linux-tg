@@ -290,6 +290,211 @@ _FILE_CHOOSER_HINTS: tuple[str, ...] = (
     "file chooser",
 )
 
+_EXIT_CONFIRM_KEYWORDS: tuple[str, ...] = (
+    "是否退出微信",
+    "确认退出微信",
+    "确定退出微信",
+    "确定要退出微信",
+    "是否要退出微信",
+    "quit wechat?",
+    "exit wechat?",
+    "are you sure you want to quit wechat",
+    "are you sure you want to exit wechat",
+)
+
+_EXIT_CANCEL_LABELS: frozenset[str] = frozenset({"取消", "否", "cancel", "no"})
+_MAIN_WINDOW_NAMES: frozenset[str] = frozenset({"微信", "wechat", "weixin"})
+_MOMENTS_WINDOW_NAMES: frozenset[str] = frozenset({"朋友圈", "moments"})
+_VOIP_WINDOW_HINTS: tuple[str, ...] = (
+    "voip",
+    "语音通话",
+    "视频通话",
+    "通话窗口",
+    "来电",
+    "voice call",
+    "video call",
+    "通话",
+)
+_PREVIEW_WINDOW_NAME_HINTS: tuple[str, ...] = (
+    "图片查看",
+    "视频播放",
+    "图片预览",
+    "视频预览",
+    "预览",
+    "查看图片",
+    "image viewer",
+    "media viewer",
+    "photo viewer",
+    "video player",
+    "preview",
+)
+_PREVIEW_CONTROL_LABELS: tuple[str, ...] = (
+    "查看原图",
+    "另存为",
+    "放大",
+    "缩小",
+    "旋转",
+    "提取文字",
+    "view full image",
+    "original image",
+    "save as",
+    "zoom in",
+    "zoom out",
+    "rotate",
+)
+
+
+def detect_exit_confirm_dialog(root: AtspiNode | None) -> bool:
+    """Return True if WeChat's '是否退出微信' quit-confirmation prompt is visible."""
+    if root is None:
+        return False
+    texts = _collect_visible_texts(root)
+    if _contains_any(texts, _EXIT_CONFIRM_KEYWORDS):
+        return True
+
+    for node in root.iter_descendants(include_self=False):
+        if not node.is_visible or node.role not in {"dialog", "alert", "frame", "window"}:
+            continue
+        sub_texts = _collect_visible_texts(node)
+        if not sub_texts:
+            continue
+        if _contains_any(sub_texts, _SIGNED_OUT_KEYWORDS) or _contains_any(sub_texts, _KICKED_LOGOUT_KEYWORDS):
+            continue
+        if _contains_any(sub_texts, _EXIT_CONFIRM_KEYWORDS):
+            return True
+        has_quit_phrase = any("退出微信" in t or "quit wechat" in t.lower() or "exit wechat" in t.lower() for t in sub_texts)
+        if has_quit_phrase:
+            has_cancel = any(
+                child.is_visible
+                and child.role in {"push button", "button", "label"}
+                and child.display_text.strip().lower() in _EXIT_CANCEL_LABELS
+                for child in node.iter_descendants(include_self=False)
+            )
+            if has_cancel:
+                return True
+    return False
+
+
+def is_context_menu_open(root: AtspiNode | None) -> bool:
+    """Return True iff a visible popup/context menu (`popup menu` / `menu`) is open."""
+    if root is None:
+        return False
+    for node in root.iter_descendants(include_self=False):
+        if not node.is_visible or node.role not in {"popup menu", "menu"}:
+            continue
+        if node.has_bounds:
+            return True
+        if any(
+            child.is_visible and child.role in {"menu item", "push button", "button", "list item", "label"}
+            for child in node.iter_descendants(include_self=False)
+        ):
+            return True
+    return False
+
+
+def is_search_overlay_active(root: AtspiNode | None) -> bool:
+    """Return True iff the left search input is focused or a search results overlay is open."""
+    if root is None:
+        return False
+    search_box = find_search_input(root)
+    if search_box is not None and "focused" in search_box.states:
+        return True
+    if find_search_candidates(root):
+        return True
+    for node in root.iter_descendants(include_self=False):
+        if not node.is_visible:
+            continue
+        cname = node.name.strip().lower()
+        if cname in _BACKGROUND_MAIN_LIST_NAMES:
+            continue
+        if node.role in {"list", "menu", "popup menu", "table", "tree", "panel"} and any(
+            k in cname for k in ("search", "搜索", "result", "结果", "candidate", "候选")
+        ):
+            return True
+    return False
+
+
+def _is_main_chat_top_window(node: AtspiNode) -> bool:
+    if node.role not in {"frame", "window"}:
+        return False
+    name_l = node.name.strip().lower()
+    if name_l not in _MAIN_WINDOW_NAMES:
+        return False
+    if not node.has_bounds:
+        return True
+    return node.width >= 650 and node.height >= 480
+
+
+def is_media_preview_window_open(root: AtspiNode | None) -> bool:
+    """Return True iff a separate media preview/viewer window or dialog (not the main chat window) is open."""
+    if root is None:
+        return False
+    if detect_exit_confirm_dialog(root) or detect_file_chooser_dialog(root):
+        return False
+
+    top_candidates: list[AtspiNode] = []
+    if root.role == "application":
+        top_candidates = [c for c in root.children if c.is_visible and c.role in {"frame", "window", "dialog"}]
+    elif _is_main_chat_top_window(root):
+        top_candidates = [
+            c
+            for c in root.iter_descendants(include_self=False)
+            if c.is_visible and c.role in {"frame", "window", "dialog"}
+        ]
+    elif root.is_visible and root.role in {"frame", "window", "dialog"}:
+        top_candidates = [root]
+
+    main_windows = [w for w in top_candidates if _is_main_chat_top_window(w)]
+    main_primary: AtspiNode | None = None
+    if main_windows:
+        main_primary = max(main_windows, key=lambda w: (w.width * w.height) if w.has_bounds else 0)
+
+    for win in top_candidates:
+        if win is main_primary:
+            continue
+        wname_l = win.name.strip().lower()
+        if wname_l in _MOMENTS_WINDOW_NAMES or any(k in wname_l for k in _VOIP_WINDOW_HINTS):
+            continue
+        if any(h in wname_l for h in _PREVIEW_WINDOW_NAME_HINTS):
+            return True
+        for desc in win.iter_descendants(include_self=False):
+            if not desc.is_visible:
+                continue
+            lbl = desc.display_text.strip().lower()
+            if lbl and any(lbl == ctl or ctl in lbl for ctl in _PREVIEW_CONTROL_LABELS):
+                return True
+        if win.role in {"frame", "window"} and "active" in win.states and main_primary is not None:
+            return True
+
+    return False
+
+
+def classify_ui_window_context(root: AtspiNode | None) -> str:
+    """Return a sanitized non-PII window/overlay classification label for Escape guards & audit logs."""
+    if root is None:
+        return "unknown"
+    if detect_exit_confirm_dialog(root):
+        return "exit_confirm_dialog"
+    if detect_file_chooser_dialog(root):
+        return "file_chooser_dialog"
+    if is_context_menu_open(root):
+        return "context_menu"
+    if is_media_preview_window_open(root):
+        return "media_preview_window"
+    for node in root.iter_descendants(include_self=False):
+        if node.is_visible and node.role in {"dialog", "alert"}:
+            return "modal_dialog"
+    if is_search_overlay_active(root):
+        return "search_overlay"
+
+    top_nodes = root.children if root.role == "application" else [root]
+    for node in top_nodes:
+        if not node.is_visible:
+            continue
+        if node.role in {"frame", "window"} and node.name.strip().lower() in _MOMENTS_WINDOW_NAMES:
+            return "moments_window"
+    return "main_window"
+
 
 def detect_file_chooser_dialog(root: AtspiNode | None) -> bool:
     """Return True if an active file-chooser dialog or path prompt is visible in the AT-SPI tree."""
@@ -1356,6 +1561,8 @@ def inspect_friend_accept_dialog(root: AtspiNode | None) -> dict[str, AtspiNode 
 
 __all__ = [
     "_WINDOW_CONTROL_LABELS",
+    "classify_ui_window_context",
+    "detect_exit_confirm_dialog",
     "detect_file_chooser_dialog",
     "detect_login_state",
     "detect_logout_reason",
@@ -1381,5 +1588,8 @@ __all__ = [
     "inspect_friend_accept_dialog",
     "inspect_payment_modal",
     "inspect_voice_context_menu",
+    "is_context_menu_open",
+    "is_media_preview_window_open",
+    "is_search_overlay_active",
     "read_active_chat_title",
 ]

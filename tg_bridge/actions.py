@@ -23,7 +23,12 @@ from .client import TargetMismatchError, WeChatdError
 from .formatting import escape_html, fetch_link_cover_photo, format_pat
 from .forwards import extract_tg_fwd_info
 from .inbound.handlers import STREAM_MEDIA_THRESHOLD_BYTES
-from .media import MediaConversionError
+from .media import (
+    MediaConversionError,
+    format_human_bytes,
+    normalize_image_bytes_and_filename,
+    probe_image_dimensions,
+)
 from .sticker_packs import StickerPackError, parse_addsticker_args
 from .tgtransfer import upload_file_fast
 from .utils.tg_helpers import (
@@ -877,7 +882,10 @@ class ActionsMixin:
                     await edit_fn(chat_id, msg_id, base_text, buttons=busy_buttons, parse_mode="html")
 
             raw_bytes: bytes | None = None
+            dl_mime = ""
             streamed_path: Path | None = None
+            is_original = True
+            declared_size = 0
             try:
                 fetch_res = await self.wechat.fetch_media(
                     msg_uid or f"{thread_id}:0",
@@ -888,20 +896,38 @@ class ActionsMixin:
                 effective_uid = str(fetch_res.get("msg_uid") or msg_uid)
                 fname = str(fetch_res.get("filename") or orig_fname or f"{effective_uid.rsplit(':', 1)[-1]}.bin")
                 fetched_size = int(fetch_res.get("size") or 0)
+                declared_size = int(fetch_res.get("declared_size") or 0)
+                is_original = bool(fetch_res.get("is_original", True))
                 if (
                     fetched_size > STREAM_MEDIA_THRESHOLD_BYTES
                     and callable(getattr(self.wechat, "download_media_to_file", None))
                 ):
                     tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="wxbridge_fetch_")
                     dest = Path(tmp_dir) / (Path(fname).name or "media.bin")
-                    streamed_path, _mime = await self.wechat.download_media_to_file(effective_uid, dest, tier="full")
+                    streamed_path, dl_mime = await self.wechat.download_media_to_file(effective_uid, dest, tier="full")
                 else:
-                    raw_bytes, _mime = await self.wechat.download_media(effective_uid, tier="full")
+                    raw_bytes, dl_mime = await self.wechat.download_media(effective_uid, tier="full")
             except WeChatdError as exc:
                 if callable(edit_fn) and base_text:
                     with contextlib.suppress(Exception):
                         await edit_fn(chat_id, msg_id, base_text, buttons=run_buttons, parse_mode="html")
                 return {"status": "error", "error": exc.code, "toast": f"⚠️ {exc.message[:60]}", "alert": True}
+
+            if msg_type == "image" and raw_bytes is not None:
+                raw_bytes, dl_mime, fname = await asyncio.to_thread(
+                    normalize_image_bytes_and_filename,
+                    raw_bytes,
+                    dl_mime,
+                    fname,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                )
+
+            actual_size = streamed_path.stat().st_size if streamed_path is not None else len(raw_bytes or b"")
+            dims = (
+                await asyncio.to_thread(probe_image_dimensions, streamed_path or raw_bytes)
+                if msg_type == "image"
+                else None
+            )
 
             if streamed_path is not None:
                 file_arg: Any = await upload_file_fast(
@@ -928,15 +954,31 @@ class ActionsMixin:
             send_kw: dict[str, Any] = {
                 "reply_to": int(msg_id),
                 "parse_mode": "html",
-                "force_document": (msg_type == "file"),
+                "force_document": (msg_type in {"file", "image"}),
             }
             if msg_type == "video":
                 send_kw["supports_streaming"] = True
 
+            detail_parts: list[str] = []
+            if dims is not None:
+                detail_parts.append(f"{dims[0]}×{dims[1]}")
+            if actual_size > 0:
+                detail_parts.append(format_human_bytes(actual_size))
+            if not is_original and declared_size > actual_size > 0:
+                detail_parts.append(f"声明 {format_human_bytes(declared_size)}")
+            detail_s = " · ".join(detail_parts)
+
+            if is_original:
+                cap_suffix = f"（{detail_s}）" if detail_s else ""
+                file_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
+            else:
+                cap_suffix = f"（当前可用版本：{detail_s}）" if detail_s else "（当前可用版本）"
+                file_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
+
             sent = await self.bot.send_file(
                 int(chat_id),
                 file_arg,
-                caption=f"📥 <code>{escape_html(fname)}</code>",
+                caption=file_caption,
                 **send_kw,
             )
             self._record_tg_msg(
@@ -947,12 +989,33 @@ class ActionsMixin:
                 svr_id=svr_id,
                 snippet_text=fname,
             )
+            if is_original:
+                if callable(edit_fn):
+                    done_line = (
+                        f"{base_text}\n✅ <b>原文件已下载并回传</b>".strip()
+                        if base_text
+                        else "✅ <b>原文件已下载并回传</b>"
+                    )
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, done_line, buttons=None, parse_mode="html")
+                self._unlanded_media_meta.pop(msg_key, None)
+                return {"status": "delivered", "is_original": True, "filename": fname, "toast": "✅ 原文件已回传"}
+
+            partial_tag = f"已回传当前可用版本（{detail_s}）" if detail_s else "已回传当前可用版本"
             if callable(edit_fn):
-                done_line = f"{base_text}\n✅ <b>原文件已下载并回传</b>".strip() if base_text else "✅ <b>原文件已下载并回传</b>"
+                partial_line = (
+                    f"{base_text}\n⚠️ <b>{escape_html(partial_tag)}</b>".strip()
+                    if base_text
+                    else f"⚠️ <b>{escape_html(partial_tag)}</b>"
+                )
                 with contextlib.suppress(Exception):
-                    await edit_fn(chat_id, msg_id, done_line, buttons=None, parse_mode="html")
-            self._unlanded_media_meta.pop(msg_key, None)
-            return {"status": "delivered", "filename": fname, "toast": "✅ 原文件已回传"}
+                    await edit_fn(chat_id, msg_id, partial_line, buttons=run_buttons, parse_mode="html")
+            return {
+                "status": "delivered",
+                "is_original": False,
+                "filename": fname,
+                "toast": f"⚠️ {partial_tag}"[:64],
+            }
         finally:
             self._media_fetch_inflight.discard(msg_key)
             if tmp_dir is not None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import shutil
 import tempfile
@@ -856,3 +857,76 @@ def transcode_wxgf_to_png_or_gif(
         except Exception:
             pass
         return f1.read_bytes(), "image/png"
+
+
+def normalize_image_bytes_and_filename(
+    raw: bytes,
+    mime: str,
+    filename: str,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+) -> tuple[bytes, str, str]:
+    """Decode proprietary WXGF if needed and align filename extension with raw image magic bytes."""
+    mime_l = (mime or "").strip().lower()
+    if (
+        (len(raw) >= 4 and raw[:4] == b"wxgf")
+        or (len(raw) >= 8 and raw[1:5] == b"wxgf")
+        or "wxgf" in mime_l
+    ):
+        wxgf_payload = raw if raw[:4] == b"wxgf" else (raw[1:] if len(raw) >= 8 and raw[1:5] == b"wxgf" else raw)
+        conv = transcode_wxgf_to_png_or_gif(wxgf_payload, ffmpeg_bin=ffmpeg_bin)
+        if conv is not None:
+            raw, mime = conv
+
+    detected_mime = mime or "image/jpeg"
+    valid_exts: tuple[str, ...] = ()
+    canonical_ext = ""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_mime = "image/png"
+        valid_exts = (".png",)
+        canonical_ext = ".png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        detected_mime = "image/jpeg"
+        valid_exts = (".jpg", ".jpeg")
+        canonical_ext = ".jpg"
+    elif raw[:6] in (b"GIF87a", b"GIF89a"):
+        detected_mime = "image/gif"
+        valid_exts = (".gif",)
+        canonical_ext = ".gif"
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        detected_mime = "image/webp"
+        valid_exts = (".webp",)
+        canonical_ext = ".webp"
+    elif raw.startswith(b"BM"):
+        detected_mime = "image/bmp"
+        valid_exts = (".bmp",)
+        canonical_ext = ".bmp"
+
+    clean_name = Path(filename).name if filename else "image.jpg"
+    if canonical_ext and not clean_name.lower().endswith(valid_exts):
+        stem = Path(clean_name).stem or "image"
+        clean_name = f"{stem}{canonical_ext}"
+    return raw, detected_mime, clean_name
+
+
+def probe_image_dimensions(source: bytes | Path | None) -> tuple[int, int] | None:
+    """Read `(width, height)` from image header without decoding full pixels."""
+    if source is None:
+        return None
+    with contextlib.suppress(Exception):
+        target: Any = io.BytesIO(source) if isinstance(source, bytes) else Path(source)
+        with Image.open(target) as img:
+            w, h = img.size
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    return None
+
+
+def format_human_bytes(num_bytes: int) -> str:
+    """Format byte count into human-readable `B` / `KiB` / `MiB`."""
+    n = max(0, int(num_bytes))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MiB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n} B"

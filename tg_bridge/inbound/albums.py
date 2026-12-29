@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import time
@@ -10,6 +11,7 @@ from typing import Any
 
 from ..client import WeChatdError
 from ..formatting import format_sender_header
+from ..media import normalize_image_bytes_and_filename
 from ..utils.tg_helpers import (
     is_topic_deleted_error,
     is_transient_error,
@@ -79,20 +81,49 @@ class InboundAlbumMixin:
         self,
         items: list[dict[str, Any]],
     ) -> tuple[list[tuple[dict[str, Any], io.BytesIO]], list[dict[str, Any]]]:
-        """Download album items concurrently (up to 4), separating landed media from unlanded items."""
+        """Download album items concurrently (up to 4), auto-fetching unlanded original images first."""
+        fetch_fn = getattr(self.wechat, "fetch_media", None)
+        if callable(fetch_fn):
+            for item in items:
+                mtype = str(item.get("msg_type") or "").lower()
+                if mtype != "image" or bool(item.get("is_sender")):
+                    continue
+                msg_uid = str(item.get("msg_uid") or "")
+                media = item.get("media") if isinstance(item.get("media"), dict) else {}
+                avail = bool(media.get("available", True))
+                need_fetch = (not avail) or ("is_original" in media and not bool(media.get("is_original")))
+                if msg_uid and need_fetch:
+                    with contextlib.suppress(Exception):
+                        await fetch_fn(
+                            msg_uid,
+                            thread_id=str(item.get("thread_id") or ""),
+                            svr_id=str(item.get("svr_id") or ""),
+                            timeout=45.0,
+                        )
+
         sem = asyncio.Semaphore(4)
 
         async def _fetch_one(item: dict[str, Any]) -> tuple[dict[str, Any], io.BytesIO | None]:
             msg_uid = str(item.get("msg_uid") or "")
             media = item.get("media") if isinstance(item.get("media"), dict) else {}
+            mtype = str(item.get("msg_type") or "").lower()
             async with sem:
                 try:
-                    raw, _mime = await self.wechat.download_media(msg_uid, tier="full")
+                    raw, dl_mime = await self.wechat.download_media(msg_uid, tier="full")
                 except WeChatdError:
                     return item, None
-            ext = ".mp4" if item.get("msg_type") == "video" else ".jpg"
+            ext = ".mp4" if mtype == "video" else ".jpg"
+            fname = str(media.get("filename") or f"{msg_uid}{ext}")
+            if mtype == "image":
+                raw, _norm_mime, fname = await asyncio.to_thread(
+                    normalize_image_bytes_and_filename,
+                    raw,
+                    dl_mime,
+                    fname,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                )
             bio = io.BytesIO(raw)
-            bio.name = str(media.get("filename") or f"{msg_uid}{ext}")
+            bio.name = fname
             return item, bio
 
         results = await asyncio.gather(*(_fetch_one(it) for it in items))
@@ -139,7 +170,7 @@ class InboundAlbumMixin:
                     tg_chat=tg_chat,
                     send_kw=send_kw,
                     fallback_label=fallback_label,
-                    force_document=(mtype == "file"),
+                    force_document=(mtype in {"file", "image"}),
                     quote_mapped=False,
                     mentioned_me=mentioned_me,
                 )
@@ -239,67 +270,91 @@ class InboundAlbumMixin:
                     send_kw["silent"] = True
 
                 target_chat = buf.tg_chat
-                file_arg: Any = files if len(files) >= 2 else files[0]
-                try:
-                    sent_list = await send_media_with_safe_caption(
-                        self.bot,
-                        target_chat,
-                        file_arg,
-                        caption=caption,
-                        short_header=short_hdr,
-                        **send_kw,
-                    )
-                except Exception as exc:
-                    if is_transient_error(exc):
-                        for item in valid_items + unlanded:
-                            self.store.enqueue_outbox(
-                                session_key=thread_id,
-                                kind="message.created",
-                                payload={"type": "message.created", "data": item},
-                                dedupe_key=f"message.created:{thread_id}:{item.get('msg_uid') or item.get('svr_id')}",
-                                next_retry_at=time.time() + max(1.0, float(getattr(exc, "seconds", 5.0))),
-                                last_error=str(exc),
-                                max_items=self.config.outbox_max_items,
-                            )
-                        return
-                    if buf.tg_topic > 0 and is_topic_deleted_error(exc):
-                        is_oa = self.is_official_account_thread(thread_id, first)
-                        fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
-                        target_chat, new_topic = await self._recreate_deleted_topic(
-                            thread_id,
-                            is_group=is_group,
-                            is_official_account=is_oa,
-                            fallback_name=fallback_name,
-                        )
-                        for bio in files:
-                            bio.seek(0)
-                        if new_topic > 0:
-                            send_kw["reply_to"] = new_topic
+                doc_pairs = [
+                    (it, bio)
+                    for it, bio in landed
+                    if str(it.get("msg_type") or "").lower() in {"image", "file"}
+                ]
+                vid_pairs = [
+                    (it, bio)
+                    for it, bio in landed
+                    if str(it.get("msg_type") or "").lower() not in {"image", "file"}
+                ]
+                sub_batches: list[tuple[list[dict[str, Any]], list[io.BytesIO], bool]] = []
+                if doc_pairs and vid_pairs:
+                    sub_batches.append(([it for it, _ in doc_pairs], [b for _, b in doc_pairs], True))
+                    sub_batches.append(([it for it, _ in vid_pairs], [b for _, b in vid_pairs], False))
+                elif doc_pairs:
+                    sub_batches.append((valid_items, files, True))
+                else:
+                    sub_batches.append((valid_items, files, False))
+
+                for batch_idx, (b_items, b_files, b_force_doc) in enumerate(sub_batches):
+                    file_arg: Any = b_files if len(b_files) >= 2 else b_files[0]
+                    b_cap = caption if batch_idx == 0 else None
+                    b_hdr = short_hdr if batch_idx == 0 else None
+                    try:
                         sent_list = await send_media_with_safe_caption(
                             self.bot,
                             target_chat,
                             file_arg,
-                            caption=caption,
-                            short_header=short_hdr,
+                            caption=b_cap,
+                            short_header=b_hdr,
+                            force_document=b_force_doc,
                             **send_kw,
                         )
-                    else:
-                        raise
+                    except Exception as exc:
+                        if is_transient_error(exc):
+                            for item in b_items + unlanded:
+                                self.store.enqueue_outbox(
+                                    session_key=thread_id,
+                                    kind="message.created",
+                                    payload={"type": "message.created", "data": item},
+                                    dedupe_key=f"message.created:{thread_id}:{item.get('msg_uid') or item.get('svr_id')}",
+                                    next_retry_at=time.time() + max(1.0, float(getattr(exc, "seconds", 5.0))),
+                                    last_error=str(exc),
+                                    max_items=self.config.outbox_max_items,
+                                )
+                            return
+                        if buf.tg_topic > 0 and is_topic_deleted_error(exc):
+                            is_oa = self.is_official_account_thread(thread_id, first)
+                            fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
+                            target_chat, new_topic = await self._recreate_deleted_topic(
+                                thread_id,
+                                is_group=is_group,
+                                is_official_account=is_oa,
+                                fallback_name=fallback_name,
+                            )
+                            for bio in b_files:
+                                bio.seek(0)
+                            if new_topic > 0:
+                                send_kw["reply_to"] = new_topic
+                            sent_list = await send_media_with_safe_caption(
+                                self.bot,
+                                target_chat,
+                                file_arg,
+                                caption=b_cap,
+                                short_header=b_hdr,
+                                force_document=b_force_doc,
+                                **send_kw,
+                            )
+                        else:
+                            raise
 
-                sent_msgs = sent_list if isinstance(sent_list, list) else [sent_list]
-                for msg_obj, item in zip(sent_msgs, valid_items, strict=False):
-                    item_svr = str(item.get("svr_id") or "")
-                    self._record_tg_msg(
-                        msg_obj,
-                        tg_chat=target_chat,
-                        thread_id=thread_id,
-                        msg_uid=str(item.get("msg_uid") or ""),
-                        svr_id=item_svr,
-                        sender_name=str(item.get("sender_name") or ""),
-                        snippet_text="[媒体]",
-                    )
-                    if bool(item.get("is_sender")) and item_svr:
-                        self.store.add_sent(thread_id, item_svr)
+                    sent_msgs = sent_list if isinstance(sent_list, list) else [sent_list]
+                    for msg_obj, item in zip(sent_msgs, b_items, strict=False):
+                        item_svr = str(item.get("svr_id") or "")
+                        self._record_tg_msg(
+                            msg_obj,
+                            tg_chat=target_chat,
+                            thread_id=thread_id,
+                            msg_uid=str(item.get("msg_uid") or ""),
+                            svr_id=item_svr,
+                            sender_name=str(item.get("sender_name") or ""),
+                            snippet_text="[媒体]",
+                        )
+                        if bool(item.get("is_sender")) and item_svr:
+                            self.store.add_sent(thread_id, item_svr)
 
             if unlanded:
                 await self._deliver_unlanded_album_items(

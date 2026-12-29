@@ -25,7 +25,12 @@ from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
 from wechat_box.watcher.contacts_repo import ContactsRepository
 from wechat_box.watcher.event_store import EventStore
 from wechat_box.watcher.inspector import MessageInspector
-from wechat_box.watcher.media_locator import MediaFileLocator
+from wechat_box.watcher.media_locator import (
+    MediaFileLocator,
+    classify_media_candidate,
+    evaluate_landed_media_quality,
+    media_candidate_rank,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1076,16 +1081,13 @@ class DBWatcher:
         self,
         data: dict[str, Any],
         media_hints: dict[str, Any],
+        *,
+        force_refresh: bool = False,
     ) -> tuple[Path | None, Path | None]:
         """Locate full and thumbnail local media files via explicit hints and `MediaFileLocator`."""
         full_path: Path | None = None
+        full_rank = (-1, 0, 0)
         thumb_path: Path | None = None
-
-        def _is_nonempty(p: Path) -> bool:
-            try:
-                return p.is_file() and p.stat().st_size > 0
-            except OSError:
-                return False
 
         account_root = self.pool.db_storage_dir.parent
 
@@ -1093,12 +1095,15 @@ class DBWatcher:
             p = Path(raw_hint)
             candidates = [p] if p.is_absolute() else [self.media_root / p, account_root / p]
             for cand in candidates:
-                if _is_nonempty(cand):
-                    name_low = cand.name.lower()
-                    if "_t." in name_low or "thumb" in name_low:
-                        thumb_path = thumb_path or cand
-                    else:
-                        full_path = full_path or cand
+                rank = media_candidate_rank(cand)
+                if rank[0] < 0:
+                    continue
+                if rank[0] == 0:
+                    if thumb_path is None:
+                        thumb_path = cand
+                elif full_path is None or rank > full_rank:
+                    full_path = cand
+                    full_rank = rank
 
         media_meta = data.get("media") or {}
         search_tokens: list[str] = []
@@ -1120,13 +1125,20 @@ class DBWatcher:
         _add_token(media_hints.get("filename"))
         _add_token(data.get("svr_id"))
 
-        if search_tokens and (full_path is None or thumb_path is None):
+        need_locator = bool(search_tokens) and (
+            force_refresh
+            or full_path is None
+            or thumb_path is None
+            or classify_media_candidate(full_path) != "hd"
+        )
+        if need_locator:
             roots = self._media_search_roots()
             full_path, thumb_path = self._media_locator.locate(
                 roots,
                 search_tokens,
                 full_path=full_path,
                 thumb_path=thumb_path,
+                force_refresh=force_refresh,
             )
 
         return full_path, thumb_path
@@ -1158,11 +1170,22 @@ class DBWatcher:
         thumb_path: Path | None,
     ) -> None:
         media = dict(data.get("media") or {})
+        msg_type = str(data.get("msg_type") or "")
+        quality, is_original, declared_size, local_size = evaluate_landed_media_quality(
+            full_path,
+            thumb_path,
+            msg_type=msg_type,
+            media_meta=media,
+        )
         media["available"] = full_path is not None
         media["has_thumb"] = thumb_path is not None
+        media["declared_size"] = declared_size
+        media["local_size"] = local_size
+        media["quality"] = quality
+        media["is_original"] = is_original
         if full_path is not None:
+            media["size"] = local_size
             try:
-                media["size"] = full_path.stat().st_size
                 if not self._is_dat_file(full_path):
                     with full_path.open("rb") as fh:
                         magic_mime = detect_media_mime(fh.read(16))
@@ -1170,7 +1193,7 @@ class DBWatcher:
                         media["mime"] = magic_mime
             except OSError:
                 pass
-        elif data.get("msg_type") == "sticker" and not media.get("cdn_url"):
+        elif msg_type == "sticker" and not media.get("cdn_url"):
             emo = self.lookup_emoticon(str(media.get("md5") or ""))
             if emo:
                 cand_url = emo.get("cdn_url") or emo.get("thumb_url") or ""
@@ -1200,7 +1223,8 @@ class DBWatcher:
         pending_media_out: list[tuple[dict[str, Any], dict[str, Any]]] | None = None,
     ) -> bool:
         full_path, thumb_path = self._locate_media_files(data, media_hints)
-        if full_path is not None or self.media_wait_timeout <= 0:
+        has_non_preview = full_path is not None and classify_media_candidate(full_path) != "preview"
+        if has_non_preview or self.media_wait_timeout <= 0:
             self._finalize_media_event(data, full_path, thumb_path)
             return True
 
@@ -1233,8 +1257,13 @@ class DBWatcher:
         thumb_path: Path | None = None
 
         while True:
-            full_path, thumb_path = await asyncio.to_thread(self._locate_media_files, data, media_hints)
-            if full_path is not None:
+            full_path, thumb_path = await asyncio.to_thread(
+                self._locate_media_files,
+                data,
+                media_hints,
+                force_refresh=True,
+            )
+            if full_path is not None and classify_media_candidate(full_path) != "preview":
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1269,6 +1298,16 @@ class DBWatcher:
         if actual_is_dat:
             self._maybe_ensure_dat_aes_key(path)
         resolved_mime = mime or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        meta_dict = json.loads(meta_json) if meta_json else {}
+        full_p = Path(full_s) if full_s and Path(full_s).is_file() else None
+        thumb_p = Path(thumb_s) if thumb_s and Path(thumb_s).is_file() else None
+        quality, is_original, declared_size, local_size = evaluate_landed_media_quality(
+            full_p if tier != "thumb" else None,
+            thumb_p,
+            msg_type=str(msg_type or ""),
+            media_meta=meta_dict,
+        )
+        file_size = path.stat().st_size
         return {
             "msg_uid": msg_uid,
             "thread_id": thread_id,
@@ -1277,11 +1316,15 @@ class DBWatcher:
             "path": path,
             "filename": filename or path.name,
             "mime": resolved_mime,
-            "size": path.stat().st_size,
+            "size": file_size,
+            "declared_size": declared_size,
+            "local_size": local_size if tier != "thumb" else file_size,
+            "quality": "thumb" if tier == "thumb" and path == thumb_p else quality,
+            "is_original": False if (tier == "thumb" and path == thumb_p) else is_original,
             "is_dat": actual_is_dat,
             "xor_key": self.dat_xor_key,
             "aes_key": self.dat_aes_key,
-            "meta": json.loads(meta_json) if meta_json else {},
+            "meta": meta_dict,
         }
 
     def _maybe_ensure_dat_aes_key(self, path: Path) -> None:
@@ -1741,12 +1784,14 @@ class DBWatcher:
         *,
         msg_uid: str = "",
         svr_id: str = "",
+        force_refresh: bool = False,
     ) -> dict[str, Any] | None:
         return self._inspector.get_message_item(
             thread_id,
             msg_uid=msg_uid,
             svr_id=svr_id,
             media_msg_types=_MEDIA_MSG_TYPES,
+            force_refresh=force_refresh,
         )
 
     def inspect_target_message(
@@ -1768,9 +1813,16 @@ class DBWatcher:
         msg_uid: str = "",
         svr_id: str = "",
         timeout: float = 120.0,
+        require_original: bool = False,
+        min_better_than_size: int = 0,
     ) -> dict[str, Any] | None:
         return await self._inspector.wait_for_media_landing(
-            thread_id, msg_uid=msg_uid, svr_id=svr_id, timeout=timeout
+            thread_id,
+            msg_uid=msg_uid,
+            svr_id=svr_id,
+            timeout=timeout,
+            require_original=require_original,
+            min_better_than_size=min_better_than_size,
         )
 
     async def wait_for_pat_confirm(

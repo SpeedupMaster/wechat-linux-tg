@@ -598,12 +598,22 @@ class WeChatdServer:
         if not callable(wait_fn):
             return _error_response("db_not_ready", "DBWatcher does not support media landing polling", 503)
 
-        info = await wait_fn(
-            thread_id,
-            msg_uid=effective_uid,
-            svr_id=svr_id,
-            timeout=wait_timeout,
-        )
+        wait_kw: dict[str, Any] = {
+            "msg_uid": effective_uid,
+            "svr_id": svr_id,
+            "timeout": wait_timeout,
+        }
+        try:
+            sig_params = inspect.signature(wait_fn).parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if accepts_var_kw or "require_original" in sig_params:
+                wait_kw["require_original"] = bool(trig.get("triggered"))
+            if accepts_var_kw or "min_better_than_size" in sig_params:
+                wait_kw["min_better_than_size"] = int(trig.get("baseline_size") or 0)
+        except (TypeError, ValueError):
+            pass
+
+        info = await wait_fn(thread_id, **wait_kw)
         if info is None:
             return _error_response(
                 "media_download_timeout",
@@ -619,6 +629,9 @@ class WeChatdServer:
                 "filename": str(info.get("filename") or ""),
                 "mime": str(info.get("mime") or "application/octet-stream"),
                 "size": int(info.get("size") or 0),
+                "declared_size": int(info.get("declared_size") or 0),
+                "quality": str(info.get("quality") or "original"),
+                "is_original": bool(info.get("is_original", True)),
             }
         )
 
