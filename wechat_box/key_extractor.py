@@ -29,6 +29,8 @@ import re
 import stat
 import struct
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -519,6 +521,11 @@ def scan_chunk_v4_v2_aes_key(
     return None
 
 
+_COLD_DB_BACKOFF_LOCK = threading.Lock()
+# Keyed by resolved db_storage_dir -> {rel_path: (pid, mtime_ns, wal_mtime_ns, attempts, next_try_monotonic)}
+_COLD_DB_BACKOFF_BY_ROOT: dict[str, dict[str, tuple[int, int, int, int, float]]] = {}
+
+
 class KeyExtractor:
     """Read-only SQLCipher 4 & V4 V2 `.dat` AES key extractor scanning `/proc/<pid>/mem`."""
 
@@ -531,6 +538,9 @@ class KeyExtractor:
         proc_root: Path = Path("/proc"),
         chunk_size: int = 4 * 1024 * 1024,
         chunk_overlap: int = 512,
+        cold_db_base_backoff_s: float = 15.0,
+        cold_db_max_backoff_s: float = 600.0,
+        use_shared_backoff: bool = True,
     ) -> None:
         self.db_storage_dir = Path(db_storage_dir)
         self.keys_cache_path = Path(keys_cache_path)
@@ -542,6 +552,32 @@ class KeyExtractor:
         self.proc_root = Path(proc_root)
         self.chunk_size = max(65536, int(chunk_size))
         self.chunk_overlap = max(128, int(chunk_overlap))
+        self.cold_db_base_backoff_s = max(0.0, float(cold_db_base_backoff_s))
+        self.cold_db_max_backoff_s = max(self.cold_db_base_backoff_s, float(cold_db_max_backoff_s))
+        if use_shared_backoff:
+            root_key = str(self.db_storage_dir.resolve())
+            with _COLD_DB_BACKOFF_LOCK:
+                self._cold_db_backoff = _COLD_DB_BACKOFF_BY_ROOT.setdefault(root_key, {})
+        else:
+            self._cold_db_backoff = {}
+
+    def clear_cold_db_backoff(self) -> None:
+        """Reset cold-DB memory-scan backoff entries for this storage directory."""
+        with _COLD_DB_BACKOFF_LOCK:
+            self._cold_db_backoff.clear()
+
+    @staticmethod
+    def _target_mtimes(target: DBTarget) -> tuple[int, int]:
+        try:
+            db_mtime_ns = target.full_path.stat().st_mtime_ns
+        except OSError:
+            db_mtime_ns = 0
+        wal_path = Path(f"{target.full_path}-wal")
+        try:
+            wal_mtime_ns = wal_path.stat().st_mtime_ns
+        except OSError:
+            wal_mtime_ns = 0
+        return db_mtime_ns, wal_mtime_ns
 
     def discover_encrypted_dbs(self) -> list[DBTarget]:
         """Discover all encrypted SQLCipher 4 `.db` files under `db_storage_dir`."""
@@ -731,10 +767,12 @@ class KeyExtractor:
             self.save_cached_dat_aes_key(found)
         return found
 
-    def extract_for_pid(self, pid: int) -> dict[str, str]:
+    def extract_for_pid(self, pid: int, *, ignore_backoff: bool = False) -> dict[str, str]:
         """Extract SQLCipher 4 raw keys for all encrypted DBs from `/proc/<pid>/mem` (read-only).
 
         Returns `{db_rel_path: hex64_raw_key}` and atomically persists valid keys to `keys_cache_path`.
+        Tracks cold unkeyed DBs `(pid, mtime_ns, wal_mtime_ns, attempts, next_try_monotonic)` so
+        unopened `.db` files on disk do not trigger repeated full `/proc/<pid>/mem` passes every tick.
         """
         targets = self.discover_encrypted_dbs()
         if not targets:
@@ -751,9 +789,63 @@ class KeyExtractor:
             cand = bytes.fromhex(hex_key)
             if verify_sqlcipher4_page1(target.page1, cand):
                 found_bytes[target.rel_path] = cand
+                with _COLD_DB_BACKOFF_LOCK:
+                    self._cold_db_backoff.pop(target.rel_path, None)
 
-        if len(found_bytes) < len(targets):
-            self._scan_proc_memory(pid, targets, found_bytes)
+        missing = [t for t in targets if t.rel_path not in found_bytes]
+        if missing:
+            now = time.monotonic()
+            target_mtimes = {t.rel_path: self._target_mtimes(t) for t in missing}
+            eligible: list[DBTarget] = []
+            with _COLD_DB_BACKOFF_LOCK:
+                for target in missing:
+                    if ignore_backoff or self.cold_db_base_backoff_s <= 0.0:
+                        eligible.append(target)
+                        continue
+                    entry = self._cold_db_backoff.get(target.rel_path)
+                    cur_mtime, cur_wal_mtime = target_mtimes[target.rel_path]
+                    if entry is None:
+                        eligible.append(target)
+                    else:
+                        rec_pid, rec_mtime, rec_wal_mtime, _attempts, next_try = entry
+                        if (
+                            rec_pid != pid
+                            or rec_mtime != cur_mtime
+                            or rec_wal_mtime != cur_wal_mtime
+                            or now >= next_try
+                        ):
+                            eligible.append(target)
+
+            if eligible:
+                self._scan_proc_memory(pid, eligible, found_bytes)
+                after_now = time.monotonic()
+                with _COLD_DB_BACKOFF_LOCK:
+                    for target in eligible:
+                        if target.rel_path in found_bytes:
+                            self._cold_db_backoff.pop(target.rel_path, None)
+                        elif self.cold_db_base_backoff_s > 0.0:
+                            cur_mtime, cur_wal_mtime = target_mtimes[target.rel_path]
+                            prev = self._cold_db_backoff.get(target.rel_path)
+                            if (
+                                prev is not None
+                                and prev[0] == pid
+                                and prev[1] == cur_mtime
+                                and prev[2] == cur_wal_mtime
+                            ):
+                                attempts = prev[3] + 1
+                            else:
+                                attempts = 1
+                            delay = min(
+                                self.cold_db_max_backoff_s,
+                                self.cold_db_base_backoff_s * (2 ** (attempts - 1)),
+                            )
+                            self._cold_db_backoff[target.rel_path] = (
+                                pid,
+                                cur_mtime,
+                                cur_wal_mtime,
+                                attempts,
+                                after_now + delay,
+                            )
 
         result = {k: v.hex() for k, v in found_bytes.items()}
         if result:
@@ -790,6 +882,11 @@ class KeyExtractor:
         if not targets_by_salt or not regions:
             return
 
+        target_rels = {t.rel_path for t in targets}
+
+        def _all_found() -> bool:
+            return target_rels.issubset(found_bytes)
+
         valid_ranges = [(r.start, r.end) for r in regions]
         open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
         mem_fd = os.open(str(mem_path), open_flags)
@@ -803,17 +900,17 @@ class KeyExtractor:
 
             # Pass 1: Tier 1 across all candidate regions (fast literal / Salt-XOR scan)
             for region in regions:
-                if len(found_bytes) >= len(targets):
+                if _all_found():
                     break
                 for chunk in self._iter_region_chunks(mem_fd, region):
                     scan_chunk_tier1(chunk, targets_by_salt, found_bytes)
-                    if len(found_bytes) >= len(targets):
+                    if _all_found():
                         break
 
             # Pass 2: Tier 2 (CodecContext struct / pointer scan around 16-byte DB salt)
-            if len(found_bytes) < len(targets):
+            if not _all_found():
                 for region in regions:
-                    if len(found_bytes) >= len(targets):
+                    if _all_found():
                         break
                     for chunk in self._iter_region_chunks(mem_fd, region):
                         scan_chunk_tier2(
@@ -823,12 +920,12 @@ class KeyExtractor:
                             read_mem=_read_at,
                             valid_ranges=valid_ranges,
                         )
-                        if len(found_bytes) >= len(targets):
+                        if _all_found():
                             break
 
             # Pass 3: Tier 3 (WeChat 4.1.13+ separate heap kdf_salt/hmac_kdf_salt ->
             # codec_ctx -> read_ctx/write_ctx -> 32-byte cyclic XOR masked keyspec/key)
-            if len(found_bytes) < len(targets):
+            if not _all_found():
                 self._scan_regions_tier3(
                     mem_fd,
                     regions,
@@ -998,12 +1095,17 @@ class KeyExtractor:
                     else:
                         pending_key_ptrs.setdefault(salt, set()).add(key_ptr)
 
+        target_rels = {t.rel_path for t in targets}
+
+        def _all_found() -> bool:
+            return target_rels.issubset(found_bytes)
+
         # Pass 3B: locate codec_ctx holding (kdf_salt*, hmac_kdf_salt*) and recover keys
         for region in regions:
-            if len(found_bytes) >= len(targets):
+            if _all_found():
                 break
             for base_addr, chunk in self._iter_region_chunks_with_addr(mem_fd, region):
-                if len(found_bytes) >= len(targets):
+                if _all_found():
                     break
                 chunk_len = len(chunk)
                 for needle, entries in search_by_salt_ptr.items():
@@ -1040,7 +1142,7 @@ class KeyExtractor:
                             if prev_ptr in s_set:
                                 _inspect_codec_ctx(s, base_addr + idx - 8, chunk, idx - 8)
 
-        if process_mask is not None and pending_key_ptrs and len(found_bytes) < len(targets):
+        if process_mask is not None and pending_key_ptrs and not _all_found():
             _flush_pending_with_mask(process_mask)
 
     def _iter_region_chunks_with_addr(self, mem_fd: int, region: MemoryRegion):
