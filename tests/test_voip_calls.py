@@ -1645,15 +1645,15 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
             ready_msg = await ws.receive_json()
             assert ready_msg["type"] == "media.ready"
             shm_meta = ready_msg["shm"]
-            assert shm_meta["dl_slots"] == [0, 1]
-            assert shm_meta["ul_slots"] == [2, 3]
+            assert shm_meta["dl_slots"] == [0, 1, 2, 3]
+            assert shm_meta["ul_slots"] == [4, 5, 6, 7]
             slot_size = int(shm_meta["slot_size"])
             shm_path = Path(shm_meta["path"])
             assert shm_path.is_file()
 
             fd = os.open(str(shm_path), os.O_RDWR)
             try:
-                mm = mmap.mmap(fd, slot_size * 4, access=mmap.ACCESS_WRITE)
+                mm = mmap.mmap(fd, slot_size * 8, access=mmap.ACCESS_WRITE)
             finally:
                 os.close(fd)
 
@@ -1686,11 +1686,11 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
                 assert dl_received[1] == (slot_size, 240, 426, dl_f2)
 
                 # Send invalid out-of-bounds SHM pointer (must be safely ignored)
-                bad_ptr = TG_SHM_PTR.pack(slot_size * 4, len(ul_f1))
+                bad_ptr = TG_SHM_PTR.pack(slot_size * 8, len(ul_f1))
                 await ws.send_bytes(tg_pack_frame(TG_KIND_SHM, 426, 240, bad_ptr))
 
-                # Send valid uplink SHM frame in slot 2
-                ul_off = slot_size * 2
+                # Send valid uplink SHM frame in first uplink slot (slot 4)
+                ul_off = slot_size * 4
                 mm[ul_off : ul_off + len(ul_f1)] = ul_f1
                 await ws.send_bytes(
                     tg_pack_frame(TG_KIND_SHM, 426, 240, TG_SHM_PTR.pack(ul_off, len(ul_f1)), rotation=90)

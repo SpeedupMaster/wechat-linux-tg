@@ -46,7 +46,16 @@ VOIP_KIND_VIDEO = 2
 VOIP_KIND_VIDEO_SHM = 3
 _FRAME_HDR = struct.Struct("!BBHHH")
 VOIP_HEADER_SIZE = _FRAME_HDR.size
-VOIP_SHM_PTR_STRUCT = struct.Struct("!II")
+VOIP_SHM_PROTOCOL_VERSION = 2
+VOIP_SHM_PTR_STRUCT = struct.Struct("!II")  # v1 legacy: (offset_bytes, frame_bytes) = 8 bytes
+VOIP_SHM_PTR_V2_STRUCT = struct.Struct("!IIQ")  # v2 seqlock: (offset_bytes, frame_bytes, seq) = 16 bytes
+_VALID_SHM_PTR_SIZES = (VOIP_SHM_PTR_STRUCT.size, VOIP_SHM_PTR_V2_STRUCT.size)
+VOIP_SHM_SLOT_HDR_STRUCT = struct.Struct("!QHHI")  # (seqlock, width, height, frame_len) = 16 bytes
+VOIP_SHM_SLOT_HDR_SIZE = VOIP_SHM_SLOT_HDR_STRUCT.size  # 16 bytes
+VOIP_SHM_SEQLOCK_STRUCT = struct.Struct("!Q")
+VOIP_SHM_CTRL_STRUCT = struct.Struct("!QQ")  # (dl_consumed_seq, ul_consumed_seq) = 16 bytes
+VOIP_SHM_CTRL_SIZE = VOIP_SHM_CTRL_STRUCT.size
+VOIP_SHM_STALL_RECOVERY_SEC = 1.0
 
 VOIP_AUDIO_SAMPLE_RATE = 48000
 VOIP_AUDIO_CHANNELS = 1
@@ -115,6 +124,105 @@ def resolve_voip_video_dimensions(
     return (w - (w % 2), h - (h % 2))
 
 
+def write_shm_slot_v2(
+    mm: mmap.mmap | bytearray | memoryview,
+    offset: int,
+    slot_size: int,
+    *,
+    seq: int,
+    width: int,
+    height: int,
+    payload: bytes | bytearray | memoryview,
+) -> bool:
+    """Write a video frame into an SHM v2 slot using an odd/even seqlock header."""
+    frame_len = len(payload)
+    if (
+        seq <= 0
+        or width <= 0
+        or height <= 0
+        or frame_len <= 0
+        or offset < 0
+        or slot_size <= VOIP_SHM_SLOT_HDR_SIZE
+        or frame_len > (slot_size - VOIP_SHM_SLOT_HDR_SIZE)
+    ):
+        return False
+    data_off = offset + VOIP_SHM_SLOT_HDR_SIZE
+    end_off = data_off + frame_len
+    if end_off > len(mm):
+        return False
+    odd_seq = (int(seq) << 1) | 1
+    even_seq = int(seq) << 1
+    try:
+        VOIP_SHM_SEQLOCK_STRUCT.pack_into(mm, offset, odd_seq)
+        VOIP_SHM_SLOT_HDR_STRUCT.pack_into(mm, offset, odd_seq, width, height, frame_len)
+        mm[data_off:end_off] = payload
+        VOIP_SHM_SEQLOCK_STRUCT.pack_into(mm, offset, even_seq)
+        return True
+    except (ValueError, BufferError, OSError, struct.error):
+        return False
+
+
+def read_shm_slot_v2(
+    mm: mmap.mmap | bytearray | memoryview,
+    offset: int,
+    slot_size: int,
+    *,
+    expected_seq: int,
+    width: int,
+    height: int,
+    frame_len: int,
+    allowed_slots: tuple[int, ...] | frozenset[int] | None = None,
+) -> bytes | None:
+    """Read and verify a video frame from an SHM v2 seqlock slot; returns None on tear/mismatch."""
+    expected_len = (width * height * 3) // 2
+    if (
+        expected_seq <= 0
+        or width <= 0
+        or height <= 0
+        or frame_len <= 0
+        or frame_len != expected_len
+        or offset < 0
+        or slot_size <= VOIP_SHM_SLOT_HDR_SIZE
+        or frame_len > (slot_size - VOIP_SHM_SLOT_HDR_SIZE)
+    ):
+        return None
+    if allowed_slots is not None:
+        if (offset % slot_size) != 0 or (offset // slot_size) not in allowed_slots:
+            return None
+    data_off = offset + VOIP_SHM_SLOT_HDR_SIZE
+    end_off = data_off + frame_len
+    if end_off > len(mm):
+        return None
+    expected_even = int(expected_seq) << 1
+    try:
+        seq1, hdr_w, hdr_h, hdr_len = VOIP_SHM_SLOT_HDR_STRUCT.unpack_from(mm, offset)
+        if seq1 != expected_even or hdr_w != width or hdr_h != height or hdr_len != frame_len:
+            return None
+        raw = bytes(mm[data_off:end_off])
+        (seq2,) = VOIP_SHM_SEQLOCK_STRUCT.unpack_from(mm, offset)
+        if seq2 != expected_even:
+            return None
+        return raw
+    except (ValueError, BufferError, OSError, struct.error):
+        return None
+
+
+def read_shm_consumed_seq(mm: mmap.mmap | bytearray | memoryview, ctrl_field_offset: int) -> int:
+    if ctrl_field_offset < 0 or ctrl_field_offset + VOIP_SHM_SEQLOCK_STRUCT.size > len(mm):
+        return 0
+    try:
+        return int(VOIP_SHM_SEQLOCK_STRUCT.unpack_from(mm, ctrl_field_offset)[0])
+    except (ValueError, BufferError, OSError, struct.error):
+        return 0
+
+
+def write_shm_consumed_seq(mm: mmap.mmap | bytearray | memoryview, ctrl_field_offset: int, seq: int) -> None:
+    if ctrl_field_offset < 0 or ctrl_field_offset + VOIP_SHM_SEQLOCK_STRUCT.size > len(mm):
+        return
+    with contextlib.suppress(ValueError, BufferError, OSError, struct.error):
+        VOIP_SHM_SEQLOCK_STRUCT.pack_into(mm, ctrl_field_offset, max(0, int(seq)))
+
+
 def pack_voip_frame(
     kind: int,
     param1: int,
@@ -130,24 +238,29 @@ def pack_voip_frame(
         int(param2) & 0xFFFF,
         int(rotation) & 0xFFFF,
     )
-    return hdr + bytes(payload)
+    if isinstance(payload, bytes):
+        return hdr + payload
+    return b"".join((hdr, payload))
 
 
-def unpack_voip_frame(data: bytes | bytearray | memoryview) -> tuple[int, int, int, int, bytes]:
+def unpack_voip_frame(data: bytes | bytearray | memoryview) -> tuple[int, int, int, int, memoryview]:
     mv = memoryview(data)
     if len(mv) < VOIP_HEADER_SIZE:
         raise ValueError(f"Truncated VoIP frame ({len(mv)} bytes)")
     magic, kind, p1, p2, rot = _FRAME_HDR.unpack_from(mv, 0)
     if magic != VOIP_FRAME_MAGIC:
         raise ValueError(f"Bad VoIP frame magic 0x{magic:02x}")
-    payload = bytes(mv[VOIP_HEADER_SIZE:])
+    payload = mv[VOIP_HEADER_SIZE:]
+    payload_len = len(payload)
     if kind == VOIP_KIND_VIDEO:
         expected = (p1 * p2 * 3) // 2
-        if p1 <= 0 or p2 <= 0 or len(payload) != expected:
-            raise ValueError(f"Invalid I420 frame length {len(payload)} for {p1}x{p2}")
+        if p1 <= 0 or p2 <= 0 or payload_len != expected:
+            raise ValueError(f"Invalid I420 frame length {payload_len} for {p1}x{p2}")
     elif kind == VOIP_KIND_VIDEO_SHM:
-        if p1 <= 0 or p2 <= 0 or len(payload) != VOIP_SHM_PTR_STRUCT.size:
-            raise ValueError(f"Invalid SHM video pointer length {len(payload)} for {p1}x{p2}")
+        if p1 <= 0 or p2 <= 0 or payload_len not in _VALID_SHM_PTR_SIZES:
+            raise ValueError(f"Invalid SHM video pointer length {payload_len} for {p1}x{p2}")
+    elif kind != VOIP_KIND_AUDIO:
+        raise ValueError(f"Unknown VoIP frame kind: {kind}")
     return kind, p1, p2, rot, payload
 
 
@@ -489,6 +602,11 @@ class BridgedCallSession:
     shm_dl_slots: tuple[int, ...] = ()
     shm_ul_slots: tuple[int, ...] = ()
     shm_ul_seq: int = 0
+    shm_version: int = 1
+    shm_ctrl_offset: int = 0
+    shm_dl_consumed_seq: int = 0
+    shm_ul_stall_since: float | None = None
+    dl_video_task: asyncio.Task[None] | None = None
 
 
 class CallBridgeManager:
@@ -848,6 +966,10 @@ class CallBridgeManager:
         sess.shm_dl_slots = ()
         sess.shm_ul_slots = ()
         sess.shm_ul_seq = 0
+        sess.shm_version = 1
+        sess.shm_ctrl_offset = 0
+        sess.shm_dl_consumed_seq = 0
+        sess.shm_ul_stall_since = None
         if mm is not None:
             with contextlib.suppress(Exception):
                 mm.close()
@@ -889,19 +1011,46 @@ class CallBridgeManager:
         if not os.path.isfile(shm_path):
             return
 
+        try:
+            proto_ver = int(shm_meta.get("version") or 1)
+        except (TypeError, ValueError):
+            proto_ver = 1
+        try:
+            header_size = int(shm_meta.get("header_size") or 0)
+            ctrl_offset = int(shm_meta.get("ctrl_offset") or 0)
+            ctrl_size = int(shm_meta.get("ctrl_size") or 0)
+        except (TypeError, ValueError):
+            header_size = ctrl_offset = ctrl_size = 0
+
+        use_v2 = (
+            proto_ver >= VOIP_SHM_PROTOCOL_VERSION
+            and header_size == VOIP_SHM_SLOT_HDR_SIZE
+            and slot_size > VOIP_SHM_SLOT_HDR_SIZE
+            and ctrl_offset >= map_size
+            and ctrl_size >= VOIP_SHM_CTRL_SIZE
+        )
+        required_size = (ctrl_offset + ctrl_size) if use_v2 else map_size
+
         fd: int | None = None
         try:
             fd = os.open(shm_path, os.O_RDWR)
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size < map_size:
+            if not stat.S_ISREG(st.st_mode) or st.st_size < required_size:
                 return
-            mm = mmap.mmap(fd, map_size, access=mmap.ACCESS_WRITE)
+            mm = mmap.mmap(fd, required_size, access=mmap.ACCESS_WRITE)
             sess.shm_mm = mm
             sess.shm_slot_size = slot_size
             sess.shm_dl_slots = dl_slots
             sess.shm_ul_slots = ul_slots
             sess.shm_ul_seq = 0
-            await ws.send_json({"type": "media.shm_ack"})
+            sess.shm_version = VOIP_SHM_PROTOCOL_VERSION if use_v2 else 1
+            sess.shm_ctrl_offset = ctrl_offset if use_v2 else 0
+            sess.shm_dl_consumed_seq = 0
+            sess.shm_ul_stall_since = None
+            ack_msg: dict[str, Any] = {"type": "media.shm_ack"}
+            if use_v2:
+                ack_msg["version"] = VOIP_SHM_PROTOCOL_VERSION
+            await ws.send_json(ack_msg)
         except Exception:
             log.debug("VoIP SHM attach failed (%s); keeping WS video framing", shm_path, exc_info=True)
             self._close_session_shm(sess)
@@ -940,29 +1089,72 @@ class CallBridgeManager:
         if sess.last_ul_video_ts is not None and (now - sess.last_ul_video_ts) < (0.92 / target_fps):
             return
 
-        # Drop uplink video frames under socket backpressure to keep audio low-latency & RAM bounded
-        writer = getattr(ws, "_writer", None)
-        transport = getattr(writer, "transport", None) if writer is not None else getattr(ws, "transport", None)
-        get_buf_size = getattr(transport, "get_write_buffer_size", None) if transport is not None else None
-        if callable(get_buf_size):
-            with contextlib.suppress(Exception):
-                if int(get_buf_size()) > max(len(i420_bytes) * 2, 262144):
-                    return
-
         frame: bytes | None = None
         frame_len = len(i420_bytes)
         mm = sess.shm_mm
         slot_size = sess.shm_slot_size
         ul_slots = sess.shm_ul_slots
-        if mm is not None and ul_slots and 0 < frame_len <= slot_size:
-            slot_idx = ul_slots[sess.shm_ul_seq % len(ul_slots)]
+        use_shm_v2 = (
+            mm is not None
+            and sess.shm_version >= VOIP_SHM_PROTOCOL_VERSION
+            and bool(ul_slots)
+            and 0 < frame_len <= (slot_size - VOIP_SHM_SLOT_HDR_SIZE)
+        )
+        use_shm_v1 = (
+            not use_shm_v2
+            and mm is not None
+            and sess.shm_version < VOIP_SHM_PROTOCOL_VERSION
+            and bool(ul_slots)
+            and 0 < frame_len <= slot_size
+        )
+
+        if use_shm_v2 and mm is not None:
+            ul_consumed = read_shm_consumed_seq(mm, sess.shm_ctrl_offset + 8)
+            in_flight = (sess.shm_ul_seq - ul_consumed) if sess.shm_ul_seq >= ul_consumed else 0
+            if in_flight >= len(ul_slots):
+                if sess.shm_ul_stall_since is None:
+                    sess.shm_ul_stall_since = now
+                    return
+                if (now - sess.shm_ul_stall_since) < VOIP_SHM_STALL_RECOVERY_SEC:
+                    # Backpressure: all uplink SHM slots still hold unconsumed frames
+                    return
+                # Stall fallback: overwrite oldest slot safely (seqlock protects reader)
+                sess.shm_ul_stall_since = now
+            else:
+                sess.shm_ul_stall_since = None
+            next_seq = sess.shm_ul_seq + 1
+            slot_idx = ul_slots[(next_seq - 1) % len(ul_slots)]
             offset = slot_size * slot_idx
-            with contextlib.suppress(ValueError, BufferError, OSError):
-                if offset >= 0 and offset + frame_len <= len(mm):
-                    mm[offset : offset + frame_len] = i420_bytes
-                    sess.shm_ul_seq += 1
-                    ptr = VOIP_SHM_PTR_STRUCT.pack(offset, frame_len)
-                    frame = pack_voip_frame(VOIP_KIND_VIDEO_SHM, width, height, ptr, rotation=rotation)
+            if write_shm_slot_v2(
+                mm,
+                offset,
+                slot_size,
+                seq=next_seq,
+                width=width,
+                height=height,
+                payload=i420_bytes,
+            ):
+                sess.shm_ul_seq = next_seq
+                ptr = VOIP_SHM_PTR_V2_STRUCT.pack(offset, frame_len, next_seq)
+                frame = pack_voip_frame(VOIP_KIND_VIDEO_SHM, width, height, ptr, rotation=rotation)
+        else:
+            # Drop uplink video frames under socket backpressure to keep audio low-latency & RAM bounded
+            writer = getattr(ws, "_writer", None)
+            transport = getattr(writer, "transport", None) if writer is not None else getattr(ws, "transport", None)
+            get_buf_size = getattr(transport, "get_write_buffer_size", None) if transport is not None else None
+            if callable(get_buf_size):
+                with contextlib.suppress(Exception):
+                    if int(get_buf_size()) > max(len(i420_bytes) * 2, 262144):
+                        return
+            if use_shm_v1 and mm is not None:
+                slot_idx = ul_slots[sess.shm_ul_seq % len(ul_slots)]
+                offset = slot_size * slot_idx
+                with contextlib.suppress(ValueError, BufferError, OSError):
+                    if offset >= 0 and offset + frame_len <= len(mm):
+                        mm[offset : offset + frame_len] = i420_bytes
+                        sess.shm_ul_seq += 1
+                        ptr = VOIP_SHM_PTR_STRUCT.pack(offset, frame_len)
+                        frame = pack_voip_frame(VOIP_KIND_VIDEO_SHM, width, height, ptr, rotation=rotation)
 
         if frame is None:
             if sess.closing:
@@ -1034,6 +1226,40 @@ class CallBridgeManager:
         """Pump downlink audio & video from `wechatd` WebSocket into Telegram P2P WebRTC stream."""
         if not sess.call_id or sess.closing:
             return
+
+        video_queue: asyncio.Queue[tuple[int, int, bytes | memoryview]] = asyncio.Queue(maxsize=1)
+        video_task: asyncio.Task[None] | None = None
+
+        async def _video_sender_loop() -> None:
+            try:
+                while not sess.closing and self._session is sess:
+                    width, height, raw_frame = await video_queue.get()
+                    if sess.closing or self._session is not sess:
+                        break
+                    i420_bytes = raw_frame if isinstance(raw_frame, bytes) else bytes(raw_frame)
+                    await drv.send_video(sess.owner_id, width, height, i420_bytes)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if not sess.closing:
+                    log.debug("WeChat VoIP downlink video sender stopped (%s)", sess.call_id, exc_info=True)
+
+        def _enqueue_video(width: int, height: int, raw_frame: bytes | memoryview) -> None:
+            nonlocal video_task
+            if (width, height) != (sess.video_width, sess.video_height):
+                sess.video_width, sess.video_height = width, height
+            if video_task is None or video_task.done():
+                video_task = asyncio.create_task(
+                    _video_sender_loop(),
+                    name=f"call-dl-video-{sess.call_id}",
+                )
+                sess.dl_video_task = video_task
+            if video_queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    video_queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                video_queue.put_nowait((width, height, raw_frame))
+
         try:
             async with self.core.wechat.connect_call_media(sess.call_id) as ws:
                 sess.media_ws = ws
@@ -1061,28 +1287,49 @@ class CallBridgeManager:
                         except ValueError:
                             continue
                         if kind == VOIP_KIND_AUDIO:
-                            await drv.send_audio(sess.owner_id, payload)
+                            await drv.send_audio(sess.owner_id, bytes(payload))
                         elif kind == VOIP_KIND_VIDEO and sess.media == "video":
-                            if (p1, p2) != (sess.video_width, sess.video_height):
-                                sess.video_width, sess.video_height = p1, p2
-                            await drv.send_video(sess.owner_id, p1, p2, payload)
-                        elif kind == VOIP_KIND_VIDEO_SHM and sess.media == "video":
+                            _enqueue_video(p1, p2, payload)
+                        elif kind == VOIP_KIND_VIDEO_SHM:
                             mm = sess.shm_mm
                             if mm is None:
                                 continue
-                            offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack(payload)
-                            expected = (p1 * p2 * 3) // 2
-                            if p1 <= 0 or p2 <= 0 or frame_len != expected or offset < 0 or frame_len <= 0:
-                                continue
-                            try:
-                                if offset + frame_len > len(mm):
-                                    continue
-                                raw_i420 = bytes(mm[offset : offset + frame_len])
-                            except (ValueError, BufferError, OSError):
-                                continue
-                            if (p1, p2) != (sess.video_width, sess.video_height):
-                                sess.video_width, sess.video_height = p1, p2
-                            await drv.send_video(sess.owner_id, p1, p2, raw_i420)
+                            raw_i420: bytes | None = None
+                            if len(payload) == VOIP_SHM_PTR_V2_STRUCT.size:
+                                offset, frame_len, ptr_seq = VOIP_SHM_PTR_V2_STRUCT.unpack_from(payload, 0)
+                                if sess.media == "video":
+                                    raw_i420 = read_shm_slot_v2(
+                                        mm,
+                                        offset,
+                                        sess.shm_slot_size,
+                                        expected_seq=ptr_seq,
+                                        width=p1,
+                                        height=p2,
+                                        frame_len=frame_len,
+                                        allowed_slots=sess.shm_dl_slots,
+                                    )
+                                slot_valid = (
+                                    ptr_seq > 0
+                                    and sess.shm_slot_size > VOIP_SHM_SLOT_HDR_SIZE
+                                    and (offset % sess.shm_slot_size) == 0
+                                    and (offset // sess.shm_slot_size) in sess.shm_dl_slots
+                                )
+                                if (
+                                    slot_valid
+                                    and sess.shm_version >= VOIP_SHM_PROTOCOL_VERSION
+                                    and ptr_seq > sess.shm_dl_consumed_seq
+                                ):
+                                    sess.shm_dl_consumed_seq = ptr_seq
+                                    write_shm_consumed_seq(mm, sess.shm_ctrl_offset, sess.shm_dl_consumed_seq)
+                            elif len(payload) == VOIP_SHM_PTR_STRUCT.size and sess.media == "video":
+                                offset, frame_len = VOIP_SHM_PTR_STRUCT.unpack_from(payload, 0)
+                                expected = (p1 * p2 * 3) // 2
+                                if p1 > 0 and p2 > 0 and frame_len == expected and offset >= 0 and frame_len > 0:
+                                    with contextlib.suppress(ValueError, BufferError, OSError):
+                                        if offset + frame_len <= len(mm):
+                                            raw_i420 = bytes(mm[offset : offset + frame_len])
+                            if raw_i420 is not None:
+                                _enqueue_video(p1, p2, raw_i420)
                     elif msg.type in (
                         aiohttp.WSMsgType.CLOSE,
                         aiohttp.WSMsgType.CLOSING,
@@ -1096,6 +1343,12 @@ class CallBridgeManager:
             if not sess.closing:
                 log.warning("WeChat VoIP media WebSocket ended (%s): %s", sess.call_id, exc)
         finally:
+            if video_task is not None:
+                if not video_task.done():
+                    video_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await video_task
+            sess.dl_video_task = None
             if sess.media_ws is not None:
                 sess.media_ws = None
             self._close_session_shm(sess)
