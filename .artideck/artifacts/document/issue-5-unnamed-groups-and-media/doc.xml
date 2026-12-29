@@ -107,6 +107,7 @@
       </ul>
     </li>
   </ul>
+  <p id="polar-flame"><ref verify="issue-5-unnamed-groups-and-media" to="uKJIKGm7Ih58WCkCU1ad6" /> 实现修正：当右侧宽顶栏已完整匹配未截断的临时标题与群人数 <code>(N)</code> 后，允许左侧较窄会话列表选中行出现末尾省略号截断前缀匹配；同时若合成标题本身以 <code>(数字)</code> 结尾（成员昵称含数字括号），强制要求核验独立群人数且禁用左侧列表盲点。</p>
   <h3 id="soft-coast">2. 联系人/群名与备注通用自动同步（方案 B）及临时群轮询兜底</h3>
   <mermaid id="rare-bottle">sequenceDiagram
     participant WCDB as &quot;WCDB contact.db&quot;
@@ -242,6 +243,7 @@
       </ul>
     </li>
   </ul>
+  <p id="strong-swan"><ref verify="issue-5-unnamed-groups-and-media" to="uKJIKGm7Ih58WCkCU1ad6" /> 实现修正：<code>_recent_tg_media_out</code> 二次回显保护时间窗由 <code>10.0s</code> 扩展为 <code>45.0s</code>（完整覆盖默认 <code>max_wait_s = 15.0</code> + <code>original_grace_s</code> + 相册聚合窗口），且 <code>original_grace_s</code> 对 <code>_h.dat</code> 增加了声明体积 90% 阈值与双次大小稳定检查以防半写文件提前发出。</p>
   <h2 id="chill-meadow">五、留给实现阶段（Builder）的具体细项</h2>
   <ul id="loud-mango">
     <li id="azure-pixel">新增单元测试的文件拆分与夹具组织（覆盖：未命名群保序去重/排除本人/同成员多群拦截/子串搜索禁用/顶栏人数核验/单次重解析、<code>contact.updated</code> 首次入库补发与方案 B 自动改名/手动改名锁定/分段轮询退避、<code>original_grace_s</code> 提前命中与空等不叠加、<code>auto_fetch_self_images</code> 单图+相册+回显保护）。</li>
@@ -252,5 +254,22 @@
   </alert>
   <h2 id="steep-gem">六、设计确认</h2>
   <p id="idle-basin">请确认本设计文档是否可以进入实现阶段：<ask id="approve"><option value="approve">批准设计，开始按规格实现</option><option value="revise">需要调整（请附评论或在终端说明）</option></ask></p>
+  <h2 id="shy-whale">七、实现结论</h2>
+  <p id="quick-spruce"><ref verify="issue-5-unnamed-groups-and-media" to="uKJIKGm7Ih58WCkCU1ad6" /></p>
+  <p id="free-cobalt"><b>与原设计文档的细微修正：</b></p>
+  <ul id="chief-wave">
+    <li id="funny-banner">左侧窄会话列表省略号容忍与数字括号成员名加固：右侧宽顶栏已完整匹配未截断临时标题与群人数后，允许左侧 ~220px 会话选中行以 <code>...</code> / <code>…</code> 前缀匹配，避免 5～12 人群在窄栏被 Qt 截断时误拒；若合成标题末尾本身带 <code>(数字)</code> 则强制要求外部人数核验。</li>
+    <li id="silver-ivy">自发图二次回显时间窗扩展至 <code>45.0s</code> 并校验 <code>_h.dat</code> 落盘完整性：原定 <code>10.0s</code> 短于默认 <code>max_wait_s = 15.0s</code>，在极端 <code>svr_id=&quot;0&quot;</code> 超时落盘后会过早失效；同时对分块写入中的 <code>_h.dat</code> 增加声明大小阈值与双次字节数稳定校验。</li>
+  </ul>
+  <p id="witty-hill"><b>开放实现细项的落地方式：</b></p>
+  <ul id="extra-palm">
+    <li id="dear-grape">全部 27 项专项回归测试集中组织在 <code>tests/test_issue5_regressions.py</code>（覆盖 5 个功能切片与 8 项整分支审查边界），<code>config.example.toml</code> 的 <code>[media]</code> 小节已补齐 <code>original_grace_s = 0.0</code> 与 <code>auto_fetch_self_images = false</code> 中文注释。</li>
+  </ul>
+  <p id="frank-salmon"><b>实现与审查途中捕获并绕过的坑点：</b></p>
+  <ul id="rocky-cotton">
+    <li id="early-tapir"><b>Telethon <code>events.NewMessage</code> 默认过滤全部 <code>MessageService</code></b>：最初挂在 <code>_on_bot_message</code> 下的群/话题改名服务消息在生产环境不会被触发，且 <code>MessageActionTopicEdit</code> 的 <code>reply_to.forum_topic</code> 可能为 <code>False</code>；改用 <code>events.Raw((UpdateNewMessage, UpdateNewChannelMessage))</code> 结合 <code>reply_to_msg_id</code> 话题回查彻底打通。</li>
+    <li id="iron-broom"><b>连续两次自动改名的延迟回显覆盖</b>：群名与群备注在百毫秒内连续更新时，单值 <code>_pending_self_title_edits</code> 会被第二次改名覆盖，导致首条 MTProto 回显到达时误锁 <code>title_custom=1</code>；改为按 <code>(chat_id, topic_id)</code> 维护 15s TTL 标题字典解决。</li>
+    <li id="whole-night"><b><code>/link</code> 绑定已有 TG 群与全局 <code>/sync</code> 未命名群回退</b>：<code>/link</code> 绑定时同步或基线化当前群标题以免首次自动同步误判为离线手改；<code>/sync</code> 对仍无有效名称的未命名群跳过标题重置，防止把用户手改的「家人小群」刷回 <code>👥 xxxx@chatroom</code>。</li>
+  </ul>
 </doc>
 

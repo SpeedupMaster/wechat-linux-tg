@@ -1,0 +1,60 @@
+<verify title="Issue #5 验证报告：未命名微信群外发校验、标题自动同步与原图转发优化">
+  <p>基于本地跨服务闭环环境（WeChatdServer + SQLCipherPool + DBWatcher + UIQueue + WeChatdClient + BridgeCore + Store）完成端到端实测验证；常规检查全量通过：ruff check . 零告警、pytest -q 共 318 项测试全部通过（31.23s，设计规格见 <ref document="issue-5-unnamed-groups-and-media"/>）。</p>
+
+  <claim id="unnamed-group-outbound-strict-verify" judge="agent" from="local cross-service E2E @ 2b5c05f (Python 3.13.14)" capturedAt="2026-12-29T15:02:08Z">
+    <title>未命名微信群保序去重拼接定位、顶栏人数防错发拦截与改名瞬间单次重解析闭环生效</title>
+    <result><code>synthesized_temp_title=甲群名片、乙备注、丙原名、丁群名片、戊原名</code>，外发成功 <code>outbound_temp_send_ok=True</code>，人数失配拦截 <code>wrong_member_count_http_status=409</code>（正文粘贴 <code>wrong_member_count_msg_pasted=False</code>），改名重解析 <code>reresolve_after_rename_ok=True</code></result>
+    <table>
+      <tr><th>核验项</th><th>实测输出</th><th>预期行为</th></tr>
+      <tr><td>群成员保序去重排除本人并优先群名片/备注拼接</td><td><code>synthesized_temp_title=甲群名片、乙备注、丙原名、丁群名片、戊原名</code></td><td>重复成员记录保序去重后排除本人，优先群内显示名与好友备注拼接</td></tr>
+      <tr><td>去重后总群人数识别</td><td><code>expected_member_count=6</code></td><td>含本人在内准确得出 6 人供顶栏核验</td></tr>
+      <tr><td>左侧窄会话栏省略号截断容忍与跨服务 HTTP 外发</td><td><code>outbound_temp_send_ok=True</code></td><td>右侧宽顶栏完整匹配标题与人数后正常粘贴发送并落库确认</td></tr>
+      <tr><td>同标题不同群人数（9 vs 6）防错发拦截</td><td><code>wrong_member_count_http_status=409</code></td><td>顶栏人数不符立即返回 409 target_mismatch 中止</td></tr>
+      <tr><td>人数不符时消息正文零粘贴</td><td><code>wrong_member_count_msg_pasted=False</code></td><td>防错发中止时绝不向聊天输入框粘贴外发正文</td></tr>
+      <tr><td>人数不符时数据库零新增外发行</td><td><code>wrong_member_count_db_rows_added=0</code></td><td>WCDB 无任何误发记录</td></tr>
+      <tr><td>外发瞬间群刚设置正式群名的单次重解析兜底</td><td><code>reresolve_after_rename_ok=True</code></td><td>首次失配后自动强制刷新通讯录重解析一次并用新正式群名完成发送</td></tr>
+    </table>
+    <output src="evidence/unnamed_group_outbound_e2e.txt"/>
+  </claim>
+
+  <claim id="scheme-b-title-sync-raw-service-and-poll" judge="agent" from="local cross-service E2E @ 2b5c05f (Python 3.13.14)" capturedAt="2026-12-29T15:00:57Z">
+    <title>新群首次入库事件补发、方案 B 备注优先标题同步、Telethon 原始服务消息手改锁定与 15s 兜底轮询闭环生效</title>
+    <result>首次入库事件 <code>initial_insert_contact_events=1</code>，同步话题标题 <code>synced_formal_topic_title=👥 新入库正式群</code>，原始服务消息锁定 <code>raw_service_handler_locked=True</code>（锁定后覆盖次数 <code>overwrites_while_custom_locked=0</code>），轮询备注优先 <code>staged_poll_remark_priority_title=👥 优先群备注</code></result>
+    <table>
+      <tr><th>核验项</th><th>实测输出</th><th>预期行为</th></tr>
+      <tr><td>未命名群建映射后自动进入限时待轮询集合</td><td><code>initial_pending_queued=True</code></td><td>保留原始 @chatroom 占位标题并登记分段兜底检查</td></tr>
+      <tr><td>contact.db 首次插入已命名新群补发事件</td><td><code>initial_insert_contact_events=1</code></td><td>消除 old is None 时漏发 contact.updated 的建群竞态</td></tr>
+      <tr><td>方案 B 自动更新 Telegram 话题标题</td><td><code>synced_formal_topic_title=👥 新入库正式群</code></td><td>收到 contact.updated 立即同步群名并写回本地映射</td></tr>
+      <tr><td>同步成功后立即停止该群轮询</td><td><code>removed_from_pending_after_sync=True</code></td><td>移出待轮询队列，不再产生多余检查</td></tr>
+      <tr><td>验证 Telethon NewMessage 默认丢弃 MessageService</td><td><code>telethon_newmessage_filter_result=None</code></td><td>复现普通 NewMessage 过滤器无法捕获群/话题改名服务消息</td></tr>
+      <tr><td>events.Raw 捕获话题手动改名并置位 title_custom</td><td><code>raw_service_handler_locked=True</code></td><td>即使 reply_to.forum_topic=False 也能精准定位话题并锁定手动标题</td></tr>
+      <tr><td>锁定后微信侧再次变更备注不覆盖用户手改标题</td><td><code>overwrites_while_custom_locked=0</code></td><td>严格保护用户在 Telegram 手动修改的群/话题名</td></tr>
+      <tr><td>遗漏事件时 15s 首段定向轮询触发补齐</td><td><code>staged_poll_15s_updates=1</code></td><td>建群前 5 分钟按 15 秒间隔轻量刷新通讯录缓存</td></tr>
+      <tr><td>轮询补齐遵循「群备注 → 正式群名」优先级</td><td><code>staged_poll_remark_priority_title=👥 优先群备注</code></td><td>同时存在群备注与群名时优先采用群备注</td></tr>
+    </table>
+    <output src="evidence/title_sync_and_poll_e2e.txt"/>
+  </claim>
+
+  <claim id="original-grace-and-self-image-auto-fetch" judge="agent" from="local cross-service E2E @ 2b5c05f (Python 3.13.14)" capturedAt="2026-12-29T15:00:57Z">
+    <title>原图分阶段落盘宽限期（防半写提前发出）与跨设备自发图片主动下载及 45s 出站回显保护闭环生效</title>
+    <result>半写原图延后发出 <code>partial_hd_deferred_sync=True</code>，最终画质 <code>grace_final_quality=original</code>，提前退出 <code>grace_early_exit_under_900ms=True</code>，跨设备自发图主动下载 <code>self_image_http_fetch_triggered=True</code>，20s 回显保护 <code>echo_guard_blocks_at_20s=True</code></result>
+    <table>
+      <tr><th>核验项</th><th>实测输出</th><th>预期行为</th></tr>
+      <tr><td>_h.dat 仅写入首块（1 KiB / 60 KiB）时不提前发出</td><td><code>partial_hd_deferred_sync=True</code></td><td>结合声明原图体积与双次大小稳定检查，防止读到半写加密块</td></tr>
+      <tr><td>宽限期内捕获完整落盘高清原图画质分级</td><td><code>grace_final_quality=original</code></td><td>普通图先落盘后异步捕获随后写完的 _h.dat 原图</td></tr>
+      <tr><td>最终事件原图确认标志</td><td><code>grace_final_is_original=True</code></td><td>标记 is_original=True 供下游直出免二次点击 UI</td></tr>
+      <tr><td>最终落盘原图完整字节数</td><td><code>grace_final_size=60000</code></td><td>完整读取 60,000 字节无截断</td></tr>
+      <tr><td>原图提前写完立即结束宽限等待</td><td><code>grace_early_exit_under_900ms=True</code></td><td>1.5s 宽限配置下约 80ms 落盘后立刻返回，不空等满窗口</td></tr>
+      <tr><td>跨设备自发缩略图触发 HTTP /fetch 主动下载</td><td><code>self_image_http_fetch_triggered=True</code></td><td>开启 auto_fetch_self_images 后对非回显 is_sender=True 图片触发下载</td></tr>
+      <tr><td>Telegram 实际收到完整高清原图字节</td><td><code>self_image_delivered_hd_match=True</code></td><td>摆脱 32x32 _t.dat 缩略图降级，无损投递完整原图</td></tr>
+      <tr><td>45s 出站媒体时间窗在 +20s 仍拦截回显点击</td><td><code>echo_guard_blocks_at_20s=True</code></td><td>完整覆盖 max_wait_s=15.0s 等待周期，杜绝桥接自发图 UI 循环点击</td></tr>
+    </table>
+    <output src="evidence/original_grace_and_self_fetch_e2e.txt"/>
+  </claim>
+
+  <gap id="live-linux-wechat-container">
+    <title>Linux Docker 容器内真实微信 4.1.13.29 多人未命名群顶栏与手机自发图预览窗实机联调</title>
+    <why>当前开发与测试宿主机为 Windows，无法在本地直接启动 Linux Xtigervnc + 已登录官方 WeChatLinux 4.1.13.29 容器触发真实腾讯服务器下发的手机自发图片预览窗口。</why>
+    <needs>在 Apple Silicon / Linux Docker 环境部署最新镜像，在真实未命名微信群从 TG 发送一条消息并在微信侧改群名观察 TG 自动改名，同时开启 auto_fetch_self_images = true 从手机微信发一张图验证桌面预览窗「查看原图」点击下载。</needs>
+  </gap>
+</verify>
