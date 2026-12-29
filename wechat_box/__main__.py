@@ -162,6 +162,8 @@ class WeChatBoxDaemon:
         sig_params = inspect.signature(DBWatcher).parameters
         if "start_from_high_watermark" in sig_params:
             watcher_kwargs["start_from_high_watermark"] = self.config.start_from_high_watermark
+        if "media_original_grace_s" in sig_params:
+            watcher_kwargs["media_original_grace_s"] = self.config.media_original_grace_s
         if "wait_backoff_s" in sig_params:
             watcher_kwargs["wait_backoff_s"] = self.config.wait_backoff_s
         elif "media_wait_backoff_s" in sig_params:

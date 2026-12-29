@@ -47,6 +47,7 @@ class DaemonConfig:
     db_confirm_timeout: float = 8.0
     send_timeout_s: float = 30.0
     media_wait_timeout: float = 3.0
+    media_original_grace_s: float = 0.0
     wait_backoff_s: tuple[float, ...] = DEFAULT_MEDIA_WAIT_BACKOFF_S
     wal_poll_interval: float = 0.25
     start_from_high_watermark: bool = True
@@ -209,6 +210,15 @@ def load_daemon_config(
             _pick_first(media_cfg, ("max_wait_s", "wait_timeout"), 3.0),
         )
     )
+    media_original_grace_s = max(
+        0.0,
+        float(
+            source.get(
+                "MEDIA_ORIGINAL_GRACE_S",
+                _pick_first(media_cfg, ("original_grace_s", "media_original_grace_s"), 0.0),
+            )
+        ),
+    )
     wait_backoff_s = _parse_float_tuple(
         source.get("MEDIA_WAIT_BACKOFF_S", _pick_first(media_cfg, ("wait_backoff_s",), DEFAULT_MEDIA_WAIT_BACKOFF_S)),
         default=DEFAULT_MEDIA_WAIT_BACKOFF_S,
@@ -307,6 +317,7 @@ def load_daemon_config(
         db_confirm_timeout=db_confirm_timeout,
         send_timeout_s=send_timeout_s,
         media_wait_timeout=media_wait_timeout,
+        media_original_grace_s=media_original_grace_s,
         wait_backoff_s=wait_backoff_s,
         wal_poll_interval=wal_poll_interval,
         start_from_high_watermark=start_from_high_watermark,

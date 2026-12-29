@@ -46,6 +46,8 @@ event_ring_capacity = 10000
 # 收到媒体消息后等待微信自动落盘 .dat/文件的非阻塞退避间隔（秒）
 wait_backoff_s = [0.5, 1.0, 2.0, 4.0, 6.0]
 max_wait_s = 15.0
+# 普通图片（.dat）先落盘但尚未达到原图体积时，额外异步等待高清原图（_h.dat）落盘的宽限期（秒；0 表示关闭，保持现有行为）
+original_grace_s = 0.0
 # 超过微信自动下载阈值的超大文件回退发送高清缩略图与体积提示
 auto_download_fallback_mb = 50
 # SILK v3 -> Telegram Opus 语音条码率

@@ -811,3 +811,187 @@ async def test_ui_unnamed_group_reresolves_once_when_group_was_just_renamed() ->
     assert res["ok"] is True
     assert resolve_calls == [False, True]
     assert "clip:改名后立刻发送成功" in actions
+
+
+# ==============================================================================
+# Task 3: Watcher optional original image landing grace window (original_grace_s)
+# ==============================================================================
+
+
+def test_original_grace_config_loading_from_toml_and_env(tmp_path: Path) -> None:
+    from wechat_box.config import load_daemon_config
+
+    toml_file = tmp_path / "config.toml"
+    toml_file.write_text("[media]\nmax_wait_s = 15.0\noriginal_grace_s = 2.5\n", encoding="utf-8")
+
+    cfg_default = load_daemon_config({}, config_path=tmp_path / "nonexistent.toml")
+    assert cfg_default.media_original_grace_s == 0.0
+
+    cfg_toml = load_daemon_config({}, config_path=toml_file)
+    assert cfg_toml.media_original_grace_s == 2.5
+
+    cfg_env = load_daemon_config({"MEDIA_ORIGINAL_GRACE_S": "3.2"}, config_path=toml_file)
+    assert cfg_env.media_original_grace_s == 3.2
+
+
+@pytest.mark.asyncio
+async def test_original_grace_waits_for_staged_hd_image_and_exits_early_when_hd_lands(tmp_path: Path) -> None:
+    import asyncio
+    import time
+
+    from wechat_box.db_watcher import DBWatcher
+
+    account_dir = tmp_path / "wxid_self_1a2b"
+    db_dir = account_dir / "db_storage"
+    attach_dir = account_dir / "msg" / "attach" / "aa" / "2026-12" / "Img"
+    attach_dir.mkdir(parents=True, exist_ok=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    md5_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    thumb_file = attach_dir / f"{md5_hex}_t.dat"
+    std_file = attach_dir / f"{md5_hex}.dat"
+    hd_file = attach_dir / f"{md5_hex}_h.dat"
+
+    thumb_file.write_bytes(b"\x01" * 7_875)
+    std_file.write_bytes(b"\x02" * 179_926)
+
+    # 1. Baseline (original_grace_s = 0.0): emits standard .dat immediately with is_original=False
+    pool0 = SQLCipherPool(db_storage_dir=db_dir, keys={})
+    w0 = DBWatcher(
+        pool=pool0,
+        event_db_path=tmp_path / "events0.db",
+        media_root=account_dir,
+        media_wait_timeout=1.0,
+        media_original_grace_s=0.0,
+    )
+    emitted0: list[dict[str, Any]] = []
+    w0.emit_event = lambda ev_type, payload: (emitted0.append(dict(payload)) or 1)  # type: ignore[method-assign]
+    msg_data0: dict[str, Any] = {
+        "msg_uid": "11111@chatroom:1",
+        "thread_id": "11111@chatroom",
+        "local_id": 1,
+        "svr_id": "7001",
+        "msg_type": "image",
+        "media": {"md5": md5_hex, "hd_size": 982_082, "declared_size": 982_082},
+    }
+    done_sync = w0._handle_media_message(msg_data0, {"md5": md5_hex})
+    assert done_sync is True
+    assert len(emitted0) == 1
+    assert emitted0[0]["media"]["quality"] == "attach"
+    assert emitted0[0]["media"]["is_original"] is False
+    w0._event_store.close()
+
+    # 2. Enabled (original_grace_s = 1.8): standard .dat is already on disk, _h.dat lands 0.12s later ->
+    #    must wait asynchronously, capture _h.dat, and exit early well before 1.8s!
+    pool1 = SQLCipherPool(db_storage_dir=db_dir, keys={})
+    w1 = DBWatcher(
+        pool=pool1,
+        event_db_path=tmp_path / "events1.db",
+        media_root=account_dir,
+        media_wait_timeout=1.0,
+        media_original_grace_s=1.8,
+    )
+    emitted1: list[dict[str, Any]] = []
+    w1.emit_event = lambda ev_type, payload: (emitted1.append(dict(payload)) or 1)  # type: ignore[method-assign]
+    msg_data1: dict[str, Any] = {
+        "msg_uid": "11111@chatroom:2",
+        "thread_id": "11111@chatroom",
+        "local_id": 2,
+        "svr_id": "7002",
+        "msg_type": "image",
+        "media": {"md5": md5_hex, "hd_size": 982_082, "declared_size": 982_082},
+    }
+
+    t0 = time.monotonic()
+    done_immediately = w1._handle_media_message(msg_data1, {"md5": md5_hex})
+    assert done_immediately is False
+    assert emitted1 == []
+
+    async def _land_hd() -> None:
+        await asyncio.sleep(0.12)
+        hd_file.write_bytes(b"\x03" * 982_113)
+
+    land_task = asyncio.create_task(_land_hd())
+    await asyncio.gather(*list(w1._pending_media_tasks), land_task)
+    elapsed = time.monotonic() - t0
+
+    assert len(emitted1) == 1
+    assert emitted1[0]["media"]["quality"] == "original"
+    assert emitted1[0]["media"]["is_original"] is True
+    assert emitted1[0]["media"]["local_size"] == 982_113
+    assert elapsed < 0.9, f"Expected early exit as soon as _h.dat landed, took {elapsed:.2f}s"
+    w1._event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_original_grace_zero_delay_for_confirmed_original_and_no_extra_wait_on_thumb_only(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import time
+
+    from wechat_box.db_watcher import DBWatcher
+
+    account_dir = tmp_path / "wxid_self_1a2b"
+    db_dir = account_dir / "db_storage"
+    attach_dir = account_dir / "msg" / "attach" / "bb" / "2026-12" / "Img"
+    attach_dir.mkdir(parents=True, exist_ok=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    # Subcase A: Already confirmed original on disk -> synchronous immediate emit (0ms grace delay)
+    orig_md5 = "11112222333344445555666677778888"
+    (attach_dir / f"{orig_md5}_h.dat").write_bytes(b"\x04" * 500_000)
+
+    pool = SQLCipherPool(db_storage_dir=db_dir, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=account_dir,
+        media_wait_timeout=0.12,
+        media_original_grace_s=2.0,
+    )
+    emitted: list[dict[str, Any]] = []
+    watcher.emit_event = lambda ev_type, payload: (emitted.append(dict(payload)) or 1)  # type: ignore[method-assign]
+
+    done_orig = watcher._handle_media_message(
+        {
+            "msg_uid": "11111@chatroom:10",
+            "thread_id": "11111@chatroom",
+            "local_id": 10,
+            "svr_id": "8010",
+            "msg_type": "image",
+            "media": {"md5": orig_md5, "hd_size": 500_000},
+        },
+        {"md5": orig_md5},
+    )
+    assert done_orig is True
+    assert len(emitted) == 1
+    assert emitted[0]["media"]["is_original"] is True
+
+    # Subcase B: Only _t.dat thumbnail exists (no .dat ever lands) -> must stop at media_wait_timeout (0.12s),
+    # NEVER adding media_original_grace_s (2.0s) to the empty wait!
+    emitted.clear()
+    thumb_only_md5 = "9999aaaabbbbccccddddeeeeffff0000"
+    (attach_dir / f"{thumb_only_md5}_t.dat").write_bytes(b"\x05" * 9_000)
+
+    t0 = time.monotonic()
+    done_thumb = watcher._handle_media_message(
+        {
+            "msg_uid": "11111@chatroom:11",
+            "thread_id": "11111@chatroom",
+            "local_id": 11,
+            "svr_id": "8011",
+            "msg_type": "image",
+            "media": {"md5": thumb_only_md5, "hd_size": 450_000},
+        },
+        {"md5": thumb_only_md5},
+    )
+    assert done_thumb is False
+    await asyncio.gather(*list(watcher._pending_media_tasks))
+    elapsed = time.monotonic() - t0
+
+    assert len(emitted) == 1
+    assert emitted[0]["media"]["available"] is False
+    assert emitted[0]["media"]["has_thumb"] is True
+    assert elapsed < 0.75, f"Thumb-only wait must not add original_grace_s (2.0s), took {elapsed:.2f}s"
+    watcher._event_store.close()

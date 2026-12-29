@@ -130,6 +130,7 @@ class DBWatcher:
         media_root: Path | None = None,
         poll_interval: float = 0.25,
         media_wait_timeout: float = 3.0,
+        media_original_grace_s: float = 0.0,
         max_events: int = 20000,
         bootstrap_from_zero: bool = False,
         start_from_high_watermark: bool | None = None,
@@ -146,6 +147,7 @@ class DBWatcher:
         self.media_root = Path(media_root) if media_root is not None else pool.db_storage_dir.parent
         self.poll_interval = max(0.05, float(poll_interval))
         self.media_wait_timeout = max(0.0, float(media_wait_timeout))
+        self.media_original_grace_s = max(0.0, float(media_original_grace_s))
         self.max_events = max(100, int(max_events))
         if start_from_high_watermark is not None:
             self.bootstrap_from_zero = not bool(start_from_high_watermark)
@@ -1304,6 +1306,20 @@ class DBWatcher:
         self._pending_media_tasks.add(task)
         task.add_done_callback(self._pending_media_tasks.discard)
 
+    def _is_confirmed_original_image(
+        self,
+        data: dict[str, Any],
+        full_path: Path | None,
+        thumb_path: Path | None,
+    ) -> bool:
+        _, is_original, _, _ = evaluate_landed_media_quality(
+            full_path,
+            thumb_path,
+            msg_type="image",
+            media_meta=data.get("media") or {},
+        )
+        return bool(is_original)
+
     def _handle_media_message(
         self,
         data: dict[str, Any],
@@ -1311,9 +1327,18 @@ class DBWatcher:
         *,
         pending_media_out: list[tuple[dict[str, Any], dict[str, Any]]] | None = None,
     ) -> bool:
+        msg_type = str(data.get("msg_type") or "").strip().lower()
         full_path, thumb_path = self._locate_media_files(data, media_hints)
         has_non_preview = full_path is not None and classify_media_candidate(full_path) != "preview"
-        if has_non_preview or self.media_wait_timeout <= 0:
+        want_original_grace = (
+            msg_type == "image"
+            and self.media_original_grace_s > 0
+            and has_non_preview
+            and not self._is_confirmed_original_image(data, full_path, thumb_path)
+        )
+        if (has_non_preview and not want_original_grace) or (
+            not has_non_preview and self.media_wait_timeout <= 0
+        ):
             self._finalize_media_event(data, full_path, thumb_path)
             return True
 
@@ -1340,7 +1365,10 @@ class DBWatcher:
         data: dict[str, Any],
         media_hints: dict[str, Any],
     ) -> None:
-        deadline = time.monotonic() + self.media_wait_timeout
+        msg_type = str(data.get("msg_type") or "").strip().lower()
+        use_original_grace = msg_type == "image" and self.media_original_grace_s > 0
+        base_deadline = time.monotonic() + self.media_wait_timeout
+        first_attach_at: float | None = None
         delay = 0.05
         full_path: Path | None = None
         thumb_path: Path | None = None
@@ -1352,13 +1380,25 @@ class DBWatcher:
                 media_hints,
                 force_refresh=True,
             )
+            now = time.monotonic()
             if full_path is not None and classify_media_candidate(full_path) != "preview":
-                break
-            remaining = deadline - time.monotonic()
+                if not use_original_grace:
+                    break
+                if self._is_confirmed_original_image(data, full_path, thumb_path):
+                    break
+                if first_attach_at is None:
+                    first_attach_at = now
+                    delay = 0.05
+                active_deadline = first_attach_at + self.media_original_grace_s
+            else:
+                active_deadline = base_deadline
+
+            remaining = active_deadline - now
             if remaining <= 0:
                 break
             await asyncio.sleep(min(delay, remaining))
-            delay = min(delay * 1.6, 0.4)
+            max_step = 0.25 if first_attach_at is not None else 0.4
+            delay = min(delay * 1.6, max_step)
 
         self._finalize_media_event(data, full_path, thumb_path)
 
