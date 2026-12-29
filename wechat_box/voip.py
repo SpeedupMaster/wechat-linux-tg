@@ -160,9 +160,35 @@ def resolve_voip_video_profile(quality: str | VoipVideoProfile | None = "360p") 
     return VOIP_VIDEO_PRESETS[key]
 
 
+_UPLINK_FIT_MODES = ("auto", "crop", "pad")
+
+
 def normalize_voip_uplink_fit(fit: str | None) -> str:
-    """Normalize uplink virtual-camera aspect-fit mode to `'crop'` (default) or `'pad'`."""
-    return "pad" if str(fit or "").strip().lower() == "pad" else "crop"
+    """Normalize uplink virtual-camera aspect-fit mode to `'auto'` (default), `'crop'` or `'pad'`.
+
+    `auto` crops when the TG frame and the virtual camera share orientation (small side bands only)
+    and pads when they differ (TG phone turned sideways) so the whole picture stays visible.
+    """
+    key = str(fit or "").strip().lower()
+    return key if key in _UPLINK_FIT_MODES else "auto"
+
+
+def normalize_voip_uplink_orientation(orientation: str | None) -> str:
+    """Normalize the virtual camera orientation to `'portrait'` (default, mobile peers) or `'landscape'`."""
+    return "landscape" if str(orientation or "").strip().lower() == "landscape" else "portrait"
+
+
+def resolve_voip_uplink_dimensions(
+    quality: str | VoipVideoProfile | None = "360p",
+    orientation: str | None = "portrait",
+) -> tuple[int, int]:
+    """Virtual camera output size: 9:16 portrait for phone peers, or the legacy landscape webcam size."""
+    profile = resolve_voip_video_profile(quality)
+    if normalize_voip_uplink_orientation(orientation) == "portrait":
+        w, h = profile.short_side, profile.long_side
+    else:
+        w, h = profile.uplink_width, profile.uplink_height
+    return (w - (w % 2), h - (h % 2))
 
 
 def make_i420_placeholder(width: int, height: int, *, luma: int = 16) -> bytes:
@@ -227,7 +253,7 @@ def _build_uplink_video_vf(
     out_w: int,
     out_h: int,
     *,
-    fit: str = "crop",
+    fit: str = "auto",
 ) -> str:
     """Build minimal FFmpeg `-vf` filtergraph for uplink v4l2 rotation/scaling (empty string if no-op)."""
     filters: list[str] = []
@@ -242,9 +268,12 @@ def _build_uplink_video_vf(
         eff_w, eff_h = in_h, in_w
 
     if eff_w != out_w or eff_h != out_h:
+        mode = normalize_voip_uplink_fit(fit)
+        if mode == "auto":
+            mode = "crop" if (eff_h > eff_w) == (out_h > out_w) else "pad"
         if eff_w * out_h == eff_h * out_w:
             filters.append(f"scale={out_w}:{out_h}:flags=fast_bilinear")
-        elif normalize_voip_uplink_fit(fit) == "pad":
+        elif mode == "pad":
             filters.append(
                 f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
             )
@@ -477,7 +506,7 @@ class VirtualCamFeeder:
         width: int,
         height: int,
         fps: int = 15,
-        fit: str = "crop",
+        fit: str = "auto",
         display: str = ":1",
         placeholder_fps: float = 4.0,
         stale_timeout_sec: float = 1.0,
@@ -789,7 +818,8 @@ class LinuxVoipMediaBackend:
         v4l2_device_fn: Callable[[], str] | None = None,
         video_quality: str | VoipVideoProfile = "360p",
         auto_orientation: bool = True,
-        uplink_fit: str = "crop",
+        uplink_fit: str = "auto",
+        uplink_orientation: str = "portrait",
         vcam_feeder: VirtualCamFeeder | None = None,
     ) -> None:
         self.display = display
@@ -800,6 +830,7 @@ class LinuxVoipMediaBackend:
         self.video_profile = resolve_voip_video_profile(video_quality)
         self.auto_orientation = bool(auto_orientation)
         self.uplink_fit = normalize_voip_uplink_fit(uplink_fit)
+        self.uplink_orientation = normalize_voip_uplink_orientation(uplink_orientation)
 
         self._audio_tx_proc: asyncio.subprocess.Process | None = None
         self._audio_tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=25)
@@ -1027,10 +1058,11 @@ class LinuxVoipMediaBackend:
             if not dev:
                 return
             if self._owned_vcam_feeder is None or not self._owned_vcam_feeder.is_running:
+                ul_w, ul_h = resolve_voip_uplink_dimensions(self.video_profile, self.uplink_orientation)
                 self._owned_vcam_feeder = VirtualCamFeeder(
                     device=dev,
-                    width=self.video_profile.uplink_width,
-                    height=self.video_profile.uplink_height,
+                    width=ul_w,
+                    height=ul_h,
                     fps=self.video_profile.fps,
                     fit=self.uplink_fit,
                     display=self.display,
@@ -1136,7 +1168,8 @@ class VoipManager:
         dial_grace_sec: float = 6.0,
         video_quality: str | VoipVideoProfile = "360p",
         auto_orientation: bool = True,
-        uplink_fit: str = "crop",
+        uplink_fit: str = "auto",
+        uplink_orientation: str = "portrait",
         shm_dir: Path | str | None = None,
     ) -> None:
         self._atspi = atspi
@@ -1149,6 +1182,7 @@ class VoipManager:
         self._video_profile = resolve_voip_video_profile(video_quality)
         self._auto_orientation = bool(auto_orientation)
         self._uplink_fit = normalize_voip_uplink_fit(uplink_fit)
+        self._uplink_orientation = normalize_voip_uplink_orientation(uplink_orientation)
         self._shm_dir: Path | None = Path(shm_dir) if shm_dir is not None else None
         self._media_backend_factory = media_backend_factory or self._default_media_backend
         self._vcam_feeder_factory = vcam_feeder_factory
@@ -1198,6 +1232,10 @@ class VoipManager:
         return self._uplink_fit
 
     @property
+    def uplink_orientation(self) -> str:
+        return self._uplink_orientation
+
+    @property
     def _screen_size(self) -> tuple[int, int]:
         cfg = getattr(self._supervisor, "config", None)
         geometry = str(getattr(cfg, "vnc_geometry", "1280x800") or "1280x800")
@@ -1216,10 +1254,11 @@ class VoipManager:
         cfg = getattr(sup, "config", None)
         display = str(getattr(cfg, "display", ":1") or ":1")
         dev = str(getattr(sup, "resolved_v4l2_device", "") or "").strip()
+        ul_w, ul_h = resolve_voip_uplink_dimensions(self._video_profile, self._uplink_orientation)
         return VirtualCamFeeder(
             device=dev,
-            width=self._video_profile.uplink_width,
-            height=self._video_profile.uplink_height,
+            width=ul_w,
+            height=ul_h,
             fps=self._video_profile.fps,
             fit=self._uplink_fit,
             display=display,
@@ -1263,6 +1302,7 @@ class VoipManager:
             video_quality=self._video_profile,
             auto_orientation=self._auto_orientation,
             uplink_fit=self._uplink_fit,
+            uplink_orientation=self._uplink_orientation,
             vcam_feeder=self._vcam_feeder,
         )
 
@@ -1299,6 +1339,9 @@ class VoipManager:
             "video_fps": self._video_profile.fps,
             "auto_orientation": self._auto_orientation,
             "uplink_fit": self._uplink_fit,
+            "uplink_orientation": self._uplink_orientation,
+            "uplink_width": resolve_voip_uplink_dimensions(self._video_profile, self._uplink_orientation)[0],
+            "uplink_height": resolve_voip_uplink_dimensions(self._video_profile, self._uplink_orientation)[1],
             "active_call": self._call_dict(self._current) if self._current is not None else None,
         }
 

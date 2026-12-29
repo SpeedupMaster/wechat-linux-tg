@@ -102,6 +102,7 @@ class WeChatBoxDaemon:
             video_quality=config.voip_video_quality,
             auto_orientation=config.voip_auto_orientation,
             uplink_fit=config.voip_uplink_fit,
+            uplink_orientation=config.voip_uplink_orientation,
             shm_dir=config.sock_path.parent if config.sock_path is not None else None,
         )
         self.ui_queue.set_voip_active_fn(lambda: self.voip.has_active_call)

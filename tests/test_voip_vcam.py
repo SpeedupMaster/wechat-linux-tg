@@ -285,11 +285,13 @@ class _FakeWatcher:
 
 
 def test_uplink_video_vf_crop_default_and_pad_mode() -> None:
-    # Default fit="crop": portrait 360x640 into 640x480 uses increase + crop (no black bars)
-    vf_default = _build_uplink_video_vf(360, 640, 0, 640, 480)
-    assert vf_default == "scale=640:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=640:480"
-    assert "pad=" not in vf_default
-    assert "decrease" not in vf_default
+    # Explicit fit="crop": portrait 360x640 into 640x480 uses increase + crop (no black bars)
+    vf_crop = _build_uplink_video_vf(360, 640, 0, 640, 480, fit="crop")
+    assert vf_crop == "scale=640:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=640:480"
+    assert "pad=" not in vf_crop
+    assert "decrease" not in vf_crop
+    # Default fit="auto": orientation mismatch (portrait into landscape) pads instead of cropping
+    assert "pad=640:480:" in _build_uplink_video_vf(360, 640, 0, 640, 480)
 
     # Explicit fit="crop" with rotation=90
     vf_rot_crop = _build_uplink_video_vf(640, 360, 90, 640, 480, fit="crop")
@@ -311,7 +313,7 @@ def test_uplink_video_vf_crop_default_and_pad_mode() -> None:
 def test_config_voip_uplink_fit_env_toml_and_example(tmp_path: Path) -> None:
     # Default when unset
     cfg_default = load_daemon_config(env={"WECHATD_TOKEN": "t"}, config_path=tmp_path / "missing.toml")
-    assert cfg_default.voip_uplink_fit == "crop"
+    assert cfg_default.voip_uplink_fit == "auto"
 
     # TOML value
     toml_file = tmp_path / "cfg.toml"
@@ -326,17 +328,17 @@ def test_config_voip_uplink_fit_env_toml_and_example(tmp_path: Path) -> None:
     )
     assert cfg_env.voip_uplink_fit == "crop"
 
-    # Invalid value falls back safely to "crop"
+    # Invalid value falls back safely to "auto"
     cfg_invalid = load_daemon_config(
         env={"WECHATD_TOKEN": "t", "VOIP_UPLINK_FIT": "stretch"},
         config_path=tmp_path / "missing.toml",
     )
-    assert cfg_invalid.voip_uplink_fit == "crop"
+    assert cfg_invalid.voip_uplink_fit == "auto"
 
-    # config.example.toml documents voip_uplink_fit = "crop"
+    # config.example.toml documents voip_uplink_fit = "auto"
     with (REPO_ROOT / "config.example.toml").open("rb") as fh:
         example_cfg = tomllib.load(fh)
-    assert example_cfg["media"]["voip_uplink_fit"] == "crop"
+    assert example_cfg["media"]["voip_uplink_fit"] == "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -477,14 +479,15 @@ async def test_dial_video_call_starts_feeder_and_writes_placeholder_without_upli
         writer = spawned[0]
         assert writer.is_v4l2_writer
         assert "/dev/video0" in writer.cmd
-        assert "640x480" in writer.cmd
+        # Mobile-first default: 9:16 portrait virtual camera (360p -> 360x640)
+        assert "360x640" in writer.cmd
         assert writer.returncode is None
 
-        expected_frame_bytes = (640 * 480 * 3) // 2
+        expected_frame_bytes = (360 * 640 * 3) // 2
         total_bytes = b"".join(writer.stdin.chunks)
         assert len(total_bytes) >= expected_frame_bytes
         first_frame = total_bytes[:expected_frame_bytes]
-        y_size = 640 * 480
+        y_size = 360 * 640
         # Valid I420 neutral chroma (U/V == 0x80, not green 0x00)
         assert set(first_frame[y_size:]) == {0x80}
 
@@ -757,6 +760,7 @@ async def test_standalone_backend_pad_mode_scaler_recovery_and_midcall_voice_dow
         v4l2_device_fn=lambda: "/dev/video2",
         video_quality="240p",
         uplink_fit="pad",
+        uplink_orientation="landscape",
     )
     in_frame = b"\x22" * ((360 * 640 * 3) // 2)
     await backend.write_uplink_video(360, 640, 0, in_frame)

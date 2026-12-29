@@ -1151,8 +1151,10 @@ def test_voip_240p_eco_profile_ffmpeg_vf_and_infra_guards() -> None:
     assert _build_uplink_video_vf(1280, 720, 0, 640, 360) == "scale=640:360:flags=fast_bilinear"
     ul_rot = _build_uplink_video_vf(240, 426, 90, 426, 240)
     assert ul_rot == "transpose=1"
-    ul_rot_crop = _build_uplink_video_vf(480, 640, 180, 426, 240)
+    ul_rot_crop = _build_uplink_video_vf(480, 640, 180, 426, 240, fit="crop")
     assert ul_rot_crop.startswith("hflip,vflip,scale=426:240:") and "crop=426:240" in ul_rot_crop
+    # Default fit="auto": portrait input into landscape output -> pad (orientation mismatch)
+    assert "pad=426:240:" in _build_uplink_video_vf(480, 640, 180, 426, 240)
     ul_rot_pad = _build_uplink_video_vf(480, 640, 180, 426, 240, fit="pad")
     assert ul_rot_pad.startswith("hflip,vflip,scale=426:240:") and "pad=426:240:" in ul_rot_pad
 

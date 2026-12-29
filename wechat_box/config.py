@@ -56,7 +56,8 @@ class DaemonConfig:
     voip_poll_interval: float = 0.4
     voip_video_quality: str = "360p"
     voip_auto_orientation: bool = True
-    voip_uplink_fit: str = "crop"
+    voip_uplink_fit: str = "auto"
+    voip_uplink_orientation: str = "portrait"
     v4l2_device: str = ""
     log_level: str = "INFO"
 
@@ -252,12 +253,28 @@ def load_daemon_config(
             _pick_first(
                 media_cfg,
                 ("voip_uplink_fit",),
-                _pick_first(box_cfg, ("voip_uplink_fit",), bridge_cfg.get("voip_uplink_fit", "crop")),
+                _pick_first(box_cfg, ("voip_uplink_fit",), bridge_cfg.get("voip_uplink_fit", "auto")),
             ),
         )
-        or "crop"
+        or "auto"
     ).strip().lower()
-    voip_uplink_fit = "pad" if voip_uplink_fit_raw == "pad" else "crop"
+    voip_uplink_fit = voip_uplink_fit_raw if voip_uplink_fit_raw in {"auto", "crop", "pad"} else "auto"
+    voip_uplink_orientation_raw = str(
+        source.get(
+            "VOIP_UPLINK_ORIENTATION",
+            _pick_first(
+                media_cfg,
+                ("voip_uplink_orientation",),
+                _pick_first(
+                    box_cfg,
+                    ("voip_uplink_orientation",),
+                    bridge_cfg.get("voip_uplink_orientation", "portrait"),
+                ),
+            ),
+        )
+        or "portrait"
+    ).strip().lower()
+    voip_uplink_orientation = "landscape" if voip_uplink_orientation_raw == "landscape" else "portrait"
     v4l2_device = str(source.get("WECHAT_V4L2_DEVICE", box_cfg.get("v4l2_device", "")) or "").strip()
     log_level = str(source.get("LOG_LEVEL") or log_cfg.get("level") or "INFO").upper()
 
@@ -298,6 +315,7 @@ def load_daemon_config(
         voip_video_quality=voip_video_quality,
         voip_auto_orientation=voip_auto_orientation,
         voip_uplink_fit=voip_uplink_fit,
+        voip_uplink_orientation=voip_uplink_orientation,
         v4l2_device=v4l2_device,
         log_level=log_level,
     )
