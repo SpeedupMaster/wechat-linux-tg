@@ -128,6 +128,7 @@ class BridgeConfig:
     native_quote_reply: bool = True
     auto_replace_on_edit: bool = True
     pat_on_reaction: bool = True
+    auto_fetch_self_images: bool = False
     transfer_chunk_size_kb: int = 512
     transfer_parallel_connections: int = 6
     inflight_send_wait_sec: float = 45.0
@@ -330,6 +331,16 @@ def load_config(
         ).lower()
         in ("1", "true", "yes", "on"),
         voice_stt_auto=voice_stt_auto,
+        auto_fetch_self_images=_get(
+            "MEDIA_AUTO_FETCH_SELF_IMAGES",
+            _first_val(
+                merged_env.get("AUTO_FETCH_SELF_IMAGES"),
+                media_sec.get("auto_fetch_self_images"),
+                br_sec.get("auto_fetch_self_images"),
+            ),
+            "0",
+        ).lower()
+        in ("1", "true", "yes", "on"),
         auto_revoke_on_delete=_get(
             "AUTO_REVOKE_ON_DELETE",
             br_sec.get("auto_revoke_on_delete"),

@@ -287,14 +287,18 @@ class OutboundAlbumMixin:
 
         first_msg_id = entries[0].tg_msg_id
         inflight_ev = self._begin_inflight_send(thread_id)
+        self.mark_recent_tg_media_out(thread_id)
         try:
-            res = await self.wechat.send_media_batch(
-                thread_id,
-                batch_items,
-                caption=caption,
-                quote_prefix=quote_prefix,
-                mentions=mentions,
-            )
+            try:
+                res = await self.wechat.send_media_batch(
+                    thread_id,
+                    batch_items,
+                    caption=caption,
+                    quote_prefix=quote_prefix,
+                    mentions=mentions,
+                )
+            finally:
+                self.mark_recent_tg_media_out(thread_id)
             confirmed = list(res.get("items") or [])
             for entry, hit in zip(entries, confirmed, strict=False):
                 self._record_outgoing_wx_mapping(
@@ -434,6 +438,7 @@ class OutboundAlbumMixin:
             mentions = list(rec.get("mentions") or [])
 
             inflight_ev = self._begin_inflight_send(thread_id)
+            self.mark_recent_tg_media_out(thread_id)
             try:
                 res = await self.wechat.send_media_batch(
                     thread_id,
@@ -443,6 +448,7 @@ class OutboundAlbumMixin:
                     mentions=mentions,
                 )
             finally:
+                self.mark_recent_tg_media_out(thread_id)
                 self._end_inflight_send(thread_id, inflight_ev)
 
             confirmed = list(res.get("items") or [])

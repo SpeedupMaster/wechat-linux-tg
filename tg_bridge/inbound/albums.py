@@ -86,7 +86,11 @@ class InboundAlbumMixin:
         if callable(fetch_fn):
             for item in items:
                 mtype = str(item.get("msg_type") or "").lower()
-                if mtype != "image" or bool(item.get("is_sender")):
+                item_tid = str(item.get("thread_id") or "")
+                if mtype != "image" or not self._should_auto_fetch_image(
+                    item_tid,
+                    is_sender=bool(item.get("is_sender")),
+                ):
                     continue
                 msg_uid = str(item.get("msg_uid") or "")
                 media = item.get("media") if isinstance(item.get("media"), dict) else {}

@@ -1364,7 +1364,7 @@ class InboundHandlersMixin:
             # Automatically trigger WeChat native "查看原图" for incoming images when original HD file hasn't landed yet
             if (
                 msg_type == "image"
-                and not is_sender
+                and self._should_auto_fetch_image(thread_id, is_sender=is_sender)
                 and msg_uid
                 and (not available or (has_original_flag and not is_original_confirmed))
                 and callable(getattr(self.wechat, "fetch_media", None))

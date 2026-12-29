@@ -1131,7 +1131,7 @@ def _make_issue5_bridge(
         "wechatd_url": "http://wechatd",
         "wechatd_token": "test-token",
         "data_dir": tmp_path,
-        "album_window_sec": 0.05,
+        "album_window_sec": 5.0,
         "group_create_min_interval_sec": 0.0,
     }
     if "auto_fetch_self_images" in BridgeConfig.__dataclass_fields__:
@@ -1342,6 +1342,253 @@ async def test_unnamed_poll_staged_schedule_backoff_unbind_cleanup_and_restart_r
             assert "44444@chatroom" not in core2._pending_unnamed_groups
         finally:
             await core2.stop()
+    finally:
+        await core.stop()
+        store.close()
+
+
+# ==============================================================================
+# Task 5: Cross-device self-sent image active fetch (auto_fetch_self_images)
+# ==============================================================================
+
+
+def test_auto_fetch_self_images_config_loading_from_toml_and_env(tmp_path: Path) -> None:
+    from tg_bridge.config import load_config
+
+    base_env = {
+        "TG_API_ID": "12345",
+        "TG_API_HASH": "hash_abc",
+        "TG_BOT_TOKEN": "12345:TEST_TOKEN",
+    }
+    missing_toml = tmp_path / "missing.toml"
+    cfg_default = load_config(env=base_env, toml_path=missing_toml, dotenv_path=tmp_path / ".env.none")
+    assert cfg_default.auto_fetch_self_images is False
+
+    toml_file = tmp_path / "config.toml"
+    toml_file.write_text("[media]\nauto_fetch_self_images = true\n", encoding="utf-8")
+    cfg_toml = load_config(env=base_env, toml_path=toml_file, dotenv_path=tmp_path / ".env.none")
+    assert cfg_toml.auto_fetch_self_images is True
+
+    cfg_env = load_config(
+        env={**base_env, "MEDIA_AUTO_FETCH_SELF_IMAGES": "false"},
+        toml_path=toml_file,
+        dotenv_path=tmp_path / ".env.none",
+    )
+    assert cfg_env.auto_fetch_self_images is False
+
+
+@pytest.mark.asyncio
+async def test_auto_fetch_self_images_fetches_single_and_album_cross_device_self_images_when_enabled(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from PIL import Image
+
+    def _png(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        im = Image.new("RGB", (w, h), color)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    thumb_bytes = _png(32, 32, (120, 120, 120))
+    hd_bytes = _png(512, 512, (20, 180, 90))
+
+    # 1. Default (auto_fetch_self_images=False): self-sent cross-device image does NOT trigger fetch_media
+    core_off, store_off, bot_off, _u_off, wx_off = _make_issue5_bridge(
+        tmp_path / "off",
+        mode="groups",
+        auto_fetch_self_images=False,
+    )
+    try:
+        wx_off.thumb_media["11111@chatroom:201"] = (thumb_bytes, "image/png")
+        await core_off.handle_event(
+            {
+                "type": "message.created",
+                "id": 1,
+                "data": {
+                    "thread_id": "11111@chatroom",
+                    "msg_uid": "11111@chatroom:201",
+                    "svr_id": "9201",
+                    "is_sender": True,
+                    "is_group": True,
+                    "msg_type": "image",
+                    "media": {
+                        "available": False,
+                        "has_thumb": True,
+                        "is_original": False,
+                        "quality": "thumb",
+                        "declared_size": len(hd_bytes),
+                        "filename": "self_phone.png",
+                    },
+                },
+            }
+        )
+        await core_off.flush_album("11111@chatroom")
+        assert wx_off.fetch_calls == []
+    finally:
+        await core_off.stop()
+        store_off.close()
+
+    # 2. Enabled (auto_fetch_self_images=True): both single self-sent image AND 2-image self-sent album
+    #    trigger fetch_media and deliver full HD bytes!
+    core_on, store_on, bot_on, _u_on, wx_on = _make_issue5_bridge(
+        tmp_path / "on",
+        mode="groups",
+        auto_fetch_self_images=True,
+    )
+
+    async def _fetch_populates_hd(msg_uid: str, **kwargs: Any) -> dict[str, Any]:
+        wx_on.fetch_calls.append({"msg_uid": msg_uid, **kwargs})
+        wx_on.full_media[msg_uid] = (hd_bytes, "image/png")
+        return {
+            "ok": True,
+            "msg_uid": msg_uid,
+            "is_original": True,
+            "size": len(hd_bytes),
+            "declared_size": len(hd_bytes),
+        }
+
+    wx_on.fetch_media = _fetch_populates_hd  # type: ignore[method-assign]
+    try:
+        # Single cross-device self-sent image (buffered in album window then flushed as 1 item -> _send_media)
+        uid_single = "11111@chatroom:301"
+        wx_on.thumb_media[uid_single] = (thumb_bytes, "image/png")
+        await core_on.handle_event(
+            {
+                "type": "message.created",
+                "id": 10,
+                "data": {
+                    "thread_id": "11111@chatroom",
+                    "msg_uid": uid_single,
+                    "svr_id": "9301",
+                    "is_sender": True,
+                    "is_group": True,
+                    "msg_type": "image",
+                    "media": {
+                        "available": False,
+                        "has_thumb": True,
+                        "is_original": False,
+                        "quality": "thumb",
+                        "declared_size": len(hd_bytes),
+                        "filename": "self_single.png",
+                    },
+                },
+            }
+        )
+        await core_on.flush_album("11111@chatroom")
+        assert [c["msg_uid"] for c in wx_on.fetch_calls] == [uid_single]
+        assert len(bot_on.sent_files) == 1
+        sent_single_raw = bot_on.sent_files[0]["file"]
+        sent_single_bytes = sent_single_raw.getvalue() if hasattr(sent_single_raw, "getvalue") else bytes(sent_single_raw)
+        assert len(sent_single_bytes) == len(hd_bytes)
+
+        # 2-image cross-device self-sent album (standard attach landed, is_original=False -> grouped via albums.py)
+        wx_on.fetch_calls.clear()
+        bot_on.sent_files.clear()
+        for idx, uid_alb in enumerate(("11111@chatroom:302", "11111@chatroom:303"), start=11):
+            wx_on.full_media[uid_alb] = (thumb_bytes, "image/png")
+            await core_on.handle_event(
+                {
+                    "type": "message.created",
+                    "id": idx,
+                    "data": {
+                        "thread_id": "11111@chatroom",
+                        "msg_uid": uid_alb,
+                        "svr_id": f"930{idx}",
+                        "is_sender": True,
+                        "is_group": True,
+                        "msg_type": "image",
+                        "media": {
+                            "available": True,
+                            "has_thumb": True,
+                            "is_original": False,
+                            "quality": "attach",
+                            "declared_size": len(hd_bytes),
+                            "filename": f"self_alb_{idx}.png",
+                        },
+                    },
+                }
+            )
+        await core_on.flush_album("11111@chatroom")
+        assert [c["msg_uid"] for c in wx_on.fetch_calls] == ["11111@chatroom:302", "11111@chatroom:303"]
+        assert len(bot_on.sent_files) == 1
+        assert bot_on.sent_files[0]["is_album"] is True
+        for f_bio in bot_on.sent_files[0]["file"]:
+            assert len(f_bio.getvalue()) == len(hd_bytes)
+    finally:
+        await core_on.stop()
+        store_on.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_fetch_self_images_skips_when_tg_outbound_echo_or_recent_tg_media_out_active(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (24, 24), (90, 90, 90)).save(buf, format="PNG")
+    thumb_bytes = buf.getvalue()
+
+    core, store, bot, _user, wx = _make_issue5_bridge(
+        tmp_path,
+        mode="groups",
+        auto_fetch_self_images=True,
+    )
+    try:
+        # 1. Recorded TG outbound echo -> dropped at handle_event before reaching inbound fetch_media
+        store.add_sent("11111@chatroom", "9401", wx_msg="11111@chatroom:401")
+        await core.handle_event(
+            {
+                "type": "message.created",
+                "id": 20,
+                "data": {
+                    "thread_id": "11111@chatroom",
+                    "msg_uid": "11111@chatroom:401",
+                    "svr_id": "9401",
+                    "is_sender": True,
+                    "is_group": True,
+                    "msg_type": "image",
+                    "media": {"available": False, "has_thumb": True, "is_original": False},
+                },
+            }
+        )
+        await core.flush_album("11111@chatroom")
+        assert wx.fetch_calls == []
+        assert bot.sent_files == []
+
+        # 2. Unclaimed svr_id="0" arriving right after a TG outbound media send on the same thread ->
+        #    secondary 10s _recent_tg_media_out guard prevents UI fetch_media loop!
+        core.mark_recent_tg_media_out("11111@chatroom")
+        assert core._should_auto_fetch_image("11111@chatroom", is_sender=True) is False
+        assert core._should_auto_fetch_image("11111@chatroom", is_sender=False) is True
+
+        wx.thumb_media["11111@chatroom:402"] = (thumb_bytes, "image/png")
+        await core.handle_event(
+            {
+                "type": "message.created",
+                "id": 21,
+                "data": {
+                    "thread_id": "11111@chatroom",
+                    "msg_uid": "11111@chatroom:402",
+                    "svr_id": "0",
+                    "is_sender": True,
+                    "is_group": True,
+                    "msg_type": "image",
+                    "media": {
+                        "available": False,
+                        "has_thumb": True,
+                        "is_original": False,
+                        "quality": "thumb",
+                    },
+                },
+            }
+        )
+        await core.flush_album("11111@chatroom")
+        assert wx.fetch_calls == []
     finally:
         await core.stop()
         store.close()

@@ -321,13 +321,17 @@ class OutboundSenderMixin:
                     media_mime,
                     ffmpeg_bin=self.ffmpeg_bin,
                 )
-                res = await self.wechat.send_media(
-                    thread_id,
-                    wx_kind,
-                    conv_bytes,
-                    filename=conv_name,
-                    caption=norm_caption,
-                )
+                self.mark_recent_tg_media_out(thread_id)
+                try:
+                    res = await self.wechat.send_media(
+                        thread_id,
+                        wx_kind,
+                        conv_bytes,
+                        filename=conv_name,
+                        caption=norm_caption,
+                    )
+                finally:
+                    self.mark_recent_tg_media_out(thread_id)
             elif media_kind in ("photo", "video", "document") and media_bytes is not None:
                 wx_kind, fname = await self._classify_outgoing_wx_media_async(
                     media_kind,
@@ -335,13 +339,17 @@ class OutboundSenderMixin:
                     media_filename,
                     media_bytes,
                 )
-                res = await self.wechat.send_media(
-                    thread_id,
-                    wx_kind,
-                    media_bytes,
-                    filename=fname,
-                    caption=norm_caption,
-                )
+                self.mark_recent_tg_media_out(thread_id)
+                try:
+                    res = await self.wechat.send_media(
+                        thread_id,
+                        wx_kind,
+                        media_bytes,
+                        filename=fname,
+                        caption=norm_caption,
+                    )
+                finally:
+                    self.mark_recent_tg_media_out(thread_id)
             else:
                 out_text = norm_caption
                 quote_prefix = self._build_reply_quote_prefix(
@@ -480,13 +488,17 @@ class OutboundSenderMixin:
             fmt=self.config.voice_out_format,
             ffmpeg_bin=self.ffmpeg_bin,
         )
-        return await self.wechat.send_media(
-            thread_id,
-            "file",
-            audio_bytes,
-            filename=audio_name,
-            caption=caption,
-        )
+        self.mark_recent_tg_media_out(thread_id)
+        try:
+            return await self.wechat.send_media(
+                thread_id,
+                "file",
+                audio_bytes,
+                filename=audio_name,
+                caption=caption,
+            )
+        finally:
+            self.mark_recent_tg_media_out(thread_id)
 
     @staticmethod
     def _sender_display_name(sender: Any) -> str:

@@ -836,13 +836,17 @@ class ForwardAggregator:
             if kind == "media" and resolved.get("media") is not None:
                 m = resolved["media"]
                 cap = self.core._normalize_outgoing_text(str(resolved.get("text") or ""))
-                res = await self.core.wechat.send_media(
-                    dest_tid,
-                    m["kind"],
-                    m["data"],
-                    filename=m["filename"],
-                    caption=cap,
-                )
+                self.core.mark_recent_tg_media_out(dest_tid)
+                try:
+                    res = await self.core.wechat.send_media(
+                        dest_tid,
+                        m["kind"],
+                        m["data"],
+                        filename=m["filename"],
+                        caption=cap,
+                    )
+                finally:
+                    self.core.mark_recent_tg_media_out(dest_tid)
             elif kind == "voice" and entry.download_fn is not None:
                 raw_v = await entry.download_fn()
                 res = await self.core._send_outgoing_voice(
@@ -1020,7 +1024,11 @@ class ForwardAggregator:
                                 )
 
             if batch_media_items:
-                m_res = await self.core.wechat.send_media_batch(dest_tid, batch_media_items)
+                self.core.mark_recent_tg_media_out(dest_tid)
+                try:
+                    m_res = await self.core.wechat.send_media_batch(dest_tid, batch_media_items)
+                finally:
+                    self.core.mark_recent_tg_media_out(dest_tid)
                 last_res = m_res
                 confirmed = list(m_res.get("items") or [])
                 for e_ref, hit in zip(media_entry_refs, confirmed, strict=False):
