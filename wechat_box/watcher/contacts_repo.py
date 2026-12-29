@@ -13,6 +13,8 @@ from wechat_box.dat_decrypt import detect_media_mime
 from wechat_box.parser import extract_protobuf_strings
 from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
 
+_TRAILING_NUM_PARENS_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
+
 logger = logging.getLogger(__name__)
 
 
@@ -654,7 +656,7 @@ class ContactsRepository:
                         self_wxid = max(prefix_matches, key=len)
                         self._set_self_wxid(self_wxid)
                     elif parent_name.startswith("wxid_"):
-                        m = re.match(r"^(wxid_[^_]+)_[0-9a-fA-F]{4}$", parent_name)
+                        m = re.match(r"^(wxid_.+)_[0-9a-fA-F]{4}$", parent_name)
                         self_wxid = m.group(1) if m else parent_name
                         self._set_self_wxid(self_wxid)
 
@@ -774,17 +776,21 @@ class ContactsRepository:
             return ("", 0, "incomplete_member_names")
 
         names: list[str] = []
+        saw_self = False
         for m_wxid, raw_disp, raw_nick in raw_members:
             if m_wxid == self_wxid:
+                saw_self = True
                 continue
             c = self.contacts_cache.get(m_wxid) or {}
             c_remark = str(c.get("remark") or "").strip()
             c_nick = str(c.get("nickname") or "").strip()
             eff = (raw_disp or c_remark or raw_nick or c_nick).strip()
-            if not eff:
+            if not eff or eff == m_wxid:
                 return ("", dedup_count, "incomplete_member_names")
             names.append(eff)
 
+        if not saw_self:
+            return ("", dedup_count, "missing_self_identity")
         if not names:
             return ("", dedup_count, "incomplete_member_names")
 
@@ -897,15 +903,17 @@ class ContactsRepository:
                             }
                         same_title_diff_count_group = True
 
+            ends_with_num_parens = _TRAILING_NUM_PARENS_RE.search(temp_title) is not None
+            require_count = same_title_diff_count_group or ends_with_num_parens
             return {
                 "thread_id": thread_id,
                 "search_term": temp_title,
                 "expected_titles": [temp_title],
                 "is_group": True,
-                "unique_display_title": "" if same_title_diff_count_group else temp_title,
+                "unique_display_title": "" if require_count else temp_title,
                 "is_temporary_title": True,
                 "expected_member_count": member_count,
-                "require_member_count": same_title_diff_count_group,
+                "require_member_count": require_count,
                 "ambiguous_reason": "",
             }
 

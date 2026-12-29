@@ -490,13 +490,14 @@ def test_title_count_extraction_and_member_count_matching() -> None:
     assert titles_match("甲、乙、丙 (6)", ["甲、乙、丙"], expected_member_count=6) is True
     assert titles_match("甲、乙、丙 (9)", ["甲、乙、丙"], expected_member_count=6) is False
 
-    # Trailing digits inside a member's own nickname ("乙(2)") must not collide with group member count
+    # Non-numeric trailing parens inside a member's own nickname ("乙(技术)") pass without external count,
+    # whereas numeric trailing parens ("乙(2)") require confirmed (3) count so they never collide with inline group count
     assert titles_match("甲、乙(2) (3)", ["甲、乙(2)"], expected_member_count=3) is True
     assert titles_match("甲、乙 (3)", ["甲、乙(2)"], expected_member_count=3) is False
     assert (
         titles_match(
-            "甲、乙(2)",
-            ["甲、乙(2)"],
+            "甲、乙(技术)",
+            ["甲、乙(技术)"],
             expected_member_count=3,
             require_member_count=False,
         )
@@ -1140,7 +1141,7 @@ def _make_issue5_bridge(
     st = store if store is not None else Store(tmp_path / f"bridge_{mode}.db")
     st.owner = 424242
     if mode == "topics":
-        st.forum_chat = -1009999999
+        st.forum_chat = -1001999999999
     bot = _Issue5FakeBot()
     user = _Issue5FakeUser(bot)
     wx = _Issue5FakeWeChatd(contacts_list)
@@ -1592,3 +1593,453 @@ async def test_auto_fetch_self_images_skips_when_tg_outbound_echo_or_recent_tg_m
     finally:
         await core.stop()
         store.close()
+
+
+# ==============================================================================
+# Whole-Branch Review Fixes (Critical C1-C2 & Important I1-I7)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_review_c1_telethon_raw_message_service_locks_group_and_forum_topic_manual_renames(
+    tmp_path: Path,
+) -> None:
+    from telethon import events
+    from telethon.tl import types
+
+    # Group mode: real Telethon UpdateNewChannelMessage carrying MessageService + MessageActionChatEditTitle
+    core_g, store_g, _bot_g, _u_g, _wx_g = _make_issue5_bridge(tmp_path / "c1_g", mode="groups")
+    try:
+        room_chat, _ = await core_g.resolve_target("11111@chatroom", is_group=True)
+        chan_id = int(str(abs(room_chat))[3:])  # strip -100 prefix -> PeerChannel id
+        upd_group = types.UpdateNewChannelMessage(
+            message=types.MessageService(
+                id=42,
+                peer_id=types.PeerChannel(channel_id=chan_id),
+                date=None,  # type: ignore[arg-type]
+                action=types.MessageActionChatEditTitle(title="用户手改群标题"),
+            ),
+            pts=1,
+            pts_count=1,
+        )
+        # Confirm Telethon's events.NewMessage indeed ignores MessageService updates
+        assert events.NewMessage().build(upd_group) is None
+        assert core_g.handle_telethon_raw_service_update(upd_group) is True
+        assert store_g.is_thread_title_custom("11111@chatroom") is True
+        assert "11111@chatroom" not in core_g._pending_unnamed_groups
+    finally:
+        await core_g.stop()
+        store_g.close()
+
+    # Topics mode: MessageActionTopicEdit where reply_to.forum_topic is False and message.id != topic_id
+    core_t, store_t, bot_t, _u_t, _wx_t = _make_issue5_bridge(tmp_path / "c1_t", mode="topics")
+    try:
+        forum_chat, topic_id = await core_t.resolve_target("22222@chatroom", is_group=True)
+        forum_chan_id = int(str(abs(forum_chat))[3:])
+        upd_topic = types.UpdateNewChannelMessage(
+            message=types.MessageService(
+                id=topic_id + 77,  # Service message's own ID is NEVER the root topic ID
+                peer_id=types.PeerChannel(channel_id=forum_chan_id),
+                date=None,  # type: ignore[arg-type]
+                reply_to=types.MessageReplyHeader(
+                    forum_topic=False,
+                    reply_to_msg_id=topic_id,
+                ),
+                action=types.MessageActionTopicEdit(title="用户手改话题名"),
+            ),
+            pts=2,
+            pts_count=1,
+        )
+        assert core_t.handle_telethon_raw_service_update(upd_topic) is True
+        assert store_t.is_topic_title_custom("22222@chatroom") is True
+
+        # Subsequent contact.updated must NOT overwrite the user's custom topic title
+        await core_t.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "22222@chatroom", "nickname": "微信群名", "remark": "", "is_group": True},
+            }
+        )
+        assert bot_t.edited_titles == []
+    finally:
+        await core_t.stop()
+        store_t.close()
+
+
+def test_review_c2_numeric_trailing_nickname_parens_never_match_wrong_group_count_or_normalized_session_row(
+    tmp_path: Path,
+) -> None:
+    from wechat_box.ui.locators_chat import find_visible_session_item
+    from wechat_box.ui.models import titles_match
+
+    # 3-person unnamed group whose synthesized title ends with "(4)" (member nickname "乙(4)")
+    # MUST NOT match a 4-person named group's inline top-bar header "甲、乙(4)" without confirmed (3) count!
+    assert (
+        titles_match(
+            "甲、乙(4)",
+            ["甲、乙(4)"],
+            expected_member_count=3,
+            require_member_count=False,
+        )
+        is False
+    )
+    # Matches when top bar actually appends the 3-member suffix "甲、乙(4) (3)" or sibling badge (3)
+    assert (
+        titles_match(
+            "甲、乙(4) (3)",
+            ["甲、乙(4)"],
+            expected_member_count=3,
+            require_member_count=False,
+        )
+        is True
+    )
+    assert (
+        titles_match(
+            "甲、乙(4)",
+            ["甲、乙(4)"],
+            expected_member_count=3,
+            require_member_count=False,
+            actual_member_count=3,
+        )
+        is True
+    )
+
+    # ContactsRepository must also set require_member_count=True when synthesized title ends in (digits)
+    db_dir = tmp_path / "wxid_self_1a2b" / "db_storage"
+    _create_contact_db(
+        db_dir / "contact.db",
+        contacts=[
+            {"username": "wxid_self", "nick_name": "我自己"},
+            {"username": "wxid_a", "nick_name": "甲"},
+            {"username": "wxid_b", "nick_name": "乙(4)"},
+            {"username": "11111@chatroom"},
+        ],
+        chat_rooms=[{"username": "11111@chatroom", "member_list": "wxid_self;wxid_a;wxid_b"}],
+    )
+    repo, _, _ = _build_contacts_repo(db_dir)
+    t_num = repo.resolve_contact_target("11111@chatroom")
+    assert t_num is not None
+    assert t_num["require_member_count"] is True
+
+    # find_visible_session_item with allow_normalized=False must NOT match "甲、乙" for "甲、乙(2)"
+    tree = _make_unnamed_group_ui_tree("文件传输助手", session_items=[("甲、乙", False)])
+    assert find_visible_session_item(tree, "甲、乙(2)", allow_normalized=False) is None
+
+
+def test_review_i1_unnamed_group_rejects_raw_wxid_member_nick_and_absent_or_underscore_self_wxid(
+    tmp_path: Path,
+) -> None:
+    # 1. Account wxid containing underscore: parent folder "wxid_foo_bar_1a2b" -> self_wxid "wxid_foo_bar"
+    db_dir_us = tmp_path / "wxid_foo_bar_1a2b" / "db_storage"
+    _create_contact_db(
+        db_dir_us / "contact.db",
+        contacts=[
+            {"username": "wxid_a", "nick_name": "张三"},
+            {"username": "wxid_b", "nick_name": "李四"},
+            {"username": "11111@chatroom"},
+        ],
+        chat_rooms=[{"username": "11111@chatroom", "member_list": "wxid_foo_bar;wxid_a;wxid_b"}],
+    )
+    repo_us, _, _ = _build_contacts_repo(db_dir_us, self_wxid="")
+    t_us = repo_us.resolve_contact_target("11111@chatroom")
+    assert t_us is not None
+    assert t_us["ambiguous_reason"] == ""
+    assert t_us["expected_titles"] == ["张三、李四"]
+
+    # 2. chatroom_member row populated with raw wxid placeholder (nickname == wxid) + self_wxid absent from room
+    db_dir_raw = tmp_path / "wxid_self_1a2b" / "db_storage"
+    _create_contact_db(
+        db_dir_raw / "contact.db",
+        contacts=[
+            {"username": "wxid_self", "nick_name": "我自己"},
+            {"username": "wxid_a", "nick_name": "张三"},
+            {"username": "11111@chatroom"},
+            {"username": "22222@chatroom"},
+        ],
+        chat_rooms=[
+            {"username": "11111@chatroom", "member_list": "wxid_self;wxid_a;wxid_raw_placeholder"},
+            {"username": "22222@chatroom", "member_list": "wxid_a;wxid_other"},
+        ],
+        chatroom_members=[
+            {"room_id": "11111@chatroom", "wxid": "wxid_self", "nickname": "我自己"},
+            {"room_id": "11111@chatroom", "wxid": "wxid_a", "nickname": "张三"},
+            {"room_id": "11111@chatroom", "wxid": "wxid_raw_placeholder", "nickname": "wxid_raw_placeholder"},
+            {"room_id": "22222@chatroom", "wxid": "wxid_a", "nickname": "张三"},
+            {"room_id": "22222@chatroom", "wxid": "wxid_other", "nickname": "王五"},
+        ],
+    )
+    repo_raw, _, _ = _build_contacts_repo(db_dir_raw)
+    t_raw = repo_raw.resolve_contact_target("11111@chatroom")
+    assert t_raw is not None
+    assert t_raw["ambiguous_reason"] == "incomplete_member_names"
+
+    t_no_self_in_room = repo_raw.resolve_contact_target("22222@chatroom")
+    assert t_no_self_in_room is not None
+    assert t_no_self_in_room["ambiguous_reason"] == "missing_self_identity"
+
+
+@pytest.mark.asyncio
+async def test_review_i2_elided_left_session_row_passes_after_full_header_match_and_push_button_count_badge() -> None:
+    from wechat_box.ui.locators_chat import read_active_chat_title, read_sibling_header_member_count
+    from wechat_box.ui_queue import UIQueue, UIQueueError
+    from wechat_box.x11_input import JitterConfig
+
+    full_temp = "甲群名片、乙好友备注、丙原名、丁群名片、戊原名"
+    elided_row = "甲群名片、乙好友备注、丙..."
+    target_dict = {
+        "thread_id": "11111@chatroom",
+        "search_term": full_temp,
+        "expected_titles": [full_temp],
+        "is_group": True,
+        "unique_display_title": full_temp,
+        "is_temporary_title": True,
+        "expected_member_count": 6,
+        "require_member_count": True,
+        "ambiguous_reason": "",
+    }
+
+    # Build tree with push-button standalone "(6)" badge at y=42 and Qt-elided selected left row
+    tree = _make_unnamed_group_ui_tree(full_temp, session_items=[(elided_row, True)])
+    tree.children.append(
+        AtspiNode(
+            role="push button",
+            name="(6)",
+            text="(6)",
+            bounds=(620, 42, 48, 24),
+            states=frozenset({"visible", "showing"}),
+        )
+    )
+    assert read_sibling_header_member_count(tree) == 6
+
+    # Also verify standalone "(6)" inside a chat_title container is never mistaken for the chat title
+    chat_title_panel = AtspiNode(
+        role="panel",
+        name="chat_title",
+        bounds=(330, 36, 360, 30),
+        states=frozenset({"visible", "showing"}),
+        children=[
+            AtspiNode(role="label", name="(6)", text="(6)", bounds=(335, 38, 40, 24), states=frozenset({"visible"})),
+            AtspiNode(
+                role="label",
+                name=full_temp,
+                text=full_temp,
+                bounds=(380, 38, 280, 24),
+                states=frozenset({"visible"}),
+            ),
+        ],
+    )
+    tree_panel = AtspiNode(
+        role="frame",
+        name="微信",
+        bounds=(0, 0, 1280, 800),
+        states=frozenset({"visible", "showing"}),
+        children=[chat_title_panel],
+    )
+    assert read_active_chat_title(tree_panel) == full_temp
+
+    actions: list[str] = []
+    ui_state = {"tree": tree}
+
+    class _X11:
+        async def set_clipboard_text(self, text: str) -> None:
+            actions.append(f"clip:{text}")
+
+        async def hotkey(self, *keys: str) -> None:
+            actions.append("hotkey:" + "+".join(keys))
+
+        async def key_press(self, key: str) -> None:
+            actions.append(f"key:{key}")
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            actions.append(f"click:{x},{y}")
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return ui_state["tree"]
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str, *, force_refresh: bool = False) -> dict[str, Any]:
+            return dict(target_dict)
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 10
+
+        async def wait_for_outbound_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"local_id": 11, "svr_id": "6011", "msg_uid": "11111@chatroom:11"}
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+        title_verify_retries=1,
+        title_verify_interval_ms=0.0,
+    )
+    res = await q.send_text("11111@chatroom", "长临时群发送成功")
+    assert res["ok"] is True
+    assert "clip:长临时群发送成功" in actions
+
+    # Wrong elided prefix in left pane MUST still fail closed!
+    ui_state["tree"] = _make_unnamed_group_ui_tree(f"{full_temp} (6)", session_items=[("王五、赵六...", True)])
+    with pytest.raises(UIQueueError):
+        await q.send_text("11111@chatroom", "不可发送")
+
+
+@pytest.mark.asyncio
+async def test_review_i3_rapid_back_to_back_bridge_renames_keep_both_echo_tokens_without_false_custom_lock(
+    tmp_path: Path,
+) -> None:
+    core, store, _bot, _user, _wx = _make_issue5_bridge(tmp_path, mode="groups")
+    try:
+        room_chat, _ = await core.resolve_target("11111@chatroom", is_group=True)
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "第一次正式名", "remark": "", "is_group": True},
+            }
+        )
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "第一次正式名", "remark": "第二次群备注", "is_group": True},
+            }
+        )
+        # Delayed Telegram service echo from the FIRST edit arrives AFTER the second edit completed:
+        assert core.note_telegram_title_edited(room_chat, "👥 第一次正式名") is False
+        assert store.is_thread_title_custom("11111@chatroom") is False
+    finally:
+        await core.stop()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review_i4_cmd_link_syncs_or_baselines_group_title_without_false_offline_custom_lock(
+    tmp_path: Path,
+) -> None:
+    core, store, bot, _user, _wx = _make_issue5_bridge(tmp_path, mode="groups")
+    try:
+        # User creates an existing TG group named "Temp" and runs /link 11111@chatroom while room is still unnamed
+        existing_chat = -1007777777
+        bot.live_chat_titles[existing_chat] = "Temp"
+        await core.commands._cmd_link(arg="11111@chatroom", chat_id=existing_chat, topic_id=0, is_private=False)
+        assert store.is_thread_title_custom("11111@chatroom") is False
+
+        # Later WeChat sets formal group name -> MUST sync instead of falsely locking title_custom on "Temp"!
+        await core.handle_event(
+            {
+                "type": "contact.updated",
+                "data": {"wxid": "11111@chatroom", "nickname": "正式业务群", "remark": "", "is_group": True},
+            }
+        )
+        assert store.is_thread_title_custom("11111@chatroom") is False
+        assert bot.live_chat_titles[existing_chat] == "👥 正式业务群"
+        assert store.thread_title("11111@chatroom") == "👥 正式业务群"
+
+        # Fallback branch when bot lacks title-edit permission at /link time: baselines live entity title cleanly
+        no_perm_chat = -1008888888
+        bot.live_chat_titles[no_perm_chat] = "NoPermGroup"
+        bot.fail_next_title_edit = RuntimeError("CHAT_ADMIN_REQUIRED")
+        await core.commands._cmd_link(arg="99999@chatroom", chat_id=no_perm_chat, topic_id=0, is_private=False)
+        assert store.thread_title("99999@chatroom") == "NoPermGroup"
+    finally:
+        await core.stop()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review_i5_sync_bindings_never_downgrades_custom_or_existing_title_to_raw_chatroom_id(
+    tmp_path: Path,
+) -> None:
+    core, store, bot, _user, _wx = _make_issue5_bridge(
+        tmp_path,
+        mode="groups",
+        contacts_list=[{"wxid": "12345@chatroom", "nickname": "", "remark": "", "is_group": True}],
+    )
+    try:
+        room_chat, _ = await core.resolve_target("12345@chatroom", is_group=True)
+        # User gives the still-unnamed group a custom readable Telegram title
+        assert core.note_telegram_title_edited(room_chat, "家人小群") is True
+        bot.live_chat_titles[room_chat] = "家人小群"
+        store.update_title("12345@chatroom", "家人小群")
+        store.set_thread_title_custom("12345@chatroom", True)
+        bot.edited_titles.clear()
+
+        # Global /sync must NOT overwrite "家人小群" back to "👥 12345@chatroom"!
+        await core.sync_bindings()
+        assert bot.edited_titles == []
+        assert store.thread_title("12345@chatroom") == "家人小群"
+        assert store.is_thread_title_custom("12345@chatroom") is True
+    finally:
+        await core.stop()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review_i6_and_i7_45s_echo_guard_covers_max_wait_s_and_partial_hd_write_waits_until_complete(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from wechat_box.db_watcher import DBWatcher
+
+    # 1. I6: 20 seconds after mark_recent_tg_media_out (exceeding max_wait_s=15.0s), echo guard MUST still hold!
+    core, store, _bot, _user, _wx = _make_issue5_bridge(tmp_path / "i6", mode="groups", auto_fetch_self_images=True)
+    try:
+        core._recent_tg_media_out["11111@chatroom"] = time.monotonic() - 20.0
+        assert core._should_auto_fetch_image("11111@chatroom", is_sender=True) is False
+    finally:
+        await core.stop()
+        store.close()
+
+    # 2. I7: Partial 4 KiB _h.dat write (when declared hd_size is 500,000 B) must NOT trigger premature emit!
+    account_dir = tmp_path / "wxid_self_1a2b"
+    db_dir = account_dir / "db_storage"
+    attach_dir = account_dir / "msg" / "attach" / "cc" / "2026-12" / "Img"
+    attach_dir.mkdir(parents=True, exist_ok=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    md5_hex = "abcd1234abcd1234abcd1234abcd1234"
+    hd_file = attach_dir / f"{md5_hex}_h.dat"
+    # Only first 4,096 B chunk flushed initially out of 500,000 B
+    hd_file.write_bytes(b"\x07" * 4_096)
+
+    pool = SQLCipherPool(db_storage_dir=db_dir, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events_i7.db",
+        media_root=account_dir,
+        media_wait_timeout=1.0,
+        media_original_grace_s=1.0,
+    )
+    emitted: list[dict[str, Any]] = []
+    watcher.emit_event = lambda ev_type, payload: (emitted.append(dict(payload)) or 1)  # type: ignore[method-assign]
+
+    done_sync = watcher._handle_media_message(
+        {
+            "msg_uid": "11111@chatroom:99",
+            "thread_id": "11111@chatroom",
+            "local_id": 99,
+            "svr_id": "9999",
+            "msg_type": "image",
+            "media": {"md5": md5_hex, "hd_size": 500_000, "declared_size": 500_000},
+        },
+        {"md5": md5_hex},
+    )
+    # Must NOT emit synchronously on a half-written 4 KiB _h.dat!
+    assert done_sync is False
+    assert emitted == []
+
+    async def _finish_hd_flush() -> None:
+        await asyncio.sleep(0.08)
+        hd_file.write_bytes(b"\x07" * 500_000)
+
+    t_flush = asyncio.create_task(_finish_hd_flush())
+    await asyncio.gather(*list(watcher._pending_media_tasks), t_flush)
+    assert len(emitted) == 1
+    assert emitted[0]["media"]["is_original"] is True
+    assert emitted[0]["media"]["local_size"] == 500_000
+    watcher._event_store.close()

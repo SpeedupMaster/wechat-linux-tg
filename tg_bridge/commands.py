@@ -1,6 +1,7 @@
 """Owner bot commands & interactive inline pickers (`/find`, `/open`, `/chats`, `/wx`, `/members`, `/rename`, `/avatar`, `/link`, `/addsticker`, etc.)."""
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import secrets
@@ -310,7 +311,7 @@ class CommandRouter:
             target_chat = int(payload.get("chat_id") or chat_id)
             target_topic = int(payload.get("topic_id") or 0)
             self._ui_tokens.pop(tok, None)
-            bound_text = self._bind_chat_or_topic(wxid=wxid, chat_id=target_chat, topic_id=target_topic)
+            bound_text = await self._bind_chat_or_topic(wxid=wxid, chat_id=target_chat, topic_id=target_topic)
             await self._edit_or_send(chat_id, msg_id, bound_text)
             return {"status": "linked", "toast": "✅ 绑定成功", "wxid": wxid}
 
@@ -841,16 +842,20 @@ class CommandRouter:
         c = self.core._contacts.get(thread_id) or {}
         is_group = bool(c.get("is_group")) or thread_id.endswith("@chatroom")
         new_title = self.core.format_chat_title(thread_id, is_group=is_group)
+        lock = self.core._acquire_route_lock(thread_id)
         try:
-            await self.core._edit_chat_title(chat_id, new_title, topic_id=topic_id)
-            if topic_id > 0 or self.core.store.topic_for_thread(thread_id) is not None:
-                self.core.store.update_topic_title(thread_id, new_title, reset_custom=True)
-            if self.core.store.chat_for_thread(thread_id) is not None:
-                self.core.store.update_title(thread_id, new_title, reset_custom=True)
-            self.core.on_binding_updated(thread_id)
+            async with lock:
+                await self.core._edit_chat_title(chat_id, new_title, topic_id=topic_id)
+                if topic_id > 0 or self.core.store.topic_for_thread(thread_id) is not None:
+                    self.core.store.update_topic_title(thread_id, new_title, reset_custom=True)
+                if self.core.store.chat_for_thread(thread_id) is not None:
+                    self.core.store.update_title(thread_id, new_title, reset_custom=True)
+                self.core.on_binding_updated(thread_id)
             return await self._reply(chat_id, f"✅ 标题已同步为：<b>{escape_html(new_title)}</b>", topic_id=topic_id)
         except Exception as exc:
             return await self._reply(chat_id, f"❌ 更新标题失败：<code>{escape_html(str(exc))}</code>", topic_id=topic_id)
+        finally:
+            self.core._release_route_lock(thread_id, lock)
 
     async def _cmd_avatar(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:
@@ -918,33 +923,54 @@ class CommandRouter:
             topic_id=topic_id,
         )
 
-    def _bind_chat_or_topic(self, *, wxid: str, chat_id: int, topic_id: int) -> str:
+    async def _bind_chat_or_topic(self, *, wxid: str, chat_id: int, topic_id: int) -> str:
         c = self.core._contacts.get(wxid) or {}
         is_group = bool(c.get("is_group")) or wxid.endswith("@chatroom")
         title = self.core.format_chat_title(wxid, is_group=is_group) if is_group else self.core.contact_display_name(wxid)
         store = self.core.store
-        if topic_id > 0 or chat_id in (store.forum_chat, store.oa_forum_chat):
-            prev_thread = store.thread_for_topic(chat_id, topic_id)
-            if prev_thread and prev_thread != wxid:
-                self.core._discard_pending_unnamed_group(prev_thread)
-            store.link_topic(wxid, chat_id, topic_id, title)
-            self.core.on_binding_updated(wxid)
-            return (
-                f"✅ 已将当前话题 (<code>{chat_id}:{topic_id}</code>) 绑定到 "
-                f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
-            )
-        prev_thread = store.thread_for_topic(chat_id, 0) or store.thread_for_chat(chat_id)
-        if prev_thread and prev_thread != wxid:
-            self.core._discard_pending_unnamed_group(prev_thread)
-        if self.core.mode == "topics":
-            store.link_topic_group(wxid, chat_id, title)
-        else:
-            store.link(wxid, chat_id, title)
-        self.core.on_binding_updated(wxid)
-        return (
-            f"✅ 已将当前群组 (<code>{chat_id}</code>) 绑定到 "
-            f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
-        )
+        lock = self.core._acquire_route_lock(wxid)
+        try:
+            async with lock:
+                is_forum_topic = topic_id > 0 or chat_id in (store.forum_chat, store.oa_forum_chat)
+                stored_title = title
+                try:
+                    await self.core._edit_chat_title(chat_id, title, topic_id=topic_id if is_forum_topic else 0)
+                except Exception:
+                    if not is_forum_topic:
+                        for client in (self.core.bot, self.core.user):
+                            getter = getattr(client, "get_entity", None)
+                            if callable(getter):
+                                with contextlib.suppress(Exception):
+                                    ent = await getter(chat_id)
+                                    live_t = getattr(ent, "title", None)
+                                    if isinstance(live_t, str) and live_t.strip():
+                                        stored_title = live_t.strip()[:128]
+                                        break
+
+                if is_forum_topic:
+                    prev_thread = store.thread_for_topic(chat_id, topic_id)
+                    if prev_thread and prev_thread != wxid:
+                        self.core._discard_pending_unnamed_group(prev_thread)
+                    store.link_topic(wxid, chat_id, topic_id, stored_title)
+                    self.core.on_binding_updated(wxid)
+                    return (
+                        f"✅ 已将当前话题 (<code>{chat_id}:{topic_id}</code>) 绑定到 "
+                        f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
+                    )
+                prev_thread = store.thread_for_topic(chat_id, 0) or store.thread_for_chat(chat_id)
+                if prev_thread and prev_thread != wxid:
+                    self.core._discard_pending_unnamed_group(prev_thread)
+                if self.core.mode == "topics":
+                    store.link_topic_group(wxid, chat_id, stored_title)
+                else:
+                    store.link(wxid, chat_id, stored_title)
+                self.core.on_binding_updated(wxid)
+                return (
+                    f"✅ 已将当前群组 (<code>{chat_id}</code>) 绑定到 "
+                    f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
+                )
+        finally:
+            self.core._release_route_lock(wxid, lock)
 
     async def _cmd_link(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:
@@ -955,14 +981,14 @@ class CommandRouter:
         if kw and (kw in self.core._contacts or _looks_like_raw_wxid(kw)):
             if kw not in self.core._contacts:
                 await self._load_searchable_contacts()
-            text = self._bind_chat_or_topic(wxid=kw, chat_id=chat_id, topic_id=topic_id)
+            text = await self._bind_chat_or_topic(wxid=kw, chat_id=chat_id, topic_id=topic_id)
             return await self._reply(chat_id, text, topic_id=topic_id)
 
         contacts = await self._load_searchable_contacts()
         if kw:
             exact = next((c for c in contacts if str(c.get("wxid") or "").lower() == kw.lower()), None)
             if exact is not None:
-                text = self._bind_chat_or_topic(wxid=str(exact["wxid"]), chat_id=chat_id, topic_id=topic_id)
+                text = await self._bind_chat_or_topic(wxid=str(exact["wxid"]), chat_id=chat_id, topic_id=topic_id)
                 return await self._reply(chat_id, text, topic_id=topic_id)
             candidates = search_contacts_ranked(contacts, kw, limit=8)
         else:
@@ -970,7 +996,7 @@ class CommandRouter:
 
         if not candidates:
             if kw and " " not in kw:
-                text = self._bind_chat_or_topic(wxid=kw, chat_id=chat_id, topic_id=topic_id)
+                text = await self._bind_chat_or_topic(wxid=kw, chat_id=chat_id, topic_id=topic_id)
                 return await self._reply(chat_id, text, topic_id=topic_id)
             hint = (
                 f"未找到匹配 <code>{escape_html(kw)}</code> 的微信会话。"

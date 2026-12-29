@@ -276,9 +276,10 @@ class BridgeCore(
         self._friend_req_inflight: set[str] = set()
         self._pending_friend_remark: dict[int, tuple[str, int, int]] = {}
         self._recent_tg_pats: dict[str, float] = {}
-        self._pending_self_title_edits: dict[tuple[int, int], tuple[str, float]] = {}
+        self._pending_self_title_edits: dict[tuple[int, int], dict[str, float]] = {}
         self._pending_unnamed_groups: dict[str, dict[str, Any]] = {}
         self._recent_tg_media_out: dict[str, float] = {}
+        self._tg_media_out_echo_guard_sec: float = 45.0
 
         # Per-thread ordered concurrent SSE dispatcher + contiguous cursor watermark
         self._dispatcher = SSEDispatcher(self, max_concurrency=4)
@@ -379,7 +380,8 @@ class BridgeCore(
         if not clean_tid:
             return
         now_m = time.monotonic()
-        stale = [tid for tid, ts in self._recent_tg_media_out.items() if (now_m - ts) > 30.0]
+        horizon = max(90.0, float(self._tg_media_out_echo_guard_sec) * 2.0)
+        stale = [tid for tid, ts in self._recent_tg_media_out.items() if (now_m - ts) > horizon]
         for tid in stale:
             self._recent_tg_media_out.pop(tid, None)
         self._recent_tg_media_out[clean_tid] = now_m
@@ -393,7 +395,7 @@ class BridgeCore(
         if clean_tid and self._inflight_sends.get(clean_tid):
             return False
         last_out = self._recent_tg_media_out.get(clean_tid) if clean_tid else None
-        if last_out is not None and (time.monotonic() - last_out) < 10.0:
+        if last_out is not None and (time.monotonic() - last_out) < float(self._tg_media_out_echo_guard_sec):
             return False
         return True
 

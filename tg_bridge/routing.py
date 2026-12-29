@@ -8,10 +8,12 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from telethon import utils as tl_utils
 from telethon.errors import ChatNotModifiedError, FloodWaitError
 from telethon.tl import functions, types
 
 from .media import normalize_avatar_jpeg
+from .utils.tg_helpers import extract_topic_and_reply
 from .webapp.net import stream_public_http
 
 if TYPE_CHECKING:
@@ -531,10 +533,14 @@ class RoutingMixin:
 
     def _record_pending_self_title_edit(self, chat_id: int, topic_id: int, clean_title: str) -> None:
         now_m = time.monotonic()
-        expired = [k for k, (_t, exp) in self._pending_self_title_edits.items() if exp <= now_m]
-        for k in expired:
-            self._pending_self_title_edits.pop(k, None)
-        self._pending_self_title_edits[(int(chat_id), int(topic_id))] = (clean_title, now_m + 15.0)
+        for key in list(self._pending_self_title_edits):
+            title_map = self._pending_self_title_edits[key]
+            for t_str, exp in list(title_map.items()):
+                if exp <= now_m:
+                    title_map.pop(t_str, None)
+            if not title_map:
+                self._pending_self_title_edits.pop(key, None)
+        self._pending_self_title_edits.setdefault((int(chat_id), int(topic_id)), {})[clean_title] = now_m + 15.0
 
     async def _edit_chat_title(self, chat_id: int, title: str, *, topic_id: int = 0) -> None:
         clean_title = title[:128]
@@ -570,8 +576,8 @@ class RoutingMixin:
         if not clean_new:
             return False
         key = (int(chat_id), int(topic_id))
-        pending = self._pending_self_title_edits.get(key)
-        if pending is not None and pending[1] > time.monotonic() and pending[0] == clean_new:
+        pending_map = self._pending_self_title_edits.get(key)
+        if pending_map is not None and pending_map.get(clean_new, 0.0) > time.monotonic():
             return False
 
         if topic_id > 0 or self.store.thread_for_topic(chat_id, 0) is not None:
@@ -591,6 +597,46 @@ class RoutingMixin:
                 return False
             self.store.set_thread_title_custom(wx_thread, True)
             self._discard_pending_unnamed_group(wx_thread)
+            return True
+        return False
+
+    def handle_telethon_raw_service_update(self, upd: Any) -> bool:
+        """Process raw Telethon `MessageService` updates (migrations & manual group/topic title edits)."""
+        msg = getattr(upd, "message", None)
+        if not isinstance(msg, types.MessageService):
+            return False
+        action = getattr(msg, "action", None)
+        peer = getattr(msg, "peer_id", None)
+        if action is None or peer is None:
+            return False
+        try:
+            chat_id = int(tl_utils.get_peer_id(peer))
+        except Exception:
+            return False
+
+        if isinstance(action, types.MessageActionChatMigrateTo) and getattr(action, "channel_id", None):
+            self.handle_chat_migration(chat_id, int(f"-100{action.channel_id}"))
+            return True
+        if isinstance(action, types.MessageActionChannelMigrateFrom) and getattr(action, "chat_id", None):
+            self.handle_chat_migration(-abs(int(action.chat_id)), chat_id)
+            return True
+        if isinstance(action, types.MessageActionChatEditTitle):
+            edited_title = str(getattr(action, "title", "") or "").strip()
+            if edited_title:
+                self.note_telegram_title_edited(chat_id, edited_title, topic_id=0)
+            return True
+        if isinstance(action, types.MessageActionTopicEdit):
+            edited_title = getattr(action, "title", None)
+            if isinstance(edited_title, str) and edited_title.strip():
+                t_id, reply_id = extract_topic_and_reply(msg)
+                if t_id == 0 and reply_id and self.store.thread_for_topic(chat_id, int(reply_id)) is not None:
+                    t_id = int(reply_id)
+                if t_id == 0:
+                    msg_id = int(getattr(msg, "id", 0) or 0)
+                    if msg_id > 0 and self.store.thread_for_topic(chat_id, msg_id) is not None:
+                        t_id = msg_id
+                if t_id > 0:
+                    self.note_telegram_title_edited(chat_id, edited_title.strip(), topic_id=t_id)
             return True
         return False
 
@@ -805,34 +851,44 @@ class RoutingMixin:
         for wx_thread, tg_chat, old_title, _created in self.store.list_threads():
             contact = self._contacts.get(wx_thread)
             is_group = bool(contact.get("is_group")) if contact else wx_thread.endswith("@chatroom")
+            has_name = self._has_meaningful_contact_name(wx_thread, contact)
             new_title = self.format_chat_title(wx_thread, is_group=is_group, fallback=old_title)
+            lock = self._acquire_route_lock(wx_thread)
             try:
-                if new_title and (new_title != old_title or self.store.is_thread_title_custom(wx_thread)):
-                    await self._edit_chat_title(tg_chat, new_title)
-                    self.store.update_title(wx_thread, new_title, reset_custom=True)
-                    stats["titles_updated"] += 1
-                self.on_binding_updated(wx_thread)
+                async with lock:
+                    if has_name and new_title and (new_title != old_title or self.store.is_thread_title_custom(wx_thread)):
+                        await self._edit_chat_title(tg_chat, new_title)
+                        self.store.update_title(wx_thread, new_title, reset_custom=True)
+                        stats["titles_updated"] += 1
+                    self.on_binding_updated(wx_thread)
                 if await self._sync_chat_avatar(tg_chat, wx_thread, force=False):
                     stats["avatars_updated"] += 1
             except Exception:
                 stats["errors"] += 1
                 log.warning("Sync failed for thread %s (chat %s)", wx_thread, tg_chat, exc_info=True)
+            finally:
+                self._release_route_lock(wx_thread, lock)
 
         for wx_thread, tg_chat, tg_topic, old_title, _created in self.store.list_all_topics():
             contact = self._contacts.get(wx_thread)
             is_group = bool(contact.get("is_group")) if contact else wx_thread.endswith("@chatroom")
+            has_name = self._has_meaningful_contact_name(wx_thread, contact)
             new_title = self.format_chat_title(wx_thread, is_group=is_group, fallback=old_title)
+            lock = self._acquire_route_lock(wx_thread)
             try:
-                if new_title and (new_title != old_title or self.store.is_topic_title_custom(wx_thread)):
-                    await self._edit_chat_title(tg_chat, new_title, topic_id=tg_topic)
-                    self.store.update_topic_title(wx_thread, new_title, reset_custom=True)
-                    stats["titles_updated"] += 1
-                self.on_binding_updated(wx_thread)
+                async with lock:
+                    if has_name and new_title and (new_title != old_title or self.store.is_topic_title_custom(wx_thread)):
+                        await self._edit_chat_title(tg_chat, new_title, topic_id=tg_topic)
+                        self.store.update_topic_title(wx_thread, new_title, reset_custom=True)
+                        stats["titles_updated"] += 1
+                    self.on_binding_updated(wx_thread)
                 if tg_topic == 0 and await self._sync_chat_avatar(tg_chat, wx_thread, force=False):
                     stats["avatars_updated"] += 1
             except Exception:
                 stats["errors"] += 1
                 log.warning("Sync failed for topic %s (%s:%s)", wx_thread, tg_chat, tg_topic, exc_info=True)
+            finally:
+                self._release_route_lock(wx_thread, lock)
 
         return stats
 

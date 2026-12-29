@@ -1020,12 +1020,17 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
     return candidates
 
 
-def find_visible_session_item(root: AtspiNode, unique_title: str) -> AtspiNode | None:
+def find_visible_session_item(
+    root: AtspiNode,
+    unique_title: str,
+    *,
+    allow_normalized: bool = True,
+) -> AtspiNode | None:
     """Locate a uniquely-named contact/group row directly visible in the left `'会话'` / `'Chats'` list."""
     clean = (unique_title or "").strip()
     if not clean:
         return None
-    norm_target = normalize_chat_title(clean)
+    norm_target = normalize_chat_title(clean) if allow_normalized else ""
     root_x = root.x if root.has_bounds else 0
     root_y = root.y if root.has_bounds else 0
     root_w = root.width if root.has_bounds else 1280
@@ -1057,7 +1062,9 @@ def find_visible_session_item(root: AtspiNode, unique_title: str) -> AtspiNode |
             first_line = raw.splitlines()[0].strip()
             if not first_line:
                 continue
-            if first_line == clean or (norm_target and normalize_chat_title(first_line) == norm_target):
+            if first_line == clean or (
+                allow_normalized and norm_target and normalize_chat_title(first_line) == norm_target
+            ):
                 seen_ids.add(id(item))
                 matches.append(item)
 
@@ -1118,7 +1125,11 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
         if any(k in name_l for k in ("chat_title", "chat-title", "chat title", "聊天标题", "会话标题")):
             if node.has_bounds and node.x >= min_right_x and node.y <= max_header_y:
                 title = (node.text or node.name).strip()
-                if title and title.lower() not in {"chat_title", "chat-title", "chat title", "聊天标题", "会话标题"}:
+                if (
+                    title
+                    and title.lower() not in {"chat_title", "chat-title", "chat title", "聊天标题", "会话标题"}
+                    and not _STANDALONE_GROUP_COUNT_RE.match(title)
+                ):
                     return title
             for child in node.iter_descendants(include_self=False):
                 if not child.is_visible or not child.has_bounds or id(child) in voip_ids:
@@ -1126,11 +1137,18 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
                 if child.x < min_right_x or child.y > max_header_y:
                     continue
                 ctitle = child.display_text
-                if ctitle and ctitle.lower() not in _HEADER_IGNORE_LABELS:
+                if (
+                    ctitle
+                    and ctitle.lower() not in _HEADER_IGNORE_LABELS
+                    and not _STANDALONE_GROUP_COUNT_RE.match(ctitle)
+                ):
                     return ctitle
         if node.role in {"heading", "title bar"} and node.display_text:
             if node.has_bounds and node.x >= min_right_x and node.y <= max_header_y:
-                if node.display_text.lower() not in _HEADER_IGNORE_LABELS:
+                if (
+                    node.display_text.lower() not in _HEADER_IGNORE_LABELS
+                    and not _STANDALONE_GROUP_COUNT_RE.match(node.display_text)
+                ):
                     return node.display_text
 
     min_button_y = root_y + 36
@@ -1169,10 +1187,13 @@ def read_sibling_header_member_count(root: AtspiNode) -> int | None:
     max_header_y = (messages_y - 1) if messages_y is not None else (root_y + 80)
     voip_ids = _collect_voip_excluded_ids(root)
 
+    min_button_y = root_y + 36
     for node in root.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
-        if node.role not in {"label", "heading", "static", "text"} or "editable" in node.states:
+        if node.role not in {"label", "heading", "static", "text", "push button"} or "editable" in node.states:
+            continue
+        if node.role == "push button" and node.y < min_button_y:
             continue
         if node.x < min_right_x or node.y > max_header_y:
             continue

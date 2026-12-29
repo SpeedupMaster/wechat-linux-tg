@@ -549,6 +549,14 @@ async def run_bridge(config: BridgeConfig) -> None:
     async def _on_bot_reaction(upd: Any) -> None:
         await _dispatch_reaction_update(upd)
 
+    @user.on(events.Raw((types.UpdateNewMessage, types.UpdateNewChannelMessage)))
+    async def _on_user_raw_service(upd: Any) -> None:
+        core.handle_telethon_raw_service_update(upd)
+
+    @bot.on(events.Raw((types.UpdateNewMessage, types.UpdateNewChannelMessage)))
+    async def _on_bot_raw_service(upd: Any) -> None:
+        core.handle_telethon_raw_service_update(upd)
+
     stop_ev = asyncio.Event()
 
     def _request_stop() -> None:

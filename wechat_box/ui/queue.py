@@ -781,10 +781,16 @@ class UIQueue:
 
         if check_selected_row:
             selected_row = read_selected_session_title(root)
-            if selected_row and not any(
-                selected_row == exp.strip() for exp in expected_titles if exp and exp.strip()
-            ):
-                return False
+            if selected_row:
+                clean_exps = [exp.strip() for exp in expected_titles if exp and exp.strip()]
+                exact_sel = any(selected_row == exp for exp in clean_exps)
+                elided_sel = False
+                if not exact_sel and selected_row.endswith(("...", "…")):
+                    prefix = selected_row.rstrip(".…").strip()
+                    if len(prefix) >= 2:
+                        elided_sel = any(exp.startswith(prefix) for exp in clean_exps)
+                if not exact_sel and not elided_sel:
+                    return False
         return True
 
     def _try_reresolve_temporary_target(self, target: dict[str, Any]) -> bool:
@@ -932,7 +938,7 @@ class UIQueue:
         switched_via_session = False
         unique_title = str(target.get("unique_display_title") or "").strip()
         if unique_title:
-            sess_item = find_visible_session_item(root, unique_title)
+            sess_item = find_visible_session_item(root, unique_title, allow_normalized=not is_temp)
             if sess_item is not None and await self._click_node_or_coords(sess_item):
                 root, actual_after_click, matched = await self._poll_header_match(
                     expected_titles,

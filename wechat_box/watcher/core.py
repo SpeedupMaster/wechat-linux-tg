@@ -1369,6 +1369,7 @@ class DBWatcher:
         use_original_grace = msg_type == "image" and self.media_original_grace_s > 0
         base_deadline = time.monotonic() + self.media_wait_timeout
         first_attach_at: float | None = None
+        last_confirmed_sig: tuple[Path, int] | None = None
         delay = 0.05
         full_path: Path | None = None
         thumb_path: Path | None = None
@@ -1385,12 +1386,23 @@ class DBWatcher:
                 if not use_original_grace:
                     break
                 if self._is_confirmed_original_image(data, full_path, thumb_path):
-                    break
+                    try:
+                        cur_sz = int(full_path.stat().st_size)
+                    except OSError:
+                        cur_sz = 0
+                    cur_sig = (full_path, cur_sz)
+                    if cur_sz > 0 and last_confirmed_sig == cur_sig:
+                        break
+                    last_confirmed_sig = cur_sig if cur_sz > 0 else None
+                    await asyncio.sleep(0.025)
+                    continue
+                last_confirmed_sig = None
                 if first_attach_at is None:
                     first_attach_at = now
                     delay = 0.05
                 active_deadline = first_attach_at + self.media_original_grace_s
             else:
+                last_confirmed_sig = None
                 active_deadline = base_deadline
 
             remaining = active_deadline - now

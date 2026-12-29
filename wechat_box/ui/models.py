@@ -181,12 +181,14 @@ def titles_match(
                 continue
             exp_clean = exp.strip()
             if actual_clean == exp_clean:
-                # No extra trailing `(N)` appended beyond `exp_clean` itself (protects nicknames ending in `(2)`).
+                # If `exp_clean` itself ends with `(digits)` (e.g. member nickname `乙(4)`), inline
+                # `"甲、乙(4)"` is ambiguous with a 4-member group `"甲、乙"`, so require external count.
+                ends_with_num_parens = _GROUP_COUNT_CAPTURE_RE.search(exp_clean) is not None
                 if actual_member_count is not None:
                     if expected_member_count is not None and actual_member_count != expected_member_count:
                         continue
                     return True
-                if require_member_count:
+                if require_member_count or ends_with_num_parens:
                     continue
                 return True
 

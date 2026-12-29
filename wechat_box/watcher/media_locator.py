@@ -166,6 +166,10 @@ def evaluate_landed_media_quality(
     if tier in {"preview", "thumb"}:
         return ("preview", False, declared_size, local_size)
     if tier == "hd":
+        if (msg_type or "").strip().lower() == "image":
+            target_orig = hd_size or declared_size
+            if target_orig > 0 and local_size < int(target_orig * 0.90):
+                return ("attach", False, declared_size, local_size)
         return ("original", True, declared_size, local_size)
 
     if (msg_type or "").strip().lower() == "image":
