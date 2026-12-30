@@ -1,6 +1,8 @@
 .git
 .github
 .gitignore
+.artideck
+docs/artideck
 LICENSE
 compose*.yaml
 .venv

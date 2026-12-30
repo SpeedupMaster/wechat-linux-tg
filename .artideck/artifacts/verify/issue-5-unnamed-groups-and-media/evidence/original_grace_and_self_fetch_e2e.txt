@@ -1,8 +1,0 @@
-partial_hd_deferred_sync=True
-grace_final_quality=original
-grace_final_is_original=True
-grace_final_size=60000
-grace_early_exit_under_900ms=True
-self_image_http_fetch_triggered=True
-self_image_delivered_hd_match=True
-echo_guard_blocks_at_20s=True

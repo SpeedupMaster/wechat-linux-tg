@@ -1,7 +1,0 @@
-synthesized_temp_title=甲群名片、乙备注、丙原名、丁群名片、戊原名
-expected_member_count=6
-outbound_temp_send_ok=True
-wrong_member_count_http_status=409
-wrong_member_count_msg_pasted=False
-wrong_member_count_db_rows_added=0
-reresolve_after_rename_ok=True

@@ -38,3 +38,7 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Artideck local artifacts & specs
+.artideck/
+docs/artideck/

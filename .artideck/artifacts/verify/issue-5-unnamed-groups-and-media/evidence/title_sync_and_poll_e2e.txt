@@ -1,9 +1,0 @@
-initial_pending_queued=True
-initial_insert_contact_events=1
-synced_formal_topic_title=👥 新入库正式群
-removed_from_pending_after_sync=True
-telethon_newmessage_filter_result=None
-raw_service_handler_locked=True
-overwrites_while_custom_locked=0
-staged_poll_15s_updates=1
-staged_poll_remark_priority_title=👥 优先群备注
