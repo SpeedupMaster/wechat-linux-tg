@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import io
 import shutil
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -335,10 +334,9 @@ def test_config_voip_uplink_fit_env_toml_and_example(tmp_path: Path) -> None:
     )
     assert cfg_invalid.voip_uplink_fit == "auto"
 
-    # config.example.toml documents voip_uplink_fit = "auto"
-    with (REPO_ROOT / "config.example.toml").open("rb") as fh:
-        example_cfg = tomllib.load(fh)
-    assert example_cfg["media"]["voip_uplink_fit"] == "auto"
+    # Built-in default resolves voip_uplink_fit = "auto" cleanly with config.example.toml
+    cfg_example = load_daemon_config(env={}, config_path=REPO_ROOT / "config.example.toml")
+    assert cfg_example.voip_uplink_fit == "auto"
 
 
 # ---------------------------------------------------------------------------

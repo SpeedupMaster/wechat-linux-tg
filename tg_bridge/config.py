@@ -73,7 +73,7 @@ class BridgeConfig:
     db_path: Path | None = None
     novnc_port: int = 6080
     log_level: str = "INFO"
-    album_window_sec: float = 0.8
+    album_window_sec: float = 1.2
     tg_album_window_sec: float = 0.7
     tg_album_max_wait_sec: float = 2.5
     tg_forward_window_sec: float = 0.4
@@ -81,10 +81,10 @@ class BridgeConfig:
     group_create_min_interval_sec: float = 20.0
     outbox_max_age_sec: float = 24 * 3600
     outbox_max_items: int = 2000
-    outbox_max_retries: int = 0
+    outbox_max_retries: int = 5
     outbox_base_backoff_sec: float = 2.0
-    outbox_max_backoff_sec: float = 300.0
-    outbox_poll_interval_sec: float = 5.0
+    outbox_max_backoff_sec: float = 60.0
+    outbox_poll_interval_sec: float = 1.0
     enrich_links: bool = False
     oa_forum_enabled: bool = True
     oa_cover_photo: bool = True
@@ -104,7 +104,6 @@ class BridgeConfig:
     sticker_pack_title_prefix: str = "微信表情"
     sticker_pack_emoji: str = "😊"
     render_image_cards: bool = False
-    article_proxy: str = ""
     web_app_url: str = ""
     web_app_name: str = ""
     web_app_listen: str = "127.0.0.1:8780"
@@ -267,7 +266,7 @@ def load_config(
         novnc_port=int(_get("NOVNC_PORT", br_sec.get("novnc_port"), "6080")),
         log_level=_get("LOG_LEVEL", _first_val(log_sec.get("level"), br_sec.get("log_level")), "INFO").upper(),
         album_window_sec=float(
-            _get("ALBUM_WINDOW_SEC", _first_val(br_sec.get("album_window_sec"), br_sec.get("album_debounce_s")), "0.8")
+            _get("ALBUM_WINDOW_SEC", _first_val(br_sec.get("album_window_sec"), br_sec.get("album_debounce_s")), "1.2")
         ),
         tg_album_window_sec=float(
             _get(
@@ -302,10 +301,10 @@ def load_config(
         ),
         outbox_max_age_sec=float(_get("OUTBOX_MAX_AGE_SEC", ob_sec.get("max_age_sec"), str(24 * 3600))),
         outbox_max_items=int(_get("OUTBOX_MAX_ITEMS", ob_sec.get("max_items"), "2000")),
-        outbox_max_retries=int(_get("OUTBOX_MAX_RETRIES", ob_sec.get("max_retries"), "0")),
+        outbox_max_retries=int(_get("OUTBOX_MAX_RETRIES", ob_sec.get("max_retries"), "5")),
         outbox_base_backoff_sec=float(_get("OUTBOX_BASE_BACKOFF_SEC", ob_sec.get("base_backoff_s"), "2.0")),
-        outbox_max_backoff_sec=float(_get("OUTBOX_MAX_BACKOFF_SEC", ob_sec.get("max_backoff_s"), "300.0")),
-        outbox_poll_interval_sec=float(_get("OUTBOX_POLL_INTERVAL_SEC", ob_sec.get("poll_interval_s"), "5.0")),
+        outbox_max_backoff_sec=float(_get("OUTBOX_MAX_BACKOFF_SEC", ob_sec.get("max_backoff_s"), "60.0")),
+        outbox_poll_interval_sec=float(_get("OUTBOX_POLL_INTERVAL_SEC", ob_sec.get("poll_interval_s"), "1.0")),
         enrich_links=_get("ENRICH_LINKS", br_sec.get("enrich_links"), "0").lower() in ("1", "true", "yes", "on"),
         oa_forum_enabled=_get("OA_FORUM_ENABLED", br_sec.get("oa_forum_enabled"), "1").lower()
         in ("1", "true", "yes", "on"),
@@ -376,7 +375,6 @@ def load_config(
         sticker_pack_emoji=_get("STICKER_PACK_EMOJI", br_sec.get("sticker_pack_emoji"), "😊") or "😊",
         render_image_cards=_get("RENDER_IMAGE_CARDS", br_sec.get("render_image_cards"), "1").lower()
         in ("1", "true", "yes", "on"),
-        article_proxy=_get("ARTICLE_PROXY", br_sec.get("article_proxy"), "").strip(),
         web_app_url=_get(
             "WEB_APP_URL",
             _first_val(merged_env.get("READER_URL"), br_sec.get("web_app_url"), br_sec.get("reader_url")),

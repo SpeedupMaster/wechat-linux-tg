@@ -792,7 +792,6 @@ class HistoryWebController:
         try:
             raw, ct, _ = await _fetch_public_bytes(
                 clean,
-                proxy=str(self.core.config.article_proxy or "").strip(),
                 max_bytes=6 * 1024 * 1024,
                 accept="image/*,*/*;q=0.5",
             )

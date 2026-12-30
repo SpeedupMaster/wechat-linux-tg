@@ -8,7 +8,6 @@ Features:
 - Pre-fetches Xiaohongshu (`xhslink.com`, `xiaohongshu.com`, `rednote.com`) mobile note pages while
   `xsec_token` is fresh, extracting `window.__INITIAL_STATE__` text, author, non-expiring `xhscdn.com`
   HD image URLs, and H.264 MP4 stream URLs into `Store.save_cached_article`.
-- Supports an independent `article_proxy` (`http://`, `https://`, `socks5://`, `socks5h://`).
 """
 from __future__ import annotations
 
@@ -386,12 +385,10 @@ class SocialLinkFetcher:
         self,
         store: Store,
         *,
-        article_proxy: str = "",
         http_client: httpx.AsyncClient | None = None,
         timeout: float = 10.0,
     ) -> None:
         self.store = store
-        self.article_proxy = (article_proxy or "").strip()
         self._external_http = http_client is not None
         self._http = http_client
         self._timeout = timeout
@@ -399,14 +396,11 @@ class SocialLinkFetcher:
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None:
-            kw: dict[str, Any] = {
-                "follow_redirects": False,
-                "timeout": httpx.Timeout(self._timeout, connect=6.0),
-                "headers": {"User-Agent": MOBILE_IOS_UA},
-            }
-            if self.article_proxy:
-                kw["proxy"] = self.article_proxy
-            self._http = httpx.AsyncClient(**kw)
+            self._http = httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(self._timeout, connect=6.0),
+                headers={"User-Agent": MOBILE_IOS_UA},
+            )
         return self._http
 
     async def close(self) -> None:
@@ -433,7 +427,7 @@ class SocialLinkFetcher:
             if self._external_http:
                 _, ssrf_err, _ = validate_public_url(cur)
             else:
-                _, ssrf_err, _ = await _resolve_public_url(cur, via_proxy=bool(self.article_proxy))
+                _, ssrf_err, _ = await _resolve_public_url(cur, via_proxy=False)
             if ssrf_err:
                 raise ValueError(f"SSRF-blocked URL: {ssrf_err}")
             if callable(stop_when) and stop_when(cur) and not fetch_body:

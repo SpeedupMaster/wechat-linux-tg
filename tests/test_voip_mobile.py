@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -103,10 +102,9 @@ def test_config_uplink_orientation_and_auto_fit_defaults(tmp_path: Path) -> None
     assert cfg_bad.voip_uplink_orientation == "portrait"
     assert cfg_bad.voip_uplink_fit == "auto"
 
-    with (REPO_ROOT / "config.example.toml").open("rb") as fh:
-        example = tomllib.load(fh)
-    assert example["media"]["voip_uplink_orientation"] == "portrait"
-    assert example["media"]["voip_uplink_fit"] == "auto"
+    cfg_example = load_daemon_config(env={}, config_path=REPO_ROOT / "config.example.toml")
+    assert cfg_example.voip_uplink_orientation == "portrait"
+    assert cfg_example.voip_uplink_fit == "auto"
 
 
 @pytest.mark.parametrize(

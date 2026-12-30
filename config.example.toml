@@ -1,164 +1,51 @@
 # ==============================================================================
-# wechat-linux-tg 运行参数配置模板 (config.example.toml)
+# wechat-linux-tg 精简运行参数配置模板 (config.example.toml)
+# 仅保留日常常用偏好项；容器路径、防风控抖动、SQLCipher 监听、防抖窗口、重传队列与
+# 音视频底层参数均已内置合理默认值（如需微调仍可按对应键名或环境变量手动覆盖）。
 # ==============================================================================
 
-[wechat_box]
-# 虚拟桌面与微信运行路径
-display = ":1"
-geometry = "1280x800"
-wechat_bin = "/opt/wechat/wechat"
-wechat_home = "/var/lib/wechat"
-
-# Unix Socket 内部通信与只读密钥缓存（0600 权限）
-sock_path = "/run/wxbridge/wechatd.sock"
-token_file = "/run/wxbridge/token"
-staging_dir = "/run/wxbridge/staging"
-db_keys_path = "/var/lib/wechat/db_keys.json"
-
-# 启用 WECHAT_PROXY 时绕过 tun2socks 的内网网段
-proxy_bypass_cidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
-
-[ui]
-# 单锁串行 UI 队列单层微抖动参数（毫秒），模拟自然键鼠节奏避免风控异常
-min_jitter_ms = 25
-max_jitter_ms = 55
-search_wait_ms = 220
-mention_popup_wait_ms = 250
-
-# 防发错群二次核验：切换会话后必须核验右侧聊天顶栏标题，不一致立即中止并返回 target_mismatch
-strict_title_verify = true
-title_verify_retries = 3
-title_verify_interval_ms = 200
-
-# 点击发送后等待 SQLCipher 数据库出现新增 is_sender=1 外发记录的超时（秒）
-db_confirm_timeout_s = 12.0
-send_timeout_s = 30.0
-
-[watcher]
-# SQLite WAL 变更轮询兜底间隔（秒，配合 Linux inotify 亚秒级触发）
-wal_poll_interval_s = 0.5
-# 首次扫码/建库默认从 MAX(local_id) 高水位起步，防止历史消息触发 TG FloodWait
-start_from_high_watermark = true
-# 环形事件表容量（用于 SSE after=<cursor> 断线续传）
-event_ring_capacity = 10000
-
-[media]
-# 收到媒体消息后等待微信自动落盘 .dat/文件的非阻塞退避间隔（秒）
-wait_backoff_s = [0.5, 1.0, 2.0, 4.0, 6.0]
-max_wait_s = 15.0
-# 普通图片（.dat）先落盘但尚未达到原图体积时，额外异步等待高清原图（_h.dat）落盘的宽限期（秒；0 表示关闭，保持现有行为）
-original_grace_s = 0.0
-# 允许对手机等其他设备同步到桌面微信的自发图片（is_sender=true，含单图与相册）主动触发原图下载（默认关闭，保留出站回显防循环保护）
-auto_fetch_self_images = false
-# 超过微信自动下载阈值的超大文件回退发送高清缩略图与体积提示
-auto_download_fallback_mb = 50
-# SILK v3 -> Telegram Opus 语音条码率
-silk_opus_bitrate = "32k"
-# Telegram -> 微信原生「按住说话」语音条（通过容器内用户态 PulseAudio 虚拟麦克风，需微信 >= 4.1.13）
-native_voice_out = true
-# 原生语音条最大总时长（秒）：<= 120s 自动按 58s 切片发原生语音条；超长录音或旧版微信自动回退为 .m4a 音频文件秒发
-native_voice_max_s = 120.0
-# 单聊实时视频通话画质档位："240p"（别名 "eco"，426×240@12fps / 竖屏 240×426@12fps，极致省 CPU/内存，适合 1 核共享小鸡）、"360p"（默认 640×360@15fps，适合 1~2 核低配 VPS）、"480p"（854×480@20fps）、"720p"（1280×720@24fps，适合 2~4 核高性能 CPU）
-voip_video_quality = "360p"
-# 视频通话横竖屏自动适配：true 时自动跟随微信通话窗口及画面信箱黑边切换 9:16 竖屏（240×426 / 360×640 / 480×854 / 720×1280；480p/720p 下自动扩展虚拟画布高度）与 16:9 横屏，消除手机接看黑边
-voip_video_auto_orientation = true
-# Telegram 上行摄像头 → 微信虚拟摄像头的输出方向：
-#   "portrait"（默认，9:16 竖屏 240×426 / 360×640 / 480×854 / 720×1280，适合微信对方用手机全屏观看）
-#   "landscape"（旧版横屏 426×240 / 640×480 / 1280×720，适合对方用电脑微信，或微信不接受竖屏摄像头时回退）
-voip_uplink_orientation = "portrait"
-# 上行画面适配策略："auto"（默认：TG 画面与虚拟摄像头同为竖屏/横屏时裁切填满，方向不一致时加黑边保留全画面）、
-#   "crop"（总是等比放大并居中裁切）或 "pad"（总是等比缩放加黑边）
-voip_uplink_fit = "auto"
-
 [bridge]
-# 路由模式：groups（独立普通群，不占 500 超级群配额，支持升级超级群自动迁移）或 topics（单超级群多话题）
+# 路由模式："groups"（独立普通群，默认）或 "topics"（单超级群多话题，亦可用 /mode 切换）
 mode = "groups"
-data_dir = "/app/data"
-db_path = "/app/data/bridge.db"
 # 私聊 / 群聊对应的 Telegram 群名或话题名模板（{name} = 微信备注名/昵称/群名）
 title_direct = "{name}"
 title_group = "👥 {name}"
-# 自动新建独立群之间的最小限速间隔（秒），防止瞬间批量建群触发 Telegram FloodWait
-group_create_min_interval_sec = 20.0
-# 连续图片/视频相册聚合窗口（秒）：微信 -> Telegram 收信相册防抖与 Telegram -> 微信批量粘贴外发防抖
-album_debounce_s = 1.2
-tg_album_debounce_s = 0.7
-tg_album_max_wait_s = 2.5
-# Telegram 原生 Forward 多选转发防抖合并窗口（秒）：回查 WCDB 还原原文件/链接卡片，并将 2 条及以上转发整理为合并聊天记录文本 + 批量媒体
-tg_forward_debounce_s = 0.4
-tg_forward_max_wait_s = 2.5
-# 微信意外掉线后拟人随机延迟自动重新登录一次（默认关闭；需在手机微信开启「自动登录该设备」）
-# 防风控保护：检测到账号在另一台电脑登录时自动跳过防互踢；单次掉线仅尝试一次，失败或需扫码立即停止；内置 1 小时持久化冷却
-auto_relogin = false
-auto_relogin_delay_min = 45
-auto_relogin_delay_max = 180
-auto_relogin_timeout_seconds = 60
-auto_relogin_cooldown_seconds = 3600
-# 公众号（gh_*）优先走 /oaforum 聚合话题群，防止新建大量独立群
-oa_forum_enabled = true
-# 公众号文章与带封面的分享链接优先拉取原始高清封面图直出图文卡片（失败自动无损回退 HTML 链接卡）
-oa_cover_photo = true
-# 微信风格 Pillow 高清图片卡片（横版分享链接/小程序、49/19 合并转发记录、个人/公众号名片、转账与红包领完原地变暗）
-render_image_cards = true
-# 可选：内置轻量阅读器、视频播放器与微信朋友圈 Mini App 公网 HTTPS 地址（如通过 Cloudflare Tunnel 转发本机 127.0.0.1:8780；留空则不启动 HTTP 监听）
-web_app_url = ""
-# 可选：在 @BotFather 创建的 Telegram Mini App 短名（配置后优先生成 t.me/<bot>/<short_name>?startapp=... 内嵌打开）
-web_app_name = ""
-web_app_listen = "127.0.0.1:8780"
 # 忽略不桥接的系统微信会话 ID 列表
 skip_threads = ["weixin"]
-# 是否将 Telegram 发出的常见 Unicode Emoji 反向转为微信自带小黄脸代码（如 🙂 -> [微笑]）
-emoji_to_wechat = false
-# 微信表情自动归集为 Telegram Sticker Pack："off"（关闭，仅手动 /addsticker）、"direct"（仅私聊自动归集）、"all"（私聊+群聊全部归集）
-sticker_pack_auto = "off"
-sticker_pack_title_prefix = "微信表情"
-sticker_pack_emoji = "😊"
-# 微信语音消息在 Telegram 底部默认附带「📝 转文字」按钮（点击触发官方微信原生右键转文字并监听 WCDB Field 5 回填；已转写语音直接内联展示）
-voice_stt_button = true
-# 收到微信语音消息时趁气泡仍在当前聊天可视区底部自动触发原生「转文字」回填（并自动抑制桌面切窗产生的被动 TG 已读同步）：
-#   "off"（关闭，仅手动点击按钮）、"direct"（仅私聊自动转）、"non_muted"（默认，私聊 + 未免打扰群自动转）、"all"（私聊 + 全部群聊自动转）
+
+# 体验与功能偏好
+# 使用 Pillow 渲染 800px 微信风格高清分享卡片（链接/小程序/合并转发/名片/转账红包）
+render_image_cards = true
+# 收到微信语音时自动触发官方原生转文字："off" / "direct" / "non_muted"（默认）/ "all"
 voice_stt_auto = "non_muted"
-# 视频号（49/51 finderFeed）作品使用 ISAAC-64 实时流式解密，在 Telegram 内直出可播放 MP4 视频与多图相册（超限或过期无损回退封面卡）
-channels_video_inline = true
-channels_max_inline_mb = 50
-# 同步微信「消息免打扰」会话静默投递（群内收到 @我 / @所有人 自动破除静默响铃）与「手机微信已读自动消除 TG 未读红点」（监听 session.db）
-sync_wechat_mute = true
-sync_read_to_tg = true
-# Telegram 回复消息发往微信时优先触发微信原生右键「引用」（生成 49/57 可点击灰色引用块；滚出可视区自动无损降级为文本引用前缀）
-native_quote_reply = true
-# 在 Telegram 中删除单条自发消息（含手机微信发出同步到 TG 的消息）时自动联动撤回微信消息（批量清历史不触发）
-auto_revoke_on_delete = true
-# 在 Telegram 中编辑 2 分钟撤回窗口内的自发纯文本消息时，单锁原子撤回原消息并重发修改后内容（链接预览附加不误触发）
-auto_replace_on_edit = true
-# 给桥接消息点 👋 表情回应（或回复消息发 /pat）自动触发微信原生「拍一拍」
-pat_on_reaction = true
-# 撤回成功「↩️ 已从微信撤回」静默提示自动清理秒数
-recall_notice_ttl_s = 5.0
-# 单聊实时音视频通话：辅助 TG 小号呼叫主人 Telegram 原生电话的响铃等待超时（秒）
-call_ring_timeout_s = 55
-# 朋友圈实时点赞/评论互动通知推送到 Bot 私聊后的自动清理秒数（设为 -1 则永久保留）
-moment_notice_ttl_s = 3600.0
-# Telegram -> 微信发送地理位置坐标基准、逆地理编码与微信内腾讯地图一键导航短链：
-# location_coord_system = "gcj02"（默认，适配 iOS Apple Maps 及国内火星坐标底图）或 "wgs84"（国际标准 GPS 坐标，国内自动纠偏至 GCJ-02）
+# 将 TG 发出的常见 Unicode Emoji 反向转为微信小黄脸代码（如 🙂 -> [微笑]）
+emoji_to_wechat = false
+# 微信表情自动归集到 TG 贴纸包："off"（仅手动 /addsticker）/ "direct" / "all"
+sticker_pack_auto = "off"
+# 微信掉线后自动重登一次（需手机开启「自动登录该设备」，内置防互踢与 1 小时冷却）
+auto_relogin = false
+
+# 可选：内置轻量阅读器与微信朋友圈 Telegram Mini App（留空则不启动 HTTP 服务）
+web_app_url = ""
+web_app_name = ""
+# 如通过可选 cloudflared 模块或宿主机反代暴露，请改为 "0.0.0.0:8780"
+web_app_listen = "127.0.0.1:8780"
+
+# 可选：TG 发送地理位置坐标基准（"gcj02" 或 "wgs84"）及国内高精度逆地理编码 Key（留空免 Key 走 OSM）
 location_coord_system = "gcj02"
-# 纯坐标定位针自动补全中文地标名与省市区门牌（免 Key 默认走 OpenStreetMap Nominatim + 24h LRU 缓存；选填腾讯位置服务或高德 Key 可获国内高精度商户 POI）
-location_reverse_geocode = true
-location_map_link = true
 tencent_map_key = ""
 amap_key = ""
 
-[outbox]
-# Telegram 出站持久队列（tg_outbox）重试退避参数
-max_retries = 5
-base_backoff_s = 2.0
-max_backoff_s = 60.0
-poll_interval_s = 1.0
-
-[transfer]
-# Telethon MTProto 多连接并发大文件传输参数（512 KiB × 4~8）
-chunk_size_kb = 512
-parallel_connections = 6
+[media]
+# 单聊实时视频通话画质："240p" / "360p"（默认）/ "480p" / "720p"
+voip_video_quality = "360p"
+# TG -> 微信使用虚拟麦克风发送原生「按住说话」语音条（false 则发 .m4a 音频文件）
+native_voice_out = true
+# 普通图片（.dat）先落盘时，额外异步等待高清原图（_h.dat）落盘的宽限秒数（0 表示关闭）
+original_grace_s = 0.0
+# 允许对手机等其他设备同步来的自发图片主动触发原图下载
+auto_fetch_self_images = false
 
 [logging]
+# 双容器日志级别："DEBUG" / "INFO" / "WARNING" / "ERROR"
 level = "INFO"
-format = "text"

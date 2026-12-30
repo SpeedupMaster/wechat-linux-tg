@@ -315,7 +315,7 @@ async def test_history_web_ext_avatar_cap_and_singleflight_media_load(tmp_path: 
     class _FakeCore:
         def __init__(self) -> None:
             self.store = store
-            self.config = SimpleNamespace(tg_bot_token=bot_token, article_proxy="")
+            self.config = SimpleNamespace(tg_bot_token=bot_token)
             self.wechat = _FakeWechat()
             self.moments = SimpleNamespace(self_wxid="wxid_self", self_nickname="Me")
             self._contacts: dict[str, Any] = {}

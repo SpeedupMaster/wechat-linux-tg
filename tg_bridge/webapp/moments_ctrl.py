@@ -836,11 +836,10 @@ class MomentsWebController:
         }
 
     async def resolve_share_link(self, raw_url: str, *, eid: str = "", ticket: str = "") -> dict[str, Any]:
-        proxy = str(self.core.config.article_proxy or "").strip()
         resolve_fn = _get_resolve_public_url()
         fetch_fn = _get_fetch_public_bytes()
 
-        clean_url, err, _ = await resolve_fn(raw_url, via_proxy=bool(proxy))
+        clean_url, err, _ = await resolve_fn(raw_url, via_proxy=False)
         if err:
             raise ValueError(err)
 
@@ -853,7 +852,6 @@ class MomentsWebController:
         try:
             body, ct, final_url = await fetch_fn(
                 clean_url,
-                proxy=proxy,
                 max_bytes=_MOMENT_SHARE_HTML_MAX_BYTES,
             )
             if not ct or "html" in ct or "xml" in ct or "text/" in ct:
@@ -876,7 +874,6 @@ class MomentsWebController:
             with contextlib.suppress(Exception):
                 img_raw, _, _ = await fetch_fn(
                     cover_url,
-                    proxy=proxy,
                     max_bytes=_MOMENT_SHARE_COVER_MAX_BYTES,
                     referer=final_url,
                     accept="image/*,*/*;q=0.5",
@@ -2122,12 +2119,10 @@ class MomentsWebController:
             return _cached_binary_response(request, cached[0], cached[1], cache_control="private, max-age=1800")
 
         cover_url, referer = entry
-        proxy = str(self.core.config.article_proxy or "").strip()
         fetch_fn = _get_fetch_public_bytes()
         try:
             raw, ct, _ = await fetch_fn(
                 cover_url,
-                proxy=proxy,
                 max_bytes=_MOMENT_SHARE_COVER_MAX_BYTES,
                 referer=referer,
                 accept="image/*,*/*;q=0.5",

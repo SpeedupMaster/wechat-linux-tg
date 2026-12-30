@@ -180,13 +180,12 @@ class BridgeCore(
         )
         self.social = SocialLinkFetcher(
             store,
-            article_proxy=config.article_proxy,
             http_client=link_http_client,
         )
         self.geocoder = geocoder or ReverseGeocoder(
             tencent_map_key=config.tencent_map_key,
             amap_key=config.amap_key,
-            proxy=config.article_proxy or config.tg_proxy,
+            proxy=config.tg_proxy,
         )
         self.reader = ReaderServer(
             store,
@@ -297,13 +296,10 @@ class BridgeCore(
         if self.link_http_client is not None:
             return self.link_http_client
         if self._shared_http_client is None:
-            kw: dict[str, Any] = {
-                "follow_redirects": True,
-                "timeout": httpx.Timeout(15.0, connect=8.0),
-            }
-            if self.config.article_proxy:
-                kw["proxy"] = self.config.article_proxy
-            self._shared_http_client = httpx.AsyncClient(**kw)
+            self._shared_http_client = httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(15.0, connect=8.0),
+            )
         return self._shared_http_client
 
     def _mark_user_authorized(self) -> None:

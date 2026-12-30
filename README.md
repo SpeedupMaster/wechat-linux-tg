@@ -278,51 +278,37 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `TG_BOT_TOKEN` | *必填* | Telegram Bot Token（从 `@BotFather` 获取） |
 | `TG_PROXY` | *空（直连）* | `tg-bridge` 连接 Telegram 的代理，支持 `socks5://user:pass@host:port` 或 `http://host:port` |
 | `WECHAT_PROXY` | *空（直连）* | `wechat-box` 容器网卡层透明 SOCKS5 代理（`socks5://[user:pass@]host:port`），由 `hev-socks5-tunnel` 接管 |
-| `ARTICLE_PROXY` | *空（直连）* | 小红书笔记预取、朋友圈分享链接抓取与抖音/B站短链解析专用代理（支持 `http://`、`https://`、`socks5://`） |
 | `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
+| `WECHAT_HOSTNAME` | `wechat-linux` | 可选：自定义微信「登录设备管理」显示的容器主机名（仅限英文字母、数字与连字符 `-`），固定后重建容器不会变为随机容器 ID |
 | `WECHAT_V4L2_DEVICE` | *空（仅下行看对方）* | 可选宿主机 `v4l2loopback` 虚拟摄像头设备（如 `/dev/video0`），开启后支持把 TG 摄像头画面实时注入微信视频通话上行 |
 | `WECHAT_DAT_AES_KEY` | *空（自动只读提取）* | 可选：Linux 微信 4.x `V4 V2` `.dat` 图片解密的 16 字节 AES-128-ECB 密钥手动兜底（填 16 位 ASCII 或 32 位十六进制；留空时由 `KeyExtractor` 自动从只读进程内存提取并以 `0600` 缓存） |
 | `TZ` | `Asia/Shanghai` | 双容器系统时区 |
 | `WECHAT_DEB_URL` | *空（按架构自动选择）* | 本地源码构建（`compose.build.yaml`）时可选自定义的官方微信 `.deb` 地址；留空则按架构自动下载 `WeChatLinux_x86_64.deb` 或 `WeChatLinux_arm64.deb` |
 | `WECHAT_DEB_SHA256` | *空* | 本地源码构建时可选的微信 `.deb` 包 `SHA-256` 完整性校验值 |
+| `CLOUDFLARE_TUNNEL_TOKEN` | *空（可选不启用）* | 可选：配合 `compose.yaml` 中 `cloudflared` 模块（`profiles: [cloudflare]`）将内置阅读器 / 朋友圈 Mini App 免开放端口暴露为 HTTPS |
 
 ### 2. `config.toml` 功能与运行参数
 
-`./setup.sh` 会在项目根目录生成带完整中文注释的 `config.toml`（完整字段见 [`config.example.toml`](./config.example.toml)），修改后执行 `docker compose restart` 即可生效。常用参数如下：
+`./setup.sh` 会在项目根目录生成精简的 `config.toml`（仅保留常用偏好项，容器路径、防风控抖动、防抖窗口、重传队列与底层音视频参数均已内置合理默认值，如需微调仍可按原键名手动覆盖；模板见 [`config.example.toml`](./config.example.toml)），修改后执行 `docker compose restart` 即可生效。常用参数如下：
 
 | `config.toml` 键名 | 默认值 | 功能说明 |
 | :--- | :--- | :--- |
 | `bridge.mode` | `"groups"` | 默认路由模式：`"groups"`（独立普通群）或 `"topics"`（单超级群多话题，也可在 TG 用 `/mode` 实时切换） |
+| `bridge.title_direct` / `title_group` | `"{name}"` / `"👥 {name}"` | 私聊与群聊对应的 Telegram 群名/话题名模板 |
+| `bridge.skip_threads` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
 | `bridge.render_image_cards` | `true` | 使用 Pillow 渲染 800px 微信风格分享链接、合并转发、名片、转账与红包高清图片卡 |
-| `bridge.oa_cover_photo` | `true` | 公众号文章与带封面链接优先拉取高清封面图直出图文消息（失败无损回退 HTML 卡片） |
-| `media.native_voice_out` | `true` | 开启 Telegram → 微信 PulseAudio 虚拟麦克风原生「按住说话」语音条 |
-| `media.native_voice_max_s` | `120.0` | 原生语音条最大总秒数（`≤ 120s` 按 `58s` 自动切片，超出回退 `.m4a` 文件秒发） |
-| `bridge.voice_stt_button` | `true` | 收到的微信语音条默认附带 `[📝 转文字]` 按钮，触发官方桌面微信原生语音转文字并回填结果 |
 | `bridge.voice_stt_auto` | `"non_muted"` | 收到语音趁气泡在可视区底部后台自动触发原生转文字：`"off"` / `"direct"` / `"non_muted"`（私聊+未免打扰群）/ `"all"`（自动抑制桌面切窗导致的 TG 被动消红点） |
-| `bridge.channels_video_inline` | `true` | `49/51` 视频号作品经 `ISAAC-64` 解密在 TG 直出可播放 MP4 视频与多图相册（`channels_max_inline_mb` 默认 `50`） |
-| `bridge.sync_wechat_mute` | `true` | 同步微信「消息免打扰」会话以 `silent=True` 静默投递（群内 `@我` / `@所有人` 自动恢复响铃） |
-| `bridge.sync_read_to_tg` | `true` | 手机微信阅读消息清零 `session.db` 未读数后，自动消除对应 TG 群组或子话题的未读红点 |
-| `bridge.native_quote_reply` | `true` | TG 回复消息优先触发微信右键原生 `49/57` 引用块，滚出可视区自动无损降级为文本引用前缀 |
-| `bridge.auto_replace_on_edit` | `true` | 在 TG 编辑 2 分钟撤回时限内的自发纯文本消息时，自动单锁撤回原消息并重发新内容 |
-| `bridge.pat_on_reaction` | `true` | 给桥接消息点 `👋` Emoji Reaction 时自动触发微信原生「拍一拍」 |
-| `media.voip_video_quality` | `"360p"` | 单聊实时视频通话画质档位：`"240p"`（`"eco"`，`12fps`）、`"360p"`（`15fps`）、`"480p"`（`20fps`）或 `"720p"`（`24fps`） |
-| `media.voip_video_auto_orientation` | `true` | 自动跟随微信通话窗口横竖比例切换 `9:16` 竖屏 / `16:9` 横屏，通话中窗口变形实时无缝重配 |
-| `bridge.call_ring_timeout_s` | `55` | 单聊原生音视频电话振铃等待超时秒数（超时未接自动双向挂断） |
-| `bridge.moment_notice_ttl_s` | `3600.0` | 朋友圈实时点赞/评论互动通知推送至 Bot 私聊后的自动销毁秒数（设为 `-1` 则永久保留） |
-| `bridge.auto_revoke_on_delete` | `true` | 在 TG 删除单条自己发出的消息时自动联动撤回对应微信消息 |
-| `bridge.recall_notice_ttl_s` | `5.0` | 撤回成功后「`↩️ 已从微信撤回`」提示在 TG 自动销毁的秒数 |
 | `bridge.emoji_to_wechat` | `false` | 将 TG 发出的常见 Unicode Emoji（如 `🙂`）反向转换为微信小黄脸代码（`[微笑]`） |
 | `bridge.sticker_pack_auto` | `"off"` | 收到微信表情自动归集至 TG 贴纸包策略：`"off"`（仅手动 `/addsticker`）、`"direct"`（仅私聊）、`"all"`（全部） |
-| `bridge.album_debounce_s` | `1.2` | 连续收到多张微信图片/视频合并为单个 TG 相册的聚合等待窗口（秒） |
-| `bridge.tg_album_debounce_s` | `0.7` | Telegram 多图/视频相册批量粘贴发往微信的聚合防抖窗口（秒；`tg_album_max_wait_s` 默认 `2.5`） |
-| `bridge.tg_forward_debounce_s` | `0.4` | Telegram 原生 Forward 多选转发合并整理与原消息还原防抖窗口（秒；`tg_forward_max_wait_s` 默认 `2.5`） |
 | `bridge.auto_relogin` | `false` | 微信掉线后拟人随机延迟（`45~180s`）自动点击「进入微信」重登一次（需手机开启「自动登录该设备」；防顶号跳过、失败不循环、内置 `3600s` 持久化冷却） |
-| `bridge.skip_threads` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
 | `bridge.web_app_url` | `""` | 内置轻量阅读器与微信朋友圈 Mini App 公网 HTTPS 根地址（留空则不启动 HTTP 服务，零内存/零端口开销） |
 | `bridge.web_app_name` | `""` | 在 `@BotFather` 创建的 Telegram Mini App 短名（配置后支持 TG 内嵌一键弹窗阅读与浏览朋友圈） |
-| `bridge.web_app_listen` | `"127.0.0.1:8780"` | 内置阅读器在 `tg-bridge` 容器内的监听地址（若需映射宿主机端口反代，可在 `compose.override.yaml` 暴露 `127.0.0.1:8780:8780` 并设为 `"0.0.0.0:8780"`） |
-| `wechat_box.geometry` | `"1280x800"` | 容器内 `Xtigervnc` 与 Openbox 固定虚拟桌面分辨率 |
-| `wechat_box.proxy_bypass_cidrs` | 内网网段列表 | 启用 `WECHAT_PROXY` 时直连绕过 `tun2socks` 的 CIDR 列表 |
+| `bridge.web_app_listen` | `"127.0.0.1:8780"` | 内置阅读器在 `tg-bridge` 容器内的监听地址（若使用可选 `cloudflared` 模块或映射宿主机端口反代，请设为 `"0.0.0.0:8780"`；映射宿主机端口时另在 `compose.override.yaml` 暴露 `127.0.0.1:8780:8780`） |
+| `bridge.location_coord_system` | `"gcj02"` | TG 发送地理位置坐标基准（`"gcj02"` 或 `"wgs84"`）；可选配 `tencent_map_key` / `amap_key` 提升国内商户逆地理编码精度（留空默认走 OSM） |
+| `media.voip_video_quality` | `"360p"` | 单聊实时视频通话画质档位：`"240p"`（`"eco"`，`12fps`）、`"360p"`（`15fps`）、`"480p"`（`20fps`）或 `"720p"`（`24fps`） |
+| `media.native_voice_out` | `true` | 开启 Telegram → 微信 PulseAudio 虚拟麦克风原生「按住说话」语音条（`false` 则发 `.m4a` 音频文件） |
+| `media.original_grace_s` | `0.0` | 普通图片先落盘时额外异步等待高清原图（`_h.dat`）的宽限秒数（`0` 表示关闭） |
+| `media.auto_fetch_self_images` | `false` | 允许对手机等其他设备同步来的自发图片主动触发原图下载 |
 | `logging.level` | `"INFO"` | 双容器日志级别（`"DEBUG"` / `"INFO"` / `"WARNING"` / `"ERROR"`） |
 
 ### 3. 可选：内置轻量阅读器与微信朋友圈 Telegram Mini App
@@ -333,6 +319,10 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 - **抖音 / 哔哩哔哩官方无登录内嵌播放**（`/read/<aid>`）：自动展开短链并渲染响应式全屏官方播放器。
 - **`49/19` 合并转发记录在线浏览**（`/history/<hid>`）：基于 `initData` / HMAC 签名与短期票据鉴权，完整还原微信原生合并转发界面（起止日期副标题、发送者真实头像/首字彩标、`昵称 (备注)`、右对齐时间、嵌套记录整页跳转栈，以及本地已缓存图片灯箱、`206 Range` 视频流播与文件下载），卡片底部自动附带「`📜 查看聊天记录`」按钮。
 - **Telegram Mini App 内嵌打开**：若同时在 `@BotFather`（`/newapp`）为该 Bot 绑定了同域名的 Mini App 并将短名填入 `web_app_name`，所有朋友圈、阅读与聊天记录按钮将升级为 `https://t.me/<bot>/<short_name>?startapp=...` 链接，在 Telegram 客户端内直接丝滑弹出，无需跳出外部浏览器。
+- **内置可选 Cloudflare Tunnel 模块**：[`compose.yaml`](./compose.yaml) 已内置标记为可选（`profiles: [cloudflare]`）的 `cloudflared` 服务（默认 `docker compose up -d` 不会启动，零资源占用）。如需免开放宿主机端口直接暴露 HTTPS：
+  1. 在 Cloudflare Zero Trust Dashboard 创建 Tunnel，添加 Public Hostname 指向 `http://tg-bridge:8780`；
+  2. 在 `config.toml` 设置 `bridge.web_app_url = "https://read.example.com"` 与 `bridge.web_app_listen = "0.0.0.0:8780"`；
+  3. 在 `.env` 填入 `CLOUDFLARE_TUNNEL_TOKEN`，执行 `docker compose --profile cloudflare up -d`（或在 `.env` 取消 `# COMPOSE_PROFILES=cloudflare` 注释后直接 `docker compose up -d`）。
 
 ### 4. 单聊视频通话画质档位、横竖屏自适应与双向摄像头（`v4l2loopback`）
 

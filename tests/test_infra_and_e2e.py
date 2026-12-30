@@ -61,13 +61,14 @@ def test_env_and_config_examples() -> None:
         "TG_BOT_TOKEN",
         "TG_PROXY",
         "WECHAT_PROXY",
-        "ARTICLE_PROXY",
         "NOVNC_PORT",
+        "WECHAT_HOSTNAME",
         "WECHAT_V4L2_DEVICE",
         "WECHAT_DAT_AES_KEY",
         "TZ",
         "WECHAT_DEB_URL",
         "WECHAT_DEB_SHA256",
+        "CLOUDFLARE_TUNNEL_TOKEN",
     }
     assert env_keys == expected_env_keys, (
         f".env.example keys mismatch (must contain only secrets, proxies & host/build params): "
@@ -75,8 +76,9 @@ def test_env_and_config_examples() -> None:
     )
 
     cfg = tomllib.loads((REPO_ROOT / "config.example.toml").read_text(encoding="utf-8"))
-    for section in ("wechat_box", "ui", "watcher", "media", "bridge", "outbox", "transfer", "logging"):
-        assert section in cfg, f"Missing [{section}] in config.example.toml"
+    assert set(cfg.keys()) == {"bridge", "media", "logging"}, (
+        f"config.example.toml should expose only user-facing sections, got: {sorted(cfg.keys())}"
+    )
 
     # Zero overlap: secrets/proxies/host vars in .env.example must not be duplicated in config.example.toml
     flat_toml_keys = {f"{sec}.{k}" for sec, vals in cfg.items() if isinstance(vals, dict) for k in vals}
@@ -91,17 +93,36 @@ def test_env_and_config_examples() -> None:
     ):
         assert forbidden_dup not in flat_toml_keys, f"Duplicate setting {forbidden_dup} found in config.example.toml"
 
-    assert cfg["ui"]["strict_title_verify"] is True
-    assert cfg["ui"]["min_jitter_ms"] < cfg["ui"]["max_jitter_ms"]
-    assert cfg["watcher"]["start_from_high_watermark"] is True
-    assert len(cfg["media"]["wait_backoff_s"]) >= 3
-    assert cfg["media"]["voip_video_quality"] == "360p"
-    assert cfg["media"]["voip_video_auto_orientation"] is True
-    assert cfg["bridge"]["call_ring_timeout_s"] == 55
-    assert cfg["bridge"]["tg_album_debounce_s"] == 0.7
+    assert cfg["bridge"]["mode"] == "groups"
+    assert cfg["bridge"]["voice_stt_auto"] == "non_muted"
     assert cfg["bridge"]["auto_relogin"] is False
-    assert cfg["bridge"]["auto_relogin_delay_min"] < cfg["bridge"]["auto_relogin_delay_max"]
-    assert cfg["bridge"]["auto_relogin_cooldown_seconds"] == 3600
+    assert cfg["media"]["voip_video_quality"] == "360p"
+    assert cfg["media"]["native_voice_out"] is True
+    assert cfg["logging"]["level"] == "INFO"
+
+    # Built-in defaults resolved cleanly even with the trimmed config.example.toml
+    from tg_bridge.config import load_config
+    from wechat_box.config import load_daemon_config
+
+    dcfg = load_daemon_config(env={}, config_path=REPO_ROOT / "config.example.toml")
+    assert dcfg.strict_title_verify is True
+    assert dcfg.jitter_min_ms < dcfg.jitter_max_ms
+    assert dcfg.start_from_high_watermark is True
+    assert len(dcfg.wait_backoff_s) >= 3
+    assert dcfg.voip_video_quality == "360p"
+    assert dcfg.voip_auto_orientation is True
+
+    bcfg = load_config(
+        env={"TG_API_ID": "123", "TG_API_HASH": "hash", "TG_BOT_TOKEN": "1:tok"},
+        dotenv_path=None,
+        toml_path=REPO_ROOT / "config.example.toml",
+    )
+    assert not hasattr(bcfg, "article_proxy")
+    assert bcfg.call_ring_timeout_sec == 55
+    assert bcfg.tg_album_window_sec == pytest.approx(0.7)
+    assert bcfg.auto_relogin is False
+    assert bcfg.auto_relogin_delay_min_sec < bcfg.auto_relogin_delay_max_sec
+    assert bcfg.auto_relogin_cooldown_sec == pytest.approx(3600.0)
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +137,9 @@ def test_compose_topology_security_and_memory_budget() -> None:
     for svc in ("token-init:", "wechat-box:", "tg-bridge:"):
         assert svc in compose_text
 
+    # Stable customizable WeChat login device hostname
+    assert "hostname: ${WECHAT_HOSTNAME:-wechat-linux}" in compose_text
+
     # Token & staging directory hardening
     assert "chmod 600 /run/wxbridge/token" in compose_text
     assert "chmod 700 /run/wxbridge/staging" in compose_text
@@ -126,32 +150,47 @@ def test_compose_topology_security_and_memory_budget() -> None:
     assert "0.0.0.0:" not in compose_text
     assert ":5901" not in compose_text
 
-    # Stability-first memory/SHM limits & init process reaping (2048m + 768m, shm 1024m)
+    # Stability-first memory/SHM limits & init process reaping (2048m + 768m + optional 128m, shm 1024m)
     mem_limits = [int(m) for m in re.findall(r"mem_limit:\s*(\d+)m", compose_text)]
-    assert mem_limits == [2048, 768]
+    assert mem_limits == [2048, 768, 128]
     assert "memory: 2048M" in compose_text
     assert "memory: 768M" in compose_text
+    assert "memory: 128M" in compose_text
     assert "shm_size: 1024m" in compose_text
     assert compose_text.count("init: true") == 2
+
+    # Optional Cloudflare Tunnel service: gated behind compose profile, isolated to tg_net, non-required token
+    assert "cloudflared:" in compose_text
+    assert "cloudflare/cloudflared:latest" in compose_text
+    assert "profiles:\n      - cloudflare" in compose_text
+    assert "TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}" in compose_text
+    assert "CLOUDFLARE_TUNNEL_TOKEN:?" not in compose_text
+    cf_block = compose_text.split("cloudflared:", 1)[1].split("\nnetworks:", 1)[0]
+    assert "- tg_net" in cf_block
+    assert "wx_net" not in cf_block
 
     # Network isolation & NIC-level tun2socks capability (zero LD_PRELOAD)
     assert "wx_net" in compose_text
     assert "NET_ADMIN" in compose_text
     assert "/dev/net/tun:/dev/net/tun" in compose_text
+    assert "# - /dev/video0:/dev/video0" in compose_text
+    assert "\n      - /dev/video0:/dev/video0" not in compose_text
     assert "LD_PRELOAD=" not in compose_text
     assert "proxychains" not in compose_text.lower()
 
-    # Volume mounts (including single-source config.toml mount on both services) & tg-bridge entrypoint
-    assert "wechat_home:/var/lib/wechat" in compose_text
-    assert "bridge_data:/app/data" in compose_text
-    assert "wxbridge_run:/run/wxbridge" in compose_text
+    # Volume mounts (host dirs for persistent data, named/tmpfs volumes for runtime IPC) & tg-bridge entrypoint
+    assert "./wechat_home:/var/lib/wechat" in compose_text
+    assert "./bridge_data:/app/data" in compose_text
+    assert compose_text.count("wxbridge_run:/run/wxbridge") == 3
+    assert compose_text.count("wxbridge_shm:/run/wxbridge/shm") == 2
     assert compose_text.count("./config.toml:/etc/wxbridge/config.toml:ro") == 2
     assert '["python", "-m", "tg_bridge"]' in compose_text
 
     # Multi-arch compose: must not hardcode a single platform so amd64 & arm64 hosts pull natively
     assert "platform: linux/amd64" not in compose_text
 
-    # Compose must not inject env defaults that shadow config.toml settings
+    # Compose must not inject env defaults that shadow config.toml settings or removed ARTICLE_PROXY
+    assert "ARTICLE_PROXY" not in compose_text
     for shadowed in (
         "BRIDGE_MODE:",
         "VNC_GEOMETRY:",

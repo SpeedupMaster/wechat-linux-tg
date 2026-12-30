@@ -16,6 +16,9 @@ config.toml
 *.session-journal
 bridge.db*
 db_keys.json
+wechat_home
+bridge_data
+wxbridge_run
 tests
 data
 logs

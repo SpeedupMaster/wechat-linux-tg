@@ -40,18 +40,18 @@ class DaemonConfig:
     jitter_min_ms: float = 25.0
     jitter_max_ms: float = 55.0
     switch_settle_sec: float = 0.22
-    mention_settle_sec: float = 0.20
+    mention_settle_sec: float = 0.25
     strict_title_verify: bool = True
     title_verify_retries: int = 3
     title_verify_interval_ms: float = 200.0
-    db_confirm_timeout: float = 8.0
+    db_confirm_timeout: float = 12.0
     send_timeout_s: float = 30.0
-    media_wait_timeout: float = 3.0
+    media_wait_timeout: float = 15.0
     media_original_grace_s: float = 0.0
     wait_backoff_s: tuple[float, ...] = DEFAULT_MEDIA_WAIT_BACKOFF_S
-    wal_poll_interval: float = 0.25
+    wal_poll_interval: float = 0.5
     start_from_high_watermark: bool = True
-    event_ring_capacity: int = 20000
+    event_ring_capacity: int = 10000
     auth_poll_interval: float = 2.0
     key_poll_interval: float = 3.0
     voip_poll_interval: float = 0.4
@@ -161,8 +161,9 @@ def load_daemon_config(
     tcp_port_raw = source.get("WECHATD_PORT", "").strip()
     tcp_port = int(tcp_port_raw) if tcp_port_raw else None
 
+    wechat_home = Path(source.get("WECHAT_HOME", str(box_cfg.get("wechat_home") or "/var/lib/wechat")))
     db_keys_raw = source.get("WECHATD_DB_KEYS_PATH", str(box_cfg.get("db_keys_path") or "")).strip()
-    db_keys_path = Path(db_keys_raw) if db_keys_raw else None
+    db_keys_path = Path(db_keys_raw) if db_keys_raw else (wechat_home / "db_keys.json")
 
     jitter_min = float(
         source.get("UI_JITTER_MIN_MS", _pick_first(ui_cfg, ("min_jitter_ms", "jitter_min_ms"), 25.0))
@@ -171,7 +172,7 @@ def load_daemon_config(
         source.get("UI_JITTER_MAX_MS", _pick_first(ui_cfg, ("max_jitter_ms", "jitter_max_ms"), 55.0))
     )
     switch_settle_sec = float(_pick_first(ui_cfg, ("search_wait_ms",), 220.0)) / 1000.0
-    mention_settle_sec = float(_pick_first(ui_cfg, ("mention_popup_wait_ms",), 200.0)) / 1000.0
+    mention_settle_sec = float(_pick_first(ui_cfg, ("mention_popup_wait_ms",), 250.0)) / 1000.0
     strict_title_verify = _parse_bool(
         source.get("UI_STRICT_TITLE_VERIFY", _pick_first(ui_cfg, ("strict_title_verify",), True)),
         default=True,
@@ -192,7 +193,7 @@ def load_daemon_config(
     db_confirm_timeout = float(
         source.get(
             "UI_DB_CONFIRM_TIMEOUT",
-            _pick_first(ui_cfg, ("db_confirm_timeout_s", "db_confirm_timeout"), 8.0),
+            _pick_first(ui_cfg, ("db_confirm_timeout_s", "db_confirm_timeout"), 12.0),
         )
     )
     send_timeout_s = max(
@@ -207,7 +208,7 @@ def load_daemon_config(
     media_wait_timeout = float(
         source.get(
             "MEDIA_WAIT_TIMEOUT",
-            _pick_first(media_cfg, ("max_wait_s", "wait_timeout"), 3.0),
+            _pick_first(media_cfg, ("max_wait_s", "wait_timeout"), 15.0),
         )
     )
     media_original_grace_s = max(
@@ -223,7 +224,7 @@ def load_daemon_config(
         source.get("MEDIA_WAIT_BACKOFF_S", _pick_first(media_cfg, ("wait_backoff_s",), DEFAULT_MEDIA_WAIT_BACKOFF_S)),
         default=DEFAULT_MEDIA_WAIT_BACKOFF_S,
     )
-    wal_poll_interval = float(_pick_first(watcher_cfg, ("wal_poll_interval_s",), 0.25))
+    wal_poll_interval = float(_pick_first(watcher_cfg, ("wal_poll_interval_s",), 0.5))
     start_from_high_watermark = _parse_bool(
         source.get(
             "WATCHER_START_FROM_HIGH_WATERMARK",
@@ -231,7 +232,7 @@ def load_daemon_config(
         ),
         default=True,
     )
-    event_ring_capacity = int(_pick_first(watcher_cfg, ("event_ring_capacity",), 20000))
+    event_ring_capacity = int(_pick_first(watcher_cfg, ("event_ring_capacity",), 10000))
     voip_poll_interval = float(
         source.get("VOIP_POLL_INTERVAL_S", _pick_first(box_cfg, ("voip_poll_interval_s",), 0.4))
     )
@@ -295,7 +296,7 @@ def load_daemon_config(
         novnc_host=source.get("NOVNC_HOST", "127.0.0.1"),
         novnc_port=int(source.get("NOVNC_PORT", "6080")),
         wechat_bin=source.get("WECHAT_BIN", str(box_cfg.get("wechat_bin") or "/opt/wechat/wechat")),
-        wechat_home=Path(source.get("WECHAT_HOME", str(box_cfg.get("wechat_home") or "/var/lib/wechat"))),
+        wechat_home=wechat_home,
         wechat_proxy=source.get("WECHAT_PROXY", "").strip(),
         bypass_cidrs=bypass_cidrs,
         sock_path=Path(sock_raw) if (sock_raw and tcp_host is None) else None,
