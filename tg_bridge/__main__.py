@@ -131,6 +131,24 @@ async def run_bridge(config: BridgeConfig) -> None:
         with contextlib.suppress(Exception):
             await event.answer(toast, alert=alert)
 
+    async def _deliver_login_callback_update(
+        flow: Any,
+        event: events.CallbackQuery.Event,
+        text: str | None,
+        buttons: Any,
+    ) -> None:
+        if text is None or flow.session.stage == "qr":
+            return
+        if not getattr(flow, "last_callback_deleted_source", False):
+            try:
+                await event.edit(text, buttons=buttons, parse_mode="html")
+                flow.session.prompt_msg_id = int(event.message_id)
+                return
+            except Exception:
+                log.debug("Login callback edit failed; falling back to send_message", exc_info=True)
+        sent = await bot.send_message(event.chat_id, text, buttons=buttons, parse_mode="html")
+        flow.session.prompt_msg_id = getattr(sent, "id", None) if flow.active else None
+
     @bot.on(events.CallbackQuery(pattern=rf"^{NUMPAD_PREFIX}"))
     async def _on_login_numpad(event: events.CallbackQuery.Event) -> None:
         toast = ""
@@ -145,10 +163,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             toast = f"⚠️ 登录操作失败：{str(exc)[:40]}"
         finally:
             await _answer_callback(event, toast)
-        # In QR stage a separate photo message was sent, so avoid overwriting with text-only edit if QR active
-        if text is not None and core.tg_login.session.stage != "qr":
-            with contextlib.suppress(Exception):
-                await event.edit(text, buttons=buttons, parse_mode="html")
+        await _deliver_login_callback_update(core.tg_login, event, text, buttons)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{RELAY_NUMPAD_PREFIX}"))
     async def _on_relay_login_numpad(event: events.CallbackQuery.Event) -> None:
@@ -164,9 +179,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             toast = f"⚠️ 辅助号登录失败：{str(exc)[:40]}"
         finally:
             await _answer_callback(event, toast)
-        if text is not None and core.relay_login.session.stage != "qr":
-            with contextlib.suppress(Exception):
-                await event.edit(text, buttons=buttons, parse_mode="html")
+        await _deliver_login_callback_update(core.relay_login, event, text, buttons)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{CALL_CALLBACK_PREFIX}"))
     async def _on_call_control(event: events.CallbackQuery.Event) -> None:
@@ -368,7 +381,9 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             if core.tg_login.session.stage == "done":
                 core.user_authorized = True
-            await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
+            sent = await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
+            if core.tg_login.active:
+                core.tg_login.session.prompt_msg_id = getattr(sent, "id", None)
             return
 
         if event.is_private and core.relay_login.session.stage == "password" and raw_text and not raw_text.startswith("/"):
@@ -379,7 +394,9 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             if core.relay_login.session.stage == "done":
                 core.relay_authorized = True
-            await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
+            sent = await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
+            if core.relay_login.active:
+                core.relay_login.session.prompt_msg_id = getattr(sent, "id", None)
             return
 
         if event.is_private and raw_text and not raw_text.startswith("/"):

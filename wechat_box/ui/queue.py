@@ -90,12 +90,14 @@ from wechat_box.ui.locators_voip import find_voip_dial_button, inspect_voip_wind
 from wechat_box.ui.models import AtspiNode, titles_match
 from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
+    find_login_window_pillow,
     find_media_bubble_pillow,
     find_orange_payment_bubble_pillow,
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
     find_voice_bubble_pillow,
     find_voip_action_buttons_pillow,
+    is_valid_login_card_crop,
     match_template_pillow,
     refine_bubble_point_in_rows_pillow,
 )
@@ -244,6 +246,35 @@ def _crop_png_region(png_bytes: bytes, bounds: tuple[int, int, int, int], *, pad
             return out.getvalue()
     except Exception:
         return png_bytes
+
+
+def _select_login_qr_png(screen_png: bytes, target: dict[str, Any]) -> tuple[bytes, bool]:
+    """Select the cleanest validated login card / QR PNG crop, never returning a black or garbled crop.
+
+    Returns `(png_bytes, validated)` where `validated=True` means a clean login card/QR crop passed pixel checks.
+    """
+    candidates: list[tuple[tuple[int, int, int, int], int]] = []
+    win_bounds = target.get("window_bounds")
+    if isinstance(win_bounds, tuple) and len(win_bounds) == 4 and win_bounds[2] >= 160 and win_bounds[3] >= 180:
+        candidates.append((win_bounds, 16))
+    if target.get("kind") == "qr_region":
+        qr_bounds = target.get("bounds")
+        if isinstance(qr_bounds, tuple) and len(qr_bounds) == 4 and qr_bounds[2] >= 80 and qr_bounds[3] >= 80:
+            candidates.append((qr_bounds, 40))
+
+    for bounds, pad in candidates:
+        cropped = _crop_png_region(screen_png, bounds, padding=pad)
+        if is_valid_login_card_crop(cropped):
+            return cropped, True
+
+    # AT-SPI bounds were missing, stale, or pointed to black/garbled pixels -> locate the bright login card directly.
+    pillow_bounds = find_login_window_pillow(screen_png)
+    if pillow_bounds is not None:
+        cropped = _crop_png_region(screen_png, pillow_bounds, padding=16)
+        if is_valid_login_card_crop(cropped):
+            return cropped, True
+
+    return screen_png, is_valid_login_card_crop(screen_png)
 
 
 def _read_wav_duration_checked(path: Path) -> float:
@@ -1455,7 +1486,12 @@ class UIQueue:
                 img_b64 = ""
                 if allow_qr:
                     screen = await self._x11.capture_screen_png()
-                    img_b64 = base64.b64encode(screen).decode("ascii")
+                    if new_state in ("qr_ready", "confirm_wait") and new_root is not None:
+                        new_target = find_relogin_or_qr_target(new_root)
+                        img_bytes, _ = await asyncio.to_thread(_select_login_qr_png, screen, new_target)
+                    else:
+                        img_bytes = screen
+                    img_b64 = base64.b64encode(img_bytes).decode("ascii")
                 return {
                     "ok": True,
                     "action": "clicked_relogin",
@@ -1475,6 +1511,17 @@ class UIQueue:
                     "message": "当前需要扫码登录，无法自动完成",
                 }
 
+            if target.get("qr_expired") and target.get("refresh_button") is not None:
+                ref_btn = target["refresh_button"]
+                if isinstance(ref_btn, AtspiNode):
+                    await self._click_node_or_coords(ref_btn)
+                    await self._settle(max(self._switch_settle_sec, 0.35) if self._switch_settle_sec > 0 else 0.0)
+                    refreshed_root = await self._get_root()
+                    if refreshed_root is not None:
+                        root = refreshed_root
+                        state = detect_login_state(root, self._wechat_running_fn())
+                        target = find_relogin_or_qr_target(root)
+
             screen = await self._x11.capture_screen_png()
             if template_png is not None:
                 match_pt = await asyncio.to_thread(match_template_pillow, screen, template_png)
@@ -1492,9 +1539,13 @@ class UIQueue:
                         "message": f"Clicked modal button via Pillow fallback; state is {new_state}.",
                     }
 
-            img_bytes = screen
-            if target["kind"] == "qr_region" and target["bounds"] is not None:
-                img_bytes = await asyncio.to_thread(_crop_png_region, screen, target["bounds"])
+            img_bytes, crop_valid = await asyncio.to_thread(_select_login_qr_png, screen, target)
+            if not crop_valid and self._switch_settle_sec > 0:
+                await self._settle(max(self._switch_settle_sec, 0.35))
+                retry_screen = await self._x11.capture_screen_png()
+                retry_img, retry_valid = await asyncio.to_thread(_select_login_qr_png, retry_screen, target)
+                if retry_valid:
+                    img_bytes = retry_img
             return {
                 "ok": True,
                 "action": "qr_captured",

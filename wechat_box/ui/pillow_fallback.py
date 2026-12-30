@@ -686,14 +686,152 @@ def find_voip_action_buttons_pillow(
     return {"accept": accept_center, "hangup": hangup_center}
 
 
+def is_valid_login_card_crop(png_bytes: bytes) -> bool:
+    """Validate that a cropped WeChat login/QR PNG is neither blank/all-black nor garbled static noise."""
+    if not png_bytes:
+        return False
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as opened:
+            img = opened.convert("RGB")
+    except Exception:
+        return False
+
+    w, h = img.size
+    if w < 64 or h < 64:
+        return False
+
+    raw = img.tobytes()
+    step_x = max(1, w // 96)
+    step_y = max(1, h // 96)
+    total = 0
+    light_achromatic = 0
+    dark_pixels = 0
+    colorful_noise = 0
+
+    for y in range(0, h, step_y):
+        row_off = y * w * 3
+        for x in range(0, w, step_x):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            total += 1
+            hi = max(r, g, b)
+            lo = min(r, g, b)
+            chroma = hi - lo
+            lum = (r * 77 + g * 150 + b * 29) >> 8
+            if lum >= 175 and chroma <= 55:
+                light_achromatic += 1
+            if lum <= 115:
+                dark_pixels += 1
+            if chroma >= 65:
+                # Allow WeChat green (#07C160) & muted link blue accents without flagging as static noise
+                is_wx_green = g >= r + 40 and g >= b + 20
+                is_link_blue = b >= r + 30 and g >= r
+                if not is_wx_green and not is_link_blue:
+                    colorful_noise += 1
+
+    if total <= 0:
+        return False
+    light_ratio = light_achromatic / total
+    dark_ratio = dark_pixels / total
+    noise_ratio = colorful_noise / total
+    return light_ratio >= 0.12 and dark_ratio >= 0.015 and noise_ratio <= 0.25
+
+
+def find_login_window_pillow(screen_png: bytes) -> tuple[int, int, int, int] | None:
+    """Locate the compact bright WeChat login card `(x, y, w, h)` directly on the dark X11 desktop."""
+    if not screen_png:
+        return None
+    try:
+        with Image.open(io.BytesIO(screen_png)) as opened:
+            img = opened.convert("RGB")
+    except Exception:
+        return None
+
+    w, h = img.size
+    if w < 240 or h < 240:
+        return None
+
+    raw = img.tobytes()
+    step = 4
+    cols = (w + step - 1) // step
+    rows = (h + step - 1) // step
+    col_white = [0] * cols
+    white_grid: list[bytearray] = []
+
+    for gy in range(rows):
+        y = gy * step
+        row_off = y * w * 3
+        row_flags = bytearray(cols)
+        for gx in range(cols):
+            x = gx * step
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if r >= 215 and g >= 215 and b >= 215 and (max(r, g, b) - min(r, g, b)) <= 35:
+                row_flags[gx] = 1
+                col_white[gx] += 1
+        white_grid.append(row_flags)
+
+    # A real WeChat login card (~240..520px wide, ~280..640px tall) has >= 120px of white pixels per column
+    min_col_hits = max(20, 120 // step)
+    best_band: tuple[int, int, int] | None = None  # (score, gx0, gx1)
+    gx = 0
+    while gx < cols:
+        if col_white[gx] < min_col_hits:
+            gx += 1
+            continue
+        start_gx = gx
+        while gx < cols and col_white[gx] >= min_col_hits:
+            gx += 1
+        end_gx = gx - 1
+        band_w = (end_gx - start_gx + 1) * step
+        if 160 <= band_w <= 640:
+            score = sum(col_white[start_gx : end_gx + 1])
+            if best_band is None or score > best_band[0]:
+                best_band = (score, start_gx, end_gx)
+
+    if best_band is None:
+        return None
+    _, gx0, gx1 = best_band
+    band_cols = max(1, gx1 - gx0 + 1)
+    min_row_white = max(8, int(band_cols * 0.25))
+
+    best_vband: tuple[int, int, int] | None = None  # (height, gy0, gy1)
+    gy = 0
+    while gy < rows:
+        if sum(white_grid[gy][gx0 : gx1 + 1]) < min_row_white:
+            gy += 1
+            continue
+        start_gy = gy
+        while gy < rows and sum(white_grid[gy][gx0 : gx1 + 1]) >= min_row_white:
+            gy += 1
+        end_gy = gy - 1
+        band_h = (end_gy - start_gy + 1) * step
+        if 180 <= band_h <= 760:
+            if best_vband is None or band_h > best_vband[0]:
+                best_vband = (band_h, start_gy, end_gy)
+
+    if best_vband is None:
+        return None
+    _, gy0, gy1 = best_vband
+    bx = gx0 * step
+    by = gy0 * step
+    bw = min(w - bx, (gx1 - gx0 + 1) * step)
+    bh = min(h - by, (gy1 - gy0 + 1) * step)
+    if bw < 160 or bh < 180 or (bw >= w - 16 and bh >= h - 16):
+        return None
+    return (bx, by, bw, bh)
+
+
 __all__ = [
     "find_chat_bubble_pillow",
+    "find_login_window_pillow",
     "find_media_bubble_pillow",
     "find_orange_payment_bubble_pillow",
     "find_outgoing_bubble_pillow",
     "find_payment_modal_button_pillow",
     "find_voice_bubble_pillow",
     "find_voip_action_buttons_pillow",
+    "is_valid_login_card_crop",
     "match_template_pillow",
     "refine_bubble_point_in_rows_pillow",
 ]

@@ -81,7 +81,7 @@ class _XImage(ctypes.Structure):
         ("height", ctypes.c_int),
         ("xoffset", ctypes.c_int),
         ("format", ctypes.c_int),
-        ("data", ctypes.c_char_p),
+        ("data", ctypes.c_void_p),
         ("byte_order", ctypes.c_int),
         ("bitmap_unit", ctypes.c_int),
         ("bitmap_bit_order", ctypes.c_int),
@@ -578,6 +578,29 @@ def build_file_clipboard_payloads(paths: Sequence[Path | str]) -> dict[str, byte
     }
 
 
+def _resolve_ximage_raw_mode(
+    bits_per_pixel: int,
+    *,
+    byte_order: int = 0,
+    red_mask: int = 0xFF0000,
+    blue_mask: int = 0x0000FF,
+) -> str:
+    """Resolve Pillow raw pixel decoder mode from XImage bpp, endianness, and channel masks."""
+    if bits_per_pixel == 32:
+        if byte_order == 1:  # MSBFirst
+            if red_mask == 0xFF0000 and blue_mask == 0x0000FF:
+                return "XRGB"
+            if red_mask == 0x0000FF and blue_mask == 0xFF0000:
+                return "XBGR"
+            return "XRGB"
+        if red_mask == 0x0000FF and blue_mask == 0xFF0000:
+            return "RGBX"
+        return "BGRX"
+    if red_mask == 0x0000FF and blue_mask == 0xFF0000:
+        return "RGB"
+    return "BGR"
+
+
 def _capture_x11_root_png_ctypes(display: str) -> bytes:
     """Capture the X11 root window directly via cached libX11 + Pillow (no ImageMagick/xwd needed)."""
     libx11 = _get_libx11()
@@ -590,17 +613,28 @@ def _capture_x11_root_png_ctypes(display: str) -> bytes:
         attrs = _XWindowAttributes()
         if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(attrs)):
             raise RuntimeError(f"XGetWindowAttributes failed on display {display!r}")
-        width, height = attrs.width, attrs.height
+        width, height = int(attrs.width), int(attrs.height)
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f"Invalid X11 root dimensions {width}x{height} on display {display!r}")
+        with contextlib.suppress(Exception):
+            libx11.XSync(dpy, 0)
         all_planes = 0xFFFFFFFF
         z_pixmap = 2
         ximg_ptr = libx11.XGetImage(dpy, root, 0, 0, width, height, all_planes, z_pixmap)
         if not ximg_ptr:
             raise RuntimeError(f"XGetImage failed on display {display!r} ({width}x{height})")
         ximg = ximg_ptr.contents
-        raw_size = ximg.bytes_per_line * height
-        raw_bytes = ctypes.string_at(ximg.data, raw_size)
-        raw_mode = "BGRX" if ximg.bits_per_pixel == 32 else "BGR"
-        image = Image.frombuffer("RGB", (width, height), raw_bytes, "raw", raw_mode, ximg.bytes_per_line, 1)
+        if not ximg.data or ximg.bytes_per_line <= 0:
+            raise RuntimeError(f"XGetImage returned empty pixel buffer on display {display!r}")
+        raw_size = int(ximg.bytes_per_line) * height
+        raw_bytes = ctypes.string_at(int(ximg.data), raw_size)
+        raw_mode = _resolve_ximage_raw_mode(
+            int(ximg.bits_per_pixel),
+            byte_order=int(ximg.byte_order),
+            red_mask=int(ximg.red_mask),
+            blue_mask=int(ximg.blue_mask),
+        )
+        image = Image.frombuffer("RGB", (width, height), raw_bytes, "raw", raw_mode, int(ximg.bytes_per_line), 1)
         buf = io.BytesIO()
         image.save(buf, format="PNG")
         return buf.getvalue()

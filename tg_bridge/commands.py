@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from telethon import Button
 
 from .formatting import escape_html, format_telegram_jump_url
+from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .pinyin import match_contact_score, search_contacts_ranked
 
 if TYPE_CHECKING:
@@ -218,6 +219,10 @@ class CommandRouter:
             return str(pat_res.get("status") or "ok")
 
         if cmd_token == "/cancel" and is_private:
+            if await self.core.tg_login.cancel_active():
+                return await self._reply(chat_id, "已取消 Telegram 个人号登录。")
+            if await self.core.relay_login.cancel_active():
+                return await self._reply(chat_id, "已取消辅助通话号登录。")
             consumed = await self.core.handle_private_friend_remark_input(
                 sender_id=sender_id,
                 chat_id=chat_id,
@@ -372,6 +377,16 @@ class CommandRouter:
         await self.core.bot.send_message(chat_id, text, **kwargs)
         return text
 
+    def _onboarding_buttons(self) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        if not self.core.user_ready:
+            rows.append([Button.inline("📷 扫码登录 Telegram 个人号（推荐）", f"{NUMPAD_PREFIX}qr")])
+            rows.append([Button.inline("🔢 数字键盘登录 Telegram 个人号", f"{NUMPAD_PREFIX}phone")])
+            rows.append([Button.inline("📱 跳过，直接扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")])
+        else:
+            rows.append([Button.inline("📱 扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")])
+        return rows
+
     async def _handle_pairing_attempt(self, *, arg: str, chat_id: int, sender_id: int) -> str:
         ok, notice = self.core.pairing.verify(arg, sender_id=sender_id)
         if not ok:
@@ -379,16 +394,16 @@ class CommandRouter:
         self.core.store.owner = sender_id
         self.core.store.set("greeted", "1")
         next_step = (
-            "发送 <code>/login tg</code>（数字键盘）或 <code>/login tg qr</code>（扫码）登录 Telegram 个人号，随后发送 <code>/login</code> 登录微信。"
+            "点击下方按钮（或发送 <code>/login tg qr</code> / <code>/login tg</code>）登录 Telegram 个人号，随后扫码登录微信。"
             if not self.core.user_ready
-            else "发送 <code>/login</code> 获取微信二维码完成登录。"
+            else "点击下方按钮或发送 <code>/login</code> 获取微信二维码完成登录。"
         )
         msg = (
             f"{notice}\n"
             f"👋 已绑定主人账号：<code>{sender_id}</code>（当前模式：<code>{self.core.mode}</code>）\n"
             f"{next_step}"
         )
-        return await self._reply(chat_id, msg)
+        return await self._reply(chat_id, msg, buttons=self._onboarding_buttons())
 
     async def _cmd_start(self, *, chat_id: int, sender_id: int, is_private: bool) -> str:
         if self.core.store.owner is None and is_private:
@@ -397,12 +412,17 @@ class CommandRouter:
             return ""
         self.core.store.set("greeted", "1")
         mode = self.core.mode
+        tg_badge = "✅ 已登录" if self.core.user_ready else "⏳ 未登录"
+        wx_badge = "✅ 已绑定" if self.core.store.get("self_wxid") else "⏳ 待扫码"
         msg = (
             "👋 <b>wechat-linux-tg 已就绪</b>\n"
-            f"当前路由模式：<code>{mode}</code>\n"
+            f"• 路由模式：<code>{mode}</code>\n"
+            f"• Telegram 个人号：{tg_badge}\n"
+            f"• 微信账号：{wx_badge}\n"
             "发送 /login 扫码登录微信，/find 搜索联系人，/status 查看状态，/help 查看全部命令。"
         )
-        return await self._reply(chat_id, msg)
+        buttons = self._onboarding_buttons() if (is_private and (not self.core.user_ready or not self.core.store.get("self_wxid"))) else None
+        return await self._reply(chat_id, msg, buttons=buttons)
 
     async def _cmd_help(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         return await self._reply(chat_id, HELP_TEXT, topic_id=topic_id)
@@ -423,8 +443,21 @@ class CommandRouter:
         if tokens and tokens[0] in ("tg", "telegram", "user"):
             await self.core.relay_login.stop()
             self.core.relay_login.session.stage = "idle"
-            sub = tokens[1] if len(tokens) > 1 else "phone"
-            method = "qr" if sub == "qr" else ("choose" if sub in ("choose", "method") else "phone")
+            sub = tokens[1] if len(tokens) > 1 else ""
+            if not sub and self.core.user_ready:
+                return await self._reply(
+                    chat_id,
+                    "✅ <b>Telegram 个人号已登录</b>\n如需切换或重新登录请点击下方按钮，或直接扫码登录微信。",
+                    buttons=[
+                        [Button.inline("📱 扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")],
+                        [Button.inline("🔄 重新登录 Telegram 个人号", f"{NUMPAD_PREFIX}relogin")],
+                    ],
+                )
+            method = (
+                "qr"
+                if sub == "qr"
+                else ("phone" if sub in ("phone", "code", "numpad") else "choose")
+            )
             text, _buttons = await self.core.tg_login.start(sender_id, method=method)
             return text
         if tokens and tokens[0] in ("relay", "call", "voip", "helper"):

@@ -23,7 +23,13 @@ from .geocoding import ReverseGeocoder
 from .inbound.albums import InboundAlbumMixin, _AlbumBuffer
 from .inbound.dispatcher import SSEDispatcher
 from .inbound.handlers import InboundHandlersMixin
-from .login import RELAY_NUMPAD_PREFIX, PairingGuard, TelegramLoginFlow, WeChatLoginFlow
+from .login import (
+    RELAY_NUMPAD_PREFIX,
+    WX_AUTH_CALLBACK_PREFIX,
+    PairingGuard,
+    TelegramLoginFlow,
+    WeChatLoginFlow,
+)
 from .media import (
     VoiceSendHook,
     silk_to_opus,
@@ -150,7 +156,14 @@ class BridgeCore(
         self._stop_event = asyncio.Event()
 
         self.pairing = PairingGuard()
-        self.tg_login = TelegramLoginFlow(user, bot, on_authorized=self._mark_user_authorized)
+        self.wx_login = WeChatLoginFlow(wechat, bot, store, config=config)
+        self.tg_login = TelegramLoginFlow(
+            user,
+            bot,
+            on_authorized=self._mark_user_authorized,
+            done_buttons_provider=self._tg_login_done_buttons,
+            owner_id_provider=lambda: self.store.owner,
+        )
         self.calls = CallBridgeManager(
             self,
             driver=call_driver,
@@ -167,8 +180,8 @@ class BridgeCore(
             qr_retry_cmd="/login relay qr",
             on_authorized=self._mark_relay_authorized,
             validate_authorized=self.calls.validate_relay_not_owner,
+            owner_id_provider=lambda: self.store.owner,
         )
-        self.wx_login = WeChatLoginFlow(wechat, bot, store, config=config)
         self.commands = CommandRouter(self)
         self.moments = MomentsService(self)
         self.forwards = ForwardAggregator(self)
@@ -304,6 +317,13 @@ class BridgeCore(
 
     def _mark_user_authorized(self) -> None:
         self.user_authorized = True
+
+    def _tg_login_done_buttons(self) -> list[list[Any]] | None:
+        if self.wx_login._last_state == "online":
+            return None
+        from telethon import Button
+
+        return [[Button.inline("📱 下一步：扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")]]
 
     def _mark_relay_authorized(self) -> None:
         self.relay_authorized = True
