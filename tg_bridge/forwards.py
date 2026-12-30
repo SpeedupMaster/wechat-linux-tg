@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import html
+import io
+import json
 import logging
 import re
 import time
@@ -25,9 +27,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from telethon import types, utils
+from telethon import Button, types, utils
 
+from .cards import render_chat_history_card
 from .client import TargetMismatchError, WeChatdError
+from .emojis import convert_wechat_emojis
 from .formatting import escape_html
 from .geocoding import format_outgoing_location_text
 from .media import MediaConversionError, tg_sticker_to_png_or_gif, wxgf_to_sticker
@@ -899,6 +903,131 @@ class ForwardAggregator:
         finally:
             self.core._end_inflight_send(dest_tid, inflight_ev)
 
+    async def _delete_raw_forwarded_msgs(self, tg_chat: int, msg_ids: list[int]) -> None:
+        clean_ids = [int(m) for m in msg_ids if int(m) > 0]
+        if not clean_ids:
+            return
+        user_client = getattr(self.core, "user", None)
+        if self.core.user_ready and user_client is not None and hasattr(user_client, "delete_messages"):
+            try:
+                await user_client.delete_messages(tg_chat, clean_ids)
+                return
+            except Exception as exc:
+                log.debug("Could not delete raw forwarded msgs via user client (%s); trying bot", exc)
+        bot = getattr(self.core, "bot", None)
+        if bot is not None and hasattr(bot, "delete_messages"):
+            with contextlib.suppress(Exception):
+                await bot.delete_messages(tg_chat, clean_ids)
+
+    async def _repost_merged_forward_card_as_user(
+        self,
+        *,
+        dest_tid: str,
+        tg_chat: int,
+        tg_topic: int,
+        title: str,
+        merged_entries: list[dict[str, Any]],
+        raw_msg_ids_to_delete: list[int],
+        wx_uid: str,
+        wx_svr: str,
+    ) -> Any | None:
+        """Replace raw TG forwarded messages with one right-aligned WeChat-style merged chat-history card."""
+        if not self.core.config.render_image_cards or not self.core._can_send_as_user(need_file=True):
+            return None
+
+        clean_title = convert_wechat_emojis(title.lstrip("📋 ").strip() or "聊天记录")
+        items: list[dict[str, Any]] = []
+        preview_lines: list[str] = []
+        for entry in merged_entries:
+            who = str(entry.get("sender") or "转发").strip() or "转发"
+            ts = int(entry.get("ts") or 0)
+            t_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts > 0 else ""
+            body = convert_wechat_emojis(str(entry.get("body") or "[消息]").strip() or "[消息]")
+            items.append({"sender": who, "time": t_str, "content": body})
+            if len(preview_lines) < 6:
+                preview_lines.append(f"{who}: {body}" if who else body)
+
+        ch_payload = {"title": clean_title, "items": items}
+        hist_key = wx_uid or (f"{dest_tid}:{wx_svr}" if wx_svr else f"{dest_tid}:fwd:{int(time.time() * 1000)}")
+        hid = self.core.store.history_id(
+            hist_key,
+            dest_tid,
+            wx_svr or None,
+            source_json=json.dumps(ch_payload, ensure_ascii=False),
+        )
+        hist_url = ""
+        hist_buttons: list[list[Any]] | None = None
+        if self.core.reader.enabled and hid:
+            bot_uname = await self.core._get_bot_username()
+            hist_url = self.core.reader.build_history_url(hid, bot_username=bot_uname) or ""
+            if hist_url:
+                hist_buttons = [[Button.url("📜 查看聊天记录", hist_url)]]
+
+        card_png = await asyncio.to_thread(
+            render_chat_history_card,
+            title=clean_title,
+            preview_lines=preview_lines[:6],
+            item_count=len(items),
+        )
+        if card_png is None:
+            return None
+
+        reply_to = tg_topic if tg_topic > 0 else None
+        sent: Any | None = None
+        inline_ok = False
+        if hist_buttons:
+            inline_ok, inline_msg = await self.core._send_user_inline_card(
+                tg_chat,
+                card_png=card_png,
+                caption_html="",
+                buttons=hist_buttons,
+                title=clean_title,
+                reply_to=reply_to,
+                silent=True,
+                file_name="chat_history_card.png",
+            )
+            if inline_ok:
+                sent = inline_msg
+
+        if not inline_ok:
+            link_html = f'<a href="{escape_html(hist_url)}"><b>📜 查看聊天记录</b></a>' if hist_url else ""
+            buf = io.BytesIO(card_png)
+            buf.name = "chat_history_card.png"
+            try:
+                sent = await self.core._send_as_user_guarded(
+                    tg_chat,
+                    lambda: self.core.user.send_file(
+                        tg_chat,
+                        buf,
+                        caption=link_html or None,
+                        parse_mode="html",
+                        reply_to=reply_to,
+                        silent=True,
+                        force_document=False,
+                    ),
+                    has_media=True,
+                    html_text=link_html,
+                    url=hist_url,
+                )
+            except Exception as exc:
+                log.debug("Could not send right-aligned merged forward card (%s)", exc)
+                return None
+
+        if raw_msg_ids_to_delete:
+            await self._delete_raw_forwarded_msgs(tg_chat, raw_msg_ids_to_delete)
+
+        if sent is not None:
+            self.core._record_user_card_msg(
+                sent,
+                tg_chat=tg_chat,
+                thread_id=dest_tid,
+                msg_uid=wx_uid or None,
+                svr_id=wx_svr or None,
+                sender_name="我",
+                snippet_text=clean_title,
+            )
+        return sent
+
     async def _flush_buffer(self, buf: _ForwardBuffer) -> dict[str, Any] | None:
         if not buf.items:
             return None
@@ -1002,6 +1131,8 @@ class ForwardAggregator:
             if should_send_merged_text:
                 title = await self._build_batch_title(resolved_list)
                 chunks = format_merged_forward_chunks(title, merged_entries)
+                first_uid = ""
+                first_svr = ""
                 for chunk_idx, chunk in enumerate(chunks):
                     t_res = await self.core.wechat.send_text(dest_tid, chunk)
                     last_res = t_res
@@ -1010,6 +1141,8 @@ class ForwardAggregator:
                     if svr or uid:
                         self.core.store.add_sent(dest_tid, svr, wx_msg=uid or None)
                     if chunk_idx == 0:
+                        first_uid = uid
+                        first_svr = svr
                         for r in resolved_list:
                             if r["kind"] != "media":
                                 e_ref: ForwardEntry = r["entry"]
@@ -1022,6 +1155,22 @@ class ForwardAggregator:
                                     svr_id=svr,
                                     text=str(r.get("text") or ""),
                                 )
+
+                raw_delete_ids = (
+                    [r["entry"].tg_msg_id for r in resolved_list if r["kind"] != "media"]
+                    if batch_media_items
+                    else [e.tg_msg_id for e in ordered]
+                )
+                await self._repost_merged_forward_card_as_user(
+                    dest_tid=dest_tid,
+                    tg_chat=tg_chat,
+                    tg_topic=buf.tg_topic,
+                    title=title,
+                    merged_entries=merged_entries,
+                    raw_msg_ids_to_delete=raw_delete_ids,
+                    wx_uid=first_uid,
+                    wx_svr=first_svr,
+                )
 
             if batch_media_items:
                 self.core.mark_recent_tg_media_out(dest_tid)

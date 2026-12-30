@@ -1,0 +1,352 @@
+"""Right-aligned user-owned Telegram card delivery (`_send_as_user_guarded` & Bot Inline Mode).
+
+Ported from `wechat-telegram-bridge` to allow outgoing WeChat cards (merged chat histories,
+phone-sent red packets & transfers, and outgoing audio/video call cards) to appear on the
+right side as the owner's own Telegram messages without echoing back into WeChat.
+"""
+from __future__ import annotations
+
+import contextlib
+import logging
+import secrets
+import time
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+from telethon import errors, utils
+from telethon.tl import functions, types
+
+from .forwards import extract_tg_media_uid, extract_tg_msg_date, strip_html_plain
+
+if TYPE_CHECKING:
+    from .core import BridgeCore
+
+log = logging.getLogger(__name__)
+
+
+def _extract_entity_urls(msg: Any) -> set[str]:
+    urls: set[str] = set()
+    for ent in getattr(msg, "entities", None) or ():
+        u = getattr(ent, "url", None)
+        if isinstance(u, str) and u.strip():
+            urls.add(u.strip())
+    return urls
+
+
+def _extract_first_button_url(buttons: Any) -> str:
+    if not buttons or not buttons[0]:
+        return ""
+    b0 = buttons[0][0]
+    return str(getattr(getattr(b0, "type", None), "url", None) or getattr(b0, "url", None) or "")
+
+
+class UserCardsMixin:
+    """Guarded `user` client right-aligned card sending & Bot Inline Mode responder for `BridgeCore`."""
+
+    def _can_send_as_user(self, *, need_file: bool = False) -> bool:
+        user_client = getattr(self, "user", None)
+        if not getattr(self, "user_ready", False) or user_client is None:
+            return False
+        if need_file:
+            return hasattr(user_client, "send_file")
+        return hasattr(user_client, "send_message")
+
+    def _remember_self_sent_user_msg(self: BridgeCore, chat_id: int, msg_id: int) -> None:
+        now = time.monotonic()
+        exp = now + 120.0
+        while self._self_sent_user_msgs:
+            oldest = next(iter(self._self_sent_user_msgs))
+            if self._self_sent_user_msgs[oldest] <= now or len(self._self_sent_user_msgs) >= 1000:
+                self._self_sent_user_msgs.pop(oldest, None)
+            else:
+                break
+        key = (int(chat_id), int(msg_id))
+        self._self_sent_user_msgs[key] = exp
+        self._self_sent_user_msgs.move_to_end(key)
+        self._claim_tg_msg(int(chat_id), int(msg_id))
+
+    def _consume_self_sent_user_msg(self: BridgeCore, chat_id: int, msg: Any) -> bool:
+        """Return True if `msg` is a bridge-authored outgoing `user` message that must not loop back to WeChat."""
+        cid = int(chat_id)
+        now = time.monotonic()
+        msg_id = getattr(msg, "id", None)
+        if msg_id is not None:
+            key = (cid, int(msg_id))
+            exp = self._self_sent_user_msgs.get(key)
+            if exp is not None:
+                if exp > now:
+                    return True
+                self._self_sent_user_msgs.pop(key, None)
+
+        pending = self._pending_self_user_sends.get(cid)
+        if not pending or getattr(msg, "fwd_from", None) is not None:
+            return False
+        pending[:] = [p for p in pending if p["expires"] > now]
+        if not pending:
+            self._pending_self_user_sends.pop(cid, None)
+            return False
+
+        raw_media = getattr(msg, "media", None)
+        has_media = raw_media is not None and not isinstance(
+            raw_media,
+            (types.MessageMediaWebPage, types.MessageMediaEmpty),
+        )
+        if not has_media:
+            has_media = any(
+                getattr(msg, attr, None) is not None
+                for attr in ("photo", "document", "video", "voice", "sticker")
+            )
+        raw_text = str(getattr(msg, "message", None) or getattr(msg, "raw_text", None) or "")
+        plain = strip_html_plain(raw_text)
+        urls = _extract_entity_urls(msg)
+
+        for idx, entry in enumerate(pending):
+            if entry["has_media"] != has_media:
+                continue
+            url = entry["url"]
+            matched = (
+                (bool(url) and (url in urls or url in raw_text))
+                or plain == entry["plain"]
+                or raw_text.strip() == entry["plain"]
+            )
+            if matched:
+                pending.pop(idx)
+                if not pending:
+                    self._pending_self_user_sends.pop(cid, None)
+                if msg_id is not None:
+                    self._remember_self_sent_user_msg(cid, int(msg_id))
+                return True
+        return False
+
+    async def _send_as_user_guarded(
+        self: BridgeCore,
+        chat_id: int,
+        send_factory: Callable[[], Awaitable[Any]],
+        *,
+        has_media: bool,
+        html_text: str = "",
+        url: str = "",
+    ) -> Any:
+        """Send via `self.user` while suppressing any concurrent/late `UpdateNewMessage` self-echo."""
+        cid = int(chat_id)
+        entry = {
+            "has_media": bool(has_media),
+            "plain": strip_html_plain(html_text),
+            "url": (url or "").strip(),
+            "expires": time.monotonic() + 30.0,
+        }
+        queue = self._pending_self_user_sends.setdefault(cid, [])
+        queue.append(entry)
+        try:
+            sent = await send_factory()
+        finally:
+            if entry in queue:
+                queue.remove(entry)
+            if not queue and self._pending_self_user_sends.get(cid) is queue:
+                self._pending_self_user_sends.pop(cid, None)
+        sent_id = getattr(sent, "id", None)
+        if sent_id is not None:
+            self._remember_self_sent_user_msg(cid, int(sent_id))
+        return sent
+
+    async def on_bot_inline_query(self: BridgeCore, event: Any) -> None:
+        """Answer internal one-shot inline queries issued by `self.user` for right-aligned cards with buttons."""
+        now = time.monotonic()
+        stale = [k for k, v in self._inline_cards.items() if float(v.get("expires") or 0) < now]
+        for k in stale:
+            self._inline_cards.pop(k, None)
+
+        owner = self.store.owner
+        sender_id = getattr(event, "sender_id", None)
+        if not owner or sender_id is None or int(sender_id) != int(owner):
+            with contextlib.suppress(Exception):
+                await event.answer([], cache_time=0, private=True)
+            return
+
+        tok = str(getattr(event, "text", None) or "").strip()
+        payload = self._inline_cards.pop(tok, None) if tok else None
+        if not payload:
+            with contextlib.suppress(Exception):
+                await event.answer([], cache_time=0, private=True)
+            return
+
+        try:
+            builder = event.builder
+            if payload.get("photo") is not None:
+                res = await builder.photo(
+                    payload["photo"],
+                    id=tok,
+                    text=payload.get("caption") or "",
+                    parse_mode="html",
+                    buttons=payload.get("buttons"),
+                )
+            else:
+                res = await builder.article(
+                    title=payload.get("title") or "微信卡片",
+                    id=tok,
+                    text=payload.get("caption") or "",
+                    parse_mode="html",
+                    link_preview=False,
+                    buttons=payload.get("buttons"),
+                )
+            await event.answer([res], cache_time=0, private=True)
+        except Exception as exc:
+            log.warning("Could not answer inline card query: %s", exc)
+
+    async def _upload_bot_inline_photo(
+        self: BridgeCore,
+        card_png: bytes,
+        chat_id: int,
+        *,
+        file_name: str = "card.png",
+    ) -> types.InputPhoto | None:
+        """Upload `card_png` via `self.bot` into an `InputPhoto` suitable for `InputBotInlineResultPhoto`."""
+        bot = self.bot
+        if bot is None or not hasattr(bot, "upload_file") or not hasattr(bot, "get_input_entity") or not callable(bot):
+            return None
+        try:
+            uploaded = await bot.upload_file(card_png, file_name=file_name)
+        except Exception as exc:
+            log.info("Could not upload card photo for inline result: %s", exc)
+            return None
+
+        media = types.InputMediaUploadedPhoto(file=uploaded)
+        peers: list[Any] = []
+        for target in (chat_id, self.store.owner):
+            if not target:
+                continue
+            with contextlib.suppress(Exception):
+                peers.append(await bot.get_input_entity(target))
+        peers.append(types.InputPeerSelf())
+
+        seen_keys: set[tuple[Any, ...]] = set()
+        for peer in peers:
+            key = (
+                type(peer),
+                getattr(peer, "user_id", None),
+                getattr(peer, "chat_id", None),
+                getattr(peer, "channel_id", None),
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            try:
+                res = await bot(functions.messages.UploadMediaRequest(peer=peer, media=media))
+                photo = getattr(res, "photo", None)
+                if photo is not None:
+                    return utils.get_input_photo(photo)
+            except Exception as exc:
+                log.debug("UploadMediaRequest failed on peer %s: %s", type(peer).__name__, exc)
+        return None
+
+    async def _send_user_inline_card(
+        self: BridgeCore,
+        chat_id: int,
+        *,
+        card_png: bytes | None,
+        caption_html: str,
+        buttons: list[list[Any]],
+        title: str,
+        reply_to: int | None,
+        silent: bool,
+        file_name: str = "card.png",
+    ) -> tuple[bool, Any | None]:
+        """Post a right-aligned user-owned card with inline buttons via Bot Inline Mode (`via @bot`).
+
+        Returns `(True, sent_msg)` when Telegram accepted the inline send, or `(False, None)` to fall back.
+        """
+        user_client = getattr(self, "user", None)
+        if not getattr(self, "user_ready", False) or user_client is None or not hasattr(user_client, "inline_query") or not buttons:
+            return False, None
+
+        bot_uname = await self._get_bot_username()
+        bot_peer = bot_uname or getattr(self._bot_entity, "username", None)
+        if not bot_peer:
+            return False, None
+
+        input_photo: types.InputPhoto | None = None
+        if card_png is not None:
+            input_photo = await self._upload_bot_inline_photo(card_png, chat_id, file_name=file_name)
+            if input_photo is None:
+                return False, None
+
+        tok = f"card:{secrets.token_urlsafe(12)}"
+        self._inline_cards[tok] = {
+            "photo": input_photo,
+            "caption": caption_html,
+            "buttons": buttons,
+            "title": title or "微信卡片",
+            "expires": time.monotonic() + 60.0,
+        }
+        try:
+            results = await user_client.inline_query(bot_peer, tok, entity=chat_id)
+            if not results:
+                log.info("Inline card query returned no results; falling back to direct user send")
+                return False, None
+            sent = await self._send_as_user_guarded(
+                chat_id,
+                lambda: results[0].click(chat_id, reply_to=reply_to, silent=silent),
+                has_media=input_photo is not None,
+                html_text=caption_html,
+                url=_extract_first_button_url(buttons),
+            )
+            return True, sent
+        except errors.BotInlineDisabledError:
+            if not self._inline_disabled_logged:
+                self._inline_disabled_logged = True
+                log.warning(
+                    "Telegram bot @%s does not have inline mode enabled (/setinline in @BotFather); "
+                    "falling back to direct user-sent cards",
+                    bot_peer,
+                )
+            return False, None
+        except errors.ChatSendInlineForbiddenError:
+            log.info("Chat %s forbids inline bot messages; falling back to direct user send", chat_id)
+            return False, None
+        except Exception as exc:
+            log.info("Inline card send failed (%s); falling back to direct user send", exc)
+            return False, None
+        finally:
+            self._inline_cards.pop(tok, None)
+
+    def _record_user_card_msg(
+        self: BridgeCore,
+        sent_msg: Any,
+        *,
+        tg_chat: int,
+        thread_id: str,
+        msg_uid: str | None,
+        svr_id: str | None,
+        sender_name: str = "我",
+        snippet_text: str = "",
+    ) -> None:
+        """Record message mapping & forward index for a right-aligned card sent via `self.user`."""
+        tg_msg_id = getattr(sent_msg, "id", None)
+        if tg_msg_id is None:
+            return
+        mid = int(tg_msg_id)
+        tg_date = extract_tg_msg_date(sent_msg)
+        media_uid = extract_tg_media_uid(sent_msg)
+        raw_plain = getattr(sent_msg, "message", None)
+        text_hash = self.store.normalize_fwd_text_hash(raw_plain) if isinstance(raw_plain, str) else ""
+
+        with self.store._tx():
+            self.store.map_message(tg_chat, "user", mid, thread_id, msg_uid, svr_id)
+            if int(tg_chat) < -1000000000000:
+                self.store.map_message(tg_chat, "bot", mid, thread_id, msg_uid, svr_id)
+            if tg_date > 0 and (media_uid or text_hash):
+                self.store.index_tg_forward(
+                    tg_chat,
+                    "user",
+                    mid,
+                    tg_date=tg_date,
+                    sender_kind="user",
+                    media_uid=media_uid,
+                    text_hash=text_hash,
+                    wx_thread=thread_id,
+                    wx_msg=msg_uid,
+                    wx_server=svr_id,
+                )
+
+        if snippet_text or sender_name:
+            self._remember_snippet(tg_chat, mid, sender_name, snippet_text)

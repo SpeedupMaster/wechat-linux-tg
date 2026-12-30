@@ -235,11 +235,14 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
         if hist_key
         else ""
     )
+    hist_url = ""
+    hist_buttons: list[list[Any]] | None = None
     if core.reader.enabled and hid:
         bot_uname = await core._get_bot_username()
-        hist_url = core.reader.build_history_url(hid, bot_username=bot_uname)
+        hist_url = core.reader.build_history_url(hid, bot_username=bot_uname) or ""
         if hist_url:
-            ctx.send_kw["buttons"] = [[Button.url("📜 查看聊天记录", hist_url)]]
+            hist_buttons = [[Button.url("📜 查看聊天记录", hist_url)]]
+            ctx.send_kw["buttons"] = hist_buttons
 
     short_hdr = format_sender_header(
         ctx.sender_name,
@@ -249,6 +252,9 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
     ).rstrip("\n") or None
 
     sent = None
+    sent_by_user = False
+    card_png: bytes | None = None
+    card_title = convert_wechat_emojis(str(ch.get("title") or "聊天记录"))
     if core.config.render_image_cards:
         items = ch.get("items") if isinstance(ch.get("items"), list) else []
         preview_lines: list[str] = []
@@ -268,40 +274,99 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
 
         card_png = await asyncio.to_thread(
             render_chat_history_card,
-            title=convert_wechat_emojis(str(ch.get("title") or "聊天记录")),
+            title=card_title,
             preview_lines=preview_lines[:6],
             item_count=len(items),
         )
-        if card_png is not None:
-            card_caption = core._build_card_caption(
-                sender_name=ctx.sender_name,
-                is_group=ctx.is_group,
-                is_sender=ctx.is_sender,
-                mentioned_me=ctx.mentioned_me,
-                quote=ctx.quote,
-                quote_mapped=ctx.quote_mapped,
+
+    if ctx.is_sender and core._can_send_as_user(need_file=True) and card_png is not None:
+        u_quote = format_quote_blockquote(ctx.quote).rstrip("\n") if (ctx.quote and not ctx.quote_mapped) else ""
+        silent = bool(ctx.send_kw.get("silent", False))
+        inline_ok = False
+        if hist_buttons:
+            inline_ok, inline_msg = await core._send_user_inline_card(
+                ctx.tg_chat,
+                card_png=card_png,
+                caption_html=u_quote,
+                buttons=hist_buttons,
+                title=card_title,
+                reply_to=ctx.reply_to,
+                silent=silent,
+                file_name="chat_history_card.png",
             )
+            if inline_ok:
+                sent = inline_msg
+                sent_by_user = True
+        if not inline_ok:
+            link_html = f'<a href="{escape_html(hist_url)}"><b>📜 查看聊天记录</b></a>' if hist_url else ""
+            u_cap = "\n".join(p for p in (u_quote, link_html) if p).strip()
             img_buf = io.BytesIO(card_png)
             img_buf.name = "chat_history_card.png"
-            sent = await send_media_with_safe_caption(
-                core.bot,
-                ctx.tg_chat,
-                img_buf,
-                caption=card_caption,
-                short_header=short_hdr,
-                **ctx.send_kw,
-            )
-            if not core.reader.enabled:
-                html_bytes = render_chat_history_html(ch)
-                doc_buf = io.BytesIO(html_bytes)
-                doc_buf.name = chat_history_filename(ch)
-                doc_kw: dict[str, Any] = {"silent": True, "force_document": True}
-                reply_id = getattr(sent, "id", None) or ctx.reply_to
-                if reply_id:
-                    doc_kw["reply_to"] = reply_id
-                await core.bot.send_file(ctx.tg_chat, doc_buf, **doc_kw)
+            try:
+                sent = await core._send_as_user_guarded(
+                    ctx.tg_chat,
+                    lambda: core.user.send_file(
+                        ctx.tg_chat,
+                        img_buf,
+                        caption=u_cap or None,
+                        parse_mode="html",
+                        reply_to=ctx.reply_to,
+                        silent=silent,
+                        force_document=False,
+                    ),
+                    has_media=True,
+                    html_text=u_cap,
+                    url=hist_url,
+                )
+                sent_by_user = True
+            except Exception as exc:
+                log.debug("Could not send outgoing chat-history card via user client (%s); falling back to bot", exc)
 
-    if sent is None:
+    if sent is None and not sent_by_user and card_png is not None:
+        card_caption = core._build_card_caption(
+            sender_name=ctx.sender_name,
+            is_group=ctx.is_group,
+            is_sender=ctx.is_sender,
+            mentioned_me=ctx.mentioned_me,
+            quote=ctx.quote,
+            quote_mapped=ctx.quote_mapped,
+        )
+        img_buf = io.BytesIO(card_png)
+        img_buf.name = "chat_history_card.png"
+        sent = await send_media_with_safe_caption(
+            core.bot,
+            ctx.tg_chat,
+            img_buf,
+            caption=card_caption,
+            short_header=short_hdr,
+            **ctx.send_kw,
+        )
+
+    if (sent is not None or sent_by_user) and card_png is not None and not core.reader.enabled:
+        html_bytes = render_chat_history_html(ch)
+        doc_buf = io.BytesIO(html_bytes)
+        doc_buf.name = chat_history_filename(ch)
+        reply_id = getattr(sent, "id", None) or ctx.reply_to
+        if sent_by_user and core._can_send_as_user(need_file=True):
+            with contextlib.suppress(Exception):
+                await core._send_as_user_guarded(
+                    ctx.tg_chat,
+                    lambda: core.user.send_file(
+                        ctx.tg_chat,
+                        doc_buf,
+                        silent=True,
+                        force_document=True,
+                        reply_to=reply_id,
+                    ),
+                    has_media=True,
+                )
+        else:
+            doc_kw: dict[str, Any] = {"silent": True, "force_document": True}
+            if reply_id:
+                doc_kw["reply_to"] = reply_id
+            await core.bot.send_file(ctx.tg_chat, doc_buf, **doc_kw)
+
+    if sent is None and not sent_by_user:
         summary = format_chat_history_summary(
             ch,
             sender_name=ctx.sender_name,
@@ -323,15 +388,26 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
             **ctx.send_kw,
         )
 
-    core._record_tg_msg(
-        sent,
-        tg_chat=ctx.tg_chat,
-        thread_id=ctx.thread_id,
-        msg_uid=ctx.msg_uid,
-        svr_id=ctx.svr_id,
-        sender_name=ctx.sender_name,
-        snippet_text=str(ch.get("title") or "[聊天记录]"),
-    )
+    if sent_by_user:
+        core._record_user_card_msg(
+            sent,
+            tg_chat=ctx.tg_chat,
+            thread_id=ctx.thread_id,
+            msg_uid=ctx.msg_uid,
+            svr_id=ctx.svr_id,
+            sender_name="我",
+            snippet_text=str(ch.get("title") or "[聊天记录]"),
+        )
+    else:
+        core._record_tg_msg(
+            sent,
+            tg_chat=ctx.tg_chat,
+            thread_id=ctx.thread_id,
+            msg_uid=ctx.msg_uid,
+            svr_id=ctx.svr_id,
+            sender_name=ctx.sender_name,
+            snippet_text=str(ch.get("title") or "[聊天记录]"),
+        )
 
 
 async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
@@ -480,6 +556,8 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
     ).rstrip("\n") or None
 
     sent = None
+    sent_by_user = False
+    card_png: bytes | None = None
     if core.config.render_image_cards:
         card_png = await asyncio.to_thread(
             render_transfer_card,
@@ -488,44 +566,39 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
             outgoing=ctx.is_sender,
             memo=memo_text or None,
         )
-        if card_png is not None:
-            hdr_caption = core._build_card_caption(
-                sender_name=ctx.sender_name,
-                is_group=ctx.is_group,
-                is_sender=ctx.is_sender,
-                mentioned_me=ctx.mentioned_me,
-                quote=ctx.quote,
-                quote_mapped=ctx.quote_mapped,
-            )
-            if claimable:
-                tok = core._register_pay_claim_token(
-                    thread_id=ctx.thread_id,
-                    kind="transfer",
-                    svr_id=ctx.svr_id,
-                    msg_uid=ctx.msg_uid,
-                    hint_texts=hints,
-                    base_html=rendered,
-                    card_meta={
-                        "is_image_card": True,
-                        "amount_text": amount_text,
-                        "memo": memo_text,
-                        "outgoing": ctx.is_sender,
-                        "header_html": hdr_caption or "",
-                    },
-                )
-                ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
-            buf = io.BytesIO(card_png)
-            buf.name = "transfer_card.png"
-            sent = await send_media_with_safe_caption(
-                core.bot,
-                ctx.tg_chat,
-                buf,
-                caption=hdr_caption,
-                short_header=short_hdr,
-                **ctx.send_kw,
-            )
 
-    if sent is None:
+    if ctx.is_sender and not claimable and card_png is not None and core._can_send_as_user(need_file=True):
+        u_cap = format_quote_blockquote(ctx.quote).rstrip("\n") if (ctx.quote and not ctx.quote_mapped) else ""
+        buf = io.BytesIO(card_png)
+        buf.name = "transfer_card.png"
+        try:
+            sent = await core._send_as_user_guarded(
+                ctx.tg_chat,
+                lambda: core.user.send_file(
+                    ctx.tg_chat,
+                    buf,
+                    caption=u_cap or None,
+                    parse_mode="html",
+                    reply_to=ctx.reply_to,
+                    silent=bool(ctx.send_kw.get("silent", False)),
+                    force_document=False,
+                ),
+                has_media=True,
+                html_text=u_cap,
+            )
+            sent_by_user = True
+        except Exception as exc:
+            log.debug("Could not send outgoing transfer card via user client (%s); falling back to bot", exc)
+
+    if sent is None and not sent_by_user and card_png is not None:
+        hdr_caption = core._build_card_caption(
+            sender_name=ctx.sender_name,
+            is_group=ctx.is_group,
+            is_sender=ctx.is_sender,
+            mentioned_me=ctx.mentioned_me,
+            quote=ctx.quote,
+            quote_mapped=ctx.quote_mapped,
+        )
         if claimable:
             tok = core._register_pay_claim_token(
                 thread_id=ctx.thread_id,
@@ -534,10 +607,77 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
                 msg_uid=ctx.msg_uid,
                 hint_texts=hints,
                 base_html=rendered,
+                card_meta={
+                    "is_image_card": True,
+                    "amount_text": amount_text,
+                    "memo": memo_text,
+                    "outgoing": ctx.is_sender,
+                    "header_html": hdr_caption or "",
+                },
             )
             ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
-        sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
-    core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
+        buf = io.BytesIO(card_png)
+        buf.name = "transfer_card.png"
+        sent = await send_media_with_safe_caption(
+            core.bot,
+            ctx.tg_chat,
+            buf,
+            caption=hdr_caption,
+            short_header=short_hdr,
+            **ctx.send_kw,
+        )
+
+    if sent is None and not sent_by_user:
+        if ctx.is_sender and not claimable and core._can_send_as_user(need_file=False):
+            u_text = format_transfer(
+                ctx.text,
+                sender_name=ctx.sender_name,
+                is_group=False,
+                is_sender=False,
+                payment=payment,
+            )
+            try:
+                sent = await core._send_as_user_guarded(
+                    ctx.tg_chat,
+                    lambda: core.user.send_message(
+                        ctx.tg_chat,
+                        u_text,
+                        parse_mode="html",
+                        reply_to=ctx.reply_to,
+                        silent=bool(ctx.send_kw.get("silent", False)),
+                        link_preview=False,
+                    ),
+                    has_media=False,
+                    html_text=u_text,
+                )
+                sent_by_user = True
+            except Exception as exc:
+                log.debug("Could not send outgoing transfer text via user client (%s); falling back to bot", exc)
+        if sent is None and not sent_by_user:
+            if claimable:
+                tok = core._register_pay_claim_token(
+                    thread_id=ctx.thread_id,
+                    kind="transfer",
+                    svr_id=ctx.svr_id,
+                    msg_uid=ctx.msg_uid,
+                    hint_texts=hints,
+                    base_html=rendered,
+                )
+                ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+            sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
+
+    if sent_by_user:
+        core._record_user_card_msg(
+            sent,
+            tg_chat=ctx.tg_chat,
+            thread_id=ctx.thread_id,
+            msg_uid=ctx.msg_uid,
+            svr_id=ctx.svr_id,
+            sender_name="我",
+            snippet_text=amount_text or "[微信转账]",
+        )
+    else:
+        core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
 
 
 async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> None:
@@ -561,6 +701,8 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
     ).rstrip("\n") or None
 
     sent = None
+    sent_by_user = False
+    card_png: bytes | None = None
     if core.config.render_image_cards:
         card_png = await asyncio.to_thread(
             render_red_packet_card,
@@ -568,43 +710,10 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
             status=rp_status,
             is_group=ctx.is_group,
         )
-        if card_png is not None:
-            hdr_caption = core._build_card_caption(
-                sender_name=ctx.sender_name,
-                is_group=ctx.is_group,
-                is_sender=ctx.is_sender,
-                mentioned_me=ctx.mentioned_me,
-                quote=ctx.quote,
-                quote_mapped=ctx.quote_mapped,
-            )
-            if claimable:
-                tok = core._register_pay_claim_token(
-                    thread_id=ctx.thread_id,
-                    kind="red_packet",
-                    svr_id=ctx.svr_id,
-                    msg_uid=ctx.msg_uid,
-                    hint_texts=hints,
-                    base_html=rendered,
-                    card_meta={
-                        "is_image_card": True,
-                        "title": rp_title,
-                        "is_group": ctx.is_group,
-                        "header_html": hdr_caption or "",
-                    },
-                )
-                ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
-            buf = io.BytesIO(card_png)
-            buf.name = "red_packet_card.png"
-            sent = await send_media_with_safe_caption(
-                core.bot,
-                ctx.tg_chat,
-                buf,
-                caption=hdr_caption,
-                short_header=short_hdr,
-                **ctx.send_kw,
-            )
 
-    if sent is None:
+    if ctx.is_sender and card_png is not None and core._can_send_as_user(need_file=True):
+        u_cap = format_quote_blockquote(ctx.quote).rstrip("\n") if (ctx.quote and not ctx.quote_mapped) else ""
+        silent = bool(ctx.send_kw.get("silent", False))
         if claimable:
             tok = core._register_pay_claim_token(
                 thread_id=ctx.thread_id,
@@ -613,13 +722,142 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                 msg_uid=ctx.msg_uid,
                 hint_texts=hints,
                 base_html=rendered,
+                card_meta={
+                    "is_image_card": True,
+                    "title": rp_title,
+                    "is_group": ctx.is_group,
+                    "header_html": u_cap,
+                },
+            )
+            rp_btns = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+            inline_ok, inline_msg = await core._send_user_inline_card(
+                ctx.tg_chat,
+                card_png=card_png,
+                caption_html=u_cap,
+                buttons=rp_btns,
+                title=rp_title or "微信红包",
+                reply_to=ctx.reply_to,
+                silent=silent,
+                file_name="red_packet_card.png",
+            )
+            if inline_ok:
+                sent = inline_msg
+                sent_by_user = True
+        else:
+            buf = io.BytesIO(card_png)
+            buf.name = "red_packet_card.png"
+            try:
+                sent = await core._send_as_user_guarded(
+                    ctx.tg_chat,
+                    lambda: core.user.send_file(
+                        ctx.tg_chat,
+                        buf,
+                        caption=u_cap or None,
+                        parse_mode="html",
+                        reply_to=ctx.reply_to,
+                        silent=silent,
+                        force_document=False,
+                    ),
+                    has_media=True,
+                    html_text=u_cap,
+                )
+                sent_by_user = True
+            except Exception as exc:
+                log.debug("Could not send outgoing red-packet card via user client (%s); falling back to bot", exc)
+
+    if sent is None and not sent_by_user and card_png is not None:
+        hdr_caption = core._build_card_caption(
+            sender_name=ctx.sender_name,
+            is_group=ctx.is_group,
+            is_sender=ctx.is_sender,
+            mentioned_me=ctx.mentioned_me,
+            quote=ctx.quote,
+            quote_mapped=ctx.quote_mapped,
+        )
+        if claimable:
+            tok = core._register_pay_claim_token(
+                thread_id=ctx.thread_id,
+                kind="red_packet",
+                svr_id=ctx.svr_id,
+                msg_uid=ctx.msg_uid,
+                hint_texts=hints,
+                base_html=rendered,
+                card_meta={
+                    "is_image_card": True,
+                    "title": rp_title,
+                    "is_group": ctx.is_group,
+                    "header_html": hdr_caption or "",
+                },
             )
             ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
-        sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
-    core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
+        buf = io.BytesIO(card_png)
+        buf.name = "red_packet_card.png"
+        sent = await send_media_with_safe_caption(
+            core.bot,
+            ctx.tg_chat,
+            buf,
+            caption=hdr_caption,
+            short_header=short_hdr,
+            **ctx.send_kw,
+        )
+
+    if sent is None and not sent_by_user:
+        if ctx.is_sender and not claimable and core._can_send_as_user(need_file=False):
+            u_text = format_red_packet(
+                ctx.text,
+                sender_name=ctx.sender_name,
+                is_group=False,
+                is_sender=False,
+                payment=payment,
+            )
+            try:
+                sent = await core._send_as_user_guarded(
+                    ctx.tg_chat,
+                    lambda: core.user.send_message(
+                        ctx.tg_chat,
+                        u_text,
+                        parse_mode="html",
+                        reply_to=ctx.reply_to,
+                        silent=bool(ctx.send_kw.get("silent", False)),
+                        link_preview=False,
+                    ),
+                    has_media=False,
+                    html_text=u_text,
+                )
+                sent_by_user = True
+            except Exception as exc:
+                log.debug("Could not send outgoing red-packet text via user client (%s); falling back to bot", exc)
+        if sent is None and not sent_by_user:
+            if claimable:
+                tok = core._register_pay_claim_token(
+                    thread_id=ctx.thread_id,
+                    kind="red_packet",
+                    svr_id=ctx.svr_id,
+                    msg_uid=ctx.msg_uid,
+                    hint_texts=hints,
+                    base_html=rendered,
+                )
+                ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+            sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
+
+    if sent_by_user:
+        core._record_user_card_msg(
+            sent,
+            tg_chat=ctx.tg_chat,
+            thread_id=ctx.thread_id,
+            msg_uid=ctx.msg_uid,
+            svr_id=ctx.svr_id,
+            sender_name="我",
+            snippet_text=rp_title or "[微信红包]",
+        )
+    else:
+        core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
 
 
 async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
+    if not ctx.is_group and await core.calls.try_merge_call_record(ctx.data):
+        return
+
     call_info = ctx.data.get("call") if isinstance(ctx.data.get("call"), dict) else {"text": ctx.text}
     rendered = format_call_record(
         call_info,
@@ -628,15 +866,17 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
         is_sender=ctx.is_sender,
         mentioned_me=ctx.mentioned_me,
     )
-    if (
+    is_direct_peer = bool(
         not ctx.is_group
-        and core.relay_ready
         and ctx.thread_id
         and not ctx.thread_id.endswith(("@chatroom", "@im.chatroom"))
         and not ctx.thread_id.startswith("gh_")
-    ):
-        media = "video" if str(call_info.get("media") or "") == "video" else "voice"
-        peer = ctx.sender_name or core.contact_display_name(ctx.thread_id)
+    )
+    media = "video" if str(call_info.get("media") or "") == "video" else "voice"
+    peer = core.contact_display_name(ctx.thread_id) if ctx.is_sender else (ctx.sender_name or core.contact_display_name(ctx.thread_id))
+
+    dial_buttons: list[list[Any]] | None = None
+    if is_direct_peer and core.relay_ready:
         cb = core.calls.register_dial_callback(
             thread_id=ctx.thread_id,
             peer_name=peer,
@@ -644,7 +884,53 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
             topic_id=ctx.tg_topic,
         )
         btn_label = "📹 回拨视频" if media == "video" else "📞 回拨语音"
-        ctx.send_kw["buttons"] = [[Button.inline(btn_label, cb)]]
+        dial_buttons = [[Button.inline(btn_label, cb)]]
+
+    if ctx.is_sender and is_direct_peer and core._can_send_as_user(need_file=False):
+        card_html = core.calls.render_outgoing_call_record_card(peer, call_info)
+        if ctx.quote and not ctx.quote_mapped:
+            card_html = f"{format_quote_blockquote(ctx.quote)}{card_html}"
+        silent = bool(ctx.send_kw.get("silent", False))
+        sent_user: Any | None = None
+        inline_ok = False
+        if dial_buttons:
+            inline_ok, sent_user = await core._send_user_inline_card(
+                ctx.tg_chat,
+                card_png=None,
+                caption_html=card_html,
+                buttons=dial_buttons,
+                title="微信视频通话" if media == "video" else "微信语音通话",
+                reply_to=ctx.reply_to,
+                silent=silent,
+            )
+        if not inline_ok:
+            send_kw_u: dict[str, Any] = {"parse_mode": "html", "link_preview": False, "silent": silent}
+            if ctx.reply_to is not None:
+                send_kw_u["reply_to"] = ctx.reply_to
+            try:
+                sent_user = await core._send_as_user_guarded(
+                    ctx.tg_chat,
+                    lambda: core.user.send_message(ctx.tg_chat, card_html, **send_kw_u),
+                    has_media=False,
+                    html_text=card_html,
+                )
+            except Exception as exc:
+                log.debug("Could not send outgoing call record via user client (%s); falling back to bot", exc)
+                sent_user = None
+        if inline_ok or sent_user is not None:
+            core._record_user_card_msg(
+                sent_user,
+                tg_chat=ctx.tg_chat,
+                thread_id=ctx.thread_id,
+                msg_uid=ctx.msg_uid,
+                svr_id=ctx.svr_id,
+                sender_name="我",
+                snippet_text=str(call_info.get("text") or "[通话]"),
+            )
+            return
+
+    if dial_buttons:
+        ctx.send_kw["buttons"] = dial_buttons
     sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
     core._record_tg_msg(
         sent,

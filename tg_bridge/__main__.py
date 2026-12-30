@@ -131,6 +131,10 @@ async def run_bridge(config: BridgeConfig) -> None:
         with contextlib.suppress(Exception):
             await event.answer(toast, alert=alert)
 
+    @bot.on(events.InlineQuery())
+    async def _on_bot_inline_query(event: events.InlineQuery.Event) -> None:
+        await core.on_bot_inline_query(event)
+
     async def _deliver_login_callback_update(
         flow: Any,
         event: events.CallbackQuery.Event,

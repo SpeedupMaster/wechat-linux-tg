@@ -54,6 +54,7 @@ from .routing import (
 from .social import SocialLinkFetcher
 from .sticker_packs import StickerPackManager
 from .store import Store
+from .user_cards import UserCardsMixin
 from .utils.cache import BoundedLRUCache
 from .utils.tasks import TaskSupervisor
 from .utils.tg_helpers import (
@@ -114,6 +115,7 @@ class BridgeCore(
     OutboundSenderMixin,
     OutboundAlbumMixin,
     ActionsMixin,
+    UserCardsMixin,
 ):
     """Orchestrates WeChat SSE consumption, routing, deduplication, media, albums, outbox, and TG -> WeChat."""
 
@@ -229,6 +231,12 @@ class BridgeCore(
         self._handled_tg_msgs_cap = 2000
         # Cross-side dedupe cache for Basic Groups where `user` and `bot` have separate msg_id spaces
         self._basic_group_cross_claims: OrderedDict[tuple[int, int, int, str], tuple[str, float]] = OrderedDict()
+
+        # Right-aligned user-owned card self-echo suppression & Bot Inline Mode state
+        self._self_sent_user_msgs: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._pending_self_user_sends: dict[int, list[dict[str, Any]]] = {}
+        self._inline_cards: dict[str, dict[str, Any]] = {}
+        self._inline_disabled_logged: bool = False
 
         # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer) & per-thread flush locks
         self._album_buffers: dict[str, _AlbumBuffer] = {}

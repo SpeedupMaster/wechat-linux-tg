@@ -17,6 +17,7 @@ import contextlib
 import logging
 import mmap
 import os
+import re
 import secrets
 import stat
 import struct
@@ -40,6 +41,48 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 CALL_CALLBACK_PREFIX = "wxcall:"
+_CALL_RECORD_MERGE_WINDOW_SEC = 90.0
+_CALL_DURATION_RE = re.compile(
+    r"(?:(?:通话时长|通話時長|聊天时长|duration)\s*[:：]?\s*|^)(\d{1,3}):(\d{2})(?::(\d{2}))?\b",
+    re.IGNORECASE,
+)
+_OUTGOING_ONLY_CALL_STATUSES = frozenset({
+    "canceled",
+    "cancelled",
+    "declined_by_peer",
+    "rejected",
+    "busy_peer",
+    "not_answered_by_peer",
+    "no_answer",
+    "unsupported_by_peer",
+})
+_INCOMING_ONLY_CALL_STATUSES = frozenset({
+    "canceled_by_peer",
+    "declined",
+    "busy",
+    "not_answered",
+    "missed",
+    "answered_elsewhere",
+    "declined_elsewhere",
+})
+
+
+def _extract_call_duration_seconds(call_info: dict[str, Any]) -> int | None:
+    """Parse positive call duration seconds from `duration_sec`, `duration_text`, or `text`."""
+    raw_sec = call_info.get("duration_sec")
+    if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and int(raw_sec) > 0:
+        return int(raw_sec)
+    for field_name in ("duration_text", "text"):
+        raw = str(call_info.get(field_name) or "").strip()
+        if not raw:
+            continue
+        m = _CALL_DURATION_RE.search(raw)
+        if m:
+            a, b, c = int(m.group(1)), int(m.group(2)), m.group(3)
+            sec = a * 3600 + b * 60 + int(c) if c is not None else a * 60 + b
+            if sec > 0:
+                return sec
+    return None
 
 # Binary WebSocket media framing matching `wechat_box.voip`
 VOIP_FRAME_MAGIC = 0x57
@@ -670,8 +713,19 @@ class BridgedCallSession:
     card_chat_id: int = 0
     card_topic_id: int = 0
     card_msg_id: int | None = None
+    card_owner: str = "bot"  # "bot" | "user"
+    cmd_msg_id: int | None = None
+    outgoing_finalized: bool = False
     started_at: float = field(default_factory=time.monotonic)
     connected_at: float | None = None
+    ended_at_mono: float | None = None
+    was_connected: bool = False
+    ended_by_tg: bool = False
+    record_merged: bool = False
+    duration_merged: bool = False
+    answered_elsewhere: bool = False
+    last_render_key: tuple[str, tuple[str, ...]] | None = None
+    merged_wx_msgs: list[tuple[str, str]] = field(default_factory=list)
     worker_task: asyncio.Task[None] | None = None
     media_ws: aiohttp.ClientWebSocketResponse | None = None
     closing: bool = False
@@ -718,6 +772,7 @@ class CallBridgeManager:
         self._owner_imported_for_relay: Any = None
         self._last_synced_caller_label: tuple[Any, str] | None = None
         self._ended_call_ids: OrderedDict[str, float] = OrderedDict()
+        self._recent_calls: OrderedDict[str, BridgedCallSession] = OrderedDict()
         self._dial_tokens: OrderedDict[str, tuple[str, str, str, int]] = OrderedDict()
         self._card_tasks: set[asyncio.Task[None]] = set()
         if self._driver is not None:
@@ -967,9 +1022,16 @@ class CallBridgeManager:
         ended: bool = False,
     ) -> tuple[str, list[list[Any]] | None]:
         icon = "📹" if sess.media == "video" else "📞"
-        kind_label = "视频通话" if sess.media == "video" else "语音通话"
+        is_video = sess.media == "video"
+        is_outbound = sess.direction == "outbound"
         peer = escape_html(sess.peer_name or sess.thread_id or "微信好友")
-        lines = [f"{icon} <b>{headline}</b>", f"好友：<b>{peer}</b>（单聊{kind_label}）"]
+        if is_outbound:
+            title = f"{icon} <b>{'微信视频通话' if is_video else '微信语音通话'}</b>"
+            who_line = f"呼叫：<b>{peer}</b>"
+        else:
+            title = f"{icon} <b>{'微信视频来电' if is_video else '微信语音来电'}</b>"
+            who_line = f"来电人：<b>{peer}</b>"
+        lines = [title, who_line, f"状态：{headline}"]
         if sess.media == "video" and not ended and sess.video_width > 0 and sess.video_height > 0:
             orient = "竖屏" if sess.video_height > sess.video_width else "横屏"
             qname = escape_html(sess.video_quality or self.video_profile.name)
@@ -1027,6 +1089,239 @@ class CallBridgeManager:
                     rows.append([Button.inline("📞 切到语音通话", f"{CALL_CALLBACK_PREFIX}to_voice:{cid}")])
         return text, rows
 
+    @staticmethod
+    def _card_render_key(text: str, buttons: list[list[Any]] | None) -> tuple[str, tuple[str, ...]]:
+        return (text, tuple(str(getattr(b, "text", "")) for row in (buttons or []) for b in row))
+
+    async def _finalize_outgoing_call_card(
+        self,
+        sess: BridgedCallSession,
+        text: str,
+        render_key: tuple[str, tuple[str, ...]],
+    ) -> bool:
+        """Delete temporary bot control card and repost the ended outgoing call card on the RIGHT via `user`."""
+        chat_id = sess.card_chat_id
+        if isinstance(sess.cmd_msg_id, int) and sess.cmd_msg_id > 0:
+            cmd_id = sess.cmd_msg_id
+            sess.cmd_msg_id = None
+            user_client = getattr(self.core, "user", None)
+            if self.core.user_ready and user_client is not None and hasattr(user_client, "delete_messages"):
+                with contextlib.suppress(Exception):
+                    await user_client.delete_messages(chat_id, [cmd_id])
+            elif self.core.bot is not None and hasattr(self.core.bot, "delete_messages"):
+                with contextlib.suppress(Exception):
+                    await self.core.bot.delete_messages(chat_id, [cmd_id])
+
+        if not self.core._can_send_as_user(need_file=False):
+            return False
+
+        old_bot_msg_id = sess.card_msg_id if sess.card_owner == "bot" else None
+        send_kw: dict[str, Any] = {"parse_mode": "html", "link_preview": False, "silent": True}
+        if sess.card_topic_id:
+            send_kw["reply_to"] = sess.card_topic_id
+
+        try:
+            sent = await self.core._send_as_user_guarded(
+                chat_id,
+                lambda: self.core.user.send_message(chat_id, text, **send_kw),
+                has_media=False,
+                html_text=text,
+            )
+        except Exception as exc:
+            log.debug("Could not repost outgoing call card %s via user client (%s); keeping bot card", sess.call_id, exc)
+            return False
+
+        sent_id = getattr(sent, "id", None)
+        sess.card_owner = "user"
+        sess.card_msg_id = int(sent_id) if isinstance(sent_id, int) else None
+        sess.last_render_key = render_key
+        if isinstance(sent_id, int):
+            for wx_uid, wx_svr in sess.merged_wx_msgs:
+                self.core.store.map_message(chat_id, "user", sent_id, sess.thread_id, wx_uid or None, wx_svr or None)
+                if chat_id < -1000000000000:
+                    self.core.store.map_message(chat_id, "bot", sent_id, sess.thread_id, wx_uid or None, wx_svr or None)
+
+        if isinstance(old_bot_msg_id, int) and self.core.bot is not None:
+            deleted_old = False
+            if hasattr(self.core.bot, "delete_messages"):
+                try:
+                    await self.core.bot.delete_messages(chat_id, [old_bot_msg_id])
+                    deleted_old = True
+                except Exception:
+                    deleted_old = False
+            if not deleted_old and hasattr(self.core.bot, "edit_message"):
+                with contextlib.suppress(Exception):
+                    await self.core.bot.edit_message(chat_id, old_bot_msg_id, text, buttons=None, parse_mode="html")
+        return True
+
+    def _remember_recent_call(self, sess: BridgedCallSession) -> None:
+        if sess.ended_at_mono is None:
+            sess.ended_at_mono = time.monotonic()
+        if sess.connected_at is not None:
+            sess.was_connected = True
+        self._recent_calls[sess.call_id] = sess
+        self._recent_calls.move_to_end(sess.call_id)
+        while len(self._recent_calls) > 32:
+            self._recent_calls.popitem(last=False)
+
+    @staticmethod
+    def render_outgoing_call_record_card(
+        peer_name: str,
+        call_info: dict[str, Any],
+    ) -> str:
+        """Render a standalone outgoing WeChat call record (e.g. dialed on phone) as a clean right-side card."""
+        media = str(call_info.get("media") or "").strip().lower()
+        is_video = media == "video"
+        icon = "📹" if is_video else "📞"
+        title = f"{icon} <b>{'微信视频通话' if is_video else '微信语音通话'}</b>"
+        peer = escape_html(peer_name or "微信好友")
+
+        raw_text = str(call_info.get("text") or "").strip()
+        dur_sec = _extract_call_duration_seconds(call_info)
+        status_raw = str(call_info.get("status") or "").strip().lower()
+        lines = [title, f"呼叫：<b>{peer}</b>"]
+        if dur_sec is not None and dur_sec > 0:
+            lines.append("状态：⚪ 通话已结束")
+            lines.append(f"通话时长：<code>{_format_mmss(dur_sec)}</code>")
+        elif status_raw in ("canceled", "cancelled") or raw_text == "已取消":
+            lines.append("状态：⚪ 已取消")
+        elif raw_text:
+            lines.append(f"状态：⚪ {escape_html(raw_text)}")
+        else:
+            lines.append("状态：⚪ 通话已结束")
+        return "\n".join(lines)
+
+    async def try_merge_call_record(self, data: dict[str, Any]) -> bool:
+        """Absorb a live `type=50` call record into a recently ended direct call card and update it in place."""
+        thread_id = str(data.get("thread_id") or "").strip()
+        if not thread_id or thread_id.endswith(("@chatroom", "@im.chatroom")) or bool(data.get("is_group")):
+            return False
+
+        call_info = data.get("call") if isinstance(data.get("call"), dict) else {}
+        is_outgoing = bool(data.get("is_sender"))
+        status_raw = str(call_info.get("status") or "").strip().lower()
+        raw_text = str(call_info.get("text") or "").strip()
+        dur_sec = _extract_call_duration_seconds(call_info)
+        now = time.monotonic()
+
+        candidates: list[BridgedCallSession] = list(reversed(self._recent_calls.values()))
+        if self._session is not None and self._session.closing and self._session.call_id not in self._recent_calls:
+            candidates.insert(0, self._session)
+
+        is_elsewhere_duration = (
+            not is_outgoing
+            and status_raw not in (_OUTGOING_ONLY_CALL_STATUSES | _INCOMING_ONLY_CALL_STATUSES)
+            and (dur_sec is not None or status_raw == "connected")
+        )
+
+        match: BridgedCallSession | None = None
+        merged_elsewhere = False
+        for sess in candidates:
+            if sess.thread_id != thread_id or not sess.card_chat_id or sess.card_msg_id is None:
+                continue
+            sess_outgoing = sess.direction == "outbound"
+            elapsed = max(0.0, now - (sess.ended_at_mono or sess.started_at))
+
+            if sess.record_merged:
+                if (
+                    is_elsewhere_duration
+                    and not sess_outgoing
+                    and not sess.was_connected
+                    and sess.answered_elsewhere
+                    and not sess.duration_merged
+                    and not sess.ended_by_tg
+                ):
+                    in_win = (
+                        abs(elapsed - dur_sec) <= _CALL_RECORD_MERGE_WINDOW_SEC
+                        if dur_sec is not None
+                        else elapsed <= _CALL_RECORD_MERGE_WINDOW_SEC
+                    )
+                    if in_win:
+                        match = sess
+                        merged_elsewhere = True
+                        break
+                continue
+
+            if status_raw in _OUTGOING_ONLY_CALL_STATUSES and not sess_outgoing:
+                continue
+            if status_raw in _INCOMING_ONLY_CALL_STATUSES and sess_outgoing:
+                continue
+            if status_raw not in (_OUTGOING_ONLY_CALL_STATUSES | _INCOMING_ONLY_CALL_STATUSES) and sess_outgoing != is_outgoing:
+                continue
+
+            if sess.was_connected:
+                if elapsed <= _CALL_RECORD_MERGE_WINDOW_SEC:
+                    match = sess
+                    break
+                continue
+
+            if is_elsewhere_duration and not sess_outgoing and not sess.ended_by_tg:
+                in_win = (
+                    abs(elapsed - dur_sec) <= _CALL_RECORD_MERGE_WINDOW_SEC
+                    if dur_sec is not None
+                    else elapsed <= _CALL_RECORD_MERGE_WINDOW_SEC
+                )
+                if in_win:
+                    match = sess
+                    merged_elsewhere = True
+                    break
+                continue
+
+            if elapsed <= _CALL_RECORD_MERGE_WINDOW_SEC:
+                match = sess
+                break
+
+        if match is None:
+            return False
+
+        match.record_merged = True
+        if status_raw == "answered_elsewhere" or "其他设备" in raw_text:
+            match.answered_elsewhere = True
+
+        new_headline = ""
+        new_detail = ""
+        if merged_elsewhere:
+            match.duration_merged = True
+            match.answered_elsewhere = True
+            new_headline = "⚪ 已在其他设备接听"
+            if dur_sec is not None and dur_sec > 0:
+                new_detail = f"通话时长：<code>{_format_mmss(dur_sec)}</code>"
+            elif raw_text:
+                new_detail = escape_html(raw_text)
+        elif dur_sec is not None and dur_sec > 0:
+            new_headline = "⚪ 通话已结束"
+            new_detail = f"通话时长：<code>{_format_mmss(dur_sec)}</code>"
+        elif not match.ended_by_tg and raw_text:
+            new_headline = f"⚪ {escape_html(raw_text)}"
+
+        if new_headline:
+            await self._send_or_update_card(match, headline=new_headline, detail=new_detail, ended=True)
+
+        msg_uid = str(data.get("msg_uid") or "")
+        svr_id = str(data.get("svr_id") or "")
+        if msg_uid or svr_id:
+            match.merged_wx_msgs.append((msg_uid, svr_id))
+            if match.card_msg_id is not None:
+                self.core.store.map_message(
+                    match.card_chat_id,
+                    match.card_owner,
+                    match.card_msg_id,
+                    thread_id,
+                    msg_uid or None,
+                    svr_id or None,
+                )
+                if match.card_chat_id < -1000000000000:
+                    other = "bot" if match.card_owner == "user" else "user"
+                    self.core.store.map_message(
+                        match.card_chat_id,
+                        other,
+                        match.card_msg_id,
+                        thread_id,
+                        msg_uid or None,
+                        svr_id or None,
+                    )
+        return True
+
     def register_dial_callback(
         self,
         *,
@@ -1055,6 +1350,30 @@ class CallBridgeManager:
             return
         async with sess.card_lock:
             text, buttons = self._render_call_card(sess, headline=headline, detail=detail, ended=ended)
+            render_key = self._card_render_key(text, buttons)
+
+            if ended and sess.direction == "outbound" and not sess.outgoing_finalized:
+                sess.outgoing_finalized = True
+                if await self._finalize_outgoing_call_card(sess, text, render_key):
+                    return
+
+            if sess.last_render_key == render_key and sess.card_msg_id is not None:
+                return
+
+            if sess.card_owner == "user" and sess.card_msg_id is not None:
+                user_client = getattr(self.core, "user", None)
+                if user_client is not None and hasattr(user_client, "edit_message"):
+                    with contextlib.suppress(Exception):
+                        await user_client.edit_message(
+                            sess.card_chat_id,
+                            sess.card_msg_id,
+                            text,
+                            parse_mode="html",
+                            link_preview=False,
+                        )
+                        sess.last_render_key = render_key
+                return
+
             if sess.card_msg_id is not None:
                 try:
                     await self.core.bot.edit_message(
@@ -1064,6 +1383,7 @@ class CallBridgeManager:
                         buttons=buttons,
                         parse_mode="html",
                     )
+                    sess.last_render_key = render_key
                     return
                 except Exception:
                     if ended:
@@ -1076,6 +1396,7 @@ class CallBridgeManager:
             with contextlib.suppress(Exception):
                 sent = await self.core.bot.send_message(sess.card_chat_id, text, **send_kw)
                 sess.card_msg_id = getattr(sent, "id", None)
+                sess.last_render_key = render_key
 
     def _schedule_card_update(
         self,
@@ -1732,6 +2053,9 @@ class CallBridgeManager:
         if outcome != "connected":
             self._session = None
             sess.closing = True
+            sess.ended_at_mono = time.monotonic()
+            sess.ended_by_tg = True
+            self._remember_recent_call(sess)
             reason_map = {
                 "declined": "你已取消接听 Telegram 回拨，未向微信好友发起呼叫。",
                 "busy": "你的 Telegram 当前正忙，未能建立通话。",
@@ -1826,10 +2150,16 @@ class CallBridgeManager:
         if sess.closing:
             return
         sess.closing = True
+        sess.ended_at_mono = time.monotonic()
+        if reason in {"rejected", "tg_hangup", "hangup"}:
+            sess.ended_by_tg = True
+        if sess.connected_at is not None:
+            sess.was_connected = True
         if sess.call_id and not sess.call_id.startswith("pending_"):
             self._remember_ended_call_id(sess.call_id)
         if self._session is sess:
             self._session = None
+        self._remember_recent_call(sess)
 
         ws = sess.media_ws
         sess.media_ws = None
@@ -2125,6 +2455,7 @@ class CallBridgeManager:
         media: str = "voice",
         notify_chat_id: int,
         notify_topic_id: int = 0,
+        cmd_msg_id: int | None = None,
     ) -> dict[str, Any]:
         """Initiate a 1-on-1 outbound WeChat voice or video call from Telegram."""
         clean_tid = (thread_id or "").strip()
@@ -2191,6 +2522,7 @@ class CallBridgeManager:
                 owner_id=owner,
                 card_chat_id=int(notify_chat_id),
                 card_topic_id=int(notify_topic_id or 0),
+                cmd_msg_id=int(cmd_msg_id) if (cmd_msg_id is not None and int(cmd_msg_id) > 0) else None,
             )
             self._session = sess
             sess.worker_task = asyncio.create_task(

@@ -275,6 +275,7 @@ class CommandRouter:
             topic_id=topic_id,
             is_private=is_private,
             is_forum=is_forum,
+            cmd_msg_id=cmd_msg_id,
         )
 
     async def handle_ui_callback(
@@ -1099,6 +1100,7 @@ class CommandRouter:
         chat_id: int,
         topic_id: int = 0,
         is_private: bool = True,
+        cmd_msg_id: int = 0,
         **_kw: Any,
     ) -> str:
         cleaned = arg.strip()
@@ -1113,6 +1115,7 @@ class CommandRouter:
             chat_id=chat_id,
             topic_id=topic_id,
             is_private=is_private,
+            cmd_msg_id=cmd_msg_id,
         )
 
     async def _cmd_vcall(
@@ -1122,6 +1125,7 @@ class CommandRouter:
         chat_id: int,
         topic_id: int = 0,
         is_private: bool = True,
+        cmd_msg_id: int = 0,
         **_kw: Any,
     ) -> str:
         return await self._run_call_command(
@@ -1130,6 +1134,7 @@ class CommandRouter:
             chat_id=chat_id,
             topic_id=topic_id,
             is_private=is_private,
+            cmd_msg_id=cmd_msg_id,
         )
 
     async def _run_call_command(
@@ -1140,6 +1145,7 @@ class CommandRouter:
         chat_id: int,
         topic_id: int,
         is_private: bool,
+        cmd_msg_id: int = 0,
     ) -> str:
         cmd_name = "/vcall" if media == "video" else "/call"
         if not kw:
@@ -1162,6 +1168,7 @@ class CommandRouter:
                 media=media,
                 notify_chat_id=chat_id,
                 notify_topic_id=topic_id,
+                cmd_msg_id=cmd_msg_id,
             )
             if not res.get("ok"):
                 return await self._reply(chat_id, str(res.get("message") or "发起通话失败"), topic_id=topic_id)
@@ -1195,6 +1202,7 @@ class CommandRouter:
                 media=media,
                 notify_chat_id=chat_id,
                 notify_topic_id=topic_id,
+                cmd_msg_id=cmd_msg_id,
             )
             if not res.get("ok"):
                 return await self._reply(chat_id, str(res.get("message") or "发起通话失败"), topic_id=topic_id)
@@ -1241,6 +1249,7 @@ class CommandRouter:
                 media=media,
                 notify_chat_id=chat_id,
                 notify_topic_id=topic_id,
+                cmd_msg_id=cmd_msg_id,
             )
             if not res.get("ok"):
                 return await self._reply(chat_id, str(res.get("message") or "发起通话失败"), topic_id=topic_id)

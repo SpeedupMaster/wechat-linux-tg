@@ -546,6 +546,9 @@ class OutboundSenderMixin:
         if self._bot_id is not None and sender_id == self._bot_id:
             return None
 
+        if self._consume_self_sent_user_msg(tg_chat, msg):
+            return None
+
         if via_bot:
             owner = self.store.owner
             if owner is None or sender_id is None or int(sender_id) != int(owner):
