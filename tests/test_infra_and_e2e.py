@@ -338,6 +338,9 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "isaac64_self_test()",
     ):
         assert check_token in runtime_stage, f"Missing runtime self-check {check_token!r} in Dockerfile.wechat"
+    # Single-frame rawvideo stdin smoke test must NOT set `-fflags nobuffer` (which causes
+    # `avformat_find_stream_info` in FFmpeg 7.x to unref/discard the lone probe packet).
+    assert "'-fflags', 'nobuffer'" not in runtime_stage
 
     # Anti-bloat invariants on final runtime stage (strip comment lines first)
     runtime_non_comment = "\n".join(
