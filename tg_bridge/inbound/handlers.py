@@ -26,6 +26,7 @@ from ..cards import (
     render_chat_history_card,
     render_contact_card,
     render_link_card,
+    render_oa_multi_card,
     render_red_packet_card,
     render_transfer_card,
 )
@@ -49,6 +50,7 @@ from ..formatting import (
     format_location_sharing,
     format_mini_program_meta,
     format_oa_secondary_articles,
+    format_oa_single_push_caption,
     format_pat,
     format_quote_blockquote,
     format_red_packet,
@@ -101,6 +103,27 @@ log = logging.getLogger(__name__)
 _GENERIC_LINK_TITLES = frozenset({"小红书笔记", "抖音视频", "哔哩哔哩视频", "快手作品", "分享链接"})
 STREAM_MEDIA_THRESHOLD_BYTES = 8 * 1024 * 1024  # 8 MiB
 SNIPPET_MAX_CHARS = 200
+OA_CARD_MAX_ARTICLES = 8
+
+
+def _truncate_oa_button_title(title: str, *, max_units: int = 40) -> str:
+    """Truncate a secondary Official Account article title to fit cleanly on a full-width Telegram inline button."""
+    clean = " ".join((title or "").split())
+    if not clean:
+        return "阅读文章"
+    units = sum(1 if ord(ch) < 128 else 2 for ch in clean)
+    if units <= max_units:
+        return clean
+    budget = max(4, max_units - 2)
+    acc: list[str] = []
+    used = 0
+    for ch in clean:
+        w = 1 if ord(ch) < 128 else 2
+        if used + w > budget:
+            break
+        acc.append(ch)
+        used += w
+    return "".join(acc).rstrip() + "…"
 
 
 @dataclass
@@ -1704,6 +1727,10 @@ class InboundHandlersMixin:
             or link.get("app_name")
             or ""
         ).strip()
+        if self.is_official_account_thread(thread_id, data) and source_name in ("", "微信公众号"):
+            oa_disp = self.contact_display_name(thread_id, fallback=sender_name).strip()
+            if oa_disp and not oa_disp.startswith("gh_"):
+                source_name = oa_disp
         raw_app_type = link.get("app_type")
         app_type = int(raw_app_type) if str(raw_app_type or "").isdigit() else None
 
@@ -1731,33 +1758,36 @@ class InboundHandlersMixin:
             if self.reader.enabled
             else None
         )
-        extra_blocks = [
-            blk
-            for blk in (
-                format_oa_secondary_articles(link.get("articles"), wrap_url=wrap_url),
-                format_mini_program_meta(link.get("mini_program")),
-            )
-            if blk
-        ]
-        extra_html = "\n".join(extra_blocks)
+        raw_oa_articles = link.get("articles")
+        oa_articles = (
+            [it for it in raw_oa_articles if isinstance(it, dict)]
+            if isinstance(raw_oa_articles, list)
+            else []
+        )
+        oa_sec_html = format_oa_secondary_articles(oa_articles, wrap_url=wrap_url)
+        mp_meta_html = format_mini_program_meta(link.get("mini_program"))
+        extra_html = "\n".join(blk for blk in (oa_sec_html, mp_meta_html) if blk)
         if extra_html:
             rendered = f"{rendered}\n{extra_html}"
 
+        lead_buttons: list[list[Any]] | None = None
         if effective_url:
             if self.reader.enabled:
                 reader_target = raw_url if (is_raw_wx_oa and raw_url) else effective_url
                 reader_url = self.reader.build_article_url(reader_target, bot_username=bot_uname)
                 if reader_url:
-                    send_kw["buttons"] = [
+                    lead_buttons = [
                         [
                             Button.url(src_info.button_label, reader_url),
                             Button.url("🔗 原链接", reader_target if is_raw_wx_oa else effective_url),
                         ]
                     ]
                 else:
-                    send_kw["buttons"] = [[Button.url(src_info.button_label, effective_url)]]
+                    lead_buttons = [[Button.url(src_info.button_label, effective_url)]]
             elif btn_label and btn_url:
-                send_kw["buttons"] = [[Button.url(btn_label, btn_url)]]
+                lead_buttons = [[Button.url(btn_label, btn_url)]]
+        if lead_buttons:
+            send_kw["buttons"] = lead_buttons
 
         cover_url = str(
             link.get("thumb_url")
@@ -1765,41 +1795,155 @@ class InboundHandlersMixin:
             or (cached or {}).get("cover")
             or ""
         ).strip()
-        is_wx_oa_url = "mp.weixin.qq.com" in (urlparse(effective_url).netloc or "").lower()
+        cover_235_url = str(link.get("cover_235_url") or "").strip()
+        thumb_1_1_url = str(link.get("thumb_1_1_url") or "").strip()
+        is_oa_push = bool(self.is_official_account_thread(thread_id, data) and not is_group and not is_sender)
         cover_client = self._get_http_client()
         short_hdr = format_sender_header(
             sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me
         ).rstrip("\n") or None
 
         sent = None
-        cover_hit: tuple[bytes, str] | None = None
-        # 1. WeChat Official Account article with oa_cover_photo=True -> keep full-bleed cover photo + caption
-        if is_wx_oa_url and self.config.oa_cover_photo and cover_url:
-            cover_hit = await fetch_link_cover_photo(cover_url, http_client=cover_client)
-            if cover_hit is not None:
-                cover_bytes, cover_name = cover_hit
+        cover_cache: dict[str, tuple[bytes, str] | None] = {}
+
+        async def _get_cover(u: str) -> tuple[bytes, str] | None:
+            clean_u = (u or "").strip()
+            if not clean_u:
+                return None
+            if clean_u not in cover_cache:
+                cover_cache[clean_u] = await fetch_link_cover_photo(clean_u, http_client=cover_client)
+            return cover_cache[clean_u]
+
+        # 1. Official WeChat multi-article OA card (`2..N` items) when `render_image_cards=True`
+        if self.config.render_image_cards and len(oa_articles) >= 2:
+            shown_articles = oa_articles[:OA_CARD_MAX_ARTICLES]
+            desired_urls: list[str] = []
+            for idx, item in enumerate(shown_articles):
+                if idx == 0:
+                    u_cand = str(item.get("cover_235_1") or item.get("cover") or cover_url or "").strip()
+                else:
+                    u_cand = str(item.get("cover_1_1") or item.get("cover") or "").strip()
+                desired_urls.append(u_cand)
+
+            unique_urls = [u for u in dict.fromkeys(desired_urls) if u]
+            if unique_urls:
+                fetched_list = await asyncio.gather(
+                    *(fetch_link_cover_photo(u, http_client=cover_client) for u in unique_urls)
+                )
+                for u_key, res_val in zip(unique_urls, fetched_list, strict=False):
+                    cover_cache[u_key] = res_val
+
+            card_articles: list[dict[str, Any]] = []
+            for idx, (item, u_cand) in enumerate(zip(shown_articles, desired_urls, strict=False)):
+                raw_t = (
+                    effective_link["title"]
+                    if idx == 0 and effective_link.get("title")
+                    else str(item.get("title") or item.get("digest") or "")
+                )
+                hit = cover_cache.get(u_cand) if u_cand else None
+                card_articles.append(
+                    {
+                        "title": convert_wechat_emojis(raw_t),
+                        "cover_bytes": hit[0] if hit is not None else None,
+                    }
+                )
+
+            oa_card_png = await asyncio.to_thread(
+                render_oa_multi_card,
+                articles=card_articles,
+                source_name=convert_wechat_emojis(source_name) if source_name else None,
+            )
+            if oa_card_png is not None:
+                multi_buttons: list[list[Any]] = list(lead_buttons) if lead_buttons else []
+                for pos, item in enumerate(shown_articles[1:], start=2):
+                    item_url = str(item.get("url") or "").strip()
+                    if not item_url.startswith(("http://", "https://")):
+                        continue
+                    item_href = (wrap_url(item_url) if callable(wrap_url) else None) or item_url
+                    raw_btn_title = convert_wechat_emojis(
+                        str(item.get("title") or item.get("digest") or "阅读文章").strip()
+                    )
+                    btn_text = f"{pos}. {_truncate_oa_button_title(raw_btn_title)}"
+                    multi_buttons.append([Button.url(btn_text, item_href)])
+
+                multi_kw = dict(send_kw)
+                if multi_buttons:
+                    multi_kw["buttons"] = multi_buttons
+                card_caption = self._build_card_caption(
+                    sender_name=sender_name,
+                    is_group=is_group,
+                    is_sender=is_sender,
+                    mentioned_me=mentioned_me,
+                    quote=quote,
+                    quote_mapped=quote_mapped,
+                    extra_text=user_note,
+                    extra_html=mp_meta_html,
+                )
+                buf = io.BytesIO(oa_card_png)
+                buf.name = "oa_card.png"
+                sent = await send_media_with_safe_caption(
+                    self.bot,
+                    tg_chat,
+                    buf,
+                    caption=card_caption,
+                    short_header=short_hdr,
+                    **multi_kw,
+                )
+
+        # 2a. Direct Official Account single-article push (`gh_*`) -> official 2.35:1 large cover photo
+        #     + Telegram message caption (bold title + plain description text) + buttons below
+        if sent is None and is_oa_push and len(oa_articles) < 2:
+            oa_push_body = format_oa_single_push_caption(effective_link["title"], merged_desc)
+            if mp_meta_html:
+                oa_push_body = f"{oa_push_body}\n{mp_meta_html}"
+            lead_item = oa_articles[0] if oa_articles else {}
+            banner_hit: tuple[bytes, str] | None = None
+            if self.config.oa_cover_photo or self.config.render_image_cards:
+                for banner_cand in (
+                    cover_235_url,
+                    str(lead_item.get("cover_235_1") or lead_item.get("cover") or "").strip(),
+                    cover_url,
+                    thumb_1_1_url,
+                ):
+                    if banner_cand:
+                        banner_hit = await _get_cover(banner_cand)
+                        if banner_hit is not None:
+                            break
+            if banner_hit is not None:
+                cover_bytes, cover_name = banner_hit
                 buf = io.BytesIO(cover_bytes)
                 buf.name = cover_name
                 sent = await send_media_with_safe_caption(
                     self.bot,
                     tg_chat,
                     buf,
-                    caption=rendered,
+                    caption=oa_push_body,
                     short_header=short_hdr,
                     **send_kw,
                 )
+            else:
+                sent = await send_html_chunked(
+                    self.bot,
+                    tg_chat,
+                    oa_push_body,
+                    link_preview=False,
+                    **send_kw,
+                )
 
-        # 2. WeChat-style horizontal Pillow PNG link card (with rounded thumbnail & vector brand badge)
-        if sent is None and self.config.render_image_cards:
-            if cover_hit is None and cover_url:
-                cover_hit = await fetch_link_cover_photo(cover_url, http_client=cover_client)
-            thumb_bytes = cover_hit[0] if cover_hit is not None else None
+        # 2b. Forwarded/shared horizontal link card (`link_card.png` in DM/group chats, matching wtb)
+        if sent is None and self.config.render_image_cards and not is_oa_push and len(oa_articles) < 2:
+            thumb_hit = await _get_cover(thumb_1_1_url) if thumb_1_1_url else None
+            if thumb_hit is None and cover_url:
+                thumb_hit = await _get_cover(cover_url)
+            if thumb_hit is None and cover_235_url:
+                thumb_hit = await _get_cover(cover_235_url)
+            thumb_bytes = thumb_hit[0] if thumb_hit is not None else None
             card_png = await asyncio.to_thread(
                 render_link_card,
                 title=convert_wechat_emojis(effective_link["title"]),
                 description=convert_wechat_emojis(merged_desc),
                 url=effective_url,
-                source_name=source_name or None,
+                source_name=convert_wechat_emojis(source_name) if source_name else None,
                 app_type=app_type,
                 thumbnail_bytes=thumb_bytes,
             )
@@ -1812,7 +1956,7 @@ class InboundHandlersMixin:
                     quote=quote,
                     quote_mapped=quote_mapped,
                     extra_text=user_note,
-                    extra_html=extra_html,
+                    extra_html=mp_meta_html,
                 )
                 buf = io.BytesIO(card_png)
                 buf.name = "link_card.png"
@@ -1825,10 +1969,11 @@ class InboundHandlersMixin:
                     **send_kw,
                 )
 
-        # 3. Non-card cover photo mode (when render_image_cards=False and oa_cover_photo=True)
-        if sent is None and not is_wx_oa_url and self.config.oa_cover_photo and cover_url:
-            if cover_hit is None:
-                cover_hit = await fetch_link_cover_photo(cover_url, http_client=cover_client)
+        # 3. Non-card cover photo mode (when `render_image_cards=False` or CJK font fallback returned `None`)
+        if sent is None and self.config.oa_cover_photo and (cover_235_url or cover_url):
+            cover_hit = await _get_cover(cover_235_url or cover_url)
+            if cover_hit is None and cover_235_url and cover_url and cover_url != cover_235_url:
+                cover_hit = await _get_cover(cover_url)
             if cover_hit is not None:
                 cover_bytes, cover_name = cover_hit
                 buf = io.BytesIO(cover_bytes)

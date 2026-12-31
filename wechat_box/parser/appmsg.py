@@ -418,7 +418,7 @@ def _parse_group_announcement(appmsg: ET.Element) -> dict[str, Any]:
 
 
 def _extract_oa_articles(root: ET.Element | None, appmsg: ET.Element | None) -> list[dict[str, str]]:
-    """Extract multi-article Official Account push items from `<mmreader><category><item>`."""
+    """Extract Official Account push items (including `cover_235_1` & `cover_1_1` crops) from `<mmreader><category><item>`."""
     articles: list[dict[str, str]] = []
     for container in (appmsg, root):
         if container is None:
@@ -432,16 +432,21 @@ def _extract_oa_articles(root: ET.Element | None, appmsg: ET.Element | None) -> 
             it_title = _xml_text(item, "title")
             it_url = _xml_text(item, "url")
             it_digest = _xml_text(item, "digest") or _xml_text(item, "summary")
-            it_cover = _xml_text(item, "cover") or _xml_text(item, "cover_235_1") or _xml_text(item, "cover_1_1")
+            it_cover_235 = _xml_text(item, "cover_235_1")
+            it_cover_1_1 = _xml_text(item, "cover_1_1")
+            it_cover = _xml_text(item, "cover") or it_cover_235 or it_cover_1_1 or _xml_text(item, "cover_16_9")
             if it_title or it_url:
-                articles.append(
-                    {
-                        "title": it_title,
-                        "digest": it_digest,
-                        "url": it_url,
-                        "cover": it_cover,
-                    }
-                )
+                entry: dict[str, str] = {
+                    "title": it_title,
+                    "digest": it_digest,
+                    "url": it_url,
+                    "cover": it_cover,
+                }
+                if it_cover_235:
+                    entry["cover_235_1"] = it_cover_235
+                if it_cover_1_1:
+                    entry["cover_1_1"] = it_cover_1_1
+                articles.append(entry)
         if articles:
             break
     return articles
@@ -1142,12 +1147,16 @@ def parse_appmsg_message(
         return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 
     oa_articles = _extract_oa_articles(root, appmsg)
+    lead_cover_235 = ""
+    lead_thumb_1_1 = ""
     if oa_articles:
         lead = oa_articles[0]
         url = url or lead["url"]
         title = title or lead["title"]
         des = des or lead["digest"]
         thumb_url = thumb_url or lead["cover"]
+        lead_cover_235 = lead.get("cover_235_1") or lead.get("cover") or ""
+        lead_thumb_1_1 = lead.get("cover_1_1", "")
 
     app_name = _infer_link_app_name(url, source_name, raw_app_name, source_wxid)
     link: dict[str, Any] = {
@@ -1159,6 +1168,10 @@ def parse_appmsg_message(
         "thumb_url": thumb_url,
         "app_name": app_name,
     }
+    if lead_cover_235:
+        link["cover_235_url"] = lead_cover_235
+    if lead_thumb_1_1:
+        link["thumb_1_1_url"] = lead_thumb_1_1
     if sub_type > 0:
         link["app_type"] = sub_type
     if len(oa_articles) > 1:

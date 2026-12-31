@@ -1,11 +1,12 @@
 """WeChat-style Pillow card renderer & app-share plain-text link extractor.
 
 Renders crisp 800px WeChat-style PNG cards (lazily loading Pillow and FreeType faces):
-1. `render_link_card` — Horizontal share link / article / Mini Program card with brand badge & rounded thumb.
-2. `render_contact_card` — Personal / Official Account contact card with avatar & WeChat ID details.
-3. `render_chat_history_card` — Combined `49/19` chat history white summary card.
-4. `render_transfer_card` — WeChat Pay transfer card (pending bright orange `#EB9338` vs settled `#AF6E2A`).
-5. `render_red_packet_card` — WeChat Hongbao card (sealed bright orange `#EB9338` vs opened `#AF6E2A`).
+1. `render_link_card` — Horizontal share link / forwarded Official Account article / Mini Program card with brand badge & rounded thumb.
+2. `render_oa_multi_card` — Official WeChat multi-article Official Account push card (2.35:1 hero cover with dark bottom scrim & white headline + white secondary list with 1:1 square thumbnails).
+3. `render_contact_card` — Personal / Official Account contact card with avatar & WeChat ID details.
+4. `render_chat_history_card` — Combined `49/19` chat history white summary card.
+5. `render_transfer_card` — WeChat Pay transfer card (pending bright orange `#EB9338` vs settled `#AF6E2A`).
+6. `render_red_packet_card` — WeChat Hongbao card (sealed bright orange `#EB9338` vs opened `#AF6E2A`).
 
 Also provides `extract_text_link` (without loading Pillow!) to turn noisy plain-text app share
 snippets from Douyin, Xiaohongshu, Bilibili, and Kuaishou into clean link card payloads.
@@ -1669,6 +1670,198 @@ def render_transfer_card(
     draw.line([(pad_x, div_y), (CARD_WIDTH - pad_x, div_y)], fill=palette["divider"], width=2)
     foot_y = div_y + 2 + divider_gap_bottom
     _draw_mixed_text(canvas, draw, (pad_x, foot_y), footer_label, footer_font, footer_size, palette["footer"])
+
+    out = io.BytesIO()
+    canvas.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def _build_oa_hero_placeholder(width: int, height: int) -> Any:
+    """Render a dark WeChat-emerald hero banner placeholder when the lead cover photo is unavailable."""
+    _ensure_pil()
+    top_rgb = (32, 62, 50)
+    bot_rgb = (18, 36, 29)
+    strip = Image.new("RGB", (1, height))
+    sdraw = ImageDraw.Draw(strip)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        col = (
+            round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * t),
+            round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * t),
+            round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * t),
+        )
+        sdraw.point((0, y), fill=col)
+    banner = strip.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
+
+    icon_s = 104
+    scale = 4
+    s = icon_s * scale
+    glyph = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glyph)
+    gd.rounded_rectangle((0, 0, s - 1, s - 1), radius=round(s * 0.22), fill=(255, 255, 255, 22))
+    for idx, ratio in enumerate((0.35, 0.50, 0.65)):
+        right = 0.56 if idx == 2 else 0.74
+        gd.rounded_rectangle(
+            (round(s * 0.26), round(s * ratio - s * 0.042), round(s * right), round(s * ratio + s * 0.042)),
+            radius=round(s * 0.04),
+            fill=(255, 255, 255, 58),
+        )
+    glyph_small = glyph.resize((icon_s, icon_s), Image.Resampling.LANCZOS)
+    banner.alpha_composite(glyph_small, ((width - icon_s) // 2, max(24, (height - icon_s) // 2 - 28)))
+    return banner
+
+
+def _draw_oa_sub_placeholder(canvas: Any, box: tuple[int, int, int, int], radius: int) -> None:
+    """Draw a subtle light-gray square thumbnail placeholder so secondary OA rows stay aligned."""
+    _ensure_pil()
+    size = box[2] - box[0]
+    scale = 4
+    s = size * scale
+    tile = Image.new("RGB", (s, s), (245, 246, 248))
+    td = ImageDraw.Draw(tile)
+    bar_col = (198, 202, 208)
+    for idx, ratio in enumerate((0.36, 0.50, 0.64)):
+        right = 0.56 if idx == 2 else 0.72
+        td.rounded_rectangle(
+            (round(s * 0.28), round(s * ratio - s * 0.04), round(s * right), round(s * ratio + s * 0.04)),
+            radius=round(s * 0.035),
+            fill=bar_col,
+        )
+    tile_small = tile.resize((size, size), Image.Resampling.LANCZOS)
+    _draw_rounded_thumb(canvas, tile_small, box, radius)
+
+
+def render_oa_multi_card(
+    *,
+    articles: list[dict[str, Any]],
+    source_name: str | None = None,
+) -> bytes | None:
+    """Render an Official WeChat multi-article Official Account card PNG (`2..8` items), or `None` without CJK font."""
+    if not isinstance(articles, list):
+        return None
+    valid_items = [it for it in articles if isinstance(it, dict)]
+    if len(valid_items) < 2:
+        return None
+
+    reg_path, bold_path, _, has_cjk = _font_paths()
+    lead = valid_items[0]
+    max_secondary = 7
+    sub_items = valid_items[1 : 1 + max_secondary]
+    overflow_count = max(0, len(valid_items) - 1 - len(sub_items))
+
+    fallback_lead = " ".join((source_name or "").split()) or ("公众号推文" if has_cjk else "Official Account")
+    lead_title = " ".join(str(lead.get("title") or lead.get("digest") or "").split()) or fallback_lead
+    sub_titles = [
+        " ".join(str(it.get("title") or it.get("digest") or "").split())
+        or ("阅读文章" if has_cjk else f"Article {idx}")
+        for idx, it in enumerate(sub_items, start=2)
+    ]
+    overflow_label = ""
+    if overflow_count > 0:
+        overflow_label = f"… 本期共 {len(valid_items)} 篇推文" if has_cjk else f"+ {overflow_count} more articles"
+
+    if not has_cjk and any(_NON_ASCII_RE.search(t) for t in (lead_title, overflow_label, *sub_titles) if t):
+        return None
+
+    _ensure_pil()
+    hero_h = 340  # 800 / 2.35 ≈ 340 (official WeChat 2.35:1 hero cover ratio)
+    hero_pad_x = 32
+    hero_pad_bottom = 24
+    hero_title_size = 34
+    hero_title_line_h = 46
+    scrim_h = 168
+
+    row_pad_x = 32
+    row_pad_y = 24
+    sub_thumb_size = 104
+    sub_thumb_radius = 6
+    sub_thumb_gap = 26
+    row_h = row_pad_y * 2 + sub_thumb_size
+    sub_title_size = 30
+    sub_title_line_h = 42
+    overflow_h = 56 if overflow_label else 0
+
+    hero_font = _load_font(bold_path, hero_title_size)
+    faux_bold = bool(reg_path and bold_path == reg_path)
+    sub_font = _load_font(reg_path, sub_title_size)
+    overflow_font = _load_font(reg_path, 24)
+
+    hero_lines = _wrap_lines(lead_title, hero_font, hero_title_size, CARD_WIDTH - hero_pad_x * 2, max_lines=2)
+    sub_text_w = CARD_WIDTH - row_pad_x * 2 - sub_thumb_size - sub_thumb_gap
+    wrapped_subs = [_wrap_lines(t, sub_font, sub_title_size, sub_text_w, max_lines=2) for t in sub_titles]
+
+    total_h = hero_h + len(sub_items) * row_h + overflow_h
+    canvas = Image.new("RGB", (CARD_WIDTH, total_h), BG_COLOR)
+
+    # 1. Top 2.35:1 hero cover + smooth bottom dark gradient scrim + white overlaid headline
+    lead_raw = lead.get("cover_bytes") or lead.get("thumbnail_bytes")
+    lead_im = _decode_thumb(lead_raw if isinstance(lead_raw, (bytes, bytearray)) else None)
+    if lead_im is not None:
+        hero_rgba = ImageOps.fit(lead_im, (CARD_WIDTH, hero_h), Image.Resampling.LANCZOS).convert("RGBA")
+    else:
+        hero_rgba = _build_oa_hero_placeholder(CARD_WIDTH, hero_h)
+
+    scrim_strip = Image.new("RGBA", (1, scrim_h), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(scrim_strip)
+    for sy in range(scrim_h):
+        alpha = min(210, round(204 * (((sy + 1) / scrim_h) ** 1.45)))
+        sdraw.point((0, sy), fill=(0, 0, 0, alpha))
+    scrim_layer = scrim_strip.resize((CARD_WIDTH, scrim_h), Image.Resampling.BILINEAR)
+    hero_rgba.alpha_composite(scrim_layer, (0, hero_h - scrim_h))
+    canvas.paste(hero_rgba.convert("RGB"), (0, 0))
+
+    draw = ImageDraw.Draw(canvas)
+    hy = hero_h - hero_pad_bottom - len(hero_lines) * hero_title_line_h
+    for ln in hero_lines:
+        _draw_mixed_text(
+            canvas,
+            draw,
+            (hero_pad_x, hy + 2),
+            ln,
+            hero_font,
+            hero_title_size,
+            (16, 16, 16),
+            faux_bold_path=reg_path if faux_bold else None,
+        )
+        _draw_mixed_text(
+            canvas,
+            draw,
+            (hero_pad_x, hy),
+            ln,
+            hero_font,
+            hero_title_size,
+            (255, 255, 255),
+            faux_bold_path=reg_path if faux_bold else None,
+        )
+        hy += hero_title_line_h
+
+    # 2. Secondary rows (2..N): left 1..2 line title + hairline divider under text column + right 1:1 thumbnail
+    tx = CARD_WIDTH - row_pad_x - sub_thumb_size
+    div_right = tx - sub_thumb_gap
+    for idx, (it, lines) in enumerate(zip(sub_items, wrapped_subs, strict=False)):
+        row_top = hero_h + idx * row_h
+        block_h = len(lines) * sub_title_line_h
+        ty = row_top + (row_h - block_h) // 2 - 2
+        for ln in lines:
+            _draw_mixed_text(canvas, draw, (row_pad_x, ty), ln, sub_font, sub_title_size, TITLE_COLOR)
+            ty += sub_title_line_h
+
+        thumb_top = row_top + row_pad_y
+        thumb_box = (tx, thumb_top, tx + sub_thumb_size, thumb_top + sub_thumb_size)
+        sub_raw = it.get("cover_bytes") or it.get("thumbnail_bytes")
+        sub_im = _decode_thumb(sub_raw if isinstance(sub_raw, (bytes, bytearray)) else None)
+        if sub_im is not None:
+            _draw_rounded_thumb(canvas, sub_im, thumb_box, sub_thumb_radius)
+        else:
+            _draw_oa_sub_placeholder(canvas, thumb_box, sub_thumb_radius)
+
+        if idx < len(sub_items) - 1 or overflow_label:
+            div_y = row_top + row_h - 1
+            draw.line([(row_pad_x, div_y), (div_right, div_y)], fill=(238, 238, 238), width=2)
+
+    if overflow_label:
+        oy = hero_h + len(sub_items) * row_h + (overflow_h - 28) // 2
+        _draw_mixed_text(canvas, draw, (row_pad_x, oy), overflow_label, overflow_font, 24, DESC_COLOR)
 
     out = io.BytesIO()
     canvas.save(out, "PNG", optimize=True)

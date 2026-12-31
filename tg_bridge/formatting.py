@@ -35,6 +35,7 @@ __all__ = [
     "format_contact_card",
     "format_link_card",
     "format_location",
+    "format_oa_single_push_caption",
     "format_pat",
     "format_quote_blockquote",
     "format_red_packet",
@@ -668,6 +669,16 @@ main {{ max-width: 660px; margin: 0 auto; padding: 2px 16px 36px; }}
 </html>
 """
     return doc.encode("utf-8")
+
+
+def format_oa_single_push_caption(title: str | None, description: str | None = "") -> str:
+    """Format a clean Telegram HTML caption (bold title + plain description) for a single-article OA push."""
+    clean_title = " ".join(convert_wechat_emojis((title or "").strip()).split()) or "公众号推文"
+    clean_desc = convert_wechat_emojis((description or "").strip())
+    lines = [f"<b>{escape_html(clean_title)}</b>"]
+    if clean_desc and " ".join(clean_desc.split()) != clean_title:
+        lines.append(escape_html(truncate_text(clean_desc, 360)))
+    return "\n".join(lines)
 
 
 def format_oa_secondary_articles(
