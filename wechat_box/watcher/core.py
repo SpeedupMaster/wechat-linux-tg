@@ -924,6 +924,7 @@ class DBWatcher:
                         else:
                             if event_type == "message.created" and data.get("msg_type") == "chat_history":
                                 self._contacts.enrich_chat_history_stickers(data.get("chat_history"))
+                                self._inspector.enrich_chat_history_stickers_from_wcdb(data)
                             self.emit_event(event_type, data)
                             emitted += 1
                             table_emitted += 1
@@ -2060,30 +2061,16 @@ class DBWatcher:
                     from_svr_id
                     or target.get("timestamp")
                     or str(target.get("time") or "").strip()
+                    or (item_type == "sticker" and md5)
                 )
             )
+            extra_md5s: list[str] = []
             if need_wcdb_source:
-                if not self._contacts_cache:
-                    self.get_contacts()
-                real_chat_id = str(target.get("real_chat_id") or "").strip()
-                sender_id = str(target.get("sender_id") or "").strip()
-                to_id = str(target.get("to_id") or "").strip()
-                sender_name = str(target.get("sender") or "").strip()
-                if not sender_id and sender_name:
-                    if self.self_wxid and sender_name in ("我", self.self_nickname, self.self_wxid):
-                        sender_id = self.self_wxid
-                    else:
-                        c_hit = self.find_friend_contact(nickname=sender_name)
-                        if isinstance(c_hit, dict) and c_hit.get("wxid"):
-                            sender_id = str(c_hit["wxid"]).strip()
-
-                cand_threads: list[str] = []
-                for ct in (real_chat_id, sender_id, to_id, thread_id):
-                    if not ct or ct in cand_threads:
-                        continue
-                    if ct == self.self_wxid and ct != thread_id:
-                        continue
-                    cand_threads.append(ct)
+                cand_threads, sender_id = self._inspector.collect_history_candidate_threads(
+                    thread_id,
+                    ch,
+                    target,
+                )
 
                 src_hit = self._inspector.find_history_source_message(
                     candidate_threads=cand_threads,
@@ -2099,7 +2086,12 @@ class DBWatcher:
                 if src_hit is not None:
                     src_tid, src_lid = src_hit
                     src_uid = f"{src_tid}:{src_lid}"
-                    self.get_message_item(src_tid, msg_uid=src_uid, force_refresh=True)
+                    src_item = self.get_message_item(src_tid, msg_uid=src_uid, force_refresh=True)
+                    if isinstance(src_item, dict) and isinstance(src_item.get("media"), dict):
+                        for mk in ("md5", "extern_md5"):
+                            sm = str(src_item["media"].get(mk) or "").strip().lower()
+                            if sm and sm != md5 and sm not in extra_md5s:
+                                extra_md5s.append(sm)
                     idx_row = self._event_store.get_media_index_row(src_uid)
                     if idx_row is not None:
                         _rtid, _rlid, _rmtype, src_full_s, src_thumb_s, *_rest = idx_row
@@ -2115,7 +2107,7 @@ class DBWatcher:
 
             locator_tokens = [
                 tok
-                for tok in (md5, thumb_md5, data_id if len(data_id) >= 6 else "")
+                for tok in (md5, *extra_md5s, thumb_md5, data_id if len(data_id) >= 6 else "")
                 if tok
             ]
             if (full_path is None or thumb_path is None) and locator_tokens:

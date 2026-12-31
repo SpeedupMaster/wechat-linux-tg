@@ -731,3 +731,325 @@ async def test_merged_forward_external_c2c_coalesced_ui_rec_hydration_and_window
         await watcher.stop()
         pool.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_merged_forward_peer_sticker_restored_from_wcdb_source_when_absent_from_emoticon_db(
+    tmp_path: Path,
+) -> None:
+    """Other party's stickers in a `49/19` merged forward (not in `emoticon.db`) must restore from WCDB
+    source `local_type=47` rows across all real-world shapes:
+    1. `datatype="37"` with MD5 only + opaque 61,664 B local cache, forwarded to another thread (`filehelper`),
+       where `Msg_<md5(wxid_bowie)>` uses WeChat 4.x `real_sender_id` + `Name2Id` (no `is_sender` column).
+    2. `datatype="1"` `<datadesc>[动画表情]</datadesc>` placeholder matching Bowie's `local_type=47` row at 12:47.
+    3. Control `datatype="1"` `<datadesc>[动画表情]</datadesc>` with NO matching `local_type=47` row -> stays `text`.
+    4. `datatype="37"` with MD5 only and missing/unrelated chat & time -> resolved via WCDB `local_type=47` MD5 scan.
+    """
+    acct_root = tmp_path / "xwechat_files" / "wxid_me_05"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    (db_storage / "contact").mkdir(parents=True)
+    (db_storage / "emoticon").mkdir(parents=True)
+    emo_dir = acct_root / "CustomEmoticon"
+    emo_dir.mkdir(parents=True)
+
+    self_wxid = "wxid_me"
+    bowie_wxid = "wxid_bowie"
+    other_wxid = "wxid_other_group@chatroom"
+    fwd_tid = "filehelper"
+
+    md5_self = "10002000300040005000600070008001"
+    md5_peer_37 = "20003000400050006000700080009002"
+    md5_peer_txt = "3000400050006000700080009000a003"
+    md5_cross_chat = "400050006000700080009000a000b004"
+
+    aes_self = "11223344556677889900aabbccddeeff"
+    aes_peer_37 = "ffeeddccbbaa00998877665544332211"
+
+    # Opaque 61,664 B local cache for peer's datatype="37" sticker (must not block WCDB CDN fallback)
+    (emo_dir / md5_peer_37).write_bytes(bytes((i * 41 + 7) & 0xFF for i in range(61664)))
+
+    self_gif = _make_anim_gif_bytes(frames=2)
+    peer_37_gif = _make_anim_gif_bytes(frames=3)
+    peer_37_enc = _aes_cbc_encrypt_iv_key(peer_37_gif, aes_peer_37)
+    peer_txt_png = _make_png_bytes((80, 80), (220, 70, 120))
+    cross_png = _make_png_bytes((72, 72), (60, 190, 140))
+
+    # Contact DB: Bowie has remark 宝子
+    cconn = sqlite3.connect(db_storage / "contact" / "contact.db")
+    cconn.execute(
+        "CREATE TABLE contact (username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, local_type INTEGER)"
+    )
+    cconn.execute("INSERT INTO contact VALUES (?, '', 'Bowie', '宝子', 1)", (bowie_wxid,))
+    cconn.execute("INSERT INTO contact VALUES (?, '', '淡淡定定有钱剩', '', 1)", (self_wxid,))
+    cconn.commit()
+    cconn.close()
+
+    # emoticon.db ONLY contains self's sticker (NOT Bowie's stickers!)
+    econn = sqlite3.connect(db_storage / "emoticon" / "emoticon.db")
+    econn.execute(
+        "CREATE TABLE kCustomEmoticonTable (md5 TEXT PRIMARY KEY, cdn_url TEXT, extern_url TEXT, encrypt_url TEXT, thumb_url TEXT, aes_key TEXT)"
+    )
+    econn.execute(
+        "INSERT INTO kCustomEmoticonTable VALUES (?, ?, '', '', '', ?)",
+        (md5_self, "https://emoji.qpic.cn/wx_emoji/self_1244", aes_self),
+    )
+    econn.commit()
+    econn.close()
+
+    bowie_md5 = hashlib.md5(bowie_wxid.encode()).hexdigest()
+    other_md5 = hashlib.md5(other_wxid.encode()).hexdigest()
+    fwd_md5 = hashlib.md5(fwd_tid.encode()).hexdigest()
+    t_bowie = f"Msg_{bowie_md5}"
+    t_other = f"Msg_{other_md5}"
+    t_fwd = f"Msg_{fwd_md5}"
+
+    # 2026-12-31 12:44:20 CST = 1798692260; 12:46:18 = 1798692378; 12:47:10 = 1798692430
+    inner_rec = html.escape(
+        "<recordinfo><title>淡淡定定有钱剩和Bowie的聊天记录</title><datalist>"
+        f'<dataitem datatype="37" dataid="item_self_0">'
+        f"<sourcename>淡淡定定有钱剩</sourcename><sourcetime>2026-12-31 12:44</sourcetime>"
+        f"<emoticonmd5>{md5_self}</emoticonmd5>"
+        "</dataitem>"
+        f'<dataitem datatype="37" dataid="item_bowie_1">'
+        f"<sourcename>Bowie</sourcename><sourcetime>2026-12-31 12:46</sourcetime>"
+        f"<emoticonmd5>{md5_peer_37}</emoticonmd5>"
+        "</dataitem>"
+        '<dataitem datatype="1" dataid="item_bowie_2">'
+        "<sourcename>Bowie</sourcename><sourcetime>2026-12-31 12:47</sourcetime>"
+        "<datadesc>[动画表情]</datadesc>"
+        "</dataitem>"
+        '<dataitem datatype="1" dataid="item_bowie_3">'
+        "<sourcename>Bowie</sourcename><sourcetime>2026-12-31 12:48</sourcetime>"
+        "<datadesc>[动画表情]</datadesc>"
+        "</dataitem>"
+        f'<dataitem datatype="37" dataid="item_cross_4">'
+        f"<sourcename>Stranger</sourcename><sourcetime>2026-12-20 09:00</sourcetime>"
+        f"<emoticonmd5>{md5_cross_chat}</emoticonmd5>"
+        "</dataitem>"
+        "</datalist></recordinfo>"
+    )
+    hist_xml = (
+        f"<msg><appmsg><title>淡淡定定有钱剩和Bowie的聊天记录</title><type>19</type>"
+        f"<recorditem>{inner_rec}</recorditem></appmsg></msg>"
+    )
+
+    mconn = sqlite3.connect(db_storage / "message" / "message_0.db")
+    mconn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+    mconn.execute("INSERT INTO Name2Id VALUES (1, ?)", (self_wxid,))
+    mconn.execute("INSERT INTO Name2Id VALUES (2, ?)", (bowie_wxid,))
+    mconn.execute("INSERT INTO Name2Id VALUES (3, ?)", (other_wxid,))
+    mconn.execute("INSERT INTO Name2Id VALUES (4, ?)", (fwd_tid,))
+
+    # WeChat 4.x schema with real_sender_id (no is_sender column)
+    mconn.execute(
+        f'CREATE TABLE "{t_bowie}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT, packed_info_data BLOB)'
+    )
+    mconn.execute(
+        f'INSERT INTO "{t_bowie}" VALUES (?, ?, 47, ?, 2, ?, NULL)',
+        (
+            201,
+            "770201",
+            1798692378,
+            f'<msg><emoji md5="{md5_peer_37}" encrypturl="https://emoji.qpic.cn/wx_emoji/bowie_1246_enc" aeskey="{aes_peer_37}" /></msg>',
+        ),
+    )
+    mconn.execute(
+        f'INSERT INTO "{t_bowie}" VALUES (?, ?, 47, ?, 2, ?, NULL)',
+        (
+            202,
+            "770202",
+            1798692430,
+            f'<msg><emoji md5="{md5_peer_txt}" cdnurl="https://emoji.qpic.cn/wx_emoji/bowie_1247_plain" /></msg>',
+        ),
+    )
+
+    # Another chat holding the cross-chat sticker MD5
+    mconn.execute(
+        f'CREATE TABLE "{t_other}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT, packed_info_data BLOB)'
+    )
+    mconn.execute(
+        f'INSERT INTO "{t_other}" VALUES (?, ?, 47, ?, 2, ?, NULL)',
+        (
+            15,
+            "770015",
+            1798600000,
+            f'wxid_bowie:\n<msg><emoji md5="{md5_cross_chat}" cdnurl="https://emoji.qpic.cn/wx_emoji/cross_chat_png" /></msg>',
+        ),
+    )
+
+    # Merged forward itself lives in `filehelper` (different from `wxid_bowie`!)
+    mconn.execute(
+        f'CREATE TABLE "{t_fwd}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT, packed_info_data BLOB)'
+    )
+    mconn.execute(
+        f'INSERT INTO "{t_fwd}" VALUES (?, ?, ?, ?, 1, ?, NULL)',
+        (88, "880088", (19 << 32) | 49, 1798693000, hist_xml),
+    )
+    mconn.commit()
+    mconn.close()
+
+    def ext_cdn_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == "https://emoji.qpic.cn/wx_emoji/self_1244":
+            return httpx.Response(200, content=self_gif, headers={"Content-Type": "image/gif"})
+        if u == "https://emoji.qpic.cn/wx_emoji/bowie_1246_enc":
+            return httpx.Response(200, content=peer_37_enc, headers={"Content-Type": "application/octet-stream"})
+        if u == "https://emoji.qpic.cn/wx_emoji/bowie_1247_plain":
+            return httpx.Response(200, content=peer_txt_png, headers={"Content-Type": "image/png"})
+        if u == "https://emoji.qpic.cn/wx_emoji/cross_chat_png":
+            return httpx.Response(200, content=cross_png, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(ext_cdn_handler), follow_redirects=False)
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        self_wxid=self_wxid,
+        self_nickname="淡淡定定有钱剩",
+    )
+    bot_tok = "123456:PEER_STICKER_WCDB_TOKEN"
+    wxd_srv, core, wxd_client, store, runner, web_base = await _start_wechatd_and_history_web(
+        tmp_path, watcher, ext_http_client=ext_http, bot_token=bot_tok
+    )
+
+    try:
+        hid = store.history_id(f"{fwd_tid}:88", fwd_tid, "880088", source_json="{}")
+        ticket = make_handoff_ticket(f"h:{hid}", bot_tok)
+        async with aiohttp.ClientSession() as http:
+            async with http.post(f"{web_base}/history/{hid}/data", json={"ticket": ticket}) as dr:
+                assert dr.status == 200
+                pdata = await dr.json()
+
+            items = pdata["items"]
+            assert [it["kind"] for it in items] == ["sticker", "sticker", "sticker", "text", "sticker"]
+            assert items[3]["body"] == "[动画表情]"
+            assert items[3]["mediaUrl"] == ""
+
+            # Item 0: self sticker from emoticon.db
+            async with http.get(f"{web_base}{items[0]['mediaUrl']}") as r0:
+                assert r0.status == 200 and await r0.read() == self_gif
+
+            # Item 1: peer datatype=37 sticker (absent from emoticon.db, opaque 61k disk cache) -> WCDB source + AES decrypt
+            async with http.get(f"{web_base}{items[1]['mediaUrl']}") as r1:
+                assert r1.status == 200 and await r1.read() == peer_37_gif
+
+            # Item 2: peer datatype=1 `[动画表情]` placeholder -> upgraded to sticker via WCDB source at 12:47
+            async with http.get(f"{web_base}{items[2]['mediaUrl']}") as r2:
+                assert r2.status == 200 and await r2.read() == peer_txt_png
+
+            # Item 4: cross-chat datatype=37 sticker -> resolved via WCDB local_type=47 MD5 fallback
+            async with http.get(f"{web_base}{items[4]['mediaUrl']}") as r4:
+                assert r4.status == 200 and await r4.read() == cross_png
+    finally:
+        await runner.cleanup()
+        await core.stop()
+        await wxd_client.close()
+        await wxd_srv.stop()
+        await watcher.stop()
+        pool.close()
+        store.close()
+        await ext_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_merged_forward_sticker_xml_prefix_double_escape_and_nonstore_emoticon_db(
+    tmp_path: Path,
+) -> None:
+    """Verify embedded group-prefixed `<emoji>` XML with double-escaped `&amp;amp;` AND
+    `emoticon.db` `kNonStoreEmoticonTable` lowercase/protobuf CDN columns.
+    """
+    acct_root = tmp_path / "xwechat_files" / "wxid_me_06"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    (db_storage / "emoticon").mkdir(parents=True)
+
+    md5_nonstore = "50006000700080009000a000b000c005"
+    md5_embedded = "6000700080009000a000b000c000d006"
+    png_nonstore = _make_png_bytes((64, 64), (10, 140, 230))
+    png_embedded = _make_png_bytes((64, 64), (230, 120, 20))
+
+    # kNonStoreEmoticonTable with protobuf packed_info holding CDN URL (and no snake_case cdn_url)
+    pb_nonstore = _encode_pb_string(2, "https://emoji.qpic.cn/wx_emoji/nonstore_pb?a=1&b=2")
+    econn = sqlite3.connect(db_storage / "emoticon" / "emoticon.db")
+    econn.execute(
+        "CREATE TABLE kNonStoreEmoticonTable (md5 TEXT PRIMARY KEY, packed_info BLOB)"
+    )
+    econn.execute("INSERT INTO kNonStoreEmoticonTable VALUES (?, ?)", (md5_nonstore, pb_nonstore))
+    econn.commit()
+    econn.close()
+
+    tid = "wxid_bowie2"
+    t_b2 = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+    # Group-prefixed embedded emoji XML with double-escaped &amp;amp;
+    prefixed_blob = html.escape(
+        f'wxid_bowie2:\n<msg><emoji md5="{md5_embedded}" cdnurl="https://emoji.qpic.cn/wx_emoji/prefixed?k=1&amp;amp;tp=wxpic" /></msg>'
+    )
+    inner_rec = html.escape(
+        "<recordinfo><title>聊天记录</title><datalist>"
+        f'<dataitem datatype="37" dataid="ns_0">'
+        f"<sourcename>Bowie</sourcename><sourcetime>2026-12-31 12:50</sourcetime>"
+        f"<emoticonmd5>{md5_nonstore}</emoticonmd5>"
+        "</dataitem>"
+        f'<dataitem datatype="1" dataid="pref_1">'
+        f"<sourcename>Bowie</sourcename><sourcetime>2026-12-31 12:51</sourcetime>"
+        f"<datadesc>{prefixed_blob}</datadesc>"
+        "</dataitem>"
+        "</datalist></recordinfo>"
+    )
+    hist_xml = f"<msg><appmsg><title>聊天记录</title><type>19</type><recorditem>{inner_rec}</recorditem></appmsg></msg>"
+
+    mconn = sqlite3.connect(db_storage / "message" / "message_0.db")
+    mconn.execute(
+        f'CREATE TABLE "{t_b2}" (local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER, create_time INTEGER, is_sender INTEGER, message_content TEXT, packed_info_data BLOB)'
+    )
+    mconn.execute(
+        f'INSERT INTO "{t_b2}" VALUES (?, ?, ?, ?, 0, ?, NULL)',
+        (12, "990012", (19 << 32) | 49, 1798693200, hist_xml),
+    )
+    mconn.commit()
+    mconn.close()
+
+    def ext_cdn_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if u == "https://emoji.qpic.cn/wx_emoji/nonstore_pb?a=1&b=2":
+            return httpx.Response(200, content=png_nonstore, headers={"Content-Type": "image/png"})
+        if u == "https://emoji.qpic.cn/wx_emoji/prefixed?k=1&tp=wxpic":
+            return httpx.Response(200, content=png_embedded, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    ext_http = httpx.AsyncClient(transport=httpx.MockTransport(ext_cdn_handler), follow_redirects=False)
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, tmp_path / "events.db", media_root=acct_root / "msg", self_wxid="wxid_me")
+    bot_tok = "123456:NONSTORE_AND_PREFIX_TOKEN"
+    wxd_srv, core, wxd_client, store, runner, web_base = await _start_wechatd_and_history_web(
+        tmp_path, watcher, ext_http_client=ext_http, bot_token=bot_tok
+    )
+
+    try:
+        hid = store.history_id(f"{tid}:12", tid, "990012", source_json="{}")
+        ticket = make_handoff_ticket(f"h:{hid}", bot_tok)
+        async with aiohttp.ClientSession() as http:
+            async with http.post(f"{web_base}/history/{hid}/data", json={"ticket": ticket}) as dr:
+                assert dr.status == 200
+                pdata = await dr.json()
+
+            items = pdata["items"]
+            assert [it["kind"] for it in items] == ["sticker", "sticker"]
+
+            async with http.get(f"{web_base}{items[0]['mediaUrl']}") as r0:
+                assert r0.status == 200 and await r0.read() == png_nonstore
+
+            async with http.get(f"{web_base}{items[1]['mediaUrl']}") as r1:
+                assert r1.status == 200 and await r1.read() == png_embedded
+    finally:
+        await runner.cleanup()
+        await core.stop()
+        await wxd_client.close()
+        await wxd_srv.stop()
+        await watcher.stop()
+        pool.close()
+        store.close()
+        await ext_http.aclose()

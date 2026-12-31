@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from wechat_box.dat_decrypt import detect_media_mime
 from wechat_box.parser import parse_wcdb_message
+from wechat_box.sqlcipher_pool import decompress_wcdb_field
 from wechat_box.watcher.media_locator import evaluate_landed_media_quality
 
 if TYPE_CHECKING:
@@ -27,6 +28,12 @@ _SRC_FULL_DT_RE = re.compile(
 _SRC_MD_DT_RE = re.compile(
     r"^\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})\s*日?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$"
 )
+_SRC_HM_ONLY_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$")
+_STICKER_TEXT_PLACEHOLDERS = frozenset({"[动画表情]", "[sticker]", "[animated sticker]", "[表情]"})
+_HISTORY_TITLE_ZH_PAIR_RE = re.compile(r"^(.+?)和(.+?)的聊天记录$")
+_HISTORY_TITLE_ZH_SINGLE_RE = re.compile(r"^(.+?)的聊天记录$")
+_HISTORY_TITLE_EN_PAIR_RE = re.compile(r"^Chat History for (.+?) and (.+?)$", re.IGNORECASE)
+_HISTORY_TITLE_EN_SINGLE_RE = re.compile(r"^Chat History for (.+?)$", re.IGNORECASE)
 
 
 def _parse_history_source_time_window(
@@ -38,7 +45,7 @@ def _parse_history_source_time_window(
     """Return `(ts_lo, ts_hi, target_ts)` in Unix seconds for `<srcMsgCreateTime>` or `<sourcetime>`."""
     if 946_684_800 <= int(timestamp or 0) < 4_102_444_800:
         ts = int(timestamp)
-        return ts - 3, ts + 3, ts
+        return ts - 15, ts + 15, ts
 
     s = (raw_time or "").strip()
     if not s:
@@ -59,7 +66,7 @@ def _parse_history_source_time_window(
         except ValueError:
             return None
         base = int(dt.timestamp())
-        return (base - 3, base + 3, base) if has_sec else (base - 2, base + 61, base + 30)
+        return (base - 15, base + 15, base) if has_sec else (base - 15, base + 75, base + 30)
 
     if m := _SRC_MD_DT_RE.match(s):
         has_sec = m.group(5) is not None
@@ -81,7 +88,25 @@ def _parse_history_source_time_window(
         except ValueError:
             return None
         base = int(dt.timestamp())
-        return (base - 3, base + 3, base) if has_sec else (base - 2, base + 61, base + 30)
+        return (base - 15, base + 15, base) if has_sec else (base - 15, base + 75, base + 30)
+
+    if anchor_ts >= 946_684_800 and (m := _SRC_HM_ONLY_RE.match(s)):
+        has_sec = m.group(3) is not None
+        anchor_dt = datetime.fromtimestamp(anchor_ts, tz=_TZ_CST)
+        try:
+            dt = datetime(
+                anchor_dt.year,
+                anchor_dt.month,
+                anchor_dt.day,
+                int(m.group(1)),
+                int(m.group(2)),
+                int(m.group(3) or 0),
+                tzinfo=_TZ_CST,
+            )
+        except ValueError:
+            return None
+        base = int(dt.timestamp())
+        return (base - 15, base + 15, base) if has_sec else (base - 15, base + 75, base + 30)
 
     return None
 
@@ -679,10 +704,344 @@ class MessageInspector:
             self._w._record_media_index(data, full_path, thumb_path)
         elif data.get("msg_type") == "chat_history":
             self._w._contacts.enrich_chat_history_stickers(data.get("chat_history"))
+            self.enrich_chat_history_stickers_from_wcdb(data)
             if media_hints.get("paths"):
                 data["_packed_paths"] = list(media_hints["paths"])
 
         return data
+
+    def _build_contact_name_index(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        """Build fast in-memory `(friend_name_to_wxids, all_name_to_wxids)` lookup from cached contacts."""
+        if not self._w._contacts_cache:
+            self._w.get_contacts()
+        friend_map: dict[str, list[str]] = {}
+        all_map: dict[str, list[str]] = {}
+        for cid, c in self._w._contacts_cache.items():
+            if not cid or c.get("is_official_account"):
+                continue
+            is_grp = bool(c.get("is_group")) or cid.endswith(("@chatroom", "@im.chatroom"))
+            names = {
+                str(c.get("nickname") or "").strip(),
+                str(c.get("remark") or "").strip(),
+                str(c.get("alias") or "").strip(),
+            }
+            for nm in names:
+                if not nm:
+                    continue
+                all_lst = all_map.setdefault(nm, [])
+                if cid not in all_lst:
+                    all_lst.append(cid)
+                if not is_grp:
+                    fr_lst = friend_map.setdefault(nm, [])
+                    if cid not in fr_lst:
+                        fr_lst.append(cid)
+        return friend_map, all_map
+
+    def _resolve_sender_wxid_cached(
+        self,
+        sender_name: str,
+        friend_map: dict[str, list[str]],
+    ) -> str:
+        clean = (sender_name or "").strip()
+        if not clean:
+            return ""
+        if self._w.self_wxid and clean in ("我", self._w.self_nickname, self._w.self_wxid):
+            return self._w.self_wxid
+        hits = friend_map.get(clean, [])
+        if hits:
+            return hits[0]
+        if "@" in clean:
+            stem = clean.rsplit("@", 1)[0].strip()
+            if stem:
+                shits = friend_map.get(stem, [])
+                if shits:
+                    return shits[0]
+        return ""
+
+    def collect_history_candidate_threads(
+        self,
+        thread_id: str,
+        chat_history: dict[str, Any] | None,
+        target: dict[str, Any] | None = None,
+        *,
+        contact_index: tuple[dict[str, list[str]], dict[str, list[str]]] | None = None,
+    ) -> tuple[list[str], str]:
+        """Collect ordered candidate WCDB threads for a `49/19` history sub-item and resolve `target`'s `sender_id`."""
+        friend_map, all_map = contact_index if contact_index is not None else self._build_contact_name_index()
+        self_wxid = (self._w.self_wxid or "").strip()
+
+        resolved_sender_id = ""
+        ordered: list[str] = []
+
+        def _add_thread(raw_tid: str, *, allow_self: bool = False) -> None:
+            ct = (raw_tid or "").strip()
+            if not ct or ct in ordered:
+                return
+            if not allow_self and self_wxid and ct == self_wxid and ct != thread_id:
+                return
+            ordered.append(ct)
+
+        if isinstance(target, dict):
+            _add_thread(str(target.get("real_chat_id") or ""))
+            t_sid = str(target.get("sender_id") or "").strip()
+            if not t_sid:
+                t_sid = self._resolve_sender_wxid_cached(str(target.get("sender") or ""), friend_map)
+            resolved_sender_id = t_sid
+            _add_thread(t_sid)
+            _add_thread(str(target.get("to_id") or ""))
+
+        if isinstance(chat_history, dict):
+            title = str(chat_history.get("title") or "").strip()
+            if title:
+                title_names: list[str] = []
+                for pat in (
+                    _HISTORY_TITLE_ZH_PAIR_RE,
+                    _HISTORY_TITLE_EN_PAIR_RE,
+                    _HISTORY_TITLE_ZH_SINGLE_RE,
+                    _HISTORY_TITLE_EN_SINGLE_RE,
+                ):
+                    m = pat.match(title)
+                    if m:
+                        title_names.extend(g.strip() for g in m.groups() if g and g.strip())
+                        break
+                for tn in title_names:
+                    if self_wxid and tn in ("我", self._w.self_nickname, self_wxid):
+                        continue
+                    for cid in all_map.get(tn, ()):
+                        _add_thread(cid)
+
+            def _walk_peers(nodes: Any) -> None:
+                if not isinstance(nodes, list):
+                    return
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    _add_thread(str(node.get("real_chat_id") or ""))
+                    _add_thread(str(node.get("sender_id") or ""))
+                    _add_thread(str(node.get("to_id") or ""))
+                    s_nm = str(node.get("sender") or "").strip()
+                    if s_nm:
+                        _add_thread(self._resolve_sender_wxid_cached(s_nm, friend_map))
+                    nested = node.get("nested_items")
+                    if isinstance(nested, list) and nested:
+                        _walk_peers(nested)
+
+            _walk_peers(chat_history.get("items"))
+
+        _add_thread(thread_id, allow_self=True)
+        return ordered, resolved_sender_id
+
+    def find_sticker_by_md5(
+        self,
+        md5: str,
+        *,
+        candidate_threads: Sequence[str] = (),
+        max_rows_per_table: int = 120,
+        max_total_rows: int = 600,
+    ) -> tuple[str, int] | None:
+        """Search WCDB `local_type=47` (or `49/8`) rows for a sticker matching `md5`, prioritizing `candidate_threads`."""
+        clean_md5 = (md5 or "").strip().lower()
+        if not clean_md5:
+            return None
+
+        checked_tables: set[tuple[str, str]] = set()
+        scanned_rows = 0
+
+        def _scan_table(db_rel: str, table_name: str, tid: str) -> tuple[str, int] | None:
+            nonlocal scanned_rows
+            if scanned_rows >= max_total_rows:
+                return None
+            try:
+                cols = self._w._table_columns(db_rel, table_name)
+                type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+                if not type_col:
+                    return None
+                limit_n = min(max_rows_per_table, max_total_rows - scanned_rows)
+                rows = self._w.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE (("{type_col}" & 4294967295) = 47 OR "{type_col}" = 34359738417) ORDER BY local_id DESC LIMIT ?',
+                    (limit_n,),
+                )
+            except Exception:
+                return None
+
+            scanned_rows += len(rows)
+            fallback_hit: tuple[str, int] | None = None
+            for crow in rows:
+                raw_mc = crow.get("message_content", crow.get("content", crow.get("strContent", "")))
+                dec_mc = decompress_wcdb_field(raw_mc)
+                mc_str = (
+                    dec_mc.decode("utf-8", errors="replace")
+                    if isinstance(dec_mc, (bytes, bytearray))
+                    else str(dec_mc or "")
+                )
+                if clean_md5 not in mc_str.lower():
+                    continue
+                parsed_c = parse_wcdb_message(
+                    dict(crow),
+                    tid,
+                    self_wxid=self._w.self_wxid,
+                    sender_name_resolver=self._w._resolve_sender_name,
+                )
+                cdata = parsed_c.get("data") or {}
+                if str(cdata.get("msg_type") or "") != "sticker":
+                    continue
+                cmedia = cdata.get("media") if isinstance(cdata.get("media"), dict) else {}
+                chints = parsed_c.get("media_hints") or {}
+                if clean_md5 != str(cmedia.get("md5") or "").strip().lower() and clean_md5 not in (
+                    chints.get("md5s") or ()
+                ):
+                    continue
+                hit_pair = (tid, int(crow["local_id"]))
+                if any(cmedia.get(k) for k in ("cdn_url", "extern_url", "encrypt_url", "thumb_url")):
+                    return hit_pair
+                if fallback_hit is None:
+                    fallback_hit = hit_pair
+            return fallback_hit
+
+        for ctid in candidate_threads:
+            ct = (ctid or "").strip()
+            if not ct:
+                continue
+            found = self.find_thread_table(ct)
+            if found is None:
+                continue
+            db_rel, table_name = found
+            key = (db_rel, table_name.lower())
+            if key in checked_tables:
+                continue
+            checked_tables.add(key)
+            hit = _scan_table(db_rel, table_name, ct)
+            if hit is not None:
+                return hit
+
+        for db_rel in self._w._list_message_dbs():
+            if scanned_rows >= max_total_rows:
+                break
+            try:
+                t_rows = self._w.pool.query(
+                    db_rel,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) LIKE 'msg_%'",
+                )
+            except Exception:
+                continue
+            name_map = self._w._get_name2id_map(db_rel)
+            reloaded = False
+            for tr in t_rows:
+                if scanned_rows >= max_total_rows:
+                    break
+                tname = str(tr.get("name") or "")
+                tlow = tname.lower()
+                if not tname or (db_rel, tlow) in checked_tables:
+                    continue
+                checked_tables.add((db_rel, tlow))
+                uname = name_map.get(tlow, "")
+                if not uname and not reloaded:
+                    name_map = self._w._load_name2id_map(db_rel)
+                    reloaded = True
+                    uname = name_map.get(tlow, "")
+                if not uname:
+                    continue
+                hit = _scan_table(db_rel, tname, uname)
+                if hit is not None:
+                    return hit
+        return None
+
+    def enrich_chat_history_stickers_from_wcdb(self, data: dict[str, Any]) -> None:
+        """Enrich `49/19` sticker items (and `[动画表情]` text placeholders) from original WCDB `local_type=47` rows."""
+        chat_history = data.get("chat_history")
+        if not isinstance(chat_history, dict):
+            return
+        thread_id = str(data.get("thread_id") or "").strip()
+        anchor_ts = int(data.get("create_time") or 0)
+        contact_index = self._build_contact_name_index()
+
+        def _has_sticker_cdn(entry: dict[str, Any]) -> bool:
+            return any(
+                str(entry.get(k) or "").strip().startswith(("http://", "https://"))
+                for k in ("cdn_url", "extern_url", "encrypt_url", "thumb_url", "sticker_url")
+            )
+
+        def _is_sticker_placeholder(entry: dict[str, Any]) -> bool:
+            if str(entry.get("type") or "") != "text":
+                return False
+            content = str(entry.get("content") or "").strip()
+            return bool(content) and content.lower() in _STICKER_TEXT_PLACEHOLDERS
+
+        def _apply_source_sticker(entry: dict[str, Any], src_tid: str, src_lid: int) -> bool:
+            src_uid = f"{src_tid}:{src_lid}"
+            src_item = self._w.get_message_item(src_tid, msg_uid=src_uid)
+            if not isinstance(src_item, dict) or str(src_item.get("msg_type") or "") != "sticker":
+                return False
+            media = src_item.get("media") if isinstance(src_item.get("media"), dict) else {}
+            if entry.get("type") != "sticker":
+                entry["type"] = "sticker"
+            src_md5 = str(media.get("md5") or "").strip().lower()
+            if src_md5 and not entry.get("md5"):
+                entry["md5"] = src_md5
+            for url_key in ("cdn_url", "extern_url", "encrypt_url", "thumb_url"):
+                u_val = str(media.get(url_key) or "").strip()
+                if u_val.startswith(("http://", "https://")) and not entry.get(url_key):
+                    entry[url_key] = u_val
+            src_aes = str(media.get("aes_key") or "").strip()
+            if src_aes and not entry.get("aes_key"):
+                entry["aes_key"] = src_aes
+            src_svr = str(src_item.get("svr_id") or "").strip()
+            if src_svr and not entry.get("from_svr_id"):
+                entry["from_svr_id"] = src_svr
+            if not entry.get("sticker_url"):
+                primary = (
+                    entry.get("cdn_url")
+                    or entry.get("extern_url")
+                    or entry.get("encrypt_url")
+                    or entry.get("thumb_url")
+                    or ""
+                )
+                if primary:
+                    entry["sticker_url"] = primary
+            if entry.get("md5") and (not _has_sticker_cdn(entry) or not entry.get("aes_key")):
+                self._w._contacts.enrich_chat_history_stickers({"items": [entry]})
+            return True
+
+        def _walk(nodes: Any, cur_ch: dict[str, Any]) -> None:
+            if not isinstance(nodes, list):
+                return
+            for entry in nodes:
+                if not isinstance(entry, dict):
+                    continue
+                is_stk = str(entry.get("type") or "") == "sticker"
+                is_ph = _is_sticker_placeholder(entry)
+                need_enrich = is_ph or (
+                    is_stk and (not _has_sticker_cdn(entry) or not entry.get("aes_key") or not entry.get("md5"))
+                )
+                if need_enrich:
+                    cand_threads, expected_sender = self.collect_history_candidate_threads(
+                        thread_id,
+                        cur_ch,
+                        entry,
+                        contact_index=contact_index,
+                    )
+                    src_hit = self.find_history_source_message(
+                        candidate_threads=cand_threads,
+                        item_type="sticker",
+                        from_svr_id=str(entry.get("from_svr_id") or ""),
+                        timestamp=int(entry.get("timestamp") or 0),
+                        raw_time=str(entry.get("time") or ""),
+                        anchor_ts=anchor_ts,
+                        md5=str(entry.get("md5") or ""),
+                        size=int(entry.get("size") or 0),
+                        expected_sender_id=expected_sender,
+                        require_sender_match=is_ph,
+                    )
+                    if src_hit is not None:
+                        _apply_source_sticker(entry, src_hit[0], src_hit[1])
+
+                nested = entry.get("nested_items")
+                if isinstance(nested, list) and nested:
+                    nested_ch = {"title": entry.get("nested_title") or "", "items": nested}
+                    _walk(nested, nested_ch)
+
+        _walk(chat_history.get("items"), chat_history)
 
     def find_history_source_message(
         self,
@@ -696,9 +1055,11 @@ class MessageInspector:
         md5: str = "",
         size: int = 0,
         expected_sender_id: str = "",
+        require_sender_match: bool = False,
     ) -> tuple[str, int] | None:
-        """Locate original `(thread_id, local_id)` in WCDB for a `49/19` sub-item by `svr_id` or `(chat, time, type)`."""
+        """Locate original `(thread_id, local_id)` in WCDB for a `49/19` sub-item by `svr_id`, `(chat, time, type)`, or sticker MD5."""
         clean_svr = (from_svr_id or "").strip()
+        clean_md5 = (md5 or "").strip().lower()
         dedup_threads: list[str] = []
         for t in candidate_threads:
             ct = (t or "").strip()
@@ -758,87 +1119,109 @@ class MessageInspector:
 
         # 2. Candidate thread + timestamp/minute window + message type match (when `fromnewmsgid` is omitted)
         win = _parse_history_source_time_window(timestamp, raw_time, anchor_ts=anchor_ts)
-        if win is None or not dedup_threads:
-            return None
-        ts_lo, ts_hi, target_ts = win
-        clean_md5 = (md5 or "").strip().lower()
-        clean_sender = (expected_sender_id or "").strip()
+        if win is not None and dedup_threads:
+            ts_lo, ts_hi, target_ts = win
+            clean_sender = (expected_sender_id or "").strip()
 
-        def _matches_type(raw_t: int) -> bool:
-            base_t = raw_t & 0xFFFFFFFF
-            sub_t = (raw_t >> 32) & 0xFFFFFFFF
-            if item_type == "image":
-                return base_t == 3
-            if item_type == "video":
-                return base_t in (43, 62)
-            if item_type == "sticker":
-                return base_t == 47 or (base_t == 49 and sub_t in (0, 8))
-            if item_type == "file":
-                return base_t == 49 and sub_t in (0, 6, 130)
-            return False
+            def _matches_type(raw_t: int) -> bool:
+                base_t = raw_t & 0xFFFFFFFF
+                sub_t = (raw_t >> 32) & 0xFFFFFFFF
+                if item_type == "image":
+                    return base_t == 3
+                if item_type == "video":
+                    return base_t in (43, 62)
+                if item_type == "sticker":
+                    return base_t == 47 or (base_t == 49 and sub_t in (0, 8))
+                if item_type == "file":
+                    return base_t == 49 and sub_t in (0, 6, 130)
+                return False
 
-        best_match: tuple[str, int] | None = None
-        best_score: tuple[int, int, int, int] | None = None
+            best_match: tuple[str, int] | None = None
+            best_score: tuple[int, int, int, int] | None = None
 
-        for ctid in dedup_threads:
-            found = self.find_thread_table(ctid)
-            if found is None:
-                continue
-            db_rel, table_name = found
-            try:
-                cols = self._w._table_columns(db_rel, table_name)
-                ctime_col = next((c for c in ("create_time", "CreateTime") if c in cols), "")
-                type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
-                if not ctime_col or not type_col:
+            for ctid in dedup_threads:
+                found = self.find_thread_table(ctid)
+                if found is None:
                     continue
-                rows = self._w.pool.query(
-                    db_rel,
-                    f'SELECT * FROM "{table_name}" WHERE "{ctime_col}" BETWEEN ? AND ? ORDER BY local_id ASC LIMIT 30',
-                    (ts_lo, ts_hi),
-                )
-            except Exception:
-                continue
-
-            for crow in rows:
-                raw_t = int(crow.get(type_col, 0) or 0)
-                if not _matches_type(raw_t):
-                    continue
-                parsed_c = parse_wcdb_message(
-                    dict(crow),
-                    ctid,
-                    self_wxid=self._w.self_wxid,
-                    sender_name_resolver=self._w._resolve_sender_name,
-                )
-                cdata = parsed_c.get("data") or {}
-                if str(cdata.get("msg_type") or "") != item_type:
-                    continue
-                chints = parsed_c.get("media_hints") or {}
-                cmedia = cdata.get("media") if isinstance(cdata.get("media"), dict) else {}
-
-                md5_hit = 1 if (
-                    clean_md5
-                    and (
-                        clean_md5 == str(cmedia.get("md5") or "").strip().lower()
-                        or clean_md5 in (chints.get("md5s") or ())
+                db_rel, table_name = found
+                try:
+                    cols = self._w._table_columns(db_rel, table_name)
+                    ctime_col = next((c for c in ("create_time", "CreateTime") if c in cols), "")
+                    type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+                    if not ctime_col or not type_col:
+                        continue
+                    rows = self._w.pool.query(
+                        db_rel,
+                        f'SELECT * FROM "{table_name}" WHERE "{ctime_col}" BETWEEN ? AND ? ORDER BY local_id ASC LIMIT 30',
+                        (ts_lo, ts_hi),
                     )
-                ) else 0
-                csize = int(cmedia.get("declared_size") or cmedia.get("size") or 0)
-                size_hit = 1 if (
-                    size > 0 and csize > 0 and abs(csize - size) <= max(64, int(size * 0.08))
-                ) else 0
-                sender_hit = 0
-                if clean_sender:
-                    if self._w.self_wxid and clean_sender == self._w.self_wxid:
-                        sender_hit = 1 if bool(cdata.get("is_sender")) else 0
-                    elif str(cdata.get("sender_id") or "") == clean_sender or not bool(cdata.get("is_sender")):
-                        sender_hit = 1
-                row_ts = int(crow.get(ctime_col, 0) or 0)
-                score = (md5_hit, size_hit, sender_hit, -abs(row_ts - target_ts))
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_match = (ctid, int(crow["local_id"]))
+                except Exception:
+                    continue
 
-        return best_match
+                name_map = self._w._get_name2id_map(db_rel)
+                name_map_reloaded = False
+                for crow in rows:
+                    raw_t = int(crow.get(type_col, 0) or 0)
+                    if not _matches_type(raw_t):
+                        continue
+                    enriched_c = dict(crow)
+                    if not enriched_c.get("sender_id") and enriched_c.get("real_sender_id") is not None:
+                        rsid_key = f"id:{enriched_c['real_sender_id']}"
+                        mapped_sid = name_map.get(rsid_key, "")
+                        if not mapped_sid and not name_map_reloaded:
+                            name_map = self._w._load_name2id_map(db_rel)
+                            name_map_reloaded = True
+                            mapped_sid = name_map.get(rsid_key, "")
+                        if mapped_sid:
+                            enriched_c["sender_id"] = mapped_sid
+                    parsed_c = parse_wcdb_message(
+                        enriched_c,
+                        ctid,
+                        self_wxid=self._w.self_wxid,
+                        sender_name_resolver=self._w._resolve_sender_name,
+                    )
+                    cdata = parsed_c.get("data") or {}
+                    if str(cdata.get("msg_type") or "") != item_type:
+                        continue
+                    chints = parsed_c.get("media_hints") or {}
+                    cmedia = cdata.get("media") if isinstance(cdata.get("media"), dict) else {}
+
+                    md5_hit = 1 if (
+                        clean_md5
+                        and (
+                            clean_md5 == str(cmedia.get("md5") or "").strip().lower()
+                            or clean_md5 in (chints.get("md5s") or ())
+                        )
+                    ) else 0
+                    csize = int(cmedia.get("declared_size") or cmedia.get("size") or 0)
+                    size_hit = 1 if (
+                        size > 0 and csize > 0 and abs(csize - size) <= max(64, int(size * 0.08))
+                    ) else 0
+                    sender_hit = 0
+                    if clean_sender:
+                        row_sid = str(cdata.get("sender_id") or "").strip()
+                        if self._w.self_wxid and clean_sender == self._w.self_wxid:
+                            sender_hit = 1 if bool(cdata.get("is_sender")) else 0
+                        elif row_sid:
+                            sender_hit = 1 if row_sid == clean_sender else 0
+                        elif not bool(cdata.get("is_sender")):
+                            sender_hit = 1
+                        if require_sender_match and sender_hit == 0:
+                            continue
+                    row_ts = int(crow.get(ctime_col, 0) or 0)
+                    score = (md5_hit, size_hit, sender_hit, -abs(row_ts - target_ts))
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_match = (ctid, int(crow["local_id"]))
+
+            if best_match is not None:
+                return best_match
+
+        # 3. Sticker MD5 fallback across candidate threads & remaining WCDB `local_type=47` rows
+        if item_type == "sticker" and clean_md5:
+            return self.find_sticker_by_md5(clean_md5, candidate_threads=dedup_threads)
+
+        return None
 
     def inspect_target_message(
         self,

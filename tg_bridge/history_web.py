@@ -1093,6 +1093,16 @@ class HistoryWebController:
                         break
 
             if decoded is None:
+                log.warning(
+                    "History item media unavailable: hid=%s item=%s kind=%s tier=%s wx_msg=%s cdn_candidates=%d has_aes=%s",
+                    hid,
+                    item_id,
+                    kind,
+                    tier,
+                    wx_msg or "-",
+                    len(seen_cdn),
+                    bool(aes_key),
+                )
                 return web.json_response(
                     {"error": "该附件未在桌面端微信缓存"},
                     status=404,

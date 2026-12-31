@@ -320,12 +320,29 @@ class ContactsRepository:
                 md5 = str(row.get("md5") or row.get("MD5") or "").strip().lower()
                 if not md5:
                     continue
-                cdn_url = str(row.get("cdn_url") or row.get("cdnUrl") or "").strip()
-                extern_url = str(row.get("extern_url") or row.get("externUrl") or "").strip()
-                thumb_url = str(row.get("thumb_url") or row.get("thumbUrl") or "").strip()
-                encrypt_url = str(row.get("encrypt_url") or row.get("encryptUrl") or "").strip()
-                aes_key = str(row.get("aes_key") or row.get("aesKey") or "").strip()
-                if cdn_url or extern_url or thumb_url or encrypt_url:
+                cdn_url = str(row.get("cdn_url") or row.get("cdnUrl") or row.get("cdnurl") or "").strip()
+                extern_url = str(row.get("extern_url") or row.get("externUrl") or row.get("externurl") or "").strip()
+                thumb_url = str(row.get("thumb_url") or row.get("thumbUrl") or row.get("thumburl") or "").strip()
+                encrypt_url = str(row.get("encrypt_url") or row.get("encryptUrl") or row.get("encrypturl") or "").strip()
+                aes_key = str(row.get("aes_key") or row.get("aesKey") or row.get("aeskey") or "").strip()
+                if not (cdn_url or extern_url or thumb_url or encrypt_url):
+                    for blob_col in ("packed_info", "packed_info_data", "ext_info", "extra_info", "info", "buffer"):
+                        raw_blob = row.get(blob_col)
+                        if not raw_blob:
+                            continue
+                        dec_blob = decompress_wcdb_field(raw_blob)
+                        if not isinstance(dec_blob, (bytes, bytearray)):
+                            continue
+                        for s_val in extract_protobuf_strings(bytes(dec_blob)):
+                            su = s_val.strip()
+                            if su.startswith(("http://", "https://")):
+                                if not cdn_url:
+                                    cdn_url = su
+                                elif not extern_url and su != cdn_url:
+                                    extern_url = su
+                                elif not encrypt_url and su not in (cdn_url, extern_url):
+                                    encrypt_url = su
+                if cdn_url or extern_url or thumb_url or encrypt_url or aes_key:
                     prev = cache.get(md5, {})
                     cache[md5] = {
                         "cdn_url": cdn_url or prev.get("cdn_url", ""),

@@ -89,41 +89,64 @@ def _infer_link_app_name(url: str, source_name: str, app_name: str, source_wxid:
     return app_name or source_name or ""
 
 
+def _unescape_xml_value(raw: str, *, max_rounds: int = 3) -> str:
+    cur = (raw or "").strip()
+    for _ in range(max_rounds):
+        nxt = html.unescape(cur).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _extract_embedded_xml_snippet(blob: str) -> str:
+    s = (blob or "").strip()
+    if not s:
+        return ""
+    for cand in (s, _unescape_xml_value(s)):
+        if cand.startswith("<") and cand.endswith(">"):
+            return cand
+        _, stripped = split_group_sender_prefix(cand, is_group=True)
+        stripped = stripped.strip()
+        if stripped.startswith("<") and stripped.endswith(">"):
+            return stripped
+    return ""
+
+
 def _extract_record_item_emoji_meta(item: ET.Element, *raw_blobs: str) -> dict[str, str]:
     """Extract sticker MD5, CDN/extern/encrypt/thumb URLs, and AES key from `<dataitem>` or embedded `<emoji>` XML."""
     containers: list[ET.Element] = [item]
-    for cpath in ("emojiitem", "emoticonitem", "emoji", "msg/emoji", "datadesc/msg/emoji", "datatitle/msg/emoji"):
-        cnode = item.find(cpath)
-        if cnode is not None and cnode not in containers:
-            containers.append(cnode)
+    for tag in ("emojiitem", "emoticonitem", "emoji", "appattach"):
+        for cnode in item.findall(f".//{tag}"):
+            if cnode not in containers:
+                containers.append(cnode)
 
     for blob in raw_blobs:
-        s = (blob or "").strip()
-        if not s or "emoji" not in s.lower():
+        low = (blob or "").lower()
+        if not low or ("emoji" not in low and "emoticon" not in low):
             continue
-        for cand in (s, html.unescape(s).strip()):
-            if not (cand.startswith("<") and cand.endswith(">")):
-                continue
-            parsed = safe_parse_xml(cand)
-            if parsed is None:
-                continue
-            if parsed.tag in ("emoji", "emojiitem", "emoticonitem") and parsed not in containers:
-                containers.append(parsed)
-            for sub_tag in ("emoji", "emojiitem", "emoticonitem"):
-                sub = parsed.find(f".//{sub_tag}")
-                if sub is not None and sub not in containers:
+        snippet = _extract_embedded_xml_snippet(blob)
+        if not snippet:
+            continue
+        parsed = safe_parse_xml(snippet)
+        if parsed is None:
+            continue
+        if parsed.tag in ("emoji", "emojiitem", "emoticonitem", "appattach") and parsed not in containers:
+            containers.append(parsed)
+        for sub_tag in ("emoji", "emojiitem", "emoticonitem", "appattach"):
+            for sub in parsed.findall(f".//{sub_tag}"):
+                if sub not in containers:
                     containers.append(sub)
-            break
 
     def _pick(*names: str) -> str:
         for name in names:
             for node in containers:
                 attr_val = (node.attrib.get(name) or "").strip()
                 if attr_val:
-                    return html.unescape(attr_val).strip()
+                    return _unescape_xml_value(attr_val)
                 child_val = _xml_text(node, name).strip()
                 if child_val:
-                    return html.unescape(child_val).strip()
+                    return _unescape_xml_value(child_val)
         return ""
 
     return {
@@ -139,10 +162,17 @@ def _extract_record_item_emoji_meta(item: ET.Element, *raw_blobs: str) -> dict[s
 
 def _has_embedded_emoji_xml(*raw_blobs: str) -> bool:
     for blob in raw_blobs:
-        if not blob or "emoji" not in blob.lower():
+        low = (blob or "").lower()
+        if not low or ("emoji" not in low and "emoticon" not in low):
             continue
-        unesc = html.unescape(blob).strip()
-        if "<emoji " in unesc or "<emoji>" in unesc or "<emojiitem" in unesc or "<emoticonitem" in unesc:
+        unesc = _unescape_xml_value(blob)
+        if (
+            "<emoji " in unesc
+            or "<emoji>" in unesc
+            or "<emojiitem" in unesc
+            or "<emoticonitem" in unesc
+            or "<emoticonmd5>" in unesc
+        ):
             return True
     return False
 
