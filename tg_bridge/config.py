@@ -122,6 +122,7 @@ class BridgeConfig:
     amap_key: str = ""
     channels_video_inline: bool = True
     channels_max_inline_mb: int = 50
+    xhs_media_inline: bool = True
     sync_wechat_mute: bool = True
     sync_read_to_tg: bool = True
     native_quote_reply: bool = True
@@ -488,6 +489,12 @@ def load_config(
                 "50",
             )
         ),
+        xhs_media_inline=_get(
+            "XHS_MEDIA_INLINE",
+            _first_val(br_sec.get("xhs_media_inline"), media_sec.get("xhs_media_inline")),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
         sync_wechat_mute=_get(
             "SYNC_WECHAT_MUTE",
             br_sec.get("sync_wechat_mute"),

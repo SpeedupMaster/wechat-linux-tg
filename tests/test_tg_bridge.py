@@ -2899,6 +2899,7 @@ async def test_core_visual_cards_text_share_upgrade_and_inplace_payment_dimming(
 
     cfg = _make_config(tmp_path)
     cfg.render_image_cards = True
+    cfg.xhs_media_inline = False
     cfg.web_app_url = "https://reader.example.com"
 
     bot = FakeBot()

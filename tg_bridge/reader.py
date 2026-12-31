@@ -4,41 +4,40 @@ Listens strictly on localhost (`127.0.0.1:8780` by default) ONLY when `WEB_APP_U
 is configured (e.g. behind Cloudflare Tunnel or reverse proxy), consuming zero sockets/RAM when unset.
 
 Routes:
-- `GET /` — Telegram Mini App `tgWebAppStartParam` router (`r_<aid>` -> `/read/<aid>`, `h_<hid>` -> `/history/<hid>`)
-- `GET /read/{aid}` — Cached Xiaohongshu gallery/video reader, Douyin/Bilibili fullscreen official embed player,
-  or instant in-place handoff for Official Account / general articles
+- `GET /` — Telegram Mini App `tgWebAppStartParam` router (`r_<aid>` -> `/read/<aid>`, `h_<hid>` -> `/history/<hid>`, `m_<eid>` -> `/moments/<eid>`)
+- `GET /read/{aid}` — Cached Xiaohongshu gallery/video reader (`reader.html` with lightbox & `back=1` BackButton),
+  Douyin/Bilibili top-level official embed player (`player.html`, no `<iframe>`),
+  or instant in-place handoff (`redirect.html` with `http://mp.weixin.qq.com -> https://` upgrade) for Official Account / general articles
 - `GET /history/{hid}` — Responsive WeChat-styled viewer for `49/19` combined chat histories
 - `GET /healthz` — Readiness probe
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import html
 import json
 import logging
 import re
+import secrets
+import time
+from collections import OrderedDict
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
+from . import article as articles
+from . import bilibili, douyin, xhs
 from .emojis import convert_wechat_emojis
 from .formatting import render_chat_history_html
 from .history_web import HistoryWebController
-from .social import (
-    SocialLinkFetcher,
-    bili_embed_url,
-    bili_video_ref,
-    clean_tracking_url,
-    douyin_embed_url,
-    douyin_video_id,
-    is_bili_video_url,
-    is_douyin_video_url,
-    is_xhs_note_url,
-)
+from .social import SocialLinkFetcher
 from .store import Store
 from .webapp import MOMENTS_PREFIX, MomentsWebController
+from .webapp.auth import _MINIAPP_FRAME_ANCESTORS
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -46,6 +45,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9]{8,32}$")
+_NATIVE_HOSTS = ("t.me", "telegram.me", "telegram.dog", "telegram.org")
+MAX_LINK_LEN = 4096
+_ARTICLE_RETRY_COOLDOWN = 15.0
+_ARTICLE_RETRY_TRACK_MAX = 512
 
 _COMMON_HEADERS = {
     "Referrer-Policy": "no-referrer",
@@ -55,6 +58,77 @@ _COMMON_HEADERS = {
 _GZIP_MIN_BYTES = 1024
 _GZIP_OFFLOAD_BYTES = 64 * 1024
 _GZIP_CONTENT_TYPES = frozenset({"text/html", "application/json", "application/javascript", "text/css"})
+
+
+def _is_plain_link(url: str | None) -> bool:
+    u = (url or "").strip()
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if parts.scheme.lower() not in ("http", "https") or not host or len(u) > MAX_LINK_LEN or any(c.isspace() for c in u):
+        return False
+    return not any(host == d or host.endswith("." + d) for d in _NATIVE_HOSTS)
+
+
+def _legacy_json_to_article(url: str, stored: dict[str, Any]) -> articles.Article | None:
+    """Convert legacy JSON-encoded `article_cache.content` rows into a rich `articles.Article`."""
+    raw_content = str(stored.get("content") or "")
+    if not raw_content.lstrip().startswith("{"):
+        return None
+    try:
+        meta = json.loads(raw_content)
+    except ValueError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+
+    kind = str(meta.get("kind") or "")
+    final_url = str(stored.get("url") or url)
+    if kind == "douyin":
+        vid = str(meta.get("vid") or douyin.video_id(final_url))
+        if vid:
+            return douyin.article_for(vid, final_url)
+    if kind == "bilibili":
+        bref, bpage = bilibili.video_ref(final_url)
+        vid = str(meta.get("vid") or bref)
+        page = int(meta.get("page") or bpage or 1)
+        if vid:
+            return bilibili.article_for(vid, page)
+    if kind == "xhs":
+        images = [str(u) for u in (meta.get("images") or ()) if str(u).startswith(("http://", "https://"))]
+        videos = [str(v) for v in (meta.get("videos") or ()) if str(v).startswith(("http://", "https://"))]
+        body_txt = convert_wechat_emojis(str(meta.get("body") or stored.get("description") or ""))
+        parts: list[str] = []
+        cover = str(stored.get("cover") or (images[0] if images else ""))
+        if videos:
+            poster = f' poster="{html.escape(cover, quote=True)}"' if cover else ""
+            srcs = "".join(f'<source src="{html.escape(v, quote=True)}" type="video/mp4">' for v in videos[:4])
+            parts.append(f'<div class="xhs-video"><video controls playsinline preload="metadata"{poster}>{srcs}</video></div>')
+        elif images:
+            if len(images) > 1:
+                parts.append(f'<p class="wx-media">共 {len(images)} 张原图</p>')
+            for u in images:
+                parts.append(
+                    f'<figure class="wx-pic"><img src="{html.escape(u, quote=True)}" loading="lazy" referrerpolicy="no-referrer"></figure>'
+                )
+        if body_txt:
+            parts.append("<p>" + html.escape(body_txt).replace("\n", "<br>") + "</p>")
+        return articles.Article(
+            url=final_url,
+            title=convert_wechat_emojis(str(stored.get("title") or "小红书笔记")),
+            account=str(meta.get("author") or stored.get("author") or stored.get("account") or ""),
+            author=str(meta.get("author") or stored.get("author") or ""),
+            published=int(stored.get("published") or 0),
+            cover=cover,
+            description=body_txt,
+            content="".join(parts),
+            media_kind="video" if videos else ("images" if images else ""),
+            image_urls=tuple(images),
+            video_urls=tuple(videos),
+        )
+    return None
 
 
 @web.middleware
@@ -101,136 +175,24 @@ def _parse_listen_host_port(listen: str) -> tuple[str, int]:
 
 
 def render_xhs_reader_html(article: dict[str, Any], meta: dict[str, Any]) -> str:
-    """Render a self-contained mobile-friendly reader page for a cached Xiaohongshu note."""
-    orig_url = str(article.get("url") or "")
-    safe_orig = html.escape(orig_url, quote=True) if orig_url.startswith(("http://", "https://")) else "#"
-    title = html.escape(convert_wechat_emojis(str(article.get("title") or "小红书笔记")))
-    author = html.escape(str(meta.get("author") or article.get("author") or "小红书创作者"))
-    raw_body = convert_wechat_emojis(str(meta.get("body") or article.get("description") or ""))
-    body_html = "<br>".join(html.escape(ln) for ln in raw_body.splitlines())
-
-    videos = [str(v) for v in (meta.get("videos") or ()) if str(v).startswith(("http://", "https://"))]
-    images = [str(u) for u in (meta.get("images") or ()) if str(u).startswith(("http://", "https://"))]
-
-    media_parts: list[str] = []
-    if videos:
-        poster = f' poster="{html.escape(images[0], quote=True)}"' if images else ""
-        sources = "".join(
-            f'<source src="{html.escape(v, quote=True)}" type="video/mp4">' for v in videos[:3]
-        )
-        media_parts.append(
-            f'<div class="video-wrap"><video controls playsinline preload="metadata"{poster}>{sources}</video></div>'
-        )
-    elif images:
-        imgs_html = "".join(
-            f'<figure class="slide"><img src="{html.escape(u, quote=True)}" alt="笔记图片 {idx}" '
-            f'referrerpolicy="no-referrer" loading="lazy"></figure>'
-            for idx, u in enumerate(images, start=1)
-        )
-        count_tag = f'<div class="img-count">共 {len(images)} 张原图</div>' if len(images) > 1 else ""
-        media_parts.append(f'<section class="gallery">{count_tag}{imgs_html}</section>')
-
-    media_block = "\n".join(media_parts)
-    return f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<title>{title}</title>
-<style>
-:root {{ --bg:#f6f7f9; --card:#ffffff; --fg:#1a1c1e; --muted:#6e737b; --accent:#ff2442; --border:#e6e8ec; }}
-@media (prefers-color-scheme: dark) {{
-  :root {{ --bg:#111216; --card:#1a1d24; --fg:#f0f2f5; --muted:#9aa0aa; --accent:#ff4d67; --border:#2b303c; }}
-}}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; line-height:1.65; }}
-main {{ max-width:680px; margin:0 auto; padding:14px 12px 44px; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:14px; overflow:hidden; }}
-.topbar {{ display:flex; align-items:center; justify-content:space-between; padding:12px 16px; border-bottom:1px solid var(--border); gap:10px; }}
-.badge {{ display:inline-flex; align-items:center; gap:6px; font-weight:600; font-size:14px; }}
-.dot {{ background:var(--accent); color:#fff; font-size:11px; padding:2px 7px; border-radius:6px; font-weight:700; }}
-.orig {{ color:var(--accent); text-decoration:none; font-size:13px; font-weight:500; white-space:nowrap; }}
-.gallery {{ background:#000; position:relative; }}
-.img-count {{ position:sticky; top:8px; float:right; margin:8px 10px -28px 0; padding:2px 9px; border-radius:999px; background:rgba(0,0,0,.62); color:#fff; font-size:12px; z-index:2; }}
-.slide {{ margin:0; border-bottom:1px solid rgba(255,255,255,.08); }}
-.slide img {{ display:block; width:100%; height:auto; }}
-.video-wrap {{ background:#000; }}
-.video-wrap video {{ display:block; width:100%; max-height:78vh; }}
-.content {{ padding:16px 18px 22px; }}
-.content h1 {{ margin:0 0 10px; font-size:19px; line-height:1.4; }}
-.body {{ font-size:15px; word-break:break-word; }}
-</style>
-</head>
-<body>
-<main>
-  <article class="card">
-    <header class="topbar">
-      <span class="badge"><span class="dot">小红书</span>{author}</span>
-      <a class="orig" href="{safe_orig}" rel="noopener noreferrer">打开原笔记 ↗</a>
-    </header>
-    {media_block}
-    <section class="content">
-      <h1>{title}</h1>
-      <div class="body">{body_html}</div>
-    </section>
-  </article>
-</main>
-</body>
-</html>"""
+    """Backward-compatible helper rendering a cached Xiaohongshu dict via `articles.render_page`."""
+    art = _legacy_json_to_article(str(article.get("url") or ""), {**article, "content": json.dumps({**meta, "kind": "xhs"})})
+    return articles.render_page(art, nonce=secrets.token_urlsafe(12))
 
 
-def render_embed_player_html(embed_url: str, *, title: str, orig_url: str, platform: str) -> str:
-    """Render a responsive dark-chrome fullscreen iframe player for Douyin / Bilibili."""
-    safe_embed = html.escape(embed_url, quote=True)
-    safe_orig = html.escape(orig_url, quote=True) if orig_url.startswith(("http://", "https://")) else "#"
-    safe_title = html.escape(title or platform)
-    safe_plat = html.escape(platform)
-    return f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<title>{safe_title}</title>
-<style>
-html, body {{ margin:0; padding:0; width:100%; height:100%; background:#0b0c10; color:#f3f4f6; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; display:flex; flex-direction:column; overflow:hidden; }}
-header {{ display:flex; align-items:center; justify-content:space-between; padding:10px 14px; background:#14161d; border-bottom:1px solid #262a36; gap:12px; flex-shrink:0; }}
-.title {{ font-size:14px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
-.orig {{ color:#60a5fa; text-decoration:none; font-size:13px; white-space:nowrap; }}
-iframe {{ flex:1; width:100%; border:0; background:#000; }}
-</style>
-</head>
-<body>
-<header>
-  <span class="title">{safe_plat} · {safe_title}</span>
-  <a class="orig" href="{safe_orig}" rel="noopener noreferrer">原视频 ↗</a>
-</header>
-<iframe src="{safe_embed}" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="no-referrer"></iframe>
-</body>
-</html>"""
+def render_embed_player_html(embed_url: str, *, title: str, orig_url: str = "", platform: str = "") -> str:
+    """Backward-compatible helper rendering top-level official video player handoff (`player.html`)."""
+    _ = (orig_url, platform)
+    from . import embed
+
+    return embed.render_player(embed_url, title=title or platform or "视频", nonce=secrets.token_urlsafe(12))
 
 
 def render_redirect_handoff_html(target_url: str) -> str:
-    """Render a safe client-side redirect page for HTTP(S) articles."""
-    if not target_url.startswith(("http://", "https://")):
+    """Backward-compatible helper rendering `redirect.html` for HTTP(S) articles."""
+    if not (target_url or "").startswith(("http://", "https://")):
         raise ValueError("Refusing non-HTTP(S) redirect URL")
-    safe_attr = html.escape(target_url, quote=True)
-    js_url = json.dumps(target_url)
-    return f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="refresh" content="0;url={safe_attr}">
-<title>正在打开…</title>
-</head>
-<body style="font-family:-apple-system,sans-serif;padding:28px;text-align:center;color:#666">
-<p>正在打开页面… <a href="{safe_attr}" rel="noopener noreferrer">点击直达</a></p>
-<script>location.replace({js_url});</script>
-</body>
-</html>"""
+    return articles.render_redirect_page(target_url, reason="正在打开链接…", nonce=secrets.token_urlsafe(12), open_label="立即打开")
 
 
 class ReaderServer:
@@ -252,6 +214,20 @@ class ReaderServer:
         self.host, self.port = _parse_listen_host_port(listen)
         self.public_url = (public_url or "").strip().rstrip("/")
         self.web_app_name = (web_app_name or "").strip().strip("/")
+        try:
+            parsed_pub = urlsplit(self.public_url)
+            self.prefix = parsed_pub.path.rstrip("/") if parsed_pub.scheme else ""
+        except ValueError:
+            self.prefix = ""
+
+        ext_http = getattr(core, "link_http_client", None) if core is not None else getattr(social, "_http", None)
+        use_ext = bool(getattr(social, "_external_http", False) or (core is not None and getattr(core, "link_http_client", None) is not None))
+        self.article_cache = articles.ArticleCache()
+        self.article_fetcher = articles.ArticleFetcher(http_client=ext_http if use_ext else None)
+        self._article_fetches: dict[str, asyncio.Task[articles.Article | articles.ArticleError]] = {}
+        self._article_retry_at: OrderedDict[str, float] = OrderedDict()
+        self._prefetch_tasks: set[asyncio.Task[Any]] = set()
+
         self.moments: MomentsWebController | None = (
             MomentsWebController(core, public_url=self.public_url, web_app_name=self.web_app_name)
             if core is not None
@@ -276,6 +252,8 @@ class ReaderServer:
         app.router.add_get("/", self._handle_root_dispatch)
         app.router.add_get("/healthz", self._handle_healthz)
         app.router.add_get("/read/{aid}", self._handle_read)
+        if self.prefix:
+            app.router.add_get(f"{self.prefix}/read/{{aid}}", self._handle_read)
         if self.history is not None:
             self.history.register_routes(app)
         else:
@@ -284,16 +262,98 @@ class ReaderServer:
             self.moments.register_routes(app)
         return app
 
-    def build_article_url(self, url: str, *, bot_username: str = "") -> str | None:
+    @staticmethod
+    def reader_kind(url: str | None) -> str | None:
+        """How the Mini App shows a link: `'fetch'` (XHS/Douyin/Bilibili), `'link'` (OA / general web), or `None` (`t.me`)."""
+        if xhs.is_note_url(url) or douyin.is_video_url(url) or bilibili.is_video_url(url):
+            return "fetch"
+        if _is_plain_link(url):
+            return "link"
+        return None
+
+    @staticmethod
+    def supports_same_origin_reader(url: str | None) -> bool:
+        """Whether `/read/{aid}` stays on our own origin (keeping Telegram's `BackButton` active)."""
+        return bool(xhs.is_note_url(url))
+
+    def _cached_bot_username(self) -> str:
+        if self.core is not None:
+            return str(getattr(self.core, "_bot_username_cache", "") or "").strip().lstrip("@")
+        return ""
+
+    def build_article_url(self, url: str, *, bot_username: str = "", prefetch: bool = True) -> str | None:
         """Return Mini App `t.me/...` or `{public_url}/read/{aid}` link when `public_url` is configured."""
-        if not self.public_url or not url or not url.startswith(("http://", "https://")):
+        if not self.public_url or not url:
             return None
-        key = clean_tracking_url(url) or url.strip()
+        kind = self.reader_kind(url)
+        if kind is None:
+            return None
+        if kind == "fetch":
+            try:
+                key = articles.normalize_url(url)
+            except ValueError:
+                return None
+        else:
+            # Official Account & general web pages keep exact URL (preserving scheme & `#rd` fragment)
+            key = url.strip()
         aid = self.store.article_id(key)
-        bot_clean = (bot_username or "").strip().lstrip("@")
+        if prefetch and kind == "fetch":
+            self._prefetch(key)
+        bot_clean = (bot_username or self._cached_bot_username()).strip().lstrip("@")
         if self.web_app_name and bot_clean:
             return f"https://t.me/{bot_clean}/{quote(self.web_app_name)}?startapp=r_{aid}"
         return f"{self.public_url}/read/{aid}"
+
+    def reader_page_url(self, url: str | None, *, back: bool = False, bot_username: str = "") -> str:
+        """Mini App reader URL for opening a link from an already-open Mini App (Moments, History)."""
+        if not url:
+            return ""
+        kind = self.reader_kind(url)
+        if kind is None:
+            return ""
+        if back:
+            if self.supports_same_origin_reader(url):
+                try:
+                    key = articles.normalize_url(url)
+                except ValueError:
+                    return ""
+                aid = self.store.article_id(key)
+                return f"{self.prefix}/read/{aid}?back=1"
+            bot_clean = (bot_username or self._cached_bot_username()).strip().lstrip("@")
+            if self.web_app_name and bot_clean:
+                return self.build_article_url(url, bot_username=bot_clean, prefetch=False) or ""
+            aid = self.store.article_id(url.strip())
+            return f"{self.prefix}/read/{aid}?back=1"
+        if kind == "fetch":
+            try:
+                key = articles.normalize_url(url)
+            except ValueError:
+                return ""
+        else:
+            key = url.strip()
+        aid = self.store.article_id(key)
+        return f"{self.prefix}/read/{aid}"
+
+    def reader_links_for_urls(self, urls: Iterable[str], *, back: bool = False, bot_username: str = "") -> dict[str, str]:
+        out: dict[str, str] = {}
+        for raw in urls:
+            u = (raw or "").strip()
+            if not u or u in out:
+                continue
+            if rurl := self.reader_page_url(u, back=back, bot_username=bot_username):
+                out[u] = rurl
+        return out
+
+    def _prefetch(self, url: str) -> None:
+        """Pre-fetch a social note/video in background while share tokens (`xsec_token`) are fresh."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self.article_cache.get(url) is None and url not in self._article_fetches:
+            t = asyncio.create_task(self._load_article(url))
+            self._prefetch_tasks.add(t)
+            t.add_done_callback(self._prefetch_tasks.discard)
 
     def build_history_url(self, hid: str, *, bot_username: str = "") -> str | None:
         if not self.public_url or not hid:
@@ -338,6 +398,14 @@ class ReaderServer:
         log.info("ReaderServer listening on http://%s:%s", self.host, self.bound_port)
 
     async def stop(self) -> None:
+        for t in list(self._prefetch_tasks):
+            if not t.done():
+                t.cancel()
+        if self._prefetch_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*list(self._prefetch_tasks), return_exceptions=True)
+            self._prefetch_tasks.clear()
+        await self.article_fetcher.close()
         if self.history is not None:
             await self.history.close()
         if self.moments is not None:
@@ -353,9 +421,9 @@ class ReaderServer:
     async def _handle_root_dispatch(self, request: web.Request) -> web.Response:
         start_param = (request.query.get("tgWebAppStartParam") or request.query.get("startapp") or "").strip()
         if start_param.startswith("r_") and _ID_RE.fullmatch(start_param[2:]):
-            raise web.HTTPFound(f"/read/{start_param[2:]}")
+            raise web.HTTPFound(f"{self.prefix}/read/{start_param[2:]}")
         if start_param.startswith("h_") and _ID_RE.fullmatch(start_param[2:]):
-            raise web.HTTPFound(f"/history/{start_param[2:]}")
+            raise web.HTTPFound(f"{self.prefix}/history/{start_param[2:]}")
         if start_param.startswith(MOMENTS_PREFIX) and self.moments is not None:
             return self.moments.render_shell(start_param[len(MOMENTS_PREFIX) :])
         doc = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reader</title><script src="https://telegram.org/js/telegram-web-app.js"></script></head><body><script>
@@ -366,54 +434,134 @@ else if (sp.startsWith("m_")) location.replace("/moments/" + encodeURIComponent(
 </script><p style="font-family:sans-serif;text-align:center;color:#888;padding:32px">wechat-linux-tg Reader</p></body></html>"""
         return web.Response(text=doc, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
 
+    def _allow_article_retry(self, aid: str, url: str) -> bool:
+        if url in self._article_fetches:
+            return False
+        now = time.monotonic()
+        last = self._article_retry_at.get(aid, 0.0)
+        if last and (now - last) < _ARTICLE_RETRY_COOLDOWN:
+            return False
+        self._article_retry_at[aid] = now
+        self._article_retry_at.move_to_end(aid)
+        while len(self._article_retry_at) > _ARTICLE_RETRY_TRACK_MAX:
+            self._article_retry_at.popitem(last=False)
+        return True
+
+    async def _load_article(self, url: str, *, force_refresh: bool = False) -> articles.Article | articles.ArticleError:
+        if force_refresh and url not in self._article_fetches:
+            self.article_cache.delete(url)
+            with contextlib.suppress(Exception):
+                self.store.delete_cached_article(url)
+        else:
+            cached = self.article_cache.get(url)
+            if cached is not None:
+                return cached
+            stored = self.store.get_cached_article(url)
+            if stored is not None:
+                legacy = _legacy_json_to_article(url, stored)
+                art = legacy or articles.Article(
+                    url=str(stored.get("url") or url),
+                    title=str(stored.get("title") or ""),
+                    account=str(stored.get("account") or ""),
+                    author=str(stored.get("author") or ""),
+                    published=int(stored.get("published") or 0),
+                    cover=str(stored.get("cover") or ""),
+                    description=str(stored.get("description") or ""),
+                    content=str(stored.get("content") or ""),
+                )
+                self.article_cache.put(url, art)
+                return art
+            # Check direct video URLs that require zero HTTP roundtrips (e.g. canonical Douyin/Bilibili URLs)
+            if dy_vid := douyin.video_id(url):
+                art_dy = douyin.article_for(dy_vid, url)
+                self.article_cache.put(url, art_dy)
+                return art_dy
+            b_vid, b_page = bilibili.video_ref(url)
+            if b_vid:
+                art_bi = bilibili.article_for(b_vid, b_page)
+                self.article_cache.put(url, art_bi)
+                return art_bi
+
+        task = self._article_fetches.get(url)
+        if task is None:
+            task = asyncio.create_task(self._fetch_article(url))
+            self._article_fetches[url] = task
+            task.add_done_callback(lambda _t: self._article_fetches.pop(url, None))
+        return await asyncio.shield(task)
+
+    async def _fetch_article(self, url: str) -> articles.Article | articles.ArticleError:
+        try:
+            with articles.use_fetcher(self.article_fetcher):
+                result: articles.Article | articles.ArticleError = await articles.fetch_article(url)
+        except articles.ArticleError as exc:
+            log.info("Reader could not load %s: [%s] %s", url, exc.code, exc)
+            result = exc
+        except Exception as exc:
+            log.exception("Reader fetch of %s failed", url)
+            result = articles.ArticleError(f"加载失败（{type(exc).__name__}）")
+        self.article_cache.put(url, result)
+        if isinstance(result, articles.Article):
+            payload = {
+                "url": result.url,
+                "title": result.title,
+                "account": result.account,
+                "author": result.author,
+                "published": result.published,
+                "cover": result.cover,
+                "description": result.description,
+                "content": result.content,
+            }
+            with contextlib.suppress(Exception):
+                self.store.save_cached_article(url, payload)
+                if result.url and result.url != url:
+                    self.store.save_cached_article(result.url, payload)
+        return result
+
     async def _handle_read(self, request: web.Request) -> web.Response:
         aid = request.match_info.get("aid", "")
-        if not _ID_RE.fullmatch(aid):
-            return web.Response(status=404, text="Not Found")
-        url = self.store.article_url(aid)
+        retry = request.query.get("retry", "") in ("1", "true", "yes")
+        back = request.query.get("back", "") in ("1", "true", "yes")
+        url = self.store.article_url(aid) if _ID_RE.fullmatch(aid) else None
+        nonce = secrets.token_urlsafe(12)
+        status = 200
+
         if not url or not url.startswith(("http://", "https://")):
-            return web.Response(status=404, text="Article Not Found")
+            page = articles.render_page(None, error="文章链接已失效", nonce=nonce)
+            status = 404
+        elif self.reader_kind(url) in ("link", None):
+            page = articles.render_redirect_page(url, reason="正在打开链接…", nonce=nonce, open_label="立即打开")
+        else:
+            retry_url = f"{self.prefix}/read/{aid}?retry=1" + ("&back=1" if back else "")
+            effective_retry = retry and self._allow_article_retry(aid, url)
+            result = await self._load_article(url, force_refresh=effective_retry)
+            if isinstance(result, articles.Article):
+                page = douyin.render_player(result, nonce=nonce) or bilibili.render_player(result, nonce=nonce)
+                if page is None:
+                    page = articles.render_page(result, nonce=nonce, retry_url=retry_url)
+            elif result.fallback_original and not back:
+                page = articles.render_redirect_page(url, reason=str(result), retry_url=retry_url, nonce=nonce)
+                status = 200
+            else:
+                page = articles.render_page(
+                    None,
+                    error=str(result),
+                    source_url=url,
+                    nonce=nonce,
+                    retry_url=retry_url,
+                )
+                status = 200 if result.fallback_original else 502
 
-        cached = self.store.get_cached_article(url)
-        if cached is None and (is_xhs_note_url(url) or is_douyin_video_url(url) or is_bili_video_url(url)):
-            cached = await self.social.enrich_link(url)
-
-        meta: dict[str, Any] = {}
-        if cached and cached.get("content"):
-            try:
-                parsed = json.loads(str(cached["content"]))
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except ValueError:
-                meta = {}
-
-        kind = str(meta.get("kind") or "")
-        final_url = str((cached or {}).get("url") or url)
-
-        if kind == "xhs" and cached is not None:
-            page = render_xhs_reader_html(cached, meta)
-            return web.Response(text=page, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
-
-        if kind == "douyin" or douyin_video_id(final_url):
-            vid = str(meta.get("vid") or douyin_video_id(final_url))
-            embed = str(meta.get("embed") or douyin_embed_url(vid))
-            if embed:
-                title = str((cached or {}).get("title") or "抖音视频")
-                page = render_embed_player_html(embed, title=title, orig_url=final_url, platform="抖音")
-                return web.Response(text=page, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
-
-        bvid, bpage = bili_video_ref(final_url)
-        if kind == "bilibili" or bvid:
-            vid = str(meta.get("vid") or bvid)
-            pnum = int(meta.get("page") or bpage or 1)
-            embed = str(meta.get("embed") or bili_embed_url(vid, pnum))
-            if embed:
-                title = str((cached or {}).get("title") or "哔哩哔哩视频")
-                page = render_embed_player_html(embed, title=title, orig_url=final_url, platform="哔哩哔哩")
-                return web.Response(text=page, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
-
-        page = render_redirect_handoff_html(final_url)
-        return web.Response(text=page, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
+        headers = {
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": (
+                "default-src 'none'; img-src https: data:; media-src https:; font-src https: data:; "
+                f"frame-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+                f"base-uri 'none'; form-action 'none'; {_MINIAPP_FRAME_ANCESTORS}"
+            ),
+        }
+        return web.Response(text=page, status=status, content_type="text/html", charset="utf-8", headers=headers)
 
     async def _handle_history(self, request: web.Request) -> web.Response:
         hid = request.match_info.get("hid", "")

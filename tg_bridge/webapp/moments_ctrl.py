@@ -734,6 +734,9 @@ class MomentsWebController:
         return f"{self.base_url}/moments/{quote(eid)}?sig={sig}"
 
     def reader_page_url(self, target_url: str) -> str:
+        reader = getattr(self.core, "reader", None)
+        if reader is not None and hasattr(reader, "reader_page_url"):
+            return reader.reader_page_url(target_url, back=True)
         clean = clean_tracking_url(target_url) or target_url.strip()
         if not clean.startswith(("http://", "https://")):
             return ""

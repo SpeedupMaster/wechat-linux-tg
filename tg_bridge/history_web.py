@@ -337,6 +337,9 @@ class HistoryWebController:
         return f"{self.base_url}/history/{quote(hid)}"
 
     def reader_page_url(self, target_url: str) -> str:
+        reader = getattr(self.core, "reader", None)
+        if reader is not None and hasattr(reader, "reader_page_url"):
+            return reader.reader_page_url(target_url, back=True)
         clean = clean_tracking_url(target_url) or (target_url or "").strip()
         if not clean.startswith(("http://", "https://")):
             return ""

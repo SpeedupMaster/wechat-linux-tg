@@ -27,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && uv venv /opt/venv \
     && uv pip install --python /opt/venv/bin/python \
        "aiohttp>=3.10" \
+       "curl_cffi>=0.10" \
        "httpx[socks]>=0.27" \
        "python-socks[asyncio]>=2.5" \
        "telethon>=1.40,<2" \
@@ -44,6 +45,6 @@ COPY tg_bridge /app/tg_bridge
 COPY config.example.toml /etc/wxbridge/config.example.toml
 
 RUN mkdir -p /app/data /run/wxbridge \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, python_socks, telethon, pytgcalls, ntgcalls, rlottie_python, tg_bridge, tg_bridge.core, tg_bridge.stickers, tg_bridge.mem; from telethon.network.connection.connection import Connection; from tg_bridge.config import parse_proxy_url; assert Connection._parse_proxy(**parse_proxy_url('socks5://127.0.0.1:1080')) is not None; from tg_bridge.cards import render_link_card; from tg_bridge.moments import load_moments_html_bytes; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None; assert len(load_moments_html_bytes()) > 100000"
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, curl_cffi, python_socks, telethon, pytgcalls, ntgcalls, rlottie_python, tg_bridge, tg_bridge.core, tg_bridge.stickers, tg_bridge.mem, tg_bridge.article, tg_bridge.xhs, tg_bridge.douyin, tg_bridge.bilibili; from telethon.network.connection.connection import Connection; from tg_bridge.config import parse_proxy_url; assert Connection._parse_proxy(**parse_proxy_url('socks5://127.0.0.1:1080')) is not None; from tg_bridge.cards import render_link_card; from tg_bridge.moments import load_moments_html_bytes; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None; assert len(load_moments_html_bytes()) > 100000"
 
 CMD ["python", "-m", "tg_bridge"]

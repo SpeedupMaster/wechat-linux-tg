@@ -44,6 +44,7 @@ __all__ = [
     "format_telegram_jump_url",
     "format_text_message",
     "format_transfer",
+    "format_xhs_caption",
     "render_chat_history_html",
     "truncate_text",
 ]
@@ -993,3 +994,110 @@ def format_red_packet(
 def format_revoke_notice(replace_text: str = "") -> str:
     body = escape_html(replace_text or "对方撤回了一条消息")
     return f"<i>↩️ {body}</i>"
+
+
+_XHS_HASH_RE = re.compile(r"(?<![A-Za-z0-9_/:.?&=])#(?=[A-Za-z0-9_\u4e00-\u9fff])")
+_XHS_SINGLE_TAG_RE = re.compile(r"^#[A-Za-z0-9_\u4e00-\u9fff][^\s#]{0,30}$")
+_XHS_MULTI_NL_RE = re.compile(r"\n{3,}")
+_XHS_EXPAND_CHARS = 70
+_XHS_EXPAND_LINES = 2
+
+
+def _neutralize_xhs_hashtags(text: str) -> str:
+    """Insert a Word Joiner after `#` so Xiaohongshu tags don't turn into clickable Telegram hashtags."""
+    if not text or "#" not in text:
+        return text
+    return _XHS_HASH_RE.sub("#\u2060", text)
+
+
+def _split_xhs_trailing_tags(text: str) -> tuple[str, str]:
+    """Separate a pure trailing `#tag1 #tag2` cluster onto its own subtle italic footer line."""
+    if not text or "#" not in text:
+        return text, ""
+    stripped = text.rstrip()
+    if not stripped:
+        return text, ""
+    pos = len(stripped)
+    rev_tags: list[str] = []
+    split_at = pos
+    while pos > 0:
+        tok_start = pos
+        while tok_start > 0 and not stripped[tok_start - 1].isspace():
+            tok_start -= 1
+        tok = stripped[tok_start:pos]
+        if not _XHS_SINGLE_TAG_RE.match(tok):
+            break
+        ws_start = tok_start
+        has_newline = False
+        while ws_start > 0 and stripped[ws_start - 1] in " \t\r\n":
+            if stripped[ws_start - 1] in "\r\n":
+                has_newline = True
+            ws_start -= 1
+        if ws_start == tok_start:
+            break
+        rev_tags.append(tok)
+        split_at = ws_start
+        if has_newline:
+            break
+        pos = ws_start
+    if not rev_tags:
+        return text, ""
+    head = stripped[:split_at].rstrip()
+    if not head:
+        return text, ""
+    return head, " ".join(reversed(rev_tags))
+
+
+def _wrap_xhs_quote(html_lines: list[str], plain_lines: list[str]) -> str:
+    if not html_lines:
+        return ""
+    plain = "\n".join(plain_lines)
+    expandable = len(plain) > _XHS_EXPAND_CHARS or plain.count("\n") >= _XHS_EXPAND_LINES
+    tag = "<blockquote expandable>" if expandable else "<blockquote>"
+    return f"{tag}" + "\n".join(html_lines) + "</blockquote>"
+
+
+def format_xhs_caption(
+    *,
+    account: str = "",
+    title: str = "",
+    has_explicit_title: bool = False,
+    description: str = "",
+    orig_url: str = "",
+    is_album: bool = False,
+    sent_images: int = 0,
+    total_images: int = 0,
+) -> str:
+    """Format a clean Telegram HTML caption for a directly extracted Xiaohongshu video or photo note."""
+    author = (account or "").strip()
+    header = f"📕 <b>小红书 · {escape_html(author)}</b>" if author else "📕 <b>小红书</b>"
+
+    quote_html: list[str] = []
+    quote_plain: list[str] = []
+    clean_title = _XHS_MULTI_NL_RE.sub("\n\n", convert_wechat_emojis((title or "").strip()))
+    clean_desc = _XHS_MULTI_NL_RE.sub("\n\n", convert_wechat_emojis((description or "").strip()))
+    if has_explicit_title and clean_title:
+        quote_plain.append(clean_title)
+        quote_html.append(f"<b>{escape_html(_neutralize_xhs_hashtags(clean_title))}</b>")
+    if clean_desc:
+        main_desc, trailing_tags = _split_xhs_trailing_tags(clean_desc)
+        quote_plain.append(main_desc)
+        quote_html.append(escape_html(_neutralize_xhs_hashtags(main_desc)))
+        if trailing_tags:
+            quote_plain.append(trailing_tags)
+            quote_html.append(f"<i>{escape_html(_neutralize_xhs_hashtags(trailing_tags))}</i>")
+    elif not has_explicit_title and clean_title and clean_title != "小红书笔记":
+        quote_plain.append(clean_title)
+        quote_html.append(escape_html(_neutralize_xhs_hashtags(clean_title)))
+
+    quote_block = _wrap_xhs_quote(quote_html, quote_plain)
+    remaining = max(0, int(total_images) - int(sent_images)) if (total_images > 0 and sent_images > 0) else 0
+    footer = ""
+    if remaining > 0:
+        if orig_url:
+            footer = f'<i>共 {total_images} 张，剩余 {remaining} 张请点 <a href="{escape_html(orig_url)}">原链接</a> 查看</i>'
+        else:
+            footer = f"<i>共 {total_images} 张，剩余 {remaining} 张请点原链接查看</i>"
+    elif is_album and orig_url:
+        footer = f'<a href="{escape_html(orig_url)}">🔗 原链接</a>'
+    return "\n".join(p for p in (header, quote_block, footer) if p)

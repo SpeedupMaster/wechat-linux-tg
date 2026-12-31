@@ -17,6 +17,9 @@ from urllib.parse import urlparse
 from telethon import Button, errors
 from telethon.tl import types
 
+from .. import article as _articles_mod
+from .. import stickers as _stickers_mod
+from .. import xhs as _xhs_mod
 from ..cards import (
     extract_text_link,
     identify_link_source,
@@ -56,6 +59,7 @@ from ..formatting import (
     format_template_notification,
     format_text_message,
     format_transfer,
+    format_xhs_caption,
     render_chat_history_html,
 )
 from ..forwards import extract_tg_media_uid, extract_tg_msg_date
@@ -1342,6 +1346,86 @@ class InboundHandlersMixin:
             return ct
         return lt or ct
 
+    async def _prepare_xhs_direct_media(self, url: str, dl_cap: int) -> dict[str, Any] | None:
+        """Fetch a Xiaohongshu note and download its video or first 10 images for direct native Telegram delivery.
+
+        Returns `None` on any block, timeout, oversize video, or download error so `_deliver_link` falls back
+        seamlessly to the standard Xiaohongshu link card.
+        """
+        if not _xhs_mod.is_note_url(url):
+            return None
+        try:
+            norm = _xhs_mod.normalize_url(url)
+        except ValueError:
+            return None
+
+        art: _articles_mod.Article | None = None
+        cached_art = self.reader.article_cache.get(norm)
+        if isinstance(cached_art, _articles_mod.Article) and cached_art.media_kind:
+            art = cached_art
+        if art is None:
+            try:
+                with _articles_mod.use_fetcher(self.reader.article_fetcher):
+                    fetched = await _articles_mod.fetch_article(norm)
+            except _articles_mod.ArticleError as exc:
+                log.info("Xiaohongshu direct extract skipped for %s ([%s] %s); falling back to card", url, exc.code, exc)
+                return None
+            except Exception as exc:
+                log.info("Xiaohongshu direct extract failed for %s (%s); falling back to card", url, exc)
+                return None
+            if not isinstance(fetched, _articles_mod.Article):
+                return None
+            art = fetched
+            self.reader.article_cache.put(norm, art)
+            payload = {
+                "url": art.url,
+                "title": art.title,
+                "account": art.account,
+                "author": art.author,
+                "published": art.published,
+                "cover": art.cover,
+                "description": art.description,
+                "content": art.content,
+            }
+            with contextlib.suppress(Exception):
+                self.store.save_cached_article(norm, payload)
+                if art.url and art.url != norm:
+                    self.store.save_cached_article(art.url, payload)
+
+        ext_client = self.link_http_client
+        if art.media_kind == "video" and art.video_urls:
+            vid = await _xhs_mod.download_video(art.video_urls, dl_cap, client=ext_client)
+            if vid is None:
+                log.info("Xiaohongshu video download failed or exceeded limit for %s; falling back to card", url)
+                return None
+            cov = await _xhs_mod.download_image(art.cover, client=ext_client) if art.cover else None
+            return {
+                "kind": "video",
+                "article": art,
+                "orig_url": url,
+                "media": vid,
+                "cover": cov.data if cov is not None else None,
+            }
+
+        if art.media_kind == "images" and art.image_urls:
+            img_cap = min(dl_cap, _xhs_mod.MAX_IMAGE_BYTES) if dl_cap > 0 else _xhs_mod.MAX_IMAGE_BYTES
+            imgs = await _xhs_mod.download_images(
+                art.image_urls,
+                limit=_xhs_mod.MAX_DIRECT_IMAGES,
+                max_bytes=img_cap,
+                client=ext_client,
+            )
+            if not imgs:
+                log.info("Xiaohongshu image download failed for %s; falling back to card", url)
+                return None
+            return {
+                "kind": "images",
+                "article": art,
+                "orig_url": url,
+                "images": imgs,
+            }
+        return None
+
     async def _deliver_link(
         self,
         *,
@@ -1363,6 +1447,176 @@ class InboundHandlersMixin:
 
         raw_url = str(link.get("url") or "").strip()
         url = clean_tracking_url(raw_url) or raw_url
+        short_hdr = format_sender_header(
+            sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me
+        ).rstrip("\n") or None
+        bot_uname = await self._get_bot_username() if self.reader.enabled else ""
+
+        # Direct native Xiaohongshu video or 1..10 photo album delivery (gracefully falls back to link card on error)
+        if self.config.xhs_media_inline and raw_url and _xhs_mod.is_note_url(raw_url):
+            max_xhs_bytes = max(1, int(self.config.channels_max_inline_mb)) * 1024 * 1024
+            xhs_direct = await self._prepare_xhs_direct_media(raw_url, max_xhs_bytes)
+            if xhs_direct is not None:
+                xhs_art: _articles_mod.Article = xhs_direct["article"]
+                xhs_orig = str(xhs_direct.get("orig_url") or xhs_art.url or raw_url).strip()
+                pre_parts = [
+                    p
+                    for p in (
+                        format_sender_header(
+                            sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me
+                        ).rstrip("\n"),
+                        format_quote_blockquote(quote).rstrip("\n") if (quote and not quote_mapped) else "",
+                        f"💬 {escape_html(convert_wechat_emojis(user_note.strip()))}" if user_note.strip() else "",
+                    )
+                    if p
+                ]
+                pre_prefix = ("\n".join(pre_parts) + "\n") if pre_parts else ""
+                xhs_btn_row: list[Any] = []
+                if self.reader.enabled and xhs_orig:
+                    r_url = self.reader.build_article_url(xhs_orig, bot_username=bot_uname, prefetch=False)
+                    if r_url:
+                        xhs_btn_row.append(Button.url("📕 打开小红书", r_url))
+                if xhs_orig:
+                    xhs_btn_row.append(Button.url("🔗 原链接", xhs_orig))
+                xhs_buttons = [xhs_btn_row] if xhs_btn_row else None
+
+                try:
+                    if xhs_direct["kind"] == "video":
+                        vid_media: _xhs_mod.XhsMedia = xhs_direct["media"]
+                        cov_raw: bytes | None = xhs_direct.get("cover")
+                        v_cap = pre_prefix + format_xhs_caption(
+                            account=xhs_art.account,
+                            title=xhs_art.title,
+                            has_explicit_title=xhs_art.has_explicit_title,
+                            description=xhs_art.description,
+                            orig_url=xhs_orig,
+                            is_album=False,
+                        )
+                        vw, vh = xhs_art.video_size
+                        vdur = 0.0
+                        vthumb_bytes: bytes | None = None
+                        vmeta = await _stickers_mod.run_in_media_executor(
+                            lambda: _stickers_mod.extract_video_meta_and_thumb(
+                                vid_media.data,
+                                vid_media.filename,
+                                path=vid_media.path,
+                            )
+                        )
+                        if vmeta is not None:
+                            vw, vh, vdur, vthumb_bytes = vmeta
+                        if cov_raw:
+                            cmeta = await _stickers_mod.run_in_media_executor(
+                                lambda raw=cov_raw: _stickers_mod.prepare_video_cover_and_thumb(raw)
+                            )
+                            if cmeta is not None:
+                                cw, ch, c_thumb, _c_cover = cmeta
+                                if not vw or not vh:
+                                    vw, vh = cw, ch
+                                vthumb_bytes = c_thumb
+                        v_file: Any
+                        if vid_media.size > 10 * 1024 * 1024:
+                            v_src: bytes | Path = Path(vid_media.path) if vid_media.path else vid_media.data
+                            v_file = await upload_file_fast(
+                                self.bot,
+                                v_src,
+                                file_name=vid_media.filename,
+                                workers=self.config.transfer_parallel_connections,
+                                part_size=self.config.transfer_part_size_bytes,
+                            )
+                        else:
+                            v_file = vid_media.tg_file()
+                        v_kw = dict(send_kw)
+                        if xhs_buttons:
+                            v_kw["buttons"] = xhs_buttons
+                        if vthumb_bytes:
+                            tb = io.BytesIO(vthumb_bytes)
+                            tb.name = "thumb.jpg"
+                            v_kw["thumb"] = tb
+                        v_attrs = [
+                            types.DocumentAttributeVideo(
+                                duration=max(0, int(round(vdur))),
+                                w=max(0, int(vw)),
+                                h=max(0, int(vh)),
+                                supports_streaming=True,
+                            )
+                        ]
+                        try:
+                            sent_v = await send_media_with_safe_caption(
+                                self.bot,
+                                tg_chat,
+                                v_file,
+                                caption=v_cap,
+                                short_header=short_hdr,
+                                supports_streaming=True,
+                                attributes=v_attrs,
+                                **v_kw,
+                            )
+                            self._record_tg_msg(
+                                sent_v,
+                                tg_chat=tg_chat,
+                                thread_id=thread_id,
+                                msg_uid=msg_uid,
+                                svr_id=svr_id,
+                                sender_name=sender_name,
+                                snippet_text=xhs_art.title or "[小红书视频]",
+                            )
+                            return
+                        except errors.RPCError as exc:
+                            if is_topic_deleted_error(exc) or is_transient_error(exc):
+                                raise
+                            log.info("Telegram refused Xiaohongshu direct video (%s); falling back to link card", exc)
+
+                    elif xhs_direct["kind"] == "images":
+                        xhs_imgs: list[_xhs_mod.XhsMedia] = xhs_direct["images"]
+                        is_album = len(xhs_imgs) >= 2
+                        i_cap = pre_prefix + format_xhs_caption(
+                            account=xhs_art.account,
+                            title=xhs_art.title,
+                            has_explicit_title=xhs_art.has_explicit_title,
+                            description=xhs_art.description,
+                            orig_url=xhs_orig,
+                            is_album=is_album,
+                            sent_images=len(xhs_imgs),
+                            total_images=len(xhs_art.image_urls),
+                        )
+                        i_kw = dict(send_kw)
+                        if not is_album and xhs_buttons:
+                            i_kw["buttons"] = xhs_buttons
+                        files_arg: Any = [im.tg_file() for im in xhs_imgs] if is_album else xhs_imgs[0].tg_file()
+                        try:
+                            sent_i = await send_media_with_safe_caption(
+                                self.bot,
+                                tg_chat,
+                                files_arg,
+                                caption=i_cap,
+                                short_header=short_hdr,
+                                force_document=False,
+                                **i_kw,
+                            )
+                            primary_msg = sent_i[0] if isinstance(sent_i, list) and sent_i else sent_i
+                            self._record_tg_msg(
+                                primary_msg,
+                                tg_chat=tg_chat,
+                                thread_id=thread_id,
+                                msg_uid=msg_uid,
+                                svr_id=svr_id,
+                                sender_name=sender_name,
+                                snippet_text=xhs_art.title or "[小红书图文]",
+                            )
+                            return
+                        except errors.RPCError as exc:
+                            if is_topic_deleted_error(exc) or is_transient_error(exc):
+                                raise
+                            log.info("Telegram refused Xiaohongshu photo/album (%s); falling back to link card", exc)
+                finally:
+                    if xhs_direct.get("kind") == "video" and isinstance(xhs_direct.get("media"), _xhs_mod.XhsMedia):
+                        xhs_direct["media"].close()
+                    elif xhs_direct.get("kind") == "images":
+                        for im_obj in xhs_direct.get("images") or ():
+                            if isinstance(im_obj, _xhs_mod.XhsMedia):
+                                im_obj.close()
+
+        is_raw_wx_oa = "mp.weixin.qq.com" in (urlparse(raw_url or url).netloc or "").lower()
         cached = self.store.get_cached_article(url) if url else None
         if cached is None and raw_url and raw_url != url:
             cached = self.store.get_cached_article(raw_url)
@@ -1376,7 +1630,7 @@ class InboundHandlersMixin:
         is_social = bool(url and (is_xhs_note_url(url) or is_douyin_video_url(url) or is_bili_video_url(url)))
         if cached is None and is_social and allow_social_fetch:
             cached = await self.social.enrich_link(url)
-        elif cached is None and self.config.enrich_links and url:
+        elif cached is None and self.config.enrich_links and url and not is_raw_wx_oa:
             cached = await enrich_link_metadata(url, self.store, self._get_http_client())
 
         effective_url = str((cached or {}).get("url") or url).strip()
@@ -1413,7 +1667,6 @@ class InboundHandlersMixin:
         if user_note.strip():
             rendered = f"{rendered}\n💬 {escape_html(convert_wechat_emojis(user_note.strip()))}"
 
-        bot_uname = await self._get_bot_username() if self.reader.enabled else ""
         wrap_url = (
             (lambda u: self.reader.build_article_url(u, bot_username=bot_uname))
             if self.reader.enabled
@@ -1433,12 +1686,13 @@ class InboundHandlersMixin:
 
         if effective_url:
             if self.reader.enabled:
-                reader_url = self.reader.build_article_url(effective_url, bot_username=bot_uname)
+                reader_target = raw_url if (is_raw_wx_oa and raw_url) else effective_url
+                reader_url = self.reader.build_article_url(reader_target, bot_username=bot_uname)
                 if reader_url:
                     send_kw["buttons"] = [
                         [
                             Button.url(src_info.button_label, reader_url),
-                            Button.url("🔗 原链接", effective_url),
+                            Button.url("🔗 原链接", reader_target if is_raw_wx_oa else effective_url),
                         ]
                     ]
                 else:

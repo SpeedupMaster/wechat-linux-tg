@@ -257,51 +257,60 @@ def _strip_douyin_noise(text: str, *, from_end: bool = False) -> tuple[str, bool
 
 
 def _split_bracket_caption(text: str, *, always_author_bracket: bool = False) -> tuple[str, str]:
-    clean = " ".join((text or "").split())
+    clean = (text or "").strip()
     if not clean:
         return "", ""
     m = _BRACKET_PREFIX_RE.match(clean)
-    if not m:
-        return clean, ""
-    bracket = " ".join(m.group(1).split())
-    rest = " ".join(m.group(2).split())
-    is_author = always_author_bracket or any(bracket.endswith(sfx) for sfx in _AUTHOR_BRACKET_SUFFIXES)
-    if is_author and rest:
-        return rest, bracket
-    if rest:
-        return bracket, rest
-    return bracket, ""
+    if m:
+        bracket = " ".join(m.group(1).split())
+        rest = " ".join(m.group(2).lstrip(":：,，、 \t\r\n").split())
+        if not rest:
+            return bracket, ""
+        if always_author_bracket or bracket.endswith(_AUTHOR_BRACKET_SUFFIXES):
+            return rest, bracket
+        return f"【{bracket}】{rest}", ""
+    lines = [" ".join(ln.split()) for ln in clean.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        return lines[0], " ".join(lines[1:])
+    return (lines[0], "") if lines else ("", "")
 
 
 def _parse_douyin_share(before: str, after: str, url: str) -> dict[str, str] | None:
-    after_clean, strong_after = _strip_douyin_noise(after.strip(), from_end=True)
-    after_trim = after_clean.strip(" \t\r\n，,。.!！;；、")
+    after_trim = after.strip(" \t\r\n，,。.!！;；、")
+    after_clean, strong_a1 = _strip_douyin_noise(after_trim, from_end=False)
+    after_clean, strong_a2 = _strip_douyin_noise(after_clean, from_end=True)
+    strong_noise = strong_a1 or strong_a2
+
     after_app: str | None = None
-    if after_trim:
-        m_after = _DOUYIN_AFTER_CTA_RE.match(after_trim)
+    if after_clean:
+        m_after = _DOUYIN_AFTER_CTA_RE.match(after_clean)
         if not m_after:
             return None
         after_app = _norm_douyin_app(m_after.group(1))
 
     note = ""
-    strong_noise = strong_after
     app_name = after_app or "抖音"
+    title = ""
+    desc = ""
+
     m_open = _DOUYIN_OPEN_RE.search(before)
     if m_open:
-        app_name = _norm_douyin_app(m_open.group(1))
+        app_name = _norm_douyin_app(m_open.group(1) or m_open.group(2))
         pre = before[: m_open.start()].strip()
-        note, strong_pre = _strip_douyin_noise(pre, from_end=True)
-        strong_noise = strong_noise or strong_pre
+        note, _ = _strip_douyin_noise(pre, from_end=True)
         if len(note) > 120:
             return None
         rest = before[m_open.end() :].strip()
-        rest, strong_rest = _strip_douyin_noise(rest, from_end=True)
-        strong_noise = strong_noise or strong_rest
+        rest, _ = _strip_douyin_noise(rest, from_end=True)
         if _DOUYIN_SEARCH_BOILERPLATE_RE.match(rest):
-            rest = ""
-        title, desc = _split_bracket_caption(rest, always_author_bracket=True)
-        if not title:
-            title = f"{app_name}视频"
+            if "更多作品" in rest:
+                title, desc = f"{app_name}主页", "查看TA的更多作品"
+            else:
+                title, desc = f"{app_name}视频", ""
+        else:
+            title, desc = _split_bracket_caption(rest, always_author_bracket=True)
+            if not title:
+                title = f"{app_name}作品"
     else:
         before_clean, strong_b1 = _strip_douyin_noise(before.strip(), from_end=False)
         before_clean, strong_b2 = _strip_douyin_noise(before_clean, from_end=True)
@@ -464,9 +473,11 @@ def identify_link_source(link: dict[str, Any] | None, app_type: int | None = Non
         return LinkSource(source_name or "GitHub", "github", (36, 41, 47), "🔗 打开 GitHub")
     if has_domain("youtube.com", "youtu.be"):
         return LinkSource(source_name or "YouTube", "video", (255, 0, 0), "🎬 打开视频")
-    if has_domain("music.163.com", "y.qq.com", "kugou.com", "kuwo.cn") or app_type in (3, 76):
-        is_mv = app_type == 76
-        label = source_name or host or ("音乐视频" if is_mv else "音乐")
+    music = link.get("music") if isinstance(link.get("music"), dict) else None
+    if has_domain("music.163.com", "y.qq.com", "kugou.com", "kuwo.cn") or app_type in (3, 76) or music is not None:
+        is_mv = app_type == 76 or (music is not None and music.get("subtype") == 76)
+        music_app = " ".join(str((music or {}).get("appName") or "").split())
+        label = source_name or music_app or host or ("音乐视频" if is_mv else "音乐")
         return LinkSource(label, "music", (230, 57, 70), "🎵 打开音乐视频" if is_mv else "🎵 打开音乐")
     if app_type in (33, 36):
         return LinkSource(source_name or "微信小程序", "wxmp", (100, 103, 240), "🧩 打开小程序")
