@@ -52,6 +52,34 @@
       <skip_taskbar>no</skip_taskbar>
     </application>
 
+    <!-- Keep WeChatAppEx (Channels / Mini-Programs / built-in webview) centered at native size instead of maximizing fullscreen -->
+    <application class="wechatappex*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="WeChatAppEx*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+
     <!-- Prevent standalone secondary WeChat windows (Moments, image/video viewers) from maximizing over the main chat window -->
     <application class="wechat*" title="*朋友圈*">
       <decor>no</decor>

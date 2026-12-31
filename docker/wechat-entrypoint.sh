@@ -23,4 +23,13 @@ export ACCESSIBILITY_ENABLED=1
 export QTWEBENGINE_DISABLE_SANDBOX="${QTWEBENGINE_DISABLE_SANDBOX:-1}"
 export ELECTRON_DISABLE_SANDBOX="${ELECTRON_DISABLE_SANDBOX:-1}"
 
+# Official Flathub / container pattern: Chromium-based WeChatAppEx (Channels / Mini-Programs)
+# aborts when spawned by root or inside Docker without `--no-sandbox` (crbug.com/638180).
+APPEX_PATH="/opt/wechat/RadiumWMPF/runtime/WeChatAppEx"
+if [ -f "${APPEX_PATH}" ] && [ ! -L "${APPEX_PATH}" ] && [ ! -f "${APPEX_PATH}.bin" ]; then
+    mv "${APPEX_PATH}" "${APPEX_PATH}.bin"
+    printf '#!/bin/sh\nexec "$(dirname "$0")/WeChatAppEx.bin" --no-sandbox "$@"\n' > "${APPEX_PATH}"
+    chmod 0755 "${APPEX_PATH}"
+fi
+
 exec /opt/venv/bin/python -m wechat_box "$@"

@@ -90,6 +90,9 @@ def verify_wechat_runtime_deps(
     missing_ldd: list[str] = []
     for rel in ("wechat", "RadiumWMPF/runtime/WeChatAppEx"):
         candidate = root / rel
+        bin_candidate = candidate.with_name(f"{candidate.name}.bin")
+        if bin_candidate.is_file():
+            candidate = bin_candidate
         if not candidate.is_file():
             continue
         rc, out = runner(candidate)
@@ -619,6 +622,69 @@ def build_wechat_cmd(config: SupervisorConfig) -> list[str]:
     return [config.wechat_bin]
 
 
+def ensure_wechat_appex_no_sandbox_wrapper(
+    wechat_bin: str | Path = "/opt/wechat/wechat",
+    wechat_home: str | Path = "/var/lib/wechat",
+    *,
+    force: bool = False,
+) -> list[Path]:
+    """Wrap `WeChatAppEx` with `--no-sandbox` when running inside a container / as root.
+
+    Why this is required:
+    Official Linux WeChat 4.x spawns `/opt/wechat/RadiumWMPF/runtime/WeChatAppEx` (Chromium/WMPF)
+    without `--no-sandbox` to render Channels (`视频号`), Mini-Programs, and built-in web views.
+    Inside Docker (running as `root` or without privileged user namespaces), Chromium immediately
+    aborts (`Running as root without --no-sandbox is not supported` / `No usable sandbox!`), causing
+    clicking Channels cards in VNC or `UIQueue` to silently do nothing.
+    Matches the upstream Flathub `com.tencent.WeChat` (`WeChatAppEx.bin --no-sandbox "$@"`) pattern
+    while keeping `WeChatAppEx.bin` 100% bit-for-bit unmodified and zero-injection pure.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    is_root = bool(callable(geteuid) and geteuid() == 0)
+    in_container = is_root or Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+    if not force and not in_container:
+        return []
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    wbin = Path(wechat_bin)
+    for base_dir in (wbin.parent, wbin.resolve().parent if wbin.exists() else wbin.parent):
+        cand = base_dir / "RadiumWMPF" / "runtime" / "WeChatAppEx"
+        if cand not in seen:
+            seen.add(cand)
+            candidates.append(cand)
+
+    xwechat_dir = Path(wechat_home) / ".xwechat"
+    if xwechat_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for hot_cand in xwechat_dir.rglob("WeChatAppEx"):
+                if hot_cand not in seen:
+                    seen.add(hot_cand)
+                    candidates.append(hot_cand)
+
+    wrapped: list[Path] = []
+    wrapper_script = '#!/bin/sh\nexec "$(dirname "$0")/WeChatAppEx.bin" --no-sandbox "$@"\n'
+    for appex_path in candidates:
+        try:
+            if not appex_path.is_file() or appex_path.is_symlink():
+                continue
+            with appex_path.open("rb") as fh:
+                magic = fh.read(4)
+            if magic != b"\x7fELF":
+                continue
+            bin_path = appex_path.with_name("WeChatAppEx.bin")
+            os.replace(appex_path, bin_path)
+            with appex_path.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(wrapper_script)
+            os.chmod(appex_path, 0o755)
+            wrapped.append(appex_path)
+            logger.info("Configured container --no-sandbox launcher for %s -> %s", appex_path, bin_path.name)
+        except OSError as exc:
+            logger.warning("Could not configure WeChatAppEx container launcher at %s: %s", appex_path, exc)
+
+    return wrapped
+
+
 def _find_atspi_launcher() -> str | None:
     candidates = [
         "/usr/libexec/at-spi-bus-launcher",
@@ -899,6 +965,17 @@ class ProcessSupervisor:
                         clean = raw_line.strip()
                         if clean:
                             tail.append(clean[:240])
+                            if any(
+                                tok in clean
+                                for tok in (
+                                    "FATAL:",
+                                    "WeChatAppEx",
+                                    "No usable sandbox",
+                                    "--no-sandbox",
+                                    "error while loading shared libraries",
+                                )
+                            ):
+                                logger.warning("WeChat subprocess stderr: %s", clean[:240])
                     else:
                         pending = raw_line[-512:]
         except asyncio.CancelledError:
@@ -921,6 +998,7 @@ class ProcessSupervisor:
         if not os.path.exists(cmd[0]) and shutil.which(cmd[0]) is None:
             logger.warning("WeChat binary %r not found; supervisor running without WeChat process", cmd[0])
             return None
+        ensure_wechat_appex_no_sandbox_wrapper(cmd[0], self.config.wechat_home)
         await self._cancel_wechat_stderr_task()
         self._wechat_stderr_tail.clear()
         logger.info("Launching unmodified WeChat binary %s on DISPLAY=%s", cmd[0], self.config.display)

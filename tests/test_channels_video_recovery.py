@@ -1071,3 +1071,78 @@ async def test_ui_recovery_eliminates_redundant_preclick_scans_and_handles_async
         await watcher.stop()
         pool.close()
         await runner.cleanup()
+
+
+def test_ensure_wechat_appex_no_sandbox_wrapper_idempotent_and_preserves_ldd_and_pid_discovery(
+    tmp_path: Path,
+) -> None:
+    from wechat_box.channels_key_scanner import discover_channels_pids
+    from wechat_box.process import (
+        ensure_wechat_appex_no_sandbox_wrapper,
+        verify_wechat_runtime_deps,
+    )
+
+    opt_wechat = tmp_path / "opt_wechat"
+    runtime_dir = opt_wechat / "RadiumWMPF" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    wechat_elf = b"\x7fELF\x02\x01\x01\x00" + b"WECHAT_MAIN_BINARY"
+    appex_elf = b"\x7fELF\x02\x01\x01\x00" + b"WECHAT_APPEX_CHROMIUM_BINARY"
+    (opt_wechat / "wechat").write_bytes(wechat_elf)
+    (runtime_dir / "WeChatAppEx").write_bytes(appex_elf)
+
+    wechat_home = tmp_path / "wechat_home"
+    hot_dir = wechat_home / ".xwechat" / "radium" / "v1"
+    hot_dir.mkdir(parents=True, exist_ok=True)
+    (hot_dir / "WeChatAppEx").write_bytes(appex_elf)
+
+    wrapped = ensure_wechat_appex_no_sandbox_wrapper(
+        wechat_bin=opt_wechat / "wechat",
+        wechat_home=wechat_home,
+        force=True,
+    )
+    assert len(wrapped) == 2
+    assert (runtime_dir / "WeChatAppEx.bin").read_bytes() == appex_elf
+    wrapper_txt = (runtime_dir / "WeChatAppEx").read_text(encoding="utf-8")
+    assert wrapper_txt.startswith("#!/bin/sh\n")
+    assert 'WeChatAppEx.bin" --no-sandbox "$@"' in wrapper_txt
+
+    # Idempotent on repeated container restarts: must NOT overwrite WeChatAppEx.bin with the shell script!
+    wrapped_again = ensure_wechat_appex_no_sandbox_wrapper(
+        wechat_bin=opt_wechat / "wechat",
+        wechat_home=wechat_home,
+        force=True,
+    )
+    assert wrapped_again == []
+    assert (runtime_dir / "WeChatAppEx.bin").read_bytes() == appex_elf
+    assert (hot_dir / "WeChatAppEx.bin").read_bytes() == appex_elf
+
+    # verify_wechat_runtime_deps must run ldd against WeChatAppEx.bin (the real ELF), never the shell wrapper
+    ldd_targets: list[Path] = []
+
+    def _fake_ldd(p: Path) -> tuple[int, str]:
+        ldd_targets.append(p)
+        assert p.read_bytes()[:4] == b"\x7fELF", f"ldd called on non-ELF file {p}"
+        return 0, "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6\n"
+
+    verify_wechat_runtime_deps(opt_wechat, dlopen_fn=lambda _s: object(), ldd_runner=_fake_ldd)
+    assert (runtime_dir / "WeChatAppEx.bin") in ldd_targets
+
+    # discover_channels_pids must prioritize WeChatAppEx.bin --no-sandbox --type=renderer
+    proc_root = tmp_path / "proc_wrapped"
+    _write_fake_proc_pid(
+        proc_root,
+        8001,
+        cmdline=[str(opt_wechat / "wechat")],
+        comm="wechat",
+        mem_payload=b"\x00" * 64,
+        base_addr=0x10000,
+    )
+    _write_fake_proc_pid(
+        proc_root,
+        8055,
+        cmdline=[str(runtime_dir / "WeChatAppEx.bin"), "--no-sandbox", "--type=renderer"],
+        comm="WeChatAppEx.bin",
+        mem_payload=b"\x00" * 64,
+        base_addr=0x10000,
+    )
+    assert discover_channels_pids(proc_root, primary_wechat_pid=8001) == [8055, 8001]
