@@ -245,7 +245,10 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     assert "hev-socks5-tunnel-linux-arm64" in runtime_stage
 
     # Stage 1 (ffmpeg-builder): minimal purpose-built VoIP ffmpeg + standalone noVNC web assets
+    # Note: Debian `apt-get install --no-install-recommends gcc` omits `libc6-dev` (a Recommends),
+    # which causes `./configure` C compiler test to fail without explicit `libc6-dev`.
     for token in (
+        "libc6-dev",
         "https://ffmpeg.org/releases/ffmpeg-",
         "--enable-static",
         "--disable-shared",
@@ -277,6 +280,7 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     assert "uv venv --python /usr/local/bin/python3.12 /opt/venv" in venv_stage
     assert "uv pip install --no-cache" in venv_stage
     for pkg in (
+        "libc6-dev",
         "libglib2.0-dev",
         "PyGObject>=3.42,<3.50",
         "websockify>=0.11",
