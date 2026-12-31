@@ -303,6 +303,39 @@ def detect_sns_media_mime(data: bytes) -> str | None:
     return None if mime == "application/octet-stream" else mime
 
 
+_MP4_SECOND_BOX_TYPES: frozenset[bytes] = frozenset(
+    {
+        b"moov",
+        b"mdat",
+        b"free",
+        b"skip",
+        b"wide",
+        b"styp",
+        b"uuid",
+        b"pdin",
+        b"sidx",
+        b"meta",
+        b"emsg",
+    }
+)
+
+
+def verify_decrypted_mp4_header(dec: bytes) -> bool:
+    """Strictly verify a decrypted MP4/MOV `ftyp` header (plus 2nd top-level box when bytes are present)."""
+    if len(dec) < 12 or dec[4:8] != b"ftyp":
+        return False
+    box_size = int.from_bytes(dec[:4], "big")
+    if not (12 <= box_size <= 1024 and (box_size % 4) == 0):
+        return False
+    if not all(0x20 <= b <= 0x7E for b in dec[8:12]):
+        return False
+    if len(dec) >= box_size + 8:
+        next_type = dec[box_size + 4 : box_size + 8]
+        if next_type not in _MP4_SECOND_BOX_TYPES and not all(0x30 <= b <= 0x7A for b in next_type):
+            return False
+    return True
+
+
 def verify_isaac64_seed(
     enc_head: bytes,
     seed: int | str,
@@ -313,16 +346,16 @@ def verify_isaac64_seed(
 
     For MP4/MOV/3GP videos (`is_video=True`), checks:
     - `dec[4:8] == b"ftyp"` (`detect_sns_media_mime` -> `video/*`)
-    - plausible big-endian `ftyp` box length `12 <= box_size <= 1024`
-    - printable ASCII major brand `dec[8:12]`
-    Combined false-positive rate per random candidate is `< 2^-60`.
+    - plausible big-endian `ftyp` box length `12 <= box_size <= 1024` (multiple of 4)
+    - printable ASCII major brand `dec[8:12]` (+ 2nd atom type when `len(enc_head) >= box_size + 8`)
+    Combined false-positive rate per random candidate is `< 2^-65`.
     """
     if len(enc_head) < 12:
         return False
     seed_u64 = parse_isaac64_seed_u64(seed)
     if seed_u64 is None:
         return False
-    probe_len = min(len(enc_head), 32)
+    probe_len = min(len(enc_head), 256)
     dec = xor_keystream(enc_head[:probe_len], isaac64_keystream(seed_u64, probe_len))
     mime = detect_sns_media_mime(dec)
     if mime is None:
@@ -330,10 +363,7 @@ def verify_isaac64_seed(
     if is_video:
         if not mime.startswith("video/"):
             return False
-        box_size = int.from_bytes(dec[:4], "big")
-        if not (12 <= box_size <= 1024):
-            return False
-        return all(0x20 <= b <= 0x7E for b in dec[8:12])
+        return verify_decrypted_mp4_header(dec)
     if mime == "image/jpeg":
         return len(dec) >= 6 and dec[3] in _VALID_JPEG_MARKERS and int.from_bytes(dec[4:6], "big") >= 2
     return mime.startswith("image/")
@@ -420,6 +450,7 @@ def decrypt_sns_media_file(
     dst_path: Path,
     *,
     key: int | str | None = None,
+    raw_keystream: bytes | None = None,
     is_video: bool = False,
     encrypted_hint: bool = False,
 ) -> str:
@@ -434,14 +465,15 @@ def decrypt_sns_media_file(
         head = fh.read(32)
 
     seed = parse_isaac64_seed_u64(key)
+    has_raw_ks = bool(raw_keystream and len(raw_keystream) >= len(head))
     existing_mime = detect_sns_media_mime(head)
-    if existing_mime is not None and (not encrypted_hint or seed is None):
+    if existing_mime is not None and (not encrypted_hint or (seed is None and not has_raw_ks)):
         shutil.copyfile(src, dst)
         if existing_mime == "image/jpeg":
             _trim_jpeg_tail_in_file(dst)
         return existing_mime
 
-    if seed is None:
+    if seed is None and not has_raw_ks:
         if existing_mime is not None:
             shutil.copyfile(src, dst)
             if existing_mime == "image/jpeg":
@@ -449,7 +481,11 @@ def decrypt_sns_media_file(
             return existing_mime
         raise SnsError("moments_media_key_missing", "Missing Moments ISAAC-64 media key", status_code=422)
 
-    probe_ks = isaac64_keystream(seed, len(head))
+    probe_ks = (
+        raw_keystream[: len(head)]
+        if (has_raw_ks and raw_keystream is not None)
+        else isaac64_keystream(seed, len(head))  # type: ignore[arg-type]
+    )
     dec_head = xor_keystream(head, probe_ks)
     dec_mime = detect_sns_media_mime(dec_head)
 
@@ -468,20 +504,37 @@ def decrypt_sns_media_file(
 
     effective_is_video = is_video or dec_mime.startswith("video/")
     xor_remaining = min(_VIDEO_ENCRYPT_PREFIX_BYTES, src_size) if effective_is_video else src_size
-    gen = Isaac64(seed)
-
-    with src.open("rb") as in_fh, dst.open("wb") as out_fh:
-        while True:
-            chunk = in_fh.read(_XOR_CHUNK_BYTES)
-            if not chunk:
-                break
-            if xor_remaining > 0:
-                n_xor = min(len(chunk), xor_remaining)
-                ks = gen.keystream(n_xor)
-                out_fh.write(xor_keystream(chunk, ks))
-                xor_remaining -= n_xor
-            else:
-                out_fh.write(chunk)
+    if has_raw_ks and raw_keystream is not None and seed is None:
+        xor_remaining = min(xor_remaining, len(raw_keystream))
+        ks_offset = 0
+        with src.open("rb") as in_fh, dst.open("wb") as out_fh:
+            while True:
+                chunk = in_fh.read(_XOR_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if xor_remaining > 0:
+                    n_xor = min(len(chunk), xor_remaining)
+                    ks_slice = raw_keystream[ks_offset : ks_offset + n_xor]
+                    out_fh.write(xor_keystream(chunk, ks_slice))
+                    ks_offset += n_xor
+                    xor_remaining -= n_xor
+                else:
+                    out_fh.write(chunk)
+    else:
+        assert seed is not None
+        gen = Isaac64(seed)
+        with src.open("rb") as in_fh, dst.open("wb") as out_fh:
+            while True:
+                chunk = in_fh.read(_XOR_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if xor_remaining > 0:
+                    n_xor = min(len(chunk), xor_remaining)
+                    ks = gen.keystream(n_xor)
+                    out_fh.write(xor_keystream(chunk, ks))
+                    xor_remaining -= n_xor
+                else:
+                    out_fh.write(chunk)
 
     if dec_mime == "image/jpeg":
         _trim_jpeg_tail_in_file(dst)

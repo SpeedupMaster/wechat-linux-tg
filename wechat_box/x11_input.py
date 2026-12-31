@@ -871,15 +871,20 @@ class LinuxX11Backend:
         """Return `{wid: (window_title, (x, y, w, h))}` for currently visible X11 windows via `xdotool`."""
         if not shutil.which("xdotool"):
             return {}
-        try:
-            raw_ids = await self._run_cmd(["xdotool", "search", "--onlyvisible", "--name", "."])
-        except Exception:
+        wids: list[str] = []
+        seen_wids: set[str] = set()
+        for search_flag in ("--class", "--name"):
+            with contextlib.suppress(Exception):
+                raw_ids = await self._run_cmd(["xdotool", "search", "--onlyvisible", search_flag, "."])
+                for line in raw_ids.decode(errors="ignore").splitlines():
+                    wid = line.strip()
+                    if wid.isdigit() and wid not in seen_wids:
+                        seen_wids.add(wid)
+                        wids.append(wid)
+        if not wids:
             return {}
         out: dict[str, tuple[str, tuple[int, int, int, int]]] = {}
-        for line in raw_ids.decode(errors="ignore").splitlines():
-            wid = line.strip()
-            if not wid.isdigit():
-                continue
+        for wid in wids:
             title = ""
             with contextlib.suppress(Exception):
                 t_raw = await self._run_cmd(["xdotool", "getwindowname", wid])

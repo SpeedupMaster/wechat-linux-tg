@@ -895,7 +895,7 @@ class SnsManager:
         is_video: bool = False,
         variant: str = "full",
         encrypted_hint: bool = False,
-        key_provider: Callable[[bytes], Awaitable[str | None]] | None = None,
+        key_provider: Callable[[bytes], Awaitable[str | bytes | None]] | None = None,
     ) -> tuple[Path, str]:
         """Download, ISAAC-64-decrypt, and disk-cache a WeChat CDN media file `(file_path, mime)`."""
         norm_var = "thumb" if variant == "thumb" else "full"
@@ -922,12 +922,16 @@ class SnsManager:
                 is_enc = encrypted_hint or (x_enc == "1")
                 try:
                     effective_key = key
+                    recovered_raw_ks: bytes | None = None
                     if parse_isaac64_seed_u64(effective_key) is None and key_provider is not None:
                         with dl_tmp.open("rb") as fh:
-                            head32 = fh.read(32)
-                        if head32 and (is_enc or detect_sns_media_mime(head32) is None):
-                            recovered = await key_provider(head32)
-                            if recovered:
+                            head_probe = fh.read(256)
+                        if head_probe and (is_enc or detect_sns_media_mime(head_probe[:32]) is None):
+                            recovered = await key_provider(head_probe)
+                            if isinstance(recovered, bytes) and recovered:
+                                recovered_raw_ks = recovered
+                                is_enc = True
+                            elif isinstance(recovered, str) and recovered:
                                 effective_key = recovered
                                 is_enc = True
                     mime = await asyncio.to_thread(
@@ -935,6 +939,7 @@ class SnsManager:
                         dl_tmp,
                         dec_tmp,
                         key=effective_key,
+                        raw_keystream=recovered_raw_ks,
                         is_video=is_video,
                         encrypted_hint=is_enc,
                     )

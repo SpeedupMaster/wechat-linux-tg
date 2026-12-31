@@ -1795,6 +1795,7 @@ class DBWatcher:
 
         item_md5 = str(target.get("md5") or "").strip().lower()
         object_id = str(ch.get("object_id") or "").strip()
+        object_nonce_id = str(ch.get("object_nonce_id") or "").strip()
         file_size = int(target.get("size") or 0)
         width = int(target.get("width") or 0)
         height = int(target.get("height") or 0)
@@ -1824,14 +1825,16 @@ class DBWatcher:
             while len(self._channels_decode_keys) > 256:
                 self._channels_decode_keys.popitem(last=False)
 
-        async def _provide_key(enc_head: bytes) -> str | None:
+        async def _provide_key(enc_head: bytes) -> str | bytes | None:
             for ck in cache_keys:
                 cached_k = self._channels_decode_keys.get(ck)
                 if cached_k:
                     self._channels_decode_keys.move_to_end(ck)
                     return cached_k
 
-            def _scan_once() -> str | None:
+            last_scan_stats: dict[str, Any] = {}
+
+            def _scan_once() -> str | bytes | None:
                 primary_pid = self._wechat_pid_fn() if callable(self._wechat_pid_fn) else None
                 return scan_proc_for_channels_key(
                     enc_head,
@@ -1840,13 +1843,16 @@ class DBWatcher:
                     raw_url=raw_url,
                     md5=item_md5,
                     object_id=object_id,
+                    object_nonce_id=object_nonce_id,
                     is_video=is_video,
                     file_size=file_size,
                     width=width,
                     height=height,
                     duration_sec=duration_sec,
+                    stats_out=last_scan_stats,
                 )
 
+            _scan_once.last_stats = last_scan_stats  # type: ignore[attr-defined]
             found = await asyncio.to_thread(_scan_once)
             if not found and norm_tier == "full" and callable(self._channels_ui_key_recover_fn):
                 try:
@@ -1855,6 +1861,7 @@ class DBWatcher:
                         msg_uid=uid_s,
                         svr_id=svr_id,
                         scan_fn=_scan_once,
+                        skip_initial_scan=True,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -1863,8 +1870,10 @@ class DBWatcher:
                         index,
                         exc,
                     )
-            if found:
+            if isinstance(found, str) and found:
                 _remember_key(found)
+                return found
+            if isinstance(found, bytes) and found:
                 return found
             return None
 

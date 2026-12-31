@@ -236,6 +236,8 @@ def sanitize_wechat_env(
     cleaned["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "1"
     cleaned["QT_ACCESSIBILITY"] = "1"
     cleaned["ACCESSIBILITY_ENABLED"] = "1"
+    cleaned.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+    cleaned.setdefault("ELECTRON_DISABLE_SANDBOX", "1")
     cleaned.setdefault("LP_NUM_THREADS", "2")
 
     if dbus_address:

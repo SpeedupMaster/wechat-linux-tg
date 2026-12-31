@@ -27,7 +27,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from wechat_box.protocols import AtspiBackend, AudioPlayerBackend, X11Backend
 from wechat_box.ui.atspi_driver import (
@@ -220,11 +220,15 @@ def _is_static_image_to_png(file_path: Path) -> bytes | None:
             return None
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            is_animated = bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1)) > 1
+            is_animated = (
+                (bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1)) > 1)
+                and (img.format or "").upper() != "MPO"
+            )
             if is_animated:
                 return None
+            transposed = ImageOps.exif_transpose(img)
             out = io.BytesIO()
-            img.save(out, format="PNG", compress_level=1)
+            transposed.save(out, format="PNG", compress_level=1)
             return out.getvalue()
     except (UnidentifiedImageError, OSError):
         return None
@@ -3725,7 +3729,7 @@ class UIQueue:
         async def _open_preview_and_click_original() -> None:
             nonlocal button_clicked, preview_opened, trigger_method, matched_control, preview_controls
             await self._x11.click(coords[0], coords[1], button=1)
-            wait_budget = max(0.60, self._switch_settle_sec * 2.5) if self._switch_settle_sec > 0 else 0.0
+            wait_budget = max(0.60, self._switch_settle_sec * 10.0) if self._switch_settle_sec > 0 else 0.0
             poll_step = min(0.08, max(0.01, self._switch_settle_sec)) if self._switch_settle_sec > 0 else 0.0
             deadline = time.monotonic() + wait_budget
 
@@ -3940,14 +3944,16 @@ class UIQueue:
         *,
         msg_uid: str = "",
         svr_id: str = "",
-        scan_fn: Callable[[], str | None],
-        timeout_sec: float = 6.0,
-        poll_interval_sec: float = 0.25,
-    ) -> str | None:
+        scan_fn: Callable[[], str | bytes | None],
+        timeout_sec: float = 4.5,
+        poll_interval_sec: float = 0.35,
+        skip_initial_scan: bool = False,
+    ) -> str | bytes | None:
         """Zero-injection UI fallback: click a visible Channels card to populate WeChatAppEx memory, scan `/proc`, and close viewer."""
-        found = await asyncio.to_thread(scan_fn)
-        if found:
-            return found
+        if not skip_initial_scan:
+            found = await asyncio.to_thread(scan_fn)
+            if found:
+                return found
 
         clean_tid = (thread_id or "").strip()
         clean_uid = (msg_uid or "").strip()
@@ -3987,6 +3993,7 @@ class UIQueue:
             )
             return None
 
+        enqueued_at = time.monotonic()
         return await self._recover_channels_decode_key_locked(
             clean_tid,
             clean_uid=clean_uid,
@@ -3995,6 +4002,7 @@ class UIQueue:
             scan_fn=scan_fn,
             timeout_sec=max(0.2, float(timeout_sec)),
             poll_interval_sec=max(0.05, float(poll_interval_sec)),
+            enqueued_at=enqueued_at,
         )
 
     @serialized_ui_op
@@ -4005,13 +4013,16 @@ class UIQueue:
         clean_uid: str,
         clean_svr: str,
         inspect_fn: Callable[..., dict[str, Any] | None],
-        scan_fn: Callable[[], str | None],
+        scan_fn: Callable[[], str | bytes | None],
         timeout_sec: float,
         poll_interval_sec: float,
-    ) -> str | None:
-        found = await asyncio.to_thread(scan_fn)
-        if found:
-            return found
+        enqueued_at: float,
+    ) -> str | bytes | None:
+        # Only re-run passive scan before clicking if another UI op held the lock for >= 0.25s
+        if (time.monotonic() - enqueued_at) >= 0.25:
+            found = await asyncio.to_thread(scan_fn)
+            if found:
+                return found
 
         if not self._wechat_running_fn() or self._voip_active_fn():
             return None
@@ -4047,31 +4058,49 @@ class UIQueue:
         try:
             root = await self._ensure_active_chat(target, include_messages=True)
             is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
-            hint_candidates: list[str] = []
-            for raw_h in (
-                str(meta.get("channels_title") or "").strip(),
-                str(meta.get("channels_author") or "").strip(),
-                "",
-            ):
-                if raw_h not in hint_candidates:
-                    hint_candidates.append(raw_h)
+            viewport = detect_messages_viewport_bounds(root)
+            rows = list_chat_message_rows(root)
 
             _bubble: AtspiNode | None = None
             coords: tuple[int, int] | None = None
             locator_kind = "none"
-            viewport = (0, 0, 1280, 800)
-            for h_cand in hint_candidates:
+
+            # 1. Check direct AT-SPI bubble match across all text hints first before falling back to Pillow
+            for raw_h in (
+                str(meta.get("channels_title") or "").strip(),
+                str(meta.get("channels_author") or "").strip(),
+                "视频号",
+            ):
+                if not raw_h:
+                    continue
+                cand_b = find_chat_message_bubble(
+                    root,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    hint_text=raw_h,
+                )
+                if cand_b is not None and cand_b.has_bounds:
+                    if rows:
+                        newer_rows = sum(1 for r in rows if r.y >= cand_b.bottom - 4)
+                        if newer_rows > max(0, total_offset):
+                            cand_b = None
+                    if cand_b is not None:
+                        _bubble = cand_b
+                        coords = cand_b.center
+                        locator_kind = "atspi_bubble"
+                        break
+
+            # 2. Fallback to row/Pillow visual card locator
+            if coords is None:
                 _bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
                     root,
                     is_outbound=is_outbound,
                     side_offset=side_offset,
                     total_offset=total_offset,
-                    hint_text=h_cand,
+                    hint_text="",
                     msg_type="channels",
                     is_group=is_group,
                 )
-                if coords is not None:
-                    break
 
             if coords is None:
                 logger.warning(
@@ -4095,31 +4124,56 @@ class UIQueue:
 
             clicked_card = True
             await self._x11.click(coords[0], coords[1], button=1)
-            deadline = time.monotonic() + timeout_sec
+            click_t0 = time.monotonic()
+            deadline = click_t0 + timeout_sec
             if self._switch_settle_sec > 0:
-                await self._settle(min(0.25, self._switch_settle_sec))
+                await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
 
+            tried_upper_click = False
             while True:
                 found = await asyncio.to_thread(scan_fn)
                 if found:
                     logger.info(
-                        "Channels UI open-scan-close recovered decode_key for %s (locator=%s, coords=%s)",
+                        "Channels UI open-scan-close recovered key for %s (locator=%s, coords=%s, stats=%s)",
                         clean_uid or clean_svr,
                         locator_kind,
                         coords,
+                        getattr(scan_fn, "last_stats", None),
                     )
                     return found
+
+                now = time.monotonic()
+                if (
+                    not tried_upper_click
+                    and self._switch_settle_sec > 0
+                    and (now - click_t0) >= 1.1
+                    and (coords[1] - 42) >= max(40, viewport[1] + 20)
+                ):
+                    cur_wins = await self._list_visible_x11_windows()
+                    if set(cur_wins) <= set(before_wins):
+                        tried_upper_click = True
+                        upper_pt = await self._resolve_safe_node_or_point_coords(
+                            None, (coords[0], coords[1] - 42)
+                        )
+                        if upper_pt is not None:
+                            await self._x11.click(upper_pt[0], upper_pt[1], button=1)
+
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 await asyncio.sleep(min(poll_interval_sec, rem))
 
+            after_wins = await self._list_visible_x11_windows()
             logger.warning(
-                "Channels UI open-scan-close timed out after %.1fs without decode_key for %s (locator=%s, coords=%s)",
+                "Channels UI open-scan-close timed out after %.1fs without decode_key for %s "
+                "(locator=%s, coords=%s, before_wins=%s, after_wins=%s, scan_stats=%s)",
                 timeout_sec,
                 clean_uid or clean_svr,
                 locator_kind,
                 coords,
+                {k: v[0] for k, v in before_wins.items()},
+                {k: v[0] for k, v in after_wins.items()},
+                getattr(scan_fn, "last_stats", None),
             )
             return None
         except UIQueueError as exc:
