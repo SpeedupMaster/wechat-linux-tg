@@ -246,9 +246,15 @@ def _iter_binary_numeric_u64s(buf: bytes, *, limit: int = 32) -> list[int]:
     return out
 
 
-def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[MemoryRegion, int | None]], int, int]:
+def _parse_candidate_regions_with_smaps(
+    pid_dir: Path,
+    *,
+    partition_alloc_only: bool = False,
+) -> tuple[list[tuple[MemoryRegion, int | None]], int, int]:
     """Parse candidate regions from `/proc/<pid>/smaps` (skipping `Rss: 0 kB` and `.so` files), falling back to `maps`.
 
+    Prioritizes `[anon:partition_alloc]` VMAs first because Linux WeChat 4.x stores `H5ExtTransfer` /
+    `pc_findergetcommentdetail` JSON (`url`, `decode_key`, `url_token`) in tiny `[anon:partition_alloc]` regions.
     Returns `(regions_with_rss_kb, total_rss_kb, skipped_zero_rss_count)`.
     """
     smaps_path = pid_dir / "smaps"
@@ -267,6 +273,8 @@ def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[Memor
         def _commit_current() -> None:
             nonlocal total_rss_kb, skipped_zero
             if cur_region is None or not _is_channels_candidate_region(cur_region):
+                return
+            if partition_alloc_only and "partition_alloc" not in cur_region.pathname:
                 return
             if cur_rss is not None and cur_rss <= 0:
                 skipped_zero += 1
@@ -289,6 +297,8 @@ def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[Memor
                     cur_rss = int(m_rss.group(1), 10)
         _commit_current()
         if parsed or skipped_zero > 0:
+            if not partition_alloc_only:
+                parsed.sort(key=lambda item: (0 if "partition_alloc" in item[0].pathname else 1, item[0].start))
             return parsed, total_rss_kb, skipped_zero
 
     maps_path = pid_dir / "maps"
@@ -296,7 +306,13 @@ def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[Memor
         maps_text = maps_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return [], 0, 0
-    fallback = [(r, None) for r in parse_proc_maps(maps_text) if _is_channels_candidate_region(r)]
+    fallback = [
+        (r, None)
+        for r in parse_proc_maps(maps_text)
+        if _is_channels_candidate_region(r) and (not partition_alloc_only or "partition_alloc" in r.pathname)
+    ]
+    if not partition_alloc_only:
+        fallback.sort(key=lambda item: (0 if "partition_alloc" in item[0].pathname else 1, item[0].start))
     return fallback, 0, 0
 
 
@@ -689,20 +705,27 @@ def _extract_stream_candidates_from_norm_window(
         prev_nul = norm_win.rfind(b"\x00", seg_start, m_url.start())
         if prev_nul != -1:
             seg_start = prev_nul + 1
-        seg_end = min(len(norm_win), m_url.end() + 16384)
+        seg_end = min(len(norm_win), m_url.end() + 20480)
         next_nul = norm_win.find(b"\x00", m_url.end(), seg_end)
         if next_nul != -1:
             seg_end = next_nul
 
+        # Bound per-media-object forward scan at the next `"media":[` or `},{"url":` sibling item
+        obj_end = seg_end
+        for sep_tok in (b'"media":[', b'},{"url":', b'\\"media\\":['):
+            sep_idx = norm_win.find(sep_tok, m_url.end(), obj_end)
+            if sep_idx != -1:
+                obj_end = sep_idx
+
         seg_before = norm_win[seg_start : m_url.start()]
-        seg_full = norm_win[seg_start:seg_end]
+        seg_full = norm_win[seg_start:obj_end]
 
         matched_feed = False
         affinity = 0
         before_oids = list(_NORM_OBJECT_ID_RE.finditer(seg_before))
         nearest_oid_match = before_oids[-1] if before_oids else None
         if nearest_oid_match is None:
-            after_oids = list(_NORM_OBJECT_ID_RE.finditer(norm_win[m_url.end() : seg_end]))
+            after_oids = list(_NORM_OBJECT_ID_RE.finditer(norm_win[m_url.end() : obj_end]))
             nearest_oid_match = after_oids[0] if after_oids else None
         if nearest_oid_match is not None:
             nearest_oid_s = nearest_oid_match.group(1).decode("ascii", errors="ignore")
@@ -719,19 +742,21 @@ def _extract_stream_candidates_from_norm_window(
                 matched_feed = True
                 affinity += 120
 
-        # Resolve `url_token` when `token=` is not already embedded in `url_str`
+        # Resolve `url_token` when `token=` is not already embedded in `url_str`.
+        # Real WeChat 4.x `pc_findergetcommentdetail` JSON puts `spec:[...]` + `thumb_url` (~4.3 KiB)
+        # between `"url"` and `"decode_key"` / `"url_token"`, so scan up to +16 KiB within `obj_end`.
         url_parts = urlsplit(url_str)
         q_dict = dict(parse_qsl(url_parts.query, keep_blank_values=True))
         cand_efk = q_dict.get("encfilekey", "").strip()
         tok_str = ""
         if not q_dict.get("token"):
-            tok_search = norm_win[max(seg_start, m_url.start() - 512) : min(seg_end, m_url.end() + 2048)]
+            tok_search = norm_win[max(seg_start, m_url.start() - 512) : min(obj_end, m_url.end() + 16384)]
             m_tok = _NORM_URL_TOKEN_RE.search(tok_search)
             if m_tok is not None:
                 tok_str = m_tok.group(1).rstrip(b"\\").decode("ascii", errors="ignore").strip()
             else:
                 m_bare_tok = _NORM_BARE_AMP_TOKEN_RE.search(
-                    norm_win[m_url.end() : min(len(norm_win), m_url.end() + 512)]
+                    norm_win[m_url.end() : min(obj_end, m_url.end() + 512)]
                 )
                 if m_bare_tok is not None:
                     tok_str = m_bare_tok.group(1).rstrip(b"\\").decode("ascii", errors="ignore").strip()
@@ -743,7 +768,7 @@ def _extract_stream_candidates_from_norm_window(
 
         # Collect nearby candidate `decode_key` seeds ordered by proximity inside this media object
         key_lo = max(seg_start, m_url.start() - 2048)
-        key_hi = min(seg_end, m_url.end() + 4096)
+        key_hi = min(obj_end, m_url.end() + 16384)
         key_span = norm_win[key_lo:key_hi]
         url_rel_lo = m_url.start() - key_lo
         url_rel_hi = m_url.end() - key_lo
@@ -821,7 +846,7 @@ def _collect_slice_stream_candidates(
         if idx == -1:
             break
         w0 = max(0, idx - 24576)
-        w1 = min(act_len, idx + 16384)
+        w1 = min(act_len, idx + 24576)
         pos = min(act_len, idx + 4096)
         raw_win = active[w0:w1]
         norm_win = _normalize_escaped_json_window(raw_win)
@@ -845,7 +870,7 @@ def _collect_slice_stream_candidates(
         w0 = max(parity, idx - 49152)
         if (w0 & 1) != parity:
             w0 += 1
-        w1 = min(act_len, idx + 32768)
+        w1 = min(act_len, idx + 49152)
         if ((w1 - w0) & 1) != 0:
             w1 -= 1
         pos = min(act_len, idx + 8192)
@@ -965,6 +990,7 @@ def scan_proc_for_channels_key(
     proc_root: Path = Path("/proc"),
     primary_wechat_pid: int | None = None,
     include_primary_wechat: bool = True,
+    include_primary_partition_alloc: bool = True,
     raw_url: str = "",
     md5: str = "",
     object_id: str = "",
@@ -1000,15 +1026,38 @@ def scan_proc_for_channels_key(
         include_primary_wechat=include_primary_wechat,
     )
     root = Path(proc_root)
-    pid_comms: dict[int, str] = {}
+
+    # Always scan the tiny (~0.5–2 MiB) `[anon:partition_alloc]` VMAs of the primary `wechat` process
+    # FIRST (takes ~10–30ms) because Linux WeChat 4.x `H5ExtTransfer` caches `pc_findergetcommentdetail`
+    # JSON (`url`, `decode_key`, `url_token`) directly in `wechat`'s `[anon:partition_alloc]`.
+    pa_primary_pid: int | None = None
+    if include_primary_partition_alloc:
+        if primary_wechat_pid and primary_wechat_pid > 0:
+            pa_primary_pid = int(primary_wechat_pid)
+        else:
+            all_with_primary = discover_channels_pids(proc_root, include_primary_wechat=True)
+            for cand_pid in all_with_primary:
+                if cand_pid not in pids:
+                    pa_primary_pid = cand_pid
+                    break
+
+    scan_plan: list[tuple[int, bool]] = []
+    if pa_primary_pid is not None:
+        scan_plan.append((pa_primary_pid, True))
     for pid in pids:
+        scan_plan.append((pid, False))
+
+    pid_comms: dict[int, str] = {}
+    for pid, _pa_only in scan_plan:
+        if pid in pid_comms:
+            continue
         try:
             comm_p = root / str(pid) / "comm"
             if comm_p.is_file():
                 pid_comms[pid] = comm_p.read_text(encoding="utf-8", errors="ignore").strip()
         except OSError:
             pass
-    if not pids:
+    if not scan_plan:
         if stats_out is not None:
             stats_out.update({"pids": [], "pid_comms": {}, "elapsed_ms": 0})
         return None
@@ -1065,7 +1114,7 @@ def scan_proc_for_channels_key(
     scanned_pids: dict[int, float] = {}
     eff_win = max(512, int(window_bytes))
     back_win = min(4096, eff_win)
-    overlap = max(512, min(eff_win + 512, 16384))
+    overlap = max(512, min(max(eff_win + 512, 24576), 32768))
     eff_chunk = max(65536, int(chunk_size))
 
     def _budget_exceeded(local_deadline: float | None = None) -> bool:
@@ -1221,21 +1270,24 @@ def scan_proc_for_channels_key(
         return None
 
     # Phase 1: Ultra-fast tagged `decode_key` + 128K keystream + paired `stodownload` sweep across ALL PIDs first.
-    # Gives each PID a fair time slice so one busy renderer never starves sibling renderers or NetworkService!
-    for pid_idx, pid in enumerate(pids):
+    # Primary `wechat` `[anon:partition_alloc]` runs first (~10-30ms), then renderers & NetworkService with fair slices.
+    for plan_idx, (pid, pa_only) in enumerate(scan_plan):
         if _budget_exceeded():
             break
         pid_dir = root / str(pid)
-        regions_with_rss, pid_rss_kb, pid_skipped = _parse_candidate_regions_with_smaps(pid_dir)
+        regions_with_rss, pid_rss_kb, pid_skipped = _parse_candidate_regions_with_smaps(
+            pid_dir,
+            partition_alloc_only=pa_only,
+        )
         total_rss_kb_seen += pid_rss_kb
         regions_skipped_zero_rss += pid_skipped
         if not regions_with_rss:
             continue
 
         pid_local_deadline: float | None = None
-        if deadline is not None and len(pids) > 1:
+        if deadline is not None and len(scan_plan) > 1 and not pa_only:
             rem_total = max(0.0, deadline - time.monotonic())
-            rem_pids = max(1, len(pids) - pid_idx)
+            rem_pids = max(1, len(scan_plan) - plan_idx)
             # Fair per-PID cap (at least 0.55s, reserving room for remaining PIDs)
             pid_local_deadline = min(deadline, time.monotonic() + max(0.55, (rem_total * 0.85) / rem_pids))
 
@@ -1253,7 +1305,8 @@ def scan_proc_for_channels_key(
                 for span_start, span_end in spans:
                     if _budget_exceeded(pid_local_deadline):
                         break
-                    pid_spans.append((span_start, span_end))
+                    if not pa_only:
+                        pid_spans.append((span_start, span_end))
                     addr = span_start
                     while addr < span_end:
                         if _budget_exceeded(pid_local_deadline):
@@ -1277,28 +1330,34 @@ def scan_proc_for_channels_key(
                                 for u in _iter_ascii_tagged_seeds(active):
                                     found = _check_tagged_seed(u)
                                     if found is not None:
-                                        scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
+                                        scanned_pids[pid] = round(
+                                            scanned_pids.get(pid, 0.0) + pid_bytes_read / (1024.0 * 1024.0), 1
+                                        )
                                         _record_stats()
                                         logger.info(
-                                            "Recovered Channels decode_key via tagged literal (pid=%d, stats=%s)",
+                                            "Recovered Channels decode_key via tagged literal (pid=%d, pa_only=%s, stats=%s)",
                                             pid,
+                                            pa_only,
                                             stats_out,
                                         )
                                         return found
                                 for u in _iter_utf16le_tagged_seeds(active):
                                     found = _check_tagged_seed(u)
                                     if found is not None:
-                                        scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
+                                        scanned_pids[pid] = round(
+                                            scanned_pids.get(pid, 0.0) + pid_bytes_read / (1024.0 * 1024.0), 1
+                                        )
                                         _record_stats()
                                         logger.info(
-                                            "Recovered Channels decode_key via UTF-16LE tagged literal (pid=%d, stats=%s)",
+                                            "Recovered Channels decode_key via UTF-16LE tagged literal (pid=%d, pa_only=%s, stats=%s)",
                                             pid,
+                                            pa_only,
                                             stats_out,
                                         )
                                         return found
 
                             # 2. Direct 131,072-byte ISAAC-64 keystream buffer (`Uint8Array` or WASM `WxIsaac64`)
-                            if is_video and has_enc_head:
+                            if is_video and has_enc_head and not pa_only:
                                 raw_ks = _try_extract_direct_video_keystream(
                                     mem_fd,
                                     chunk_base_addr=addr,
@@ -1307,7 +1366,9 @@ def scan_proc_for_channels_key(
                                     enc_head=enc_head,
                                 )
                                 if raw_ks is not None:
-                                    scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
+                                    scanned_pids[pid] = round(
+                                        scanned_pids.get(pid, 0.0) + pid_bytes_read / (1024.0 * 1024.0), 1
+                                    )
                                     _record_stats()
                                     logger.info(
                                         "Recovered Channels 128 KiB ISAAC-64 keystream directly from memory (pid=%d, stats=%s)",
@@ -1341,12 +1402,12 @@ def scan_proc_for_channels_key(
                 except OSError:
                     pass
 
-        scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
+        scanned_pids[pid] = round(scanned_pids.get(pid, 0.0) + pid_bytes_read / (1024.0 * 1024.0), 1)
         if pid_spans:
             cached_pid_spans.append((pid, pid_spans))
 
         # Immediately verify any newly discovered paired `(url, url_token, decode_key)` stream from this PID!
-        hit_stream = _verify_new_stream_candidates(limit=4)
+        hit_stream = _verify_new_stream_candidates(limit=6 if pa_only else 4)
         if hit_stream is not None:
             return hit_stream
 

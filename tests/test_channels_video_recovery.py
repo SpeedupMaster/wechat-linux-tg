@@ -3028,5 +3028,147 @@ def test_pagemap_coalesces_nearby_resident_blocks_while_skipping_large_holes(tmp
     assert spans[1] == (8 * 1024 * 1024, 8 * 1024 * 1024 + 64 * 1024)
 
 
+def test_channels_scanner_recovers_real_wechat_partition_alloc_4307b_url_to_decode_key_gap(
+    tmp_path: Path,
+) -> None:
+    """Reproduces real WeChat 4.1.13 `wechat` `[anon:partition_alloc]` JSON where `spec[]` + `thumb_url`
+    place `decode_key` 4,307 bytes and `url_token` 4,333 bytes after `url`."""
+    from wechat_box.channels_key_scanner import ChannelsStreamCandidate, scan_proc_for_channels_key
+    from wechat_box.sns.isaac64 import verify_isaac64_seed
+
+    oid = "14264358459626428566"
+    seed = 1987654321
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x5a" * 4096)
+    # Chat XML downloaded a DIFFERENT transcode (or mismatched enc_head) so only paired stream_verifier succeeds
+    xml_enc_head = b"\xde\xad\xbe\xef" * 64
+    real_enc_head = xor_keystream(plain_mp4[:256], isaac64_keystream(seed, 256))
+
+    # Build real WeChat 4.1.13 pc_findergetcommentdetail layout with 4,307 bytes between url and decode_key
+    spec_padding = ",".join(f'{{"file_format":"xWT12{i}","bit_rate":1200000,"coding_format":"h264"}}' for i in range(62))
+    media_json = (
+        f'{{"id":"{oid}","nickname":"GDbaby0818","object_desc":{{"media":[{{'
+        f'"url":"https://finder.video.qq.com/251/20302/stodownload?encfilekey=REAL_NEW_EFK_1234567890",'
+        f'"spec":[{spec_padding}],'
+        f'"thumb_url":"https://finder.video.qq.com/251/20304/stodownload?encfilekey=THUMB_EFK&picformat=200&wxampicformat=503",'
+        f'"decode_key":"{seed}","url_token":"&token=REAL_FRESH_TOKEN_ABCDEF1234567890"'
+        f'}}]}}}}'
+    ).encode()
+    u_idx = media_json.index(b'"url":"https://finder.video.qq.com/251/20302/')
+    dk_idx = media_json.index(b'"decode_key":"')
+    assert dk_idx - u_idx > 4100, f"Expected >4100B gap reproducing real 4307B gap, got {dk_idx - u_idx}"
+
+    proc_root = tmp_path / "proc_pa"
+    pdir = proc_root / "42"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text("wechat\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(b"/opt/wechat/wechat\x00")
+    base_addr = 0x20000
+    payload = (b"\x00" * 256) + media_json + (b"\x00" * 256)
+    end_addr = base_addr + ((len(payload) + 4095) // 4096) * 4096
+    (pdir / "smaps").write_text(
+        f"{base_addr:x}-{end_addr:x} rw-p 00000000 00:00 0 [anon:partition_alloc]\n"
+        f"Size:                 {(end_addr - base_addr) // 1024} kB\n"
+        f"Rss:                  {(end_addr - base_addr) // 1024} kB\n",
+        encoding="utf-8",
+    )
+    with (pdir / "mem").open("wb") as fh:
+        fh.seek(base_addr)
+        fh.write(payload)
+        if fh.tell() < end_addr:
+            fh.seek(end_addr - 1)
+            fh.write(b"\x00")
+
+    verified: list[ChannelsStreamCandidate] = []
+
+    def _verifier(cand: ChannelsStreamCandidate, shared_seeds: tuple[int, ...]):
+        verified.append(cand)
+        for s in (*cand.seeds, *shared_seeds):
+            if s == seed and verify_isaac64_seed(real_enc_head, s, is_video=True):
+                return ("OK_STREAM", cand.raw_url, cand.token, str(s))
+        return None
+
+    stats: dict[str, object] = {}
+    found = scan_proc_for_channels_key(
+        xml_enc_head,
+        proc_root=proc_root,
+        primary_wechat_pid=42,
+        include_primary_wechat=False,
+        include_primary_partition_alloc=True,
+        raw_url="https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=OLD_XML_EFK_1234567890&token=OLD_TOK",
+        object_id=oid,
+        is_video=True,
+        stream_verifier=_verifier,
+        stats_out=stats,
+    )
+    assert found == (
+        "OK_STREAM",
+        "https://finder.video.qq.com/251/20302/stodownload?encfilekey=REAL_NEW_EFK_1234567890",
+        "&token=REAL_FRESH_TOKEN_ABCDEF1234567890",
+        str(seed),
+    )
+    assert verified and verified[0].matched_feed_anchor is True
+    assert seed in verified[0].seeds
+
+
+def test_reap_idle_wechat_appex_renderers_include_browser_resets_idle_appex_safely(
+    tmp_path: Path,
+) -> None:
+    import signal
+
+    from wechat_box.process import reap_idle_wechat_appex_renderers
+
+    proc_root = tmp_path / "proc_reset_appex"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    (proc_root / "uptime").write_text("500.00 1000.00\n", encoding="utf-8")
+
+    def _mk(pid: int, ppid: int, comm: str, cmd: list[str]) -> None:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+        (pdir / "cmdline").write_bytes(b"\x00".join(s.encode() for s in cmd) + b"\x00")
+        (pdir / "status").write_text(f"Name:\t{comm}\nVmRSS:\t65536 kB\n", encoding="utf-8")
+        fields = ["S", str(ppid)] + ["0"] * 17 + ["10000"] + ["0"] * 5
+        (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n", encoding="utf-8")
+
+    _mk(42, 7, "wechat", ["/opt/wechat/wechat"])
+    _mk(123, 42, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"])
+    _mk(141, 123, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=zygote"])
+    _mk(501, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"])
+    _mk(254, 42, "wxocr", ["/opt/wechat/wxocr"])
+
+    killed: list[tuple[int, int]] = []
+    # When a WeChatAppEx window is visibly open -> must NOT kill browser or renderer
+    assert (
+        reap_idle_wechat_appex_renderers(
+            proc_root=proc_root,
+            visible_window_pids={42, 123},
+            visible_window_titles=("Weixin", "WeChat"),
+            force_reap_all=True,
+            include_browser=True,
+            min_age_sec=0.0,
+            kill_fn=lambda p, s: killed.append((p, s)),
+            clk_tck=100,
+        )
+        == []
+    )
+    assert killed == []
+
+    # When ONLY main Weixin (pid=42) is visible -> resets idle WeChatAppEx browser + renderer, never touches 42 or 254
+    reaped = reap_idle_wechat_appex_renderers(
+        proc_root=proc_root,
+        visible_window_pids={42},
+        visible_window_titles=("Weixin",),
+        force_reap_all=True,
+        include_browser=True,
+        min_age_sec=0.0,
+        kill_fn=lambda p, s: killed.append((p, s)),
+        clk_tck=100,
+    )
+    assert 123 in reaped and 501 in reaped
+    assert 42 not in reaped and 254 not in reaped
+    assert all(sig == signal.SIGTERM for _, sig in killed)
+
+
+
 
 
