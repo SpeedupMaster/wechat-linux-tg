@@ -16,6 +16,7 @@ import shutil
 import stat
 import tempfile
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -252,6 +253,8 @@ class WeChatdServer:
         self._cached_atspi_root: Any = None
         self._cached_atspi_at: float = 0.0
         self._daemon_atspi_pushed_at: float = 0.0
+        self._history_hydrate_inflight: dict[str, asyncio.Task[None]] = {}
+        self._history_hydrated_at: OrderedDict[str, float] = OrderedDict()
 
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
@@ -745,6 +748,57 @@ class WeChatdServer:
             resp_payload["untriggered_reason"] = untriggered_reason
         return web.json_response(resp_payload)
 
+    async def _coalesced_hydrate_history_media(
+        self,
+        msg_uid: str,
+        item_id: str,
+        tier: str,
+        resolve_fn: Callable[..., Any],
+    ) -> None:
+        hydrate_fn = getattr(self._ui_queue, "hydrate_chat_history_media", None)
+        if not callable(hydrate_fn):
+            return
+        uid_clean = (msg_uid or "").strip()
+        thread_id, sep, local_s = uid_clean.rpartition(":")
+        if not sep or not thread_id or not local_s.isdigit():
+            return
+
+        now = time.monotonic()
+        last_at = self._history_hydrated_at.get(uid_clean)
+        if last_at is not None and (now - last_at) < 45.0:
+            return
+
+        task = self._history_hydrate_inflight.get(uid_clean)
+        if task is None:
+            async def _run() -> None:
+                try:
+                    await hydrate_fn(
+                        thread_id,
+                        msg_uid=uid_clean,
+                        probe_fn=lambda: resolve_fn(uid_clean, item_id, tier=tier),
+                    )
+                except Exception as exc:
+                    logger.debug("Coalesced Chat History UI hydration failed for %s: %s", uid_clean, exc)
+                finally:
+                    self._history_hydrated_at[uid_clean] = time.monotonic()
+                    self._history_hydrated_at.move_to_end(uid_clean)
+                    while len(self._history_hydrated_at) > 256:
+                        self._history_hydrated_at.popitem(last=False)
+
+            task = asyncio.create_task(_run())
+            self._history_hydrate_inflight[uid_clean] = task
+
+            def _cleanup(t: asyncio.Task[None], key: str = uid_clean) -> None:
+                if self._history_hydrate_inflight.get(key) is t:
+                    self._history_hydrate_inflight.pop(key, None)
+                if not t.cancelled():
+                    with contextlib.suppress(BaseException):
+                        t.exception()
+
+            task.add_done_callback(_cleanup)
+
+        await asyncio.shield(task)
+
     async def _handle_history_item_media(self, request: web.Request) -> web.StreamResponse:
         msg_uid = request.match_info["msg_uid"]
         item_id = request.match_info["item_id"]
@@ -755,6 +809,9 @@ class WeChatdServer:
         if not callable(fn):
             return _error_response("media_not_found", "History item media resolver unavailable", 404)
         info = await asyncio.to_thread(fn, msg_uid, item_id, tier=tier)
+        if info is None:
+            await self._coalesced_hydrate_history_media(msg_uid, item_id, tier, fn)
+            info = await asyncio.to_thread(fn, msg_uid, item_id, tier=tier)
         if info is None:
             return _error_response(
                 "media_not_found",
@@ -1693,6 +1750,12 @@ class WeChatdServer:
     async def stop(self) -> None:
         """Gracefully close active SSE streams, stop HTTP server, and clean up socket."""
         self._shutdown_event.set()
+        hydrate_tasks = list(self._history_hydrate_inflight.values())
+        for t in hydrate_tasks:
+            t.cancel()
+        if hydrate_tasks:
+            await asyncio.gather(*hydrate_tasks, return_exceptions=True)
+        self._history_hydrate_inflight.clear()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None

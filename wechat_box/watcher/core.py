@@ -31,6 +31,7 @@ from wechat_box.watcher.event_store import EventStore
 from wechat_box.watcher.inspector import MessageInspector
 from wechat_box.watcher.media_locator import (
     MediaFileLocator,
+    _strip_variant_stem,
     classify_media_candidate,
     evaluate_landed_media_quality,
     media_candidate_rank,
@@ -921,6 +922,8 @@ class DBWatcher:
                                 emitted += 1
                                 table_emitted += 1
                         else:
+                            if event_type == "message.created" and data.get("msg_type") == "chat_history":
+                                self._contacts.enrich_chat_history_stickers(data.get("chat_history"))
                             self.emit_event(event_type, data)
                             emitted += 1
                             table_emitted += 1
@@ -1909,9 +1912,13 @@ class DBWatcher:
         from_svr_id = str(target.get("from_svr_id") or "").strip()
         raw_title = str(target.get("title") or "").strip()
         clean_title_name = Path(raw_title).name.strip() if raw_title else ""
+        full_rank: tuple[int, int, int] = media_candidate_rank(full_path) if full_path is not None else (-1, 0, 0)
+        data_id_boundary_re = (
+            re.compile(rf"(?:^|[_.-]){re.escape(data_id)}(?:$|[_.-])") if data_id else None
+        )
 
         def _classify_candidate(cand: Path, *, in_msg_rec: bool = False) -> None:
-            nonlocal full_path, thumb_path
+            nonlocal full_path, full_rank, thumb_path
             if cand.suffix.lower() in (".db", ".db-wal", ".db-shm", ".sqlite", ".json"):
                 return
             valid = _confined_nonempty(cand)
@@ -1923,15 +1930,26 @@ class DBWatcher:
 
             is_thumb = bool(
                 (thumb_md5 and thumb_md5 in name_low)
-                or stem_low.endswith("_t")
+                or stem_low.endswith(("_t", "_thumb"))
                 or "_t." in name_low
                 or "thumb" in name_low
                 or "t" in parts_low
             )
             matched = False
             if data_id and (
-                stem_low in (data_id, f"{data_id}_t")
-                or name_low.startswith((f"{data_id}.", f"{data_id}_t."))
+                stem_low in (data_id, f"{data_id}_t", f"{data_id}_h", f"{data_id}_hd", f"{data_id}_b", f"{data_id}_thumb")
+                or name_low.startswith(
+                    (
+                        f"{data_id}.",
+                        f"{data_id}_t.",
+                        f"{data_id}_h.",
+                        f"{data_id}_hd.",
+                        f"{data_id}_b.",
+                        f"{data_id}_thumb.",
+                    )
+                )
+                or data_id in _strip_variant_stem(stem_low)
+                or (data_id_boundary_re is not None and data_id_boundary_re.search(stem_low) is not None)
                 or data_id in parts_low
             ):
                 matched = True
@@ -1947,7 +1965,10 @@ class DBWatcher:
             if is_thumb:
                 thumb_path = thumb_path or valid
             else:
-                full_path = full_path or valid
+                cand_rank = media_candidate_rank(valid)
+                if full_path is None or cand_rank > full_rank:
+                    full_path = valid
+                    full_rank = cand_rank
 
         # 2. Scan official WeChat 4.x `msg/attach/<md5(thread_id)>/**/Rec/**` directories first
         if (full_path is None or thumb_path is None) and (data_id or md5 or thumb_md5 or clean_title_name):
@@ -1961,44 +1982,159 @@ class DBWatcher:
                 if base_cand.is_dir() and base_cand not in attach_bases:
                     attach_bases.append(base_cand)
 
-            for abase in attach_bases:
-                for rec_dir in abase.rglob("Rec"):
-                    if not rec_dir.is_dir():
+            packed_dirs: list[Path] = []
+            for raw_pp in msg_item.get("_packed_paths") or ():
+                pp = Path(str(raw_pp).strip())
+                for cand_pp in ([pp] if pp.is_absolute() else [self.media_root / pp, account_root / pp]):
+                    try:
+                        rp = cand_pp.resolve()
+                        check_d = rp if rp.is_dir() else (rp.parent if rp.parent.is_dir() else None)
+                        if (
+                            check_d is not None
+                            and any(check_d.is_relative_to(ar) for ar in allowed_roots)
+                            and check_d not in packed_dirs
+                        ):
+                            packed_dirs.append(check_d)
+                    except OSError:
                         continue
+
+            for pdir in packed_dirs:
+                for cand in pdir.rglob("*"):
+                    _classify_candidate(cand, in_msg_rec=True)
+
+            for abase in attach_bases:
+                if full_path is not None and thumb_path is not None:
+                    break
+                rec_dirs = [
+                    d
+                    for d in abase.rglob("*")
+                    if d.is_dir() and d.name.lower() == "rec"
+                ]
+                for rec_dir in rec_dirs:
                     prioritized_dirs: list[tuple[Path, bool]] = []
+                    seen_pdirs: set[Path] = set()
                     for tok in (local_s, svr_id):
                         if tok and (rec_dir / tok).is_dir():
-                            prioritized_dirs.append((rec_dir / tok, True))
+                            sub_d = rec_dir / tok
+                            seen_pdirs.add(sub_d)
+                            prioritized_dirs.append((sub_d, True))
+                    if local_s:
+                        try:
+                            for child_d in sorted(rec_dir.iterdir()):
+                                if (
+                                    child_d.is_dir()
+                                    and child_d not in seen_pdirs
+                                    and child_d.name.startswith(f"{local_s}_")
+                                ):
+                                    seen_pdirs.add(child_d)
+                                    prioritized_dirs.append((child_d, True))
+                        except OSError:
+                            pass
                     prioritized_dirs.append((rec_dir, False))
                     for sub_root, is_exact_msg in prioritized_dirs:
                         for cand in sub_root.rglob("*"):
                             _classify_candidate(cand, in_msg_rec=is_exact_msg)
-                            if full_path is not None and thumb_path is not None:
-                                break
-                        if full_path is not None and thumb_path is not None:
-                            break
-                if full_path is not None and thumb_path is not None:
-                    break
-
-        # 3. Indexed `media_index(file_md5)` lookup, then `MediaFileLocator` by MD5 (no full `rglob("*")`)
-        if (full_path is None or thumb_path is None) and (md5 or thumb_md5 or from_svr_id):
-            if md5:
-                for f_s, t_s in self._event_store.lookup_media_by_md5(md5, limit=5):
-                    if full_path is None and f_s:
-                        full_path = _confined_nonempty(Path(f_s))
-                    if thumb_path is None and t_s:
-                        thumb_path = _confined_nonempty(Path(t_s))
-            if (full_path is None or thumb_path is None) and (md5 or thumb_md5):
-                roots = self._media_search_roots()
-                for cand in self._media_locator.locate_by_md5s(roots, [md5, thumb_md5]):
-                    _classify_candidate(cand, in_msg_rec=False)
                     if full_path is not None and thumb_path is not None:
                         break
+
+        # 3. Indexed `media_index` lookup, WCDB source-row `packed_info_data` resolution, & `MediaFileLocator`
+        if full_path is None or thumb_path is None:
+            for m_tok, is_thumb_only in ((md5, False), (thumb_md5, True)):
+                if not m_tok:
+                    continue
+                for f_s, t_s in self._event_store.lookup_media_by_md5(m_tok, limit=5):
+                    if not is_thumb_only and full_path is None and f_s:
+                        valid_f = _confined_nonempty(Path(f_s))
+                        if valid_f is not None:
+                            full_path = valid_f
+                            full_rank = media_candidate_rank(valid_f)
+                    if thumb_path is None and (t_s or (is_thumb_only and f_s)):
+                        valid_t = _confined_nonempty(Path(t_s or f_s))  # type: ignore[arg-type]
+                        if valid_t is not None:
+                            thumb_path = valid_t
+
+            need_wcdb_source = (
+                (full_path is None or (tier == "thumb" and thumb_path is None))
+                and item_type in {"image", "video", "file", "sticker"}
+                and bool(
+                    from_svr_id
+                    or target.get("timestamp")
+                    or str(target.get("time") or "").strip()
+                )
+            )
+            if need_wcdb_source:
+                if not self._contacts_cache:
+                    self.get_contacts()
+                real_chat_id = str(target.get("real_chat_id") or "").strip()
+                sender_id = str(target.get("sender_id") or "").strip()
+                to_id = str(target.get("to_id") or "").strip()
+                sender_name = str(target.get("sender") or "").strip()
+                if not sender_id and sender_name:
+                    if self.self_wxid and sender_name in ("我", self.self_nickname, self.self_wxid):
+                        sender_id = self.self_wxid
+                    else:
+                        c_hit = self.find_friend_contact(nickname=sender_name)
+                        if isinstance(c_hit, dict) and c_hit.get("wxid"):
+                            sender_id = str(c_hit["wxid"]).strip()
+
+                cand_threads: list[str] = []
+                for ct in (real_chat_id, sender_id, to_id, thread_id):
+                    if not ct or ct in cand_threads:
+                        continue
+                    if ct == self.self_wxid and ct != thread_id:
+                        continue
+                    cand_threads.append(ct)
+
+                src_hit = self._inspector.find_history_source_message(
+                    candidate_threads=cand_threads,
+                    item_type=item_type,
+                    from_svr_id=from_svr_id,
+                    timestamp=int(target.get("timestamp") or 0),
+                    raw_time=str(target.get("time") or ""),
+                    anchor_ts=int(msg_item.get("create_time") or 0),
+                    md5=md5,
+                    size=int(target.get("size") or 0),
+                    expected_sender_id=sender_id,
+                )
+                if src_hit is not None:
+                    src_tid, src_lid = src_hit
+                    src_uid = f"{src_tid}:{src_lid}"
+                    self.get_message_item(src_tid, msg_uid=src_uid, force_refresh=True)
+                    idx_row = self._event_store.get_media_index_row(src_uid)
+                    if idx_row is not None:
+                        _rtid, _rlid, _rmtype, src_full_s, src_thumb_s, *_rest = idx_row
+                        if full_path is None and src_full_s:
+                            valid_sf = _confined_nonempty(Path(src_full_s))
+                            if valid_sf is not None:
+                                full_path = valid_sf
+                                full_rank = media_candidate_rank(valid_sf)
+                        if thumb_path is None and src_thumb_s:
+                            valid_st = _confined_nonempty(Path(src_thumb_s))
+                            if valid_st is not None:
+                                thumb_path = valid_st
+
+            locator_tokens = [
+                tok
+                for tok in (md5, thumb_md5, data_id if len(data_id) >= 6 else "")
+                if tok
+            ]
+            if (full_path is None or thumb_path is None) and locator_tokens:
+                roots = self._media_search_roots()
+                loc_full, loc_thumb = self._media_locator.locate(
+                    roots,
+                    locator_tokens,
+                    full_path=full_path,
+                    thumb_path=thumb_path,
+                )
+                if full_path is None and loc_full is not None:
+                    full_path = _confined_nonempty(loc_full)
+                if thumb_path is None and loc_thumb is not None:
+                    thumb_path = _confined_nonempty(loc_thumb)
 
         if tier == "thumb":
             chosen = thumb_path or (full_path if item_type in {"image", "sticker"} else None)
         else:
-            chosen = full_path
+            chosen = full_path or (thumb_path if item_type == "sticker" else None)
         if chosen is None:
             return None
 

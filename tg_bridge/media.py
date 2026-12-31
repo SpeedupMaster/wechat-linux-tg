@@ -257,19 +257,29 @@ def decrypt_wechat_emoticon_aes(data: bytes, aes_key: str | bytes | None) -> byt
     if key is None or len(data) < 16 or (len(data) % 16) != 0:
         return None
 
-    for mode in (modes.CBC(key), modes.CBC(b"\x00" * 16), modes.ECB()):
+    fallback_plain: bytes | None = None
+    fallback_has_pad = False
+    for mode in (modes.CBC(key), modes.ECB(), modes.CBC(b"\x00" * 16)):
         dec_head = Cipher(algorithms.AES(key), mode).decryptor()
         head16 = dec_head.update(data[:16]) + dec_head.finalize()
         if sniff_sticker_format(head16) is None:
             continue
         dec_full = Cipher(algorithms.AES(key), mode).decryptor()
-        plain = dec_full.update(data) + dec_full.finalize()
-        pad = plain[-1]
-        if 1 <= pad <= 16 and plain[-pad:] == bytes([pad]) * pad:
-            plain = plain[:-pad]
-        if sniff_sticker_format(plain) is not None:
-            return plain[1:] if (len(plain) >= 9 and plain[1:5] == b"wxgf") else plain
-    return None
+        raw_plain = dec_full.update(data) + dec_full.finalize()
+        pad = raw_plain[-1]
+        has_pad = bool(1 <= pad <= 16 and raw_plain[-pad:] == bytes([pad]) * pad)
+        plain = raw_plain[:-pad] if has_pad else raw_plain
+        fmt = sniff_sticker_format(plain)
+        if fmt is None:
+            continue
+        norm_plain = plain[1:] if (len(plain) >= 9 and plain[1:5] == b"wxgf") else plain
+        is_verified = fmt in ("wxgf", "webm") or probe_sticker_image(norm_plain) is not None
+        if has_pad and is_verified:
+            return norm_plain
+        if fallback_plain is None or (has_pad and not fallback_has_pad) or is_verified:
+            fallback_plain = norm_plain
+            fallback_has_pad = has_pad
+    return fallback_plain
 
 
 def probe_sticker_image(data: bytes) -> tuple[str, int, int, int] | None:

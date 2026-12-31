@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from wechat_box.dat_decrypt import detect_media_mime
@@ -17,6 +19,71 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _VIEWPORT_OFFSET_LIMIT = 25
+_TZ_CST = timezone(timedelta(hours=8))
+_SRC_FULL_DT_RE = re.compile(
+    r"^\s*(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})\s*日?"
+    r"(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?\s*$"
+)
+_SRC_MD_DT_RE = re.compile(
+    r"^\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})\s*日?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$"
+)
+
+
+def _parse_history_source_time_window(
+    timestamp: int,
+    raw_time: str,
+    *,
+    anchor_ts: int = 0,
+) -> tuple[int, int, int] | None:
+    """Return `(ts_lo, ts_hi, target_ts)` in Unix seconds for `<srcMsgCreateTime>` or `<sourcetime>`."""
+    if 946_684_800 <= int(timestamp or 0) < 4_102_444_800:
+        ts = int(timestamp)
+        return ts - 3, ts + 3, ts
+
+    s = (raw_time or "").strip()
+    if not s:
+        return None
+
+    if m := _SRC_FULL_DT_RE.match(s):
+        has_sec = m.group(6) is not None
+        try:
+            dt = datetime(
+                int(m.group(1)),
+                int(m.group(2)),
+                int(m.group(3)),
+                int(m.group(4) or 0),
+                int(m.group(5) or 0),
+                int(m.group(6) or 0),
+                tzinfo=_TZ_CST,
+            )
+        except ValueError:
+            return None
+        base = int(dt.timestamp())
+        return (base - 3, base + 3, base) if has_sec else (base - 2, base + 61, base + 30)
+
+    if m := _SRC_MD_DT_RE.match(s):
+        has_sec = m.group(5) is not None
+        year = (
+            datetime.fromtimestamp(anchor_ts, tz=_TZ_CST).year
+            if anchor_ts >= 946_684_800
+            else datetime.now(tz=_TZ_CST).year
+        )
+        try:
+            dt = datetime(
+                year,
+                int(m.group(1)),
+                int(m.group(2)),
+                int(m.group(3)),
+                int(m.group(4)),
+                int(m.group(5) or 0),
+                tzinfo=_TZ_CST,
+            )
+        except ValueError:
+            return None
+        base = int(dt.timestamp())
+        return (base - 3, base + 3, base) if has_sec else (base - 2, base + 61, base + 30)
+
+    return None
 
 
 def _is_int_string(val: str) -> bool:
@@ -721,8 +788,168 @@ class MessageInspector:
             if msg_type == "sticker":
                 self._w._enrich_sticker_cdn_meta(data, media_hints)
             self._w._record_media_index(data, full_path, thumb_path)
+        elif data.get("msg_type") == "chat_history":
+            self._w._contacts.enrich_chat_history_stickers(data.get("chat_history"))
+            if media_hints.get("paths"):
+                data["_packed_paths"] = list(media_hints["paths"])
 
         return data
+
+    def find_history_source_message(
+        self,
+        *,
+        candidate_threads: Sequence[str],
+        item_type: str,
+        from_svr_id: str = "",
+        timestamp: int = 0,
+        raw_time: str = "",
+        anchor_ts: int = 0,
+        md5: str = "",
+        size: int = 0,
+        expected_sender_id: str = "",
+    ) -> tuple[str, int] | None:
+        """Locate original `(thread_id, local_id)` in WCDB for a `49/19` sub-item by `svr_id` or `(chat, time, type)`."""
+        clean_svr = (from_svr_id or "").strip()
+        dedup_threads: list[str] = []
+        for t in candidate_threads:
+            ct = (t or "").strip()
+            if ct and ct not in dedup_threads:
+                dedup_threads.append(ct)
+
+        # 1. Exact `server_id` / `svr_id` lookup across candidate threads, then remaining message tables
+        if clean_svr and clean_svr != "0":
+            checked_tables: set[tuple[str, str]] = set()
+            for ctid in dedup_threads:
+                found = self.find_thread_table(ctid)
+                if found is None:
+                    continue
+                db_rel, table_name = found
+                checked_tables.add((db_rel, table_name.lower()))
+                try:
+                    cols = self._w._table_columns(db_rel, table_name)
+                    hit = self._query_row_by_uid_or_svr(
+                        db_rel, table_name, cols, target_local_id=0, clean_svr=clean_svr
+                    )
+                except Exception:
+                    hit = None
+                if hit is not None and hit.get("local_id") is not None:
+                    return ctid, int(hit["local_id"])
+
+            for db_rel in self._w._list_message_dbs():
+                try:
+                    t_rows = self._w.pool.query(
+                        db_rel,
+                        "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) LIKE 'msg_%'",
+                    )
+                except Exception:
+                    continue
+                name_map = self._w._get_name2id_map(db_rel)
+                reloaded = False
+                for tr in t_rows:
+                    tname = str(tr.get("name") or "")
+                    tlow = tname.lower()
+                    if not tname or (db_rel, tlow) in checked_tables:
+                        continue
+                    checked_tables.add((db_rel, tlow))
+                    try:
+                        cols = self._w._table_columns(db_rel, tname)
+                        hit = self._query_row_by_uid_or_svr(
+                            db_rel, tname, cols, target_local_id=0, clean_svr=clean_svr
+                        )
+                    except Exception:
+                        hit = None
+                    if hit is not None and hit.get("local_id") is not None:
+                        uname = name_map.get(tlow, "")
+                        if not uname and not reloaded:
+                            name_map = self._w._load_name2id_map(db_rel)
+                            reloaded = True
+                            uname = name_map.get(tlow, "")
+                        if uname:
+                            return uname, int(hit["local_id"])
+
+        # 2. Candidate thread + timestamp/minute window + message type match (when `fromnewmsgid` is omitted)
+        win = _parse_history_source_time_window(timestamp, raw_time, anchor_ts=anchor_ts)
+        if win is None or not dedup_threads:
+            return None
+        ts_lo, ts_hi, target_ts = win
+        clean_md5 = (md5 or "").strip().lower()
+        clean_sender = (expected_sender_id or "").strip()
+
+        def _matches_type(raw_t: int) -> bool:
+            base_t = raw_t & 0xFFFFFFFF
+            sub_t = (raw_t >> 32) & 0xFFFFFFFF
+            if item_type == "image":
+                return base_t == 3
+            if item_type == "video":
+                return base_t in (43, 62)
+            if item_type == "sticker":
+                return base_t == 47 or (base_t == 49 and sub_t in (0, 8))
+            if item_type == "file":
+                return base_t == 49 and sub_t in (0, 6, 130)
+            return False
+
+        best_match: tuple[str, int] | None = None
+        best_score: tuple[int, int, int, int] | None = None
+
+        for ctid in dedup_threads:
+            found = self.find_thread_table(ctid)
+            if found is None:
+                continue
+            db_rel, table_name = found
+            try:
+                cols = self._w._table_columns(db_rel, table_name)
+                ctime_col = next((c for c in ("create_time", "CreateTime") if c in cols), "")
+                type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+                if not ctime_col or not type_col:
+                    continue
+                rows = self._w.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE "{ctime_col}" BETWEEN ? AND ? ORDER BY local_id ASC LIMIT 30',
+                    (ts_lo, ts_hi),
+                )
+            except Exception:
+                continue
+
+            for crow in rows:
+                raw_t = int(crow.get(type_col, 0) or 0)
+                if not _matches_type(raw_t):
+                    continue
+                parsed_c = parse_wcdb_message(
+                    dict(crow),
+                    ctid,
+                    self_wxid=self._w.self_wxid,
+                    sender_name_resolver=self._w._resolve_sender_name,
+                )
+                cdata = parsed_c.get("data") or {}
+                if str(cdata.get("msg_type") or "") != item_type:
+                    continue
+                chints = parsed_c.get("media_hints") or {}
+                cmedia = cdata.get("media") if isinstance(cdata.get("media"), dict) else {}
+
+                md5_hit = 1 if (
+                    clean_md5
+                    and (
+                        clean_md5 == str(cmedia.get("md5") or "").strip().lower()
+                        or clean_md5 in (chints.get("md5s") or ())
+                    )
+                ) else 0
+                csize = int(cmedia.get("declared_size") or cmedia.get("size") or 0)
+                size_hit = 1 if (
+                    size > 0 and csize > 0 and abs(csize - size) <= max(64, int(size * 0.08))
+                ) else 0
+                sender_hit = 0
+                if clean_sender:
+                    if self._w.self_wxid and clean_sender == self._w.self_wxid:
+                        sender_hit = 1 if bool(cdata.get("is_sender")) else 0
+                    elif str(cdata.get("sender_id") or "") == clean_sender or not bool(cdata.get("is_sender")):
+                        sender_hit = 1
+                row_ts = int(crow.get(ctime_col, 0) or 0)
+                score = (md5_hit, size_hit, sender_hit, -abs(row_ts - target_ts))
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_match = (ctid, int(crow["local_id"]))
+
+        return best_match
 
     def inspect_target_message(
         self,

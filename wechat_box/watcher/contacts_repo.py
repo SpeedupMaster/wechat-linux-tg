@@ -376,6 +376,44 @@ class ContactsRepository:
         if emo.get("aes_key") and not media.get("aes_key"):
             media["aes_key"] = emo["aes_key"]
 
+    def enrich_chat_history_stickers(self, chat_history: dict[str, Any] | None) -> None:
+        """Recursively enrich `49/19` chat-history sticker sub-items with `emoticon.db` CDN/AES metadata."""
+        if not isinstance(chat_history, dict):
+            return
+
+        def _walk(nodes: Any) -> None:
+            if not isinstance(nodes, list):
+                return
+            for entry in nodes:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") == "sticker":
+                    md5 = str(entry.get("md5") or "").strip().lower()
+                    if md5:
+                        emo = self.lookup_emoticon(md5)
+                        if emo:
+                            for url_key in ("cdn_url", "extern_url", "encrypt_url", "thumb_url"):
+                                u_val = str(emo.get(url_key) or "").strip()
+                                if u_val.startswith(("http://", "https://")) and not entry.get(url_key):
+                                    entry[url_key] = u_val
+                            if emo.get("aes_key") and not entry.get("aes_key"):
+                                entry["aes_key"] = emo["aes_key"]
+                            if not entry.get("sticker_url"):
+                                primary = (
+                                    entry.get("cdn_url")
+                                    or entry.get("extern_url")
+                                    or entry.get("encrypt_url")
+                                    or entry.get("thumb_url")
+                                    or ""
+                                )
+                                if primary:
+                                    entry["sticker_url"] = primary
+                nested = entry.get("nested_items")
+                if isinstance(nested, list) and nested:
+                    _walk(nested)
+
+        _walk(chat_history.get("items"))
+
     # ------------------------------------------------------------------
     # Contacts, identity & avatars
     # ------------------------------------------------------------------

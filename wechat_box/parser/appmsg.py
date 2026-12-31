@@ -89,6 +89,64 @@ def _infer_link_app_name(url: str, source_name: str, app_name: str, source_wxid:
     return app_name or source_name or ""
 
 
+def _extract_record_item_emoji_meta(item: ET.Element, *raw_blobs: str) -> dict[str, str]:
+    """Extract sticker MD5, CDN/extern/encrypt/thumb URLs, and AES key from `<dataitem>` or embedded `<emoji>` XML."""
+    containers: list[ET.Element] = [item]
+    for cpath in ("emojiitem", "emoticonitem", "emoji", "msg/emoji", "datadesc/msg/emoji", "datatitle/msg/emoji"):
+        cnode = item.find(cpath)
+        if cnode is not None and cnode not in containers:
+            containers.append(cnode)
+
+    for blob in raw_blobs:
+        s = (blob or "").strip()
+        if not s or "emoji" not in s.lower():
+            continue
+        for cand in (s, html.unescape(s).strip()):
+            if not (cand.startswith("<") and cand.endswith(">")):
+                continue
+            parsed = safe_parse_xml(cand)
+            if parsed is None:
+                continue
+            if parsed.tag in ("emoji", "emojiitem", "emoticonitem") and parsed not in containers:
+                containers.append(parsed)
+            for sub_tag in ("emoji", "emojiitem", "emoticonitem"):
+                sub = parsed.find(f".//{sub_tag}")
+                if sub is not None and sub not in containers:
+                    containers.append(sub)
+            break
+
+    def _pick(*names: str) -> str:
+        for name in names:
+            for node in containers:
+                attr_val = (node.attrib.get(name) or "").strip()
+                if attr_val:
+                    return html.unescape(attr_val).strip()
+                child_val = _xml_text(node, name).strip()
+                if child_val:
+                    return html.unescape(child_val).strip()
+        return ""
+
+    return {
+        "md5": _pick("emoticonmd5", "md5", "fullmd5", "head256md5").lower(),
+        "cdn_url": _pick("cdnurl", "cdn_url"),
+        "extern_url": _pick("externurl", "extern_url"),
+        "encrypt_url": _pick("encrypturl", "encrypt_url"),
+        "thumb_url": _pick("thumburl", "thumb_url"),
+        "aes_key": _pick("aeskey", "aes_key", "cdndatakey", "cdnthumbkey"),
+        "extern_md5": _pick("externmd5", "extern_md5").lower(),
+    }
+
+
+def _has_embedded_emoji_xml(*raw_blobs: str) -> bool:
+    for blob in raw_blobs:
+        if not blob or "emoji" not in blob.lower():
+            continue
+        unesc = html.unescape(blob).strip()
+        if "<emoji " in unesc or "<emoji>" in unesc or "<emojiitem" in unesc or "<emoticonitem" in unesc:
+            return True
+    return False
+
+
 def _clean_record_non_text_xml(item_type: str, raw: str) -> str:
     """Prevent embedded XML payloads (such as datatype=16 contact-card `<msg .../>`) from leaking as raw text."""
     s = (raw or "").strip()
@@ -130,7 +188,20 @@ def _parse_chat_history_record(
     for item in data_nodes:
         datatype = item.attrib.get("datatype", "1")
         has_nested_xml = item.find("recordxml") is not None or item.find("recordinfo") is not None
-        item_type = "chat_history" if has_nested_xml else _RECORD_DATATYPE_NAMES.get(datatype, "text")
+        raw_datatitle = _xml_text(item, "datatitle")
+        raw_datadesc = _xml_text(item, "datadesc")
+        if has_nested_xml:
+            item_type = "chat_history"
+        else:
+            item_type = _RECORD_DATATYPE_NAMES.get(datatype, "text")
+            if item_type != "sticker" and (
+                item.find("emojiitem") is not None
+                or item.find("emoticonitem") is not None
+                or item.find("emoji") is not None
+                or bool(_xml_text(item, "emoticonmd5").strip())
+                or (item_type == "text" and _has_embedded_emoji_xml(raw_datadesc, raw_datatitle))
+            ):
+                item_type = "sticker"
         sender = (
             _xml_text(item, "sourcename")
             or _xml_text(item, "displayname")
@@ -138,8 +209,6 @@ def _parse_chat_history_record(
             or _xml_text(item, "dataitemsource/displayname")
         )
         time_str = _xml_text(item, "sourcetime")
-        raw_datatitle = _xml_text(item, "datatitle")
-        raw_datadesc = _xml_text(item, "datadesc")
         datatitle = _clean_record_non_text_xml(item_type, raw_datatitle)
         datadesc = _clean_record_non_text_xml(item_type, raw_datadesc)
         content = datadesc or datatitle
@@ -219,6 +288,16 @@ def _parse_chat_history_record(
         sender_id = (_xml_text(item, "dataitemsource/fromusr") or _xml_text(item, "fromusr")).strip()
         if _is_clean_token(sender_id, max_len=128):
             entry["sender_id"] = sender_id
+        to_id = (_xml_text(item, "dataitemsource/tousr") or _xml_text(item, "tousr")).strip()
+        if _is_clean_token(to_id, max_len=128):
+            entry["to_id"] = to_id
+        real_chat_id = (
+            _xml_text(item, "dataitemsource/realchatname")
+            or _xml_text(item, "realchatname")
+            or _xml_text(item, "dataitemsource/chatname")
+        ).strip()
+        if _is_clean_token(real_chat_id, max_len=128):
+            entry["real_chat_id"] = real_chat_id
         src_ts = _safe_int(
             _xml_text(item, "srcMsgCreateTime") or _xml_text(item, "dataitemsource/createtime"),
             0,
@@ -228,7 +307,11 @@ def _parse_chat_history_record(
         avatar_url = (_xml_text(item, "sourceheadurl") or _xml_text(item, "dataitemsource/headurl")).strip()
         if avatar_url.startswith(("http://", "https://")) and _is_clean_token(avatar_url, max_len=2048):
             entry["avatar_url"] = avatar_url
-        from_svr_id = (_xml_text(item, "fromnewmsgid") or _xml_text(item, "dataitemsource/msgid")).strip()
+        from_svr_id = (
+            _xml_text(item, "fromnewmsgid")
+            or _xml_text(item, "dataitemsource/newmsgid")
+            or _xml_text(item, "dataitemsource/msgid")
+        ).strip()
         if _is_clean_token(from_svr_id, max_len=64):
             entry["from_svr_id"] = from_svr_id
 
@@ -266,6 +349,23 @@ def _parse_chat_history_record(
         ).strip()
         if link_url.startswith(("http://", "https://")):
             entry["url"] = link_url
+        cdn_data_url = html.unescape(
+            _xml_text(item, "cdndataurl") or _xml_text(item, "cdn_dataurl")
+        ).strip()
+        if cdn_data_url.startswith(("http://", "https://")) and _is_clean_token(cdn_data_url, max_len=2048):
+            entry["cdn_data_url"] = cdn_data_url
+        cdn_data_key = (_xml_text(item, "cdndatakey") or _xml_text(item, "cdn_datakey")).strip()
+        if _is_clean_token(cdn_data_key, max_len=128):
+            entry["cdn_data_key"] = cdn_data_key
+        cdn_thumb_url = html.unescape(
+            _xml_text(item, "cdnthumburl") or _xml_text(item, "cdn_thumburl")
+        ).strip()
+        if cdn_thumb_url.startswith(("http://", "https://")) and _is_clean_token(cdn_thumb_url, max_len=2048):
+            entry["cdn_thumb_url"] = cdn_thumb_url
+        cdn_thumb_key = (_xml_text(item, "cdnthumbkey") or _xml_text(item, "cdn_thumbkey")).strip()
+        if _is_clean_token(cdn_thumb_key, max_len=128):
+            entry["cdn_thumb_key"] = cdn_thumb_key
+
         if ch_author:
             entry["channels_author"] = ch_author
         if ch_desc:
@@ -273,9 +373,30 @@ def _parse_chat_history_record(
         if ch_cover.startswith(("http://", "https://")) and _is_clean_token(ch_cover, max_len=2048):
             entry["cover_url"] = ch_cover
         if item_type == "sticker":
-            st_url = (_xml_text(item, "cdnurl") or _xml_text(item, "externurl") or _xml_text(item, "thumburl")).strip()
-            if st_url.startswith(("http://", "https://")) and _is_clean_token(st_url, max_len=2048):
-                entry["sticker_url"] = st_url
+            emo_meta = _extract_record_item_emoji_meta(item, raw_datadesc, raw_datatitle)
+            emo_md5 = emo_meta.get("md5", "")
+            if emo_md5 and _is_clean_token(emo_md5, max_len=64) and not entry.get("md5"):
+                entry["md5"] = emo_md5
+            for url_key in ("cdn_url", "extern_url", "encrypt_url", "thumb_url"):
+                u_val = emo_meta.get(url_key, "")
+                if u_val.startswith(("http://", "https://")) and _is_clean_token(u_val, max_len=2048):
+                    entry[url_key] = u_val
+            if not entry.get("cdn_url") and entry.get("cdn_data_url"):
+                entry["cdn_url"] = entry["cdn_data_url"]
+            if not entry.get("thumb_url") and entry.get("cdn_thumb_url"):
+                entry["thumb_url"] = entry["cdn_thumb_url"]
+            aes_val = emo_meta.get("aes_key", "")
+            if _is_clean_token(aes_val, max_len=128):
+                entry["aes_key"] = aes_val
+            st_primary = (
+                entry.get("cdn_url")
+                or entry.get("extern_url")
+                or entry.get("encrypt_url")
+                or entry.get("thumb_url")
+                or ""
+            )
+            if st_primary:
+                entry["sticker_url"] = st_primary
 
         data_size = _safe_int(_xml_text(item, "datasize") or _xml_text(item, "fullsize"), 0)
         if data_size > 0:

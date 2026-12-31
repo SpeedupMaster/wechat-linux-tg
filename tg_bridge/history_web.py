@@ -30,7 +30,14 @@ from aiohttp import web
 
 from .client import WeChatdError
 from .emojis import convert_wechat_emojis
-from .media import transcode_wxgf_to_png_or_gif
+from .media import (
+    MediaConversionError,
+    decrypt_wechat_emoticon_aes,
+    probe_sticker_image,
+    sniff_sticker_format,
+    tg_sticker_to_png_or_gif,
+    transcode_wxgf_to_png_or_gif,
+)
 from .social import clean_tracking_url
 from .webapp.auth import (
     make_stable_handoff_ticket,
@@ -117,6 +124,17 @@ def verify_history_sig(sig: str, hid: str, bot_token: str) -> bool:
     return hmac.compare_digest(make_history_sig(hid, bot_token), sig)
 
 
+def _extract_wxgf_payload(raw: bytes, mime: str = "") -> bytes | None:
+    if len(raw) >= 5 and raw[:4] == b"wxgf":
+        return raw
+    if len(raw) >= 9 and raw[1:5] == b"wxgf":
+        return raw[1:]
+    norm_mime = (mime or "").split(";", 1)[0].strip().lower()
+    if norm_mime in ("image/wxgf", "image/x-wxgf") and raw:
+        return raw
+    return None
+
+
 def _sniff_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
@@ -128,7 +146,7 @@ def _sniff_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
         return "image/webp"
     if raw.startswith(b"BM"):
         return "image/bmp"
-    if raw.startswith(b"wxgf"):
+    if raw.startswith(b"wxgf") or (len(raw) >= 9 and raw[1:5] == b"wxgf"):
         return "image/x-wxgf"
     fb = (fallback or "").split(";", 1)[0].strip().lower()
     return fb if fb.startswith("image/") else "image/jpeg"
@@ -539,10 +557,14 @@ class HistoryWebController:
                 live_msg = await self.core.wechat.get_message_item(
                     wx_thread, msg_uid=wx_msg, svr_id=wx_server
                 )
-                if isinstance(live_msg, dict) and isinstance(live_msg.get("chat_history"), dict):
-                    live_ch = live_msg["chat_history"]
-                    if live_ch.get("items"):
-                        ch = live_ch
+                if isinstance(live_msg, dict):
+                    live_uid = str(live_msg.get("msg_uid") or "").strip()
+                    if live_uid:
+                        wx_msg = live_uid
+                    if isinstance(live_msg.get("chat_history"), dict):
+                        live_ch = live_msg["chat_history"]
+                        if live_ch.get("items"):
+                            ch = live_ch
                     if not anchor_ts and live_msg.get("create_time"):
                         anchor_ts = int(live_msg["create_time"])
 
@@ -630,8 +652,23 @@ class HistoryWebController:
 
                 if kind == "image":
                     media_label = "图片"
-                    if wx_msg:
-                        allowed_item_media[item_id] = {"kind": "image", "title": raw_title or "image.jpg", "wx_msg": wx_msg}
+                    cdn_data_url = str(it.get("cdn_data_url") or "").strip()
+                    cdn_data_key = str(it.get("cdn_data_key") or "").strip()
+                    cdn_thumb_url = str(it.get("cdn_thumb_url") or "").strip()
+                    cdn_thumb_key = str(it.get("cdn_thumb_key") or "").strip()
+                    has_cdn_img = cdn_data_url.startswith(("http://", "https://")) or cdn_thumb_url.startswith(
+                        ("http://", "https://")
+                    )
+                    if wx_msg or has_cdn_img:
+                        allowed_item_media[item_id] = {
+                            "kind": "image",
+                            "title": raw_title or "image.jpg",
+                            "wx_msg": wx_msg,
+                            "cdn_data_url": cdn_data_url,
+                            "cdn_data_key": cdn_data_key,
+                            "cdn_thumb_url": cdn_thumb_url,
+                            "cdn_thumb_key": cdn_thumb_key,
+                        }
                         thumb_url = f"{base_media}&variant=thumb"
                         media_url = f"{base_media}&variant=full"
                 elif kind == "video":
@@ -648,13 +685,22 @@ class HistoryWebController:
                         file_url = f"{base_media}&variant=full&dl=1"
                 elif kind == "sticker":
                     media_label = "动画表情"
-                    st_ext = str(it.get("sticker_url") or "").strip()
-                    if wx_msg or st_ext.startswith(("http://", "https://")):
+                    st_urls: list[str] = []
+                    for u_field in ("cdn_url", "extern_url", "encrypt_url", "thumb_url", "sticker_url"):
+                        cand_u = str(it.get(u_field) or "").strip()
+                        if cand_u.startswith(("http://", "https://")) and cand_u not in st_urls:
+                            st_urls.append(cand_u)
+                    st_aes = str(
+                        it.get("aes_key") or it.get("cdn_data_key") or it.get("cdn_thumb_key") or ""
+                    ).strip()
+                    if wx_msg or st_urls:
                         allowed_item_media[item_id] = {
                             "kind": "sticker",
                             "title": "sticker.gif",
                             "wx_msg": wx_msg,
-                            "ext_url": st_ext,
+                            "ext_url": st_urls[0] if st_urls else "",
+                            "cdn_urls": "\n".join(st_urls),
+                            "aes_key": st_aes,
                         }
                         media_url = f"{base_media}&variant=full"
                 elif kind == "channels":
@@ -832,8 +878,9 @@ class HistoryWebController:
         if got is None:
             return None
         raw_b, mime = got
-        if mime == "image/x-wxgf" or raw_b.startswith(b"wxgf"):
-            conv = await asyncio.to_thread(transcode_wxgf_to_png_or_gif, raw_b, ffmpeg_bin=self.core.ffmpeg_bin)
+        wxgf_av = _extract_wxgf_payload(raw_b, mime)
+        if wxgf_av is not None:
+            conv = await asyncio.to_thread(transcode_wxgf_to_png_or_gif, wxgf_av, ffmpeg_bin=self.core.ffmpeg_bin)
             if conv is None:
                 return None
             raw_b, mime = conv
@@ -893,6 +940,59 @@ class HistoryWebController:
             raise err
         return self._allowed.get(hid)
 
+    async def _decode_web_visual_bytes(
+        self,
+        raw: bytes,
+        *,
+        kind: str,
+        aes_key: str = "",
+        preset_mime: str = "",
+    ) -> tuple[bytes, str] | None:
+        """Validate, AES-decrypt (`CBC(iv=key)` / `CBC(0)` / `ECB`), and transcode WXGF/WebM to `<img>`-safe bytes."""
+        if not raw:
+            return None
+
+        payload = raw
+        fmt = sniff_sticker_format(payload)
+        if fmt is None and aes_key:
+            dec = await asyncio.to_thread(decrypt_wechat_emoticon_aes, payload, aes_key)
+            if dec is not None:
+                payload = dec
+                fmt = sniff_sticker_format(payload)
+
+        wxgf_raw = _extract_wxgf_payload(payload, preset_mime if fmt in (None, "wxgf") else "")
+        if fmt == "wxgf" or wxgf_raw is not None:
+            target_wxgf = wxgf_raw if wxgf_raw is not None else payload
+            return await asyncio.to_thread(
+                transcode_wxgf_to_png_or_gif,
+                target_wxgf,
+                ffmpeg_bin=self.core.ffmpeg_bin,
+            )
+
+        if fmt == "webm":
+            if kind == "sticker":
+                with contextlib.suppress(MediaConversionError):
+                    gif_b, _fn, _wk = await tg_sticker_to_png_or_gif(
+                        payload,
+                        "video/webm",
+                        ffmpeg_bin=self.core.ffmpeg_bin,
+                        cache=getattr(self.core, "sticker_cache", None),
+                    )
+                    if gif_b:
+                        return gif_b, _sniff_image_mime(gif_b, "image/gif")
+            return None
+
+        if fmt is None:
+            return None
+
+        if kind == "sticker":
+            info = await asyncio.to_thread(probe_sticker_image, payload)
+            if info is None:
+                return None
+            return payload, _sniff_image_mime(payload, f"image/{info[0]}")
+
+        return payload, _sniff_image_mime(payload, preset_mime)
+
     async def handle_item_media(self, request: web.Request) -> web.StreamResponse:
         hid = request.match_info.get("hid", "")
         item_id = request.match_info.get("item_id", "")
@@ -932,37 +1032,74 @@ class HistoryWebController:
                 self._media_cache.move_to_end(cache_key)
                 return _cached_binary_response(request, cached[0], cached[1], cache_control="private, max-age=300")
 
-            raw: bytes | None = None
-            mime = "image/jpeg"
+            decoded: tuple[bytes, str] | None = None
+            aes_key = meta.get("aes_key", "")
             if wx_msg:
+                local_raw: bytes | None = None
+                local_mime = "image/jpeg"
                 try:
-                    raw, mime = await self.core.wechat.history_item_media(wx_msg, item_id, tier=tier)
+                    local_raw, local_mime = await self.core.wechat.history_item_media(wx_msg, item_id, tier=tier)
                 except WeChatdError:
                     if want_thumb and kind == "image":
                         with contextlib.suppress(WeChatdError):
-                            raw, mime = await self.core.wechat.history_item_media(wx_msg, item_id, tier="full")
-            if not raw and ext_url.startswith(("http://", "https://")):
-                ext_hit = await self._fetch_external_image(ext_url)
-                if ext_hit is not None:
-                    raw, mime = ext_hit
-            if not raw:
+                            local_raw, local_mime = await self.core.wechat.history_item_media(
+                                wx_msg, item_id, tier="full"
+                            )
+                if local_raw:
+                    decoded = await self._decode_web_visual_bytes(
+                        local_raw,
+                        kind=kind,
+                        aes_key=aes_key,
+                        preset_mime=local_mime,
+                    )
+
+            if decoded is None:
+                cdn_candidates: list[tuple[str, str]] = []
+                if kind == "sticker":
+                    for u in (meta.get("cdn_urls") or "").splitlines():
+                        cu = u.strip()
+                        if cu:
+                            cdn_candidates.append((cu, aes_key))
+                    if ext_url:
+                        cdn_candidates.append((ext_url, aes_key))
+                elif kind == "image":
+                    c_thumb_u = meta.get("cdn_thumb_url", "")
+                    c_thumb_k = meta.get("cdn_thumb_key", "")
+                    c_data_u = meta.get("cdn_data_url", "")
+                    c_data_k = meta.get("cdn_data_key", "")
+                    if want_thumb:
+                        cdn_candidates.extend([(c_thumb_u, c_thumb_k), (c_data_u, c_data_k)])
+                    else:
+                        cdn_candidates.extend([(c_data_u, c_data_k), (c_thumb_u, c_thumb_k)])
+                elif ext_url:
+                    cdn_candidates.append((ext_url, ""))
+
+                seen_cdn: set[str] = set()
+                for cand_url, cand_key in cdn_candidates:
+                    cu = (cand_url or "").strip()
+                    if not cu.startswith(("http://", "https://")) or cu in seen_cdn:
+                        continue
+                    seen_cdn.add(cu)
+                    ext_hit = await self._fetch_external_image(cu)
+                    if ext_hit is None:
+                        continue
+                    decoded = await self._decode_web_visual_bytes(
+                        ext_hit[0],
+                        kind=kind,
+                        aes_key=cand_key,
+                        preset_mime=ext_hit[1],
+                    )
+                    if decoded is not None:
+                        break
+
+            if decoded is None:
                 return web.json_response(
                     {"error": "该附件未在桌面端微信缓存"},
                     status=404,
                     headers={"Cache-Control": "no-store"},
                 )
 
-            if mime == "image/x-wxgf" or raw.startswith(b"wxgf"):
-                conv = await asyncio.to_thread(transcode_wxgf_to_png_or_gif, raw, ffmpeg_bin=self.core.ffmpeg_bin)
-                if conv is None:
-                    return web.json_response(
-                        {"error": "无法解码微信 WXGF 图像"},
-                        status=404,
-                        headers={"Cache-Control": "no-store"},
-                    )
-                raw, mime = conv
-            else:
-                mime = _sniff_image_mime(raw, mime)
+            raw, mime = decoded
 
             if len(raw) <= 4 * 1024 * 1024:
                 if prev := self._media_cache.pop(cache_key, None):

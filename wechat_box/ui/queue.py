@@ -1379,6 +1379,7 @@ class UIQueue:
                 "sticker",
                 "channels",
                 "channels_live",
+                "chat_history",
             } or (norm_mtype == "voice" and side_offset > 0)
             if prefer_all_bubble_diff:
                 media_pt = await asyncio.to_thread(
@@ -4470,6 +4471,224 @@ class UIQueue:
                 await self._close_channels_viewer_windows(before_wins)
             if callable(suppress_fn):
                 suppress_fn(clean_tid, duration_sec=8.0)
+            await self._park_cursor_if_voip_active()
+
+    async def _close_chat_history_viewer_windows(
+        self,
+        before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
+    ) -> None:
+        """Close any standalone `聊天记录` / `Chat History` popup window opened by bubble click, preserving main WeChat."""
+        close_fn = getattr(self._x11, "close_window", None)
+        if callable(close_fn):
+            after_wins = await self._list_visible_x11_windows()
+            for wid, meta in after_wins.items():
+                title = str(meta[0] if isinstance(meta, tuple) and meta else "").strip()
+                title_low = title.lower()
+                is_explicit_hist_win = "聊天记录" in title_low or "chat history" in title_low
+                is_protected_win = any(
+                    tok in title_low
+                    for tok in ("朋友圈", "moments", "语音通话", "视频通话", "通话中", "voice call", "video call")
+                )
+                is_main_chat_win = title_low in {"微信", "wechat", "weixin"} and (
+                    not before_wins or wid in before_wins
+                )
+                if is_protected_win or is_main_chat_win:
+                    continue
+                if is_explicit_hist_win or (bool(before_wins) and wid not in before_wins):
+                    with contextlib.suppress(Exception):
+                        closed = await close_fn(wid)
+                        logger.info(
+                            "Closed Chat History viewer X11 window: wid=%s title=%r closed=%s",
+                            wid,
+                            title,
+                            closed,
+                        )
+        with contextlib.suppress(Exception):
+            await self._dismiss_overlay_escape(
+                reason="close_chat_history_viewer_window",
+                allowed_contexts=frozenset({"media_preview_window"}),
+                refresh_root=True,
+            )
+
+    async def hydrate_chat_history_media(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        probe_fn: Callable[[], Any],
+        timeout_sec: float = 4.5,
+        poll_interval_sec: float = 0.18,
+    ) -> Any:
+        """Zero-injection UI fallback: click a visible `49/19` Chat History bubble once so WeChat populates `Rec/`."""
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid and clean_uid and ":" in clean_uid:
+            clean_tid = clean_uid.rpartition(":")[0]
+        if not clean_tid or (not clean_uid and not clean_svr):
+            return None
+
+        if not self._wechat_running_fn() or self._voip_active_fn():
+            return None
+        if await self._get_active_voip_bounds() is not None:
+            return None
+
+        inspect_fn = getattr(self._watcher, "inspect_target_message", None)
+        if not callable(inspect_fn):
+            return None
+        meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        if not isinstance(meta, dict):
+            return None
+        if int(meta.get("total_offset") or 0) > 15 or int(meta.get("side_offset") or 0) > 12:
+            return None
+
+        return await self._hydrate_chat_history_media_locked(
+            clean_tid,
+            clean_uid=clean_uid,
+            clean_svr=clean_svr,
+            inspect_fn=inspect_fn,
+            probe_fn=probe_fn,
+            timeout_sec=max(0.2, float(timeout_sec)),
+            poll_interval_sec=max(0.04, float(poll_interval_sec)),
+        )
+
+    @serialized_ui_op
+    async def _hydrate_chat_history_media_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+        inspect_fn: Callable[..., dict[str, Any] | None],
+        probe_fn: Callable[[], Any],
+        timeout_sec: float,
+        poll_interval_sec: float,
+    ) -> Any:
+        already = await asyncio.to_thread(probe_fn)
+        if already is not None:
+            return already
+
+        if not self._wechat_running_fn() or self._voip_active_fn():
+            return None
+        if await self._get_active_voip_bounds() is not None:
+            return None
+
+        root_check = await self._get_root()
+        if root_check is None:
+            return None
+        self._guard_no_exit_confirm(root_check)
+        if detect_login_state(root_check, self._wechat_running_fn()) != "online":
+            return None
+
+        meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        if not isinstance(meta, dict):
+            return None
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        if total_offset > 15 or side_offset > 12:
+            return None
+
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            return None
+
+        is_outbound = bool(meta.get("is_outbound"))
+        suppress_fn = getattr(self._watcher, "suppress_session_read", None) if not is_outbound else None
+        if callable(suppress_fn):
+            suppress_fn(clean_tid, duration_sec=10.0)
+
+        before_wins = await self._list_visible_x11_windows()
+        clicked_bubble = False
+        try:
+            root = await self._ensure_active_chat(target, include_messages=True)
+            is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
+            viewport = detect_messages_viewport_bounds(root)
+            rows = list_chat_message_rows(root)
+
+            _bubble: AtspiNode | None = None
+            coords: tuple[int, int] | None = None
+            locator_kind = "none"
+
+            for raw_h in (
+                str(meta.get("text") or "").strip(),
+                "聊天记录",
+                "Chat History",
+            ):
+                if not raw_h:
+                    continue
+                cand_b = find_chat_message_bubble(
+                    root,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    hint_text=raw_h,
+                )
+                if cand_b is not None and cand_b.has_bounds:
+                    if rows:
+                        newer_rows = sum(1 for r in rows if r.y >= cand_b.bottom - 4)
+                        if newer_rows > max(0, total_offset):
+                            cand_b = None
+                    if cand_b is not None:
+                        _bubble = cand_b
+                        coords = cand_b.center
+                        locator_kind = "atspi_bubble"
+                        break
+
+            if coords is None:
+                _bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
+                    root,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    total_offset=total_offset,
+                    hint_text="",
+                    msg_type="chat_history",
+                    is_group=is_group,
+                )
+            if coords is None:
+                return None
+
+            pane_w = max(200, viewport[2] - viewport[0])
+            narrow_bubble = (
+                _bubble
+                if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
+                else None
+            )
+            coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
+            if coords is None:
+                return None
+
+            clicked_bubble = True
+            await self._x11.click(coords[0], coords[1], button=1)
+            deadline = time.monotonic() + timeout_sec
+            if self._switch_settle_sec > 0:
+                await self._settle(min(0.35, max(0.05, self._switch_settle_sec * 1.5)))
+
+            while True:
+                hit = await asyncio.to_thread(probe_fn)
+                if hit is not None:
+                    if self._switch_settle_sec > 0:
+                        await asyncio.sleep(min(0.12, self._switch_settle_sec))
+                    logger.info(
+                        "Hydrated Chat History Rec media for %s via UI click (locator=%s, coords=%s)",
+                        clean_uid or clean_svr,
+                        locator_kind,
+                        coords,
+                    )
+                    return hit
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                await asyncio.sleep(min(poll_interval_sec, rem))
+
+            return await asyncio.to_thread(probe_fn)
+        except UIQueueError as exc:
+            logger.debug("Chat History UI media hydration skipped for %s: %s", clean_uid or clean_svr, exc)
+            return None
+        finally:
+            if clicked_bubble:
+                await self._close_chat_history_viewer_windows(before_wins)
+            if callable(suppress_fn):
+                suppress_fn(clean_tid, duration_sec=6.0)
             await self._park_cursor_if_voip_active()
 
     async def pat_message(
