@@ -1146,3 +1146,352 @@ def test_ensure_wechat_appex_no_sandbox_wrapper_idempotent_and_preserves_ldd_and
         base_addr=0x10000,
     )
     assert discover_channels_pids(proc_root, primary_wechat_pid=8001) == [8055, 8001]
+
+
+def test_channels_scanner_pagemap_sub64m_so_skip_memfd_zygote_and_long_findermedia_window(
+    tmp_path: Path,
+) -> None:
+    import struct
+
+    from wechat_box.channels_key_scanner import scan_proc_for_channels_key
+
+    seed = 1738291049283746519
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x4e" * 4096)
+    enc_mp4 = xor_keystream(plain_mp4, isaac64_keystream(seed, len(plain_mp4)))
+    orig_md5 = "2a63ca79a820b0b573eb9b134f900cdd"
+
+    proc_root = tmp_path / "proc_sub64m"
+
+    # 1. PID 42 (`wechat`):
+    #    - 8 MiB file-backed `.so` `rw-p` region (must NEVER be read)
+    #    - 16 MiB sparse stack/arena (`< 64 MiB`, `Rss: 4 kB`, pagemap has ONLY page 0 present)
+    #    - 30 noisy 900-byte URLs + UTF-16LE `<mediaList><media>` XML copies (must NOT exhaust anchor_evals)
+    p42 = proc_root / "42"
+    p42.mkdir(parents=True, exist_ok=True)
+    (p42 / "comm").write_text("wechat\n", encoding="utf-8")
+    (p42 / "cmdline").write_bytes(b"/opt/wechat/wechat\x00")
+
+    so_start, so_end = 0x10000, 0x10000 + 8 * 1024 * 1024
+    stack_start, stack_end = so_end, so_end + 16 * 1024 * 1024
+    noisy_url = (
+        f"https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey={'A' * 120}&m={orig_md5}"
+        f"&token={'B' * 240}&basedata={'C' * 240}&sign={'D' * 120}&svrnonce=1798651531"
+    ).encode("ascii")
+    utf16_xml = (
+        f"<mediaList><media><url>{noisy_url.decode('ascii')}</url>"
+        f"<videoPlayDuration>8</videoPlayDuration></media></mediaList>"
+    ).encode("utf-16le")
+    stack_page0 = ((noisy_url + b"\n") * 2 + utf16_xml)[:4096].ljust(4096, b"\x00")
+
+    (p42 / "maps").write_text(
+        f"{so_start:x}-{so_end:x} rw-p 00000000 08:01 99 /usr/lib/x86_64-linux-gnu/libQt6Gui.so.6\n"
+        f"{stack_start:x}-{stack_end:x} rw-p 00000000 00:00 0 [stack]\n",
+        encoding="utf-8",
+    )
+    (p42 / "smaps").write_text(
+        f"{so_start:x}-{so_end:x} rw-p 00000000 08:01 99 /usr/lib/x86_64-linux-gnu/libQt6Gui.so.6\n"
+        f"Rss:                4096 kB\n"
+        f"{stack_start:x}-{stack_end:x} rw-p 00000000 00:00 0 [stack]\n"
+        f"Rss:                   4 kB\n",
+        encoding="utf-8",
+    )
+    with (p42 / "mem").open("wb") as fh:
+        fh.seek(so_start)
+        fh.write(b"\x55" * (8 * 1024 * 1024))
+        fh.seek(stack_start)
+        fh.write(stack_page0)
+        # Fill unmapped tail of 16 MiB VMA with non-zero sentinel bytes so reading past pagemap inflates read_mb
+        fh.write(b"\x77" * (16 * 1024 * 1024 - 4096))
+
+    total_pages_42 = stack_end // 4096
+    pm_entries_42 = bytearray(total_pages_42 * 8)
+    # Mark ONLY the single first page of `stack_start` present (bit 63 = 0x80 in byte +7)
+    pm_entries_42[(stack_start // 4096) * 8 + 7] = 0x80
+    (p42 / "pagemap").write_bytes(bytes(pm_entries_42))
+
+    # 2. PID 128 (`WeChatAppEx.bin` renderer forked from Linux zygote with leftover `--type=zygote` in cmdline,
+    #    holding a 3,300-byte `FinderMedia` Protobuf inside `/memfd:mojo_data_pipe` `rw-s` shared memory where
+    #    `decodeKey` string field sits +3,280 bytes past `251/20302/stodownload` with rotated transcode md5!)
+    p128 = proc_root / "128"
+    p128.mkdir(parents=True, exist_ok=True)
+    (p128 / "comm").write_text("WeChatAppEx.bin\n", encoding="utf-8")
+    (p128 / "cmdline").write_bytes(
+        b"/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin\x00--type=renderer\x00--no-sandbox\x00\x00--type=zygote\x00"
+    )
+
+    rot_url = (
+        b"https://finder.video.qq.com/251/20302/stodownload?encfilekey="
+        + (b"X" * 140)
+        + b"&m=ffffffffffffffffffffffffffffffff&token="
+        + (b"T" * 620)
+    )
+    cover_filler = (
+        b"\x12\x82\x06https://wxapp.tc.qq.com/251/20304/stodownload?token=" + (b"K" * 780)
+    ) * 3
+    seed_ascii = str(seed).encode("ascii")
+    # V8 / Protobuf length-prefixed bare seed sitting > 3,200 bytes after `251/20302/stodownload`
+    pb_finder_media = (
+        b"\x0a\x90\x06"
+        + rot_url
+        + cover_filler
+        + b"\x7a"
+        + struct.pack("B", len(seed_ascii))
+        + seed_ascii
+    )
+    assert pb_finder_media.index(seed_ascii) - pb_finder_media.index(b"251/20302/stodownload") > 3100
+
+    shm_start = 0x20000
+    shm_payload = (b"\x00" * 512) + pb_finder_media + (b"\x00" * 512)
+    shm_end = shm_start + ((len(shm_payload) + 4095) // 4096) * 4096
+    (p128 / "maps").write_text(
+        f"{shm_start:x}-{shm_end:x} rw-s 00000000 00:01 555 /memfd:mojo_data_pipe (deleted)\n",
+        encoding="utf-8",
+    )
+    (p128 / "smaps").write_text(
+        f"{shm_start:x}-{shm_end:x} rw-s 00000000 00:01 555 /memfd:mojo_data_pipe (deleted)\n"
+        f"Rss:                  12 kB\n",
+        encoding="utf-8",
+    )
+    with (p128 / "mem").open("wb") as fh:
+        fh.seek(shm_start)
+        fh.write(shm_payload)
+        fh.seek(shm_end - 1)
+        fh.write(b"\x00")
+
+    stats: dict = {}
+    recovered = scan_proc_for_channels_key(
+        enc_mp4[:64],
+        proc_root=proc_root,
+        primary_wechat_pid=42,
+        raw_url=f"https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=2fG3V4WwQPkDtaMzAUmKo&m={orig_md5}",
+        md5=orig_md5,
+        object_id="14264358459626428566",
+        is_video=True,
+        stats_out=stats,
+    )
+    assert recovered == str(seed), f"Failed to recover seed; stats={stats}"
+    # Even if PID 42 is scanned, `.so` (8 MiB) + unmapped 16 MiB stack tail must be skipped (< 1.0 MiB read total)
+    stats_all: dict = {}
+    _ = scan_proc_for_channels_key(
+        b"\xff" * 64,  # Deliberate non-matching header to force full scan across both PIDs 128 and 42
+        proc_root=proc_root,
+        primary_wechat_pid=42,
+        raw_url=f"https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=2fG3V4WwQPkDtaMzAUmKo&m={orig_md5}",
+        md5=orig_md5,
+        object_id="14264358459626428566",
+        is_video=True,
+        stats_out=stats_all,
+    )
+    assert stats_all["read_mb"] < 1.0, f"Expected pagemap + .so skip to read < 1.0 MiB, got {stats_all}"
+    assert stats_all["anchor_evals"] < 50, f"URL ASCII text should not trigger bogus binary/varint evals: {stats_all}"
+
+
+@pytest.mark.asyncio
+async def test_channels_ui_recovery_survives_cold_start_viewer_and_skips_slow_main_pid_preclick(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    seed = 2049581726
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x5a" * 16_384)
+    enc_mp4 = xor_keystream(plain_mp4, isaac64_keystream(seed, len(plain_mp4)))
+
+    async def _serve_v(_req: web.Request) -> web.Response:
+        return web.Response(
+            body=enc_mp4,
+            headers={"Content-Type": "video/mp4", "X-encflag": "1", "X-enclen": "131072"},
+        )
+
+    cdn_app = web.Application()
+    cdn_app.router.add_get("/251/20302/stodownload", _serve_v)
+    runner = web.AppRunner(cdn_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    proc_root = tmp_path / "proc_coldstart"
+    _write_fake_proc_pid(
+        proc_root,
+        42,
+        cmdline=["/opt/wechat/wechat"],
+        comm="wechat",
+        mem_payload=b"\x00" * 4096,
+        base_addr=0x10000,
+    )
+    _write_fake_proc_pid(
+        proc_root,
+        119,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"],
+        comm="WeChatAppEx.bin",
+        mem_payload=b"\x00" * 4096,
+        base_addr=0x10000,
+    )
+
+    db_dir = tmp_path / "wxid_cold" / "db_storage"
+    contact_db = db_dir / "contact.db"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("filehelper")
+    _init_plain_db(
+        contact_db,
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            type INTEGER DEFAULT 1,
+            verify_flag INTEGER DEFAULT 0
+        );
+        INSERT INTO contact VALUES ('filehelper', '', 'File Transfer', '', 1, 0);
+        """,
+    )
+    xml = f"""<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <nickname>小一二爱布布</nickname>
+        <desc>#一二布布日常</desc>
+        <mediaList><media>
+            <mediaType>4</mediaType>
+            <url>http://127.0.0.1:{port}/251/20302/stodownload?m=2a63ca79a820b0b573eb9b134f900cdd&amp;token=t1</url>
+            <videoPlayDuration>8</videoPlayDuration>
+        </media></mediaList>
+    </finderFeed></appmsg></msg>"""
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'filehelper');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        """,
+    )
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (7, 90077, 49, 1798688500, 1, xml))
+    conn.commit()
+    conn.close()
+
+    main_frame = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+            AtspiNode(
+                role="list",
+                name="Chats",
+                bounds=(64, 64, 250, 720),
+                children=[
+                    AtspiNode(
+                        role="list item",
+                        name="File Transfer",
+                        text="File Transfer",
+                        bounds=(68, 90, 240, 56),
+                        actions=["click"],
+                    ),
+                ],
+            ),
+            AtspiNode(role="label", name="File Transfer", text="File Transfer", bounds=(360, 24, 200, 28)),
+            AtspiNode(
+                role="list",
+                name="Messages",
+                bounds=(301, 81, 978, 1100),
+                children=[
+                    AtspiNode(
+                        role="panel",
+                        name="视频号 · 小一二爱布布",
+                        text="视频号 · 小一二爱布布",
+                        bounds=(940, 740, 240, 210),
+                        actions=["click"],
+                    ),
+                ],
+            ),
+            AtspiNode(
+                role="text",
+                name="Input",
+                bounds=(340, 1190, 900, 110),
+                states=frozenset({"visible", "editable"}),
+            ),
+        ],
+    )
+    atspi = _FakeAtspi(
+        AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_frame])
+    )
+
+    clicked_at: list[float] = []
+
+    def _on_click(x: int, _y: int, button: int) -> None:
+        if button == 1 and x >= 850:
+            clicked_at.append(time.monotonic())
+
+    x11 = _FakeX11(on_click=_on_click)
+    x11.visible_windows = {"2097166": "Weixin"}
+
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(
+        pool,
+        tmp_path / "events.db",
+        bootstrap_from_zero=True,
+        self_wxid="wxid_self",
+        proc_root=proc_root,
+        wechat_pid_fn=lambda: 42,
+    )
+    watcher.sns.allow_test_hosts = True
+    ui = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.05,
+    )
+    _ = ui
+
+    import wechat_box.watcher.core as watcher_core_mod
+
+    real_scan_fn = watcher_core_mod.scan_proc_for_channels_key
+    preclick_scanned_pids: list[list[int]] = []
+
+    def _coldstart_scan(*args, **kwargs):
+        stats: dict = {}
+        kwargs["stats_out"] = stats
+        if clicked_at:
+            dt = time.monotonic() - clicked_at[0]
+            if dt >= 0.15 and "8388611" not in x11.visible_windows:
+                x11.visible_windows["8388611"] = "WeChat"
+            # Cold-start Chromium GetFinderObject finishes 4.7s after click (> old 4.5s timeout!)
+            if dt >= 4.70 and not (proc_root / "134").exists():
+                _write_fake_proc_pid(
+                    proc_root,
+                    134,
+                    cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"],
+                    comm="WeChatAppEx.bin",
+                    mem_payload=f'{{"resp_json":"{{\\"decode_key\\":\\"{seed}\\"}}"}}'.encode(),
+                    base_addr=0x20000,
+                )
+        res = real_scan_fn(*args, **kwargs)
+        if not clicked_at:
+            preclick_scanned_pids.append(list(stats.get("pids") or []))
+        return res
+
+    watcher_core_mod.scan_proc_for_channels_key = _coldstart_scan
+    try:
+        info = await watcher.resolve_channels_media("filehelper:7", 0, tier="full")
+        assert info is not None, "Cold-start WeChatAppEx viewer timed out before 4.7s GetFinderObject landed"
+        assert Path(info["path"]).read_bytes() == plain_mp4
+        assert all(42 not in pids for pids in preclick_scanned_pids), (
+            f"Pre-click passive scan must skip main wechat PID 42 when UI recovery is active: {preclick_scanned_pids}"
+        )
+        assert "8388611" in x11.closed_wids
+        assert "2097166" not in x11.closed_wids
+    finally:
+        watcher_core_mod.scan_proc_for_channels_key = real_scan_fn
+        await watcher.stop()
+        pool.close()
+        await runner.cleanup()
+

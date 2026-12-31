@@ -1144,3 +1144,204 @@ async def test_ui_queue_waits_for_slow_qml_preview_original_button_under_product
     assert res["matched_control"] == "查看原图 (5.4M)"
     assert (640, 1257, 1) in clicks
 
+
+async def test_auto_landed_original_on_preview_open_exits_fast_without_context_menu_and_skips_stale_album_wait(
+    tmp_path: Path,
+) -> None:
+    """Reproduces production `filehelper:8` delay:
+    1. Under production `switch_settle_sec=0.45`, opening Preview on an image auto-lands `_h.dat` original
+       without rendering any 'View full image' button; UIQueue must detect the landed original via forced
+       refresh, exit Preview in <1.2s (not 4.7s), and skip the 1.2s right-click context menu.
+    2. When a single image event sat in `SSEDispatcher` behind an earlier slow message for longer than
+       `album_window_sec` with an empty thread queue, `BridgeCore` must deliver it immediately without
+       sleeping another full `album_window_sec`.
+    """
+    acct_root = tmp_path / "xwechat_files" / "wxid_me_2222"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    attach_dir = acct_root / "msg" / "attach" / "9e83d4fb" / "2026-12" / "Img"
+    attach_dir.mkdir(parents=True)
+
+    tid = "filehelper"
+    peer = "File Transfer"
+    tname = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+    img_md5 = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (800, 600), (120, 180, 210)).save(img_buf, format="JPEG", quality=80)
+    raw_jpg = img_buf.getvalue()
+    attach_payload = raw_jpg + (b"\x00" * max(0, 25_731 - len(raw_jpg)))
+    orig_payload = raw_jpg + (b"\x00" * max(0, 55_211 - len(raw_jpg)))
+
+    attach_file = attach_dir / f"{img_md5}.dat"
+    orig_file = attach_dir / f"{img_md5}_h.dat"
+    attach_file.write_bytes(attach_payload)
+
+    img_xml = f'<msg><img md5="{img_md5}" hdlength="29066" length="25731" /></msg>'
+    msg_db = db_storage / "message" / "message_0.db"
+    conn = sqlite3.connect(msg_db)
+    conn.execute(
+        f'CREATE TABLE "{tname}" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, is_sender INTEGER, message_content TEXT)'
+    )
+    conn.execute(f'INSERT INTO "{tname}" VALUES (8, 890008, 3, 1798684990, 1, ?)', (img_xml,))
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        bootstrap_from_zero=True,
+        media_wait_timeout=0.0,
+        wait_backoff_s=(0.10, 0.20),
+    )
+    watcher._contacts_cache[tid] = {
+        "wxid": tid,
+        "alias": "",
+        "nickname": peer,
+        "remark": "",
+        "is_group": False,
+    }
+    await watcher.poll_once(force=True)
+    # Prime directory mtime cache with only `attach` landed before UI preview click
+    pre_info = watcher.resolve_media("filehelper:8", tier="full")
+    assert pre_info is not None and pre_info["is_original"] is False
+
+    preview_state = {"open": False}
+    clicks: list[tuple[int, int, int]] = []
+
+    class _AutoOrigAtspi:
+        def _root(self) -> AtspiNode:
+            pwin = _build_english_preview_window().children[1] if preview_state["open"] else None
+            return _build_main_chat_root(peer, preview_win=pwin)
+
+        def get_wechat_root(self) -> AtspiNode:
+            return self._root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return self._root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _AutoOrigX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks_n: int = 1) -> None:
+            _ = clicks_n
+            clicks.append((x, y, button))
+            if button == 1 and not preview_state["open"] and x >= 350 and 180 <= y <= 360:
+                preview_state["open"] = True
+                # Opening WeChat 4.1.13 Image Viewer auto-downloads `_h.dat` original without any button
+                orig_file.write_bytes(orig_payload)
+
+        async def key_press(self, key: str) -> None:
+            if key == "Escape":
+                preview_state["open"] = False
+
+        async def hotkey(self, *_keys: str) -> None:
+            pass
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    q = UIQueue(
+        atspi=_AutoOrigAtspi(),  # type: ignore[arg-type]
+        x11=_AutoOrigX11(),  # type: ignore[arg-type]
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.45,
+    )
+    try:
+        t0 = time.monotonic()
+        trig = await q.trigger_media_download("filehelper", msg_uid="filehelper:8")
+        trig_elapsed = time.monotonic() - t0
+        assert trig_elapsed < 1.3, f"Expected fast preview exit once _h.dat landed, took {trig_elapsed:.2f}s"
+        assert trig["immediate_file_changed"] is True
+        assert trig["immediate_after_size"] == len(orig_payload)
+        assert not any(btn == 3 for _, _, btn in clicks), f"Should skip right-click context menu once original landed: {clicks}"
+    finally:
+        await watcher.stop()
+        pool.close()
+
+    # Part 2: Single image queued in SSEDispatcher behind a slow preceding message (> album_window_sec)
+    def _wx_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/media/filehelper:8":
+            return httpx.Response(200, content=raw_jpg, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    delivered_at: dict[str, float] = {}
+
+    class _TimingBot:
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> Any:
+            _ = (chat_id, kw)
+            if "slow-first" in text:
+                await asyncio.sleep(0.75)
+                delivered_at["first_done"] = time.monotonic()
+            return SimpleNamespace(id=1, message=text, date=1798685000)
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            _ = (chat_id, file, kw)
+            delivered_at["image_sent"] = time.monotonic()
+            return SimpleNamespace(id=2, message="", date=1798685001)
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="groups",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path / "bridge_data",
+        album_window_sec=0.65,
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.link("filehelper", -100777888, "File Transfer")
+    wx_client = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_mock))
+    core = BridgeCore(cfg, store, wx_client, _TimingBot(), None)
+    try:
+        await core._dispatcher.submit(
+            {
+                "id": 10,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "filehelper",
+                    "msg_uid": "filehelper:7",
+                    "svr_id": "707",
+                    "is_sender": True,
+                    "is_group": False,
+                    "msg_type": "text",
+                    "text": "slow-first",
+                },
+            }
+        )
+        await core._dispatcher.submit(
+            {
+                "id": 11,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "filehelper",
+                    "msg_uid": "filehelper:8",
+                    "svr_id": "708",
+                    "is_sender": True,
+                    "is_group": False,
+                    "msg_type": "image",
+                    "media": {"available": True, "is_original": True, "filename": "img8.jpg"},
+                },
+            }
+        )
+        await core._dispatcher.drain()
+        assert "image_sent" in delivered_at, "Queued single image was not delivered"
+        lag_after_first = delivered_at["image_sent"] - delivered_at["first_done"]
+        assert lag_after_first < 0.30, (
+            f"Single image already queued >album_window_sec waited another {lag_after_first:.2f}s"
+        )
+    finally:
+        await core.stop()
+        await wx_client.close()
+        store.close()
+
+

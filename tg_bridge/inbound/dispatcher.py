@@ -93,8 +93,17 @@ class SSEDispatcher:
             return f"moment:{mid}"
         return f"global:{ev_type or 'default'}"
 
+    def has_queued_events_for_thread(self, thread_id: str) -> bool:
+        """Return True if `thread:<thread_id>` currently has additional events waiting in its FIFO queue."""
+        clean = (thread_id or "").strip()
+        if not clean:
+            return False
+        q = self._queues.get(f"thread:{clean}")
+        return bool(q is not None and not q.empty())
+
     async def submit(self, event: dict[str, Any]) -> None:
         """Register `event` in the watermark and schedule it onto the priority FIFO or per-thread lane."""
+        event.setdefault("_submitted_mono", time.monotonic())
         ev_id = event.get("id")
         if isinstance(ev_id, int):
             self.watermark.register(ev_id)

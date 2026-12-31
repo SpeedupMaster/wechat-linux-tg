@@ -36,25 +36,59 @@ from wechat_box.sns.isaac64 import (
 
 logger = logging.getLogger(__name__)
 
-# Matches unescaped, single-escaped (`\"decode_key\":\"...\"` inside `resp_json`), and double-escaped JSON/XML/JS
+# Matches unescaped, single-escaped (`\"decode_key\":\"...\"` inside `resp_json`), double-escaped, and URL-encoded JSON/XML/JS
 _ASCII_TAGGED_KEY_RE = re.compile(
-    rb"""(?:decode_key|decodeKey|videoDecodeKey|"seed"|'seed'|\\"seed\\")\s*[\\:=><"'\s]{1,24}(-?[1-9][0-9]{4,19})(?![0-9])"""
+    rb"""(?:decode_key|decodeKey|videoDecodeKey|decrypt_key|decryptKey|enc_key|encKey|"seed"|'seed'|\\"seed\\")(?:%[0-9a-fA-F]{2}|\s|[\\:=><"']){1,28}(-?[1-9][0-9]{4,19})(?![0-9])"""
 )
 _ASCII_BARE_NUM_RE = re.compile(rb"(?<![0-9])-?[1-9][0-9]{4,19}(?![0-9])")
 
 _UTF16LE_TAG_PATTERNS: tuple[bytes, ...] = tuple(
     s.encode("utf-16le")
-    for s in ("decode_key", "decodeKey", "videoDecodeKey", '"seed"', '\\"seed\\"')
+    for s in (
+        "decode_key",
+        "decodeKey",
+        "videoDecodeKey",
+        "decrypt_key",
+        "decryptKey",
+        "enc_key",
+        "encKey",
+        '"seed"',
+        '\\"seed\\"',
+    )
 )
 _UTF16LE_BARE_NUM_RE = re.compile(rb"(?:-\x00)?[1-9]\x00(?:[0-9]\x00){4,19}")
+_ASCII_PRINTABLE_RUN_RE = re.compile(rb"[\x20-\x7e]{20,}")
+_UTF16LE_PRINTABLE_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){16,}")
+
+_UTF16LE_XML_NOISE_TAGS: tuple[bytes, ...] = tuple(
+    s.encode("utf-16le") for s in ("finderfeed>", "<medialist>", "</medialist>", "</media>")
+)
+_UTF16LE_KEY_HINTS: tuple[bytes, ...] = tuple(s.encode("utf-16le") for s in ("decode", "seed", "enckey"))
 
 _RSS_LINE_RE = re.compile(r"^Rss:\s*(\d+)\s*kB", re.IGNORECASE)
 _PAGE_SIZE = 4096
 _ZERO_64K = b"\x00" * 65536
 _ZERO_4M = b"\x00" * (4 * 1024 * 1024)
+_PAGEMAP_MIN_VMA_BYTES = 256 * 1024  # 256 KiB
+_PAGEMAP_BLOCK_BYTES = 65536  # 64 KiB (16 pages = 128 pagemap bytes)
 _HUGE_VMA_THRESHOLD = 64 * 1024 * 1024  # 64 MiB
 _MAX_HUGE_VMA_FALLBACK_SCAN = 256 * 1024 * 1024  # 256 MiB when pagemap is unavailable
 _MAX_SAFE_JS_INT_FLOAT = 9007199254740992.0
+
+
+def _is_channels_candidate_region(region: MemoryRegion) -> bool:
+    """Return True for anonymous heap/stack/V8/WASM VMAs and Chromium Mojo `/memfd:` or `/dev/shm/` buffers.
+
+    Excludes file-backed `.so` shared libraries, binaries, fonts, SQLite `.db-shm` WAL files, and `/dev/dri*` MMIO.
+    """
+    if not region.readable or region.size <= 0:
+        return False
+    path = region.pathname.strip()
+    if path in ("", "[heap]", "[stack]") or path.startswith("[anon"):
+        return True
+    if path.startswith(("/memfd:", "memfd:", "/dev/shm/")):
+        return True
+    return False
 
 
 def _decode_utf16le_digits(raw: bytes) -> str:
@@ -129,7 +163,7 @@ def _iter_binary_numeric_u64s(buf: bytes, *, limit: int = 32) -> list[int]:
 
 
 def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[MemoryRegion, int | None]], int, int]:
-    """Parse candidate regions from `/proc/<pid>/smaps` (skipping `Rss: 0 kB`), falling back to `maps`.
+    """Parse candidate regions from `/proc/<pid>/smaps` (skipping `Rss: 0 kB` and `.so` files), falling back to `maps`.
 
     Returns `(regions_with_rss_kb, total_rss_kb, skipped_zero_rss_count)`.
     """
@@ -148,7 +182,7 @@ def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[Memor
 
         def _commit_current() -> None:
             nonlocal total_rss_kb, skipped_zero
-            if cur_region is None or not cur_region.is_candidate():
+            if cur_region is None or not _is_channels_candidate_region(cur_region):
                 return
             if cur_rss is not None and cur_rss <= 0:
                 skipped_zero += 1
@@ -177,7 +211,7 @@ def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[Memor
         maps_text = maps_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return [], 0, 0
-    fallback = [(r, None) for r in parse_proc_maps(maps_text) if r.is_candidate()]
+    fallback = [(r, None) for r in parse_proc_maps(maps_text) if _is_channels_candidate_region(r)]
     return fallback, 0, 0
 
 
@@ -203,27 +237,38 @@ def _trim_zero_64k_edges(chunk: bytes) -> tuple[bytes, int]:
     return active, start
 
 
-def _load_pagemap_present_chunks(
+def _resolve_region_scan_spans(
     pid_dir: Path,
     region: MemoryRegion,
-    chunk_size: int,
     *,
-    has_known_rss: bool,
-) -> set[int] | None:
-    """For huge VMAs (`>= 64 MiB`), return chunk start addresses that contain at least one present/swapped page.
+    rss_kb: int | None,
+) -> list[tuple[int, int]]:
+    """Return merged resident `(span_start, span_end)` intervals for `region` using 64 KiB `/proc/<pid>/pagemap` blocks.
 
-    Returns `None` when `/proc/<pid>/pagemap` is unavailable or kernel-masked to all zeros despite `Rss > 0`.
+    Consults `pagemap` for any sparse VMA `>= 256 KiB` (`region.size > rss_kb * 2048` or unknown `rss_kb`),
+    eliminating gigabytes of uncommitted thread-stack, PartitionAlloc, and V8/WASM cage reads.
     """
+    if region.size < _PAGEMAP_MIN_VMA_BYTES or (rss_kb is not None and rss_kb > 0 and region.size <= rss_kb * 2048):
+        return [(region.start, region.end)]
+
+    def _fallback_spans() -> list[tuple[int, int]]:
+        cap_end = (
+            min(region.end, region.start + _MAX_HUGE_VMA_FALLBACK_SCAN)
+            if region.size >= _HUGE_VMA_THRESHOLD
+            else region.end
+        )
+        return [(region.start, cap_end)] if cap_end > region.start else []
+
     pm_path = pid_dir / "pagemap"
     if not pm_path.is_file():
-        return None
+        return _fallback_spans()
+
     first_page = region.start // _PAGE_SIZE
     num_pages = max(1, (region.end - region.start) // _PAGE_SIZE)
     pm_bytes_len = num_pages * 8
     if pm_bytes_len > 64 * 1024 * 1024:
         # > 32 GiB single VMA: cap pagemap read to first 32 GiB
         pm_bytes_len = 64 * 1024 * 1024
-        num_pages = pm_bytes_len // 8
 
     open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     pm_fd = -1
@@ -232,7 +277,7 @@ def _load_pagemap_present_chunks(
         os.lseek(pm_fd, first_page * 8, os.SEEK_SET)
         pm_buf = os.read(pm_fd, pm_bytes_len)
     except OSError:
-        return None
+        return _fallback_spans()
     finally:
         if pm_fd >= 0:
             try:
@@ -241,46 +286,53 @@ def _load_pagemap_present_chunks(
                 pass
 
     if len(pm_buf) < 8:
-        return None
+        return _fallback_spans()
 
-    pages_per_chunk = max(1, chunk_size // _PAGE_SIZE)
-    pm_chunk_stride = pages_per_chunk * 8
-    zero_stride = b"\x00" * pm_chunk_stride
-    active_addrs: set[int] = set()
+    pages_per_block = max(1, _PAGEMAP_BLOCK_BYTES // _PAGE_SIZE)
+    pm_block_stride = pages_per_block * 8
+    zero_block = b"\x00" * pm_block_stride
+    spans: list[tuple[int, int]] = []
     any_flag_seen = False
 
-    for chunk_idx, pm_off in enumerate(range(0, len(pm_buf), pm_chunk_stride)):
-        sl = pm_buf[pm_off : pm_off + pm_chunk_stride]
-        if len(sl) == pm_chunk_stride and sl == zero_stride:
+    for block_idx, pm_off in enumerate(range(0, len(pm_buf), pm_block_stride)):
+        sl = pm_buf[pm_off : pm_off + pm_block_stride]
+        if len(sl) == pm_block_stride and sl == zero_block:
             continue
         # Bit 63 = page present in RAM, Bit 62 = page in swap
         if any(b & 0xC0 for b in sl[7::8]):
             any_flag_seen = True
-            active_addrs.add(region.start + chunk_idx * pages_per_chunk * _PAGE_SIZE)
+            b_start = region.start + block_idx * _PAGEMAP_BLOCK_BYTES
+            b_end = min(region.end, b_start + _PAGEMAP_BLOCK_BYTES)
+            if spans and b_start <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], b_end))
+            elif b_end > b_start:
+                spans.append((b_start, b_end))
 
-    if not any_flag_seen and has_known_rss:
-        return None
-    return active_addrs
+    if not any_flag_seen and bool(rss_kb and rss_kb > 0):
+        return _fallback_spans()
+    return spans
 
 
 def discover_channels_pids(
     proc_root: Path = Path("/proc"),
     *,
     primary_wechat_pid: int | None = None,
+    include_primary_wechat: bool = True,
 ) -> list[int]:
-    """Discover and prioritize PIDs holding Channels metadata (`WeChatAppEx` renderer -> browser -> `wechat`)."""
+    """Discover and prioritize PIDs holding Channels metadata (`WeChatAppEx` renderer/utility -> browser -> `wechat`)."""
     root = Path(proc_root)
     if not root.is_dir():
-        return [primary_wechat_pid] if primary_wechat_pid else []
+        return [primary_wechat_pid] if (include_primary_wechat and primary_wechat_pid) else []
 
     self_pid = os.getpid()
-    prioritized: list[tuple[int, int]] = []
-    seen_pids: set[int] = set()
-
     try:
         entries = list(root.iterdir())
     except OSError:
-        return [primary_wechat_pid] if primary_wechat_pid else []
+        return [primary_wechat_pid] if (include_primary_wechat and primary_wechat_pid) else []
+
+    proc_records: list[tuple[int, str, str, int]] = []
+    children_of: dict[int, list[int]] = {}
+    inferred_primary = primary_wechat_pid if (primary_wechat_pid and primary_wechat_pid > 0) else None
 
     for entry in entries:
         name = entry.name
@@ -292,6 +344,7 @@ def discover_channels_pids(
 
         comm = ""
         cmdline_raw = b""
+        ppid = 0
         try:
             comm_p = entry / "comm"
             if comm_p.is_file():
@@ -304,29 +357,81 @@ def discover_channels_pids(
                 cmdline_raw = cmd_p.read_bytes()
         except OSError:
             pass
+        try:
+            stat_p = entry / "stat"
+            if stat_p.is_file():
+                stat_tail = stat_p.read_text(encoding="utf-8", errors="ignore").rpartition(")")[2].split()
+                if len(stat_tail) >= 2 and stat_tail[1].isdigit():
+                    ppid = int(stat_tail[1], 10)
+        except OSError:
+            pass
 
         cmd_text = cmdline_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip().lower()
+        proc_records.append((pid, comm, cmd_text, ppid))
+        if ppid > 0:
+            children_of.setdefault(ppid, []).append(pid)
+        if inferred_primary is None and (
+            (comm in {"wechat", "weixin"} and "wechatappex" not in cmd_text and "--type=" not in cmd_text)
+            or cmd_text == "/opt/wechat/wechat"
+        ):
+            inferred_primary = pid
+
+    wx_descendants: set[int] = set()
+    if inferred_primary is not None:
+        stack = list(children_of.get(inferred_primary, ()))
+        while stack:
+            child = stack.pop()
+            if child not in wx_descendants:
+                wx_descendants.add(child)
+                stack.extend(children_of.get(child, ()))
+
+    prioritized: list[tuple[int, int]] = []
+    seen_pids: set[int] = set()
+
+    for pid, comm, cmd_text, _ppid in proc_records:
         combined = f"{comm} {cmd_text}"
         if "python" in combined or "wechat_box" in combined or "tg_bridge" in combined:
             continue
         if "crashpad" in combined:
             continue
 
-        if "wechatappex" in combined or "radiumwmpf" in combined or "qtwebengineprocess" in combined:
-            if "--type=gpu-process" in cmd_text or "--type=zygote" in cmd_text:
+        is_primary_wx = bool(
+            (primary_wechat_pid is not None and pid == primary_wechat_pid)
+            or (
+                comm in {"wechat", "weixin"}
+                and "wechatappex" not in combined
+                and "radiumwmpf" not in combined
+                and "--type=" not in cmd_text
+            )
+            or cmd_text == "/opt/wechat/wechat"
+        )
+        is_helper = (
+            "wechatappex" in combined
+            or "radiumwmpf" in combined
+            or "qtwebengineprocess" in combined
+            or "/opt/wechat/" in cmd_text
+            or ".xwechat" in cmd_text
+            or pid in wx_descendants
+        ) and not is_primary_wx
+
+        if is_helper:
+            # Never skip `--type=zygote`: Linux Chromium forks renderers from zygote without execve, leaving
+            # trailing `--type=zygote` bytes in `/proc/<pid>/cmdline` when the new argv string is shorter!
+            if "--type=gpu-process" in cmd_text and "--type=renderer" not in cmd_text:
                 continue
-            prio = 0 if "--type=renderer" in cmd_text else 1
+            prio = 0 if ("--type=renderer" in cmd_text or "--type=utility" in cmd_text) else 1
             prioritized.append((prio, pid))
             seen_pids.add(pid)
-        elif (
-            (primary_wechat_pid is not None and pid == primary_wechat_pid)
-            or comm in {"wechat", "weixin"}
-            or "/opt/wechat/wechat" in cmd_text
-        ):
+        elif is_primary_wx and include_primary_wechat:
             prioritized.append((2, pid))
             seen_pids.add(pid)
 
-    if primary_wechat_pid and primary_wechat_pid > 0 and primary_wechat_pid not in seen_pids:
+    if (
+        include_primary_wechat
+        and primary_wechat_pid
+        and primary_wechat_pid > 0
+        and primary_wechat_pid not in seen_pids
+    ):
         prioritized.append((2, int(primary_wechat_pid)))
 
     prioritized.sort(key=lambda item: (item[0], -item[1]))
@@ -460,11 +565,44 @@ def _try_extract_direct_video_keystream(
     return None
 
 
+def _scrub_text_runs_for_binary_probe(buf: bytes) -> bytes:
+    """Zero out printable ASCII (`>=20B`) and UTF-16LE (`>=32B`) text spans so URLs never trigger bogus binary seeds."""
+    scrubbed = _ASCII_PRINTABLE_RUN_RE.sub(lambda m: b"\x00" * (m.end() - m.start()), buf)
+    return _UTF16LE_PRINTABLE_RUN_RE.sub(lambda m: b"\x00" * (m.end() - m.start()), scrubbed)
+
+
+def _is_chat_xml_copy_without_key(win: bytes) -> bool:
+    """Return True if `win` is an ASCII or UTF-16LE `<finderFeed>`/`<mediaList>` XML copy lacking any key tag."""
+    win_low = win.lower()
+    if any(tag in win_low for tag in (b"finderfeed>", b"<medialist>", b"</medialist>", b"</media>")):
+        if not any(k in win_low for k in (b"decode", b"seed", b"enckey")):
+            return True
+    if any(tag in win_low for tag in _UTF16LE_XML_NOISE_TAGS):
+        if not any(k in win_low for k in _UTF16LE_KEY_HINTS):
+            return True
+    return False
+
+
+def _bare_number_tier(win: bytes, start: int, end: int) -> int:
+    """Prioritize Protobuf length-prefixed, V8 `SeqOneByteString` uint32-prefixed, and delimiter-quoted seeds."""
+    tok_len = end - start
+    if start >= 2 and win[start - 1] == tok_len:
+        return 0
+    if start >= 4 and struct.unpack_from("<I", win, start - 4)[0] == tok_len:
+        return 0
+    prev_b = win[start - 1 : start] if start > 0 else b""
+    next_b = win[end : end + 1]
+    if prev_b in (b'"', b"'", b">") and next_b in (b'"', b"'", b"<", b",", b"}"):
+        return 0
+    return 1
+
+
 def scan_proc_for_channels_key(
     enc_head: bytes,
     *,
     proc_root: Path = Path("/proc"),
     primary_wechat_pid: int | None = None,
+    include_primary_wechat: bool = True,
     raw_url: str = "",
     md5: str = "",
     object_id: str = "",
@@ -475,7 +613,7 @@ def scan_proc_for_channels_key(
     height: int = 0,
     duration_sec: float = 0.0,
     chunk_size: int = 4 * 1024 * 1024,
-    window_bytes: int = 1536,
+    window_bytes: int = 8192,
     max_candidates: int = 1000,
     max_tagged_candidates: int = 1000,
     stats_out: dict[str, Any] | None = None,
@@ -487,7 +625,11 @@ def scan_proc_for_channels_key(
     if len(enc_head) < 12:
         return None
 
-    pids = discover_channels_pids(proc_root, primary_wechat_pid=primary_wechat_pid)
+    pids = discover_channels_pids(
+        proc_root,
+        primary_wechat_pid=primary_wechat_pid,
+        include_primary_wechat=include_primary_wechat,
+    )
     if not pids:
         if stats_out is not None:
             stats_out.update({"pids": [], "elapsed_ms": 0})
@@ -506,11 +648,14 @@ def scan_proc_for_channels_key(
     tested: set[int] = set(ignored_u64s)
     tagged_evals = 0
     anchor_evals = 0
+    pid_anchor_evals = 0
     bytes_read_total = 0
     regions_scanned = 0
     regions_skipped_zero_rss = 0
     total_rss_kb_seen = 0
-    overlap = max(256, int(window_bytes))
+    eff_win = max(512, int(window_bytes))
+    back_win = min(4096, eff_win)
+    overlap = max(512, min(eff_win + 512, 16384))
     eff_chunk = max(65536, int(chunk_size))
 
     def _record_stats() -> None:
@@ -539,16 +684,17 @@ def scan_proc_for_channels_key(
         return None
 
     def _check_anchor_seed(cand_u64: int | None) -> str | None:
-        nonlocal anchor_evals
-        if cand_u64 is None or cand_u64 in tested or anchor_evals >= max_candidates:
+        nonlocal anchor_evals, pid_anchor_evals
+        if cand_u64 is None or cand_u64 in tested or pid_anchor_evals >= max_candidates:
             return None
         tested.add(cand_u64)
         anchor_evals += 1
+        pid_anchor_evals += 1
         if verify_isaac64_seed(enc_head, cand_u64, is_video=is_video):
             return str(cand_u64)
         return None
 
-    def _scan_anchor_window(win: bytes, anchor_offset_in_win: int) -> str | None:
+    def _scan_anchor_window(win: bytes, anchor_offsets_in_win: list[int]) -> str | None:
         for m in _ASCII_TAGGED_KEY_RE.finditer(win):
             hit = _check_tagged_seed(parse_isaac64_seed_u64(m.group(1).decode("ascii", errors="ignore")))
             if hit is not None:
@@ -558,46 +704,58 @@ def scan_proc_for_channels_key(
             if hit is not None:
                 return hit
 
-        if anchor_evals >= max_candidates:
+        if pid_anchor_evals >= max_candidates:
             return None
 
-        # Skip chat `<finderFeed>` SQLite/UI XML copies that lack any `decode` tag
-        win_low = win.lower()
-        if b"finderfeed>" in win_low and b"decode" not in win_low:
+        if _is_chat_xml_copy_without_key(win):
             return None
 
-        # Order bare ASCII/UTF-16LE numbers by byte distance to the anchor and cap to 32 per window
-        bare_candidates: list[tuple[int, int]] = []
+        # Order bare ASCII/UTF-16LE numbers by structural priority (Protobuf/V8/JSON-quoted first) then distance
+        bare_candidates: list[tuple[int, int, int]] = []
         for m in _ASCII_BARE_NUM_RE.finditer(win):
             u = parse_isaac64_seed_u64(m.group(0).decode("ascii", errors="ignore"))
             if u is not None and u not in tested:
-                bare_candidates.append((abs(m.start() - anchor_offset_in_win), u))
+                dist = min(abs(m.start() - a_off) for a_off in anchor_offsets_in_win)
+                tier = _bare_number_tier(win, m.start(), m.end())
+                bare_candidates.append((tier, dist, u))
         for m in _UTF16LE_BARE_NUM_RE.finditer(win):
             u = parse_isaac64_seed_u64(_decode_utf16le_digits(m.group(0)))
             if u is not None and u not in tested:
-                bare_candidates.append((abs(m.start() - anchor_offset_in_win), u))
-        bare_candidates.sort(key=lambda pair: pair[0])
-        for _dist, u in bare_candidates[:32]:
+                dist = min(abs(m.start() - a_off) for a_off in anchor_offsets_in_win)
+                bare_candidates.append((1, dist, u))
+        bare_candidates.sort(key=lambda item: (item[0], item[1]))
+        for _tier, _dist, u in bare_candidates[:40]:
             hit = _check_anchor_seed(u)
             if hit is not None:
                 return hit
 
-        # Tight `±256` byte binary neighborhood for Protobuf varints, V8 HeapNumbers, and uint64 fields
-        b0 = max(0, anchor_offset_in_win - 256)
-        b1 = min(len(win), anchor_offset_in_win + 256)
-        tight_bin = win[b0:b1]
-        for u in _iter_protobuf_varint_u64s(tight_bin, limit=20):
-            hit = _check_anchor_seed(u)
-            if hit is not None:
-                return hit
-        for u in _iter_binary_numeric_u64s(tight_bin, limit=24):
-            hit = _check_anchor_seed(u)
-            if hit is not None:
-                return hit
+        # Tight `±256` byte binary neighborhood per anchor with ASCII/UTF-16LE URL runs scrubbed out
+        seen_b_ranges: list[tuple[int, int]] = []
+        for a_off in anchor_offsets_in_win:
+            b0 = max(0, a_off - 256)
+            b1 = min(len(win), a_off + 256)
+            if seen_b_ranges and b0 <= seen_b_ranges[-1][1]:
+                seen_b_ranges[-1] = (seen_b_ranges[-1][0], max(seen_b_ranges[-1][1], b1))
+            else:
+                seen_b_ranges.append((b0, b1))
+
+        for b0, b1 in seen_b_ranges:
+            tight_bin = _scrub_text_runs_for_binary_probe(win[b0:b1])
+            if not any(tight_bin):
+                continue
+            for u in _iter_protobuf_varint_u64s(tight_bin, limit=20):
+                hit = _check_anchor_seed(u)
+                if hit is not None:
+                    return hit
+            for u in _iter_binary_numeric_u64s(tight_bin, limit=24):
+                hit = _check_anchor_seed(u)
+                if hit is not None:
+                    return hit
         return None
 
     root = Path(proc_root)
     for pid in pids:
+        pid_anchor_evals = 0
         pid_dir = root / str(pid)
         regions_with_rss, pid_rss_kb, pid_skipped = _parse_candidate_regions_with_smaps(pid_dir)
         total_rss_kb_seen += pid_rss_kb
@@ -612,107 +770,110 @@ def scan_proc_for_channels_key(
             mem_fd = os.open(str(mem_path), open_flags)
             for region, rss_kb in regions_with_rss:
                 regions_scanned += 1
-                present_chunks: set[int] | None = None
-                region_end = region.end
-                if region.size >= _HUGE_VMA_THRESHOLD:
-                    present_chunks = _load_pagemap_present_chunks(
-                        pid_dir,
-                        region,
-                        eff_chunk,
-                        has_known_rss=bool(rss_kb and rss_kb > 0),
-                    )
-                    if present_chunks is None:
-                        region_end = min(region.end, region.start + _MAX_HUGE_VMA_FALLBACK_SCAN)
+                spans = _resolve_region_scan_spans(pid_dir, region, rss_kb=rss_kb)
+                for span_start, span_end in spans:
+                    addr = span_start
+                    while addr < span_end:
+                        to_read = min(eff_chunk, span_end - addr)
+                        try:
+                            os.lseek(mem_fd, addr, os.SEEK_SET)
+                            chunk = os.read(mem_fd, to_read)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        bytes_read_total += len(chunk)
 
-                addr = region.start
-                while addr < region_end:
-                    if present_chunks is not None:
-                        aligned_chunk_addr = region.start + ((addr - region.start) // eff_chunk) * eff_chunk
-                        if aligned_chunk_addr not in present_chunks:
-                            next_aligned = aligned_chunk_addr + eff_chunk
-                            addr = max(addr + 1, next_aligned)
-                            continue
-
-                    to_read = min(eff_chunk, region_end - addr)
-                    try:
-                        os.lseek(mem_fd, addr, os.SEEK_SET)
-                        chunk = os.read(mem_fd, to_read)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    bytes_read_total += len(chunk)
-
-                    active, active_off = _trim_zero_64k_edges(chunk)
-                    if active:
-                        # 1. Immediate high-precision tagged `decode_key` / `\"decode_key\"` / `seed` literals
-                        if tagged_evals < max_tagged_candidates:
-                            for m in _ASCII_TAGGED_KEY_RE.finditer(active):
-                                found = _check_tagged_seed(
-                                    parse_isaac64_seed_u64(m.group(1).decode("ascii", errors="ignore"))
-                                )
-                                if found is not None:
-                                    _record_stats()
-                                    logger.info(
-                                        "Recovered Channels decode_key via tagged literal (pid=%d, stats=%s)",
-                                        pid,
-                                        stats_out,
+                        active, active_off = _trim_zero_64k_edges(chunk)
+                        if active:
+                            # 1. Immediate high-precision tagged `decode_key` / `\"decode_key\"` / `seed` literals
+                            if tagged_evals < max_tagged_candidates:
+                                for m in _ASCII_TAGGED_KEY_RE.finditer(active):
+                                    found = _check_tagged_seed(
+                                        parse_isaac64_seed_u64(m.group(1).decode("ascii", errors="ignore"))
                                     )
-                                    return found
-                            for u in _iter_utf16le_tagged_seeds(active):
-                                found = _check_tagged_seed(u)
-                                if found is not None:
-                                    _record_stats()
-                                    logger.info(
-                                        "Recovered Channels decode_key via UTF-16LE tagged literal (pid=%d, stats=%s)",
-                                        pid,
-                                        stats_out,
-                                    )
-                                    return found
-
-                        # 2. Anchor-proximity window scan (`md5`, `encfilekey`, `objectId`, `251/20302/stodownload`)
-                        if anchor_evals < max_candidates:
-                            for anchor in anchors:
-                                pos = 0
-                                while True:
-                                    idx = active.find(anchor, pos)
-                                    if idx == -1:
-                                        break
-                                    pos = idx + len(anchor)
-                                    w0 = max(0, idx - window_bytes)
-                                    w1 = min(len(active), idx + len(anchor) + window_bytes)
-                                    found = _scan_anchor_window(active[w0:w1], idx - w0)
                                     if found is not None:
                                         _record_stats()
                                         logger.info(
-                                            "Recovered Channels decode_key via anchor proximity (pid=%d, stats=%s)",
+                                            "Recovered Channels decode_key via tagged literal (pid=%d, stats=%s)",
+                                            pid,
+                                            stats_out,
+                                        )
+                                        return found
+                                for u in _iter_utf16le_tagged_seeds(active):
+                                    found = _check_tagged_seed(u)
+                                    if found is not None:
+                                        _record_stats()
+                                        logger.info(
+                                            "Recovered Channels decode_key via UTF-16LE tagged literal (pid=%d, stats=%s)",
                                             pid,
                                             stats_out,
                                         )
                                         return found
 
-                        # 3. Direct 131,072-byte ISAAC-64 keystream buffer (`Uint8Array` or WASM `WxIsaac64`)
-                        if is_video:
-                            raw_ks = _try_extract_direct_video_keystream(
-                                mem_fd,
-                                chunk_base_addr=addr,
-                                active_slice=active,
-                                active_offset=active_off,
-                                enc_head=enc_head,
-                            )
-                            if raw_ks is not None:
-                                _record_stats()
-                                logger.info(
-                                    "Recovered Channels 128 KiB ISAAC-64 keystream directly from memory (pid=%d, stats=%s)",
-                                    pid,
-                                    stats_out,
-                                )
-                                return raw_ks
+                            # 2. Deduplicated 8 KiB anchor-proximity windows (`md5`, `encfilekey`, `objectId`, `stodownload`)
+                            if pid_anchor_evals < max_candidates and anchors:
+                                raw_hits: list[tuple[int, int, int]] = []
+                                act_len = len(active)
+                                for anchor in anchors:
+                                    pos = 0
+                                    a_len = len(anchor)
+                                    while True:
+                                        idx = active.find(anchor, pos)
+                                        if idx == -1:
+                                            break
+                                        pos = idx + a_len
+                                        w0 = max(0, idx - back_win)
+                                        w1 = min(act_len, idx + a_len + eff_win)
+                                        raw_hits.append((w0, w1, idx))
 
-                    if addr + len(chunk) >= region_end:
-                        break
-                    step = max(1, len(chunk) - overlap)
-                    addr += step
+                                if raw_hits:
+                                    raw_hits.sort(key=lambda item: item[0])
+                                    merged_wins: list[tuple[int, int, list[int]]] = []
+                                    for w0, w1, a_idx in raw_hits:
+                                        if merged_wins and w0 <= merged_wins[-1][1]:
+                                            prev_w0, prev_w1, prev_offs = merged_wins[-1]
+                                            prev_offs.append(a_idx)
+                                            merged_wins[-1] = (prev_w0, max(prev_w1, w1), prev_offs)
+                                        else:
+                                            merged_wins.append((w0, w1, [a_idx]))
+
+                                    for w0, w1, abs_offs in merged_wins:
+                                        if pid_anchor_evals >= max_candidates:
+                                            break
+                                        rel_offs = [off - w0 for off in abs_offs]
+                                        found = _scan_anchor_window(active[w0:w1], rel_offs)
+                                        if found is not None:
+                                            _record_stats()
+                                            logger.info(
+                                                "Recovered Channels decode_key via anchor proximity (pid=%d, stats=%s)",
+                                                pid,
+                                                stats_out,
+                                            )
+                                            return found
+
+                            # 3. Direct 131,072-byte ISAAC-64 keystream buffer (`Uint8Array` or WASM `WxIsaac64`)
+                            if is_video:
+                                raw_ks = _try_extract_direct_video_keystream(
+                                    mem_fd,
+                                    chunk_base_addr=addr,
+                                    active_slice=active,
+                                    active_offset=active_off,
+                                    enc_head=enc_head,
+                                )
+                                if raw_ks is not None:
+                                    _record_stats()
+                                    logger.info(
+                                        "Recovered Channels 128 KiB ISAAC-64 keystream directly from memory (pid=%d, stats=%s)",
+                                        pid,
+                                        stats_out,
+                                    )
+                                    return raw_ks
+
+                        if addr + len(chunk) >= span_end:
+                            break
+                        step = max(1, len(chunk) - overlap)
+                        addr += step
         except OSError:
             continue
         finally:

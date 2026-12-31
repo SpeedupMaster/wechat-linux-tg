@@ -3772,27 +3772,52 @@ class UIQueue:
         matched_control = ""
         preview_controls: list[str] = []
 
+        async def _probe_media_landed(*, force_original: bool = True) -> dict[str, Any] | None:
+            if not callable(wait_land_fn):
+                return None
+            if force_original:
+                try:
+                    return await wait_land_fn(
+                        clean_tid,
+                        msg_uid=clean_uid,
+                        svr_id=clean_svr,
+                        timeout=0.0,
+                        require_original=True,
+                        min_better_than_size=baseline_size,
+                    )
+                except TypeError:
+                    pass
+            return await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
+
         async def _open_preview_and_click_original() -> None:
             nonlocal button_clicked, preview_opened, trigger_method, matched_control, preview_controls
             await self._x11.click(coords[0], coords[1], button=1)
-            wait_budget = max(0.60, self._switch_settle_sec * 10.0) if self._switch_settle_sec > 0 else 0.0
+            open_wait_budget = min(2.4, max(0.60, self._switch_settle_sec * 6.0)) if self._switch_settle_sec > 0 else 0.0
+            post_open_budget = min(1.20, max(0.25, self._switch_settle_sec * 5.0)) if self._switch_settle_sec > 0 else 0.0
             poll_step = min(0.08, max(0.01, self._switch_settle_sec)) if self._switch_settle_sec > 0 else 0.0
-            deadline = time.monotonic() + wait_budget
+            deadline = time.monotonic() + open_wait_budget
 
             if poll_step > 0:
-                await self._settle(min(wait_budget, max(0.12, min(self._switch_settle_sec, 0.22))))
+                await self._settle(min(open_wait_budget, max(0.12, min(self._switch_settle_sec, 0.22))))
 
             preview_root: AtspiNode | None = None
             orig_btn: AtspiNode | None = None
             hovered_preview = False
+            preview_opened_at: float | None = None
             while True:
                 preview_root = await self._get_root()
                 self._guard_no_exit_confirm(preview_root)
                 preview_win = find_media_preview_window(preview_root)
                 if preview_win is not None:
                     preview_opened = True
+                    if preview_opened_at is None:
+                        preview_opened_at = time.monotonic()
+                        deadline = min(deadline, preview_opened_at + post_open_budget)
                     orig_btn = find_media_preview_original_button(preview_root)
                     if orig_btn is not None:
+                        break
+                    landed_now = await _probe_media_landed(force_original=True)
+                    if landed_now is not None and bool(landed_now.get("is_original", False)):
                         break
                     if not hovered_preview and preview_win.has_bounds:
                         hovered_preview = True
@@ -3870,23 +3895,26 @@ class UIQueue:
                 # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
                 await _open_preview_and_click_original()
                 if not button_clicked:
-                    if preview_opened and self._switch_settle_sec > 0:
-                        await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
-                    await _try_context_menu_download(
-                        (
-                            "查看原图",
-                            "查看原圖",
-                            "原图",
-                            "下载",
-                            "view full image",
-                            "full image",
-                            "view original image",
-                            "view original",
-                            "original image",
-                            "download",
-                        ),
-                        settle_after_dismiss=False,
-                    )
+                    post_preview_hit = await _probe_media_landed(force_original=True)
+                    orig_already_landed = bool(post_preview_hit and post_preview_hit.get("is_original", False))
+                    if not orig_already_landed:
+                        if preview_opened and self._switch_settle_sec > 0:
+                            await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
+                        await _try_context_menu_download(
+                            (
+                                "查看原图",
+                                "查看原圖",
+                                "原图",
+                                "下载",
+                                "view full image",
+                                "full image",
+                                "view original image",
+                                "view original",
+                                "original image",
+                                "download",
+                            ),
+                            settle_after_dismiss=False,
+                        )
             else:
                 if not await _try_context_menu_download(
                     ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
@@ -3898,14 +3926,13 @@ class UIQueue:
 
         after_size = baseline_size
         immediate_file_changed = False
-        if callable(wait_land_fn):
-            after_hit = await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
-            if after_hit is not None:
-                after_size = int(after_hit.get("size") or 0)
-                if after_size > baseline_size or (
-                    bool(after_hit.get("is_original", False)) and baseline_quality != "original"
-                ):
-                    immediate_file_changed = True
+        after_hit = await _probe_media_landed(force_original=True)
+        if after_hit is not None:
+            after_size = int(after_hit.get("size") or 0)
+            if after_size > baseline_size or (
+                bool(after_hit.get("is_original", False)) and baseline_quality != "original"
+            ):
+                immediate_file_changed = True
 
         logger.info(
             "Media download UI action complete: local_id=%d msg_type=%s method=%s preview_opened=%s preview_controls=%s button_clicked=%s matched=%r baseline_size=%d immediate_after_size=%d",
@@ -3990,14 +4017,21 @@ class UIQueue:
         *,
         msg_uid: str = "",
         svr_id: str = "",
-        scan_fn: Callable[[], str | bytes | None],
-        timeout_sec: float = 4.5,
+        scan_fn: Callable[..., str | bytes | None],
+        timeout_sec: float = 8.5,
         poll_interval_sec: float = 0.35,
         skip_initial_scan: bool = False,
     ) -> str | bytes | None:
         """Zero-injection UI fallback: click a visible Channels card to populate WeChatAppEx memory, scan `/proc`, and close viewer."""
+
+        def _invoke_scan(include_primary: bool) -> str | bytes | None:
+            try:
+                return scan_fn(include_primary_wechat=include_primary)
+            except TypeError:
+                return scan_fn()
+
         if not skip_initial_scan:
-            found = await asyncio.to_thread(scan_fn)
+            found = await asyncio.to_thread(_invoke_scan, False)
             if found:
                 return found
 
@@ -4007,7 +4041,7 @@ class UIQueue:
         if not clean_tid and clean_uid and ":" in clean_uid:
             clean_tid = clean_uid.rpartition(":")[0]
         if not clean_tid or (not clean_uid and not clean_svr):
-            return None
+            return await asyncio.to_thread(_invoke_scan, True)
 
         if not self._wechat_running_fn() or self._voip_active_fn():
             logger.info(
@@ -4016,17 +4050,17 @@ class UIQueue:
                 self._wechat_running_fn(),
                 self._voip_active_fn(),
             )
-            return None
+            return await asyncio.to_thread(_invoke_scan, True)
         if await self._get_active_voip_bounds() is not None:
             logger.info("Skipping Channels UI decode_key recovery for %s: VoIP window active", clean_uid or clean_svr)
-            return None
+            return await asyncio.to_thread(_invoke_scan, True)
 
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
         if not callable(inspect_fn):
-            return None
+            return await asyncio.to_thread(_invoke_scan, True)
         meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
         if not isinstance(meta, dict):
-            return None
+            return await asyncio.to_thread(_invoke_scan, True)
 
         side_offset = int(meta.get("side_offset") or 0)
         total_offset = int(meta.get("total_offset") or 0)
@@ -4037,7 +4071,7 @@ class UIQueue:
                 total_offset,
                 side_offset,
             )
-            return None
+            return await asyncio.to_thread(_invoke_scan, True)
 
         enqueued_at = time.monotonic()
         return await self._recover_channels_decode_key_locked(
@@ -4059,14 +4093,20 @@ class UIQueue:
         clean_uid: str,
         clean_svr: str,
         inspect_fn: Callable[..., dict[str, Any] | None],
-        scan_fn: Callable[[], str | bytes | None],
+        scan_fn: Callable[..., str | bytes | None],
         timeout_sec: float,
         poll_interval_sec: float,
         enqueued_at: float,
     ) -> str | bytes | None:
-        # Only re-run passive scan before clicking if another UI op held the lock for >= 0.25s
+        def _invoke_scan(include_primary: bool) -> str | bytes | None:
+            try:
+                return scan_fn(include_primary_wechat=include_primary)
+            except TypeError:
+                return scan_fn()
+
+        # Only re-run fast helper passive scan before clicking if another UI op held the lock for >= 0.25s
         if (time.monotonic() - enqueued_at) >= 0.25:
-            found = await asyncio.to_thread(scan_fn)
+            found = await asyncio.to_thread(_invoke_scan, False)
             if found:
                 return found
 
@@ -4172,12 +4212,20 @@ class UIQueue:
             await self._x11.click(coords[0], coords[1], button=1)
             click_t0 = time.monotonic()
             deadline = click_t0 + timeout_sec
+            max_deadline = click_t0 + max(timeout_sec, 11.5)
             if self._switch_settle_sec > 0:
                 await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
 
             tried_upper_click = False
+            viewer_opened_at: float | None = None
             while True:
-                found = await asyncio.to_thread(scan_fn)
+                cur_wins = await self._list_visible_x11_windows()
+                if viewer_opened_at is None and bool(set(cur_wins) - set(before_wins)):
+                    viewer_opened_at = time.monotonic()
+                    if timeout_sec >= 4.0:
+                        deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
+
+                found = await asyncio.to_thread(_invoke_scan, False)
                 if found:
                     logger.info(
                         "Channels UI open-scan-close recovered key for %s (locator=%s, coords=%s, stats=%s)",
@@ -4190,30 +4238,41 @@ class UIQueue:
 
                 now = time.monotonic()
                 if (
-                    not tried_upper_click
+                    viewer_opened_at is None
+                    and not tried_upper_click
                     and self._switch_settle_sec > 0
                     and (now - click_t0) >= 1.1
                     and (coords[1] - 42) >= max(40, viewport[1] + 20)
                 ):
-                    cur_wins = await self._list_visible_x11_windows()
-                    if set(cur_wins) <= set(before_wins):
-                        tried_upper_click = True
-                        upper_pt = await self._resolve_safe_node_or_point_coords(
-                            None, (coords[0], coords[1] - 42)
-                        )
-                        if upper_pt is not None:
-                            await self._x11.click(upper_pt[0], upper_pt[1], button=1)
+                    tried_upper_click = True
+                    upper_pt = await self._resolve_safe_node_or_point_coords(
+                        None, (coords[0], coords[1] - 42)
+                    )
+                    if upper_pt is not None:
+                        await self._x11.click(upper_pt[0], upper_pt[1], button=1)
 
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 await asyncio.sleep(min(poll_interval_sec, rem))
 
+            # Guaranteed final scan including main WeChat process before closing the viewer window
+            found = await asyncio.to_thread(_invoke_scan, True)
+            if found:
+                logger.info(
+                    "Channels UI open-scan-close recovered key on final pass for %s (locator=%s, coords=%s, stats=%s)",
+                    clean_uid or clean_svr,
+                    locator_kind,
+                    coords,
+                    getattr(scan_fn, "last_stats", None),
+                )
+                return found
+
             after_wins = await self._list_visible_x11_windows()
             logger.warning(
                 "Channels UI open-scan-close timed out after %.1fs without decode_key for %s "
                 "(locator=%s, coords=%s, before_wins=%s, after_wins=%s, scan_stats=%s)",
-                timeout_sec,
+                time.monotonic() - click_t0,
                 clean_uid or clean_svr,
                 locator_kind,
                 coords,

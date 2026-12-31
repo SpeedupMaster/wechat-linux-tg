@@ -499,11 +499,18 @@ class BridgeCore(
     async def handle_event(self, event: dict[str, Any], *, from_outbox: bool = False) -> None:
         ev_type = str(event.get("type") or "")
         ev_id = event.get("id") if isinstance(event.get("id"), int) else None
+        raw_sub_mono = event.get("_submitted_mono")
+        submitted_mono = float(raw_sub_mono) if isinstance(raw_sub_mono, (int, float)) else None
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
 
         try:
             if ev_type == "message.created":
-                await self._handle_message_created(data, from_outbox=from_outbox, ev_id=ev_id)
+                await self._handle_message_created(
+                    data,
+                    from_outbox=from_outbox,
+                    ev_id=ev_id,
+                    submitted_mono=submitted_mono,
+                )
             elif ev_type == "message.revoked":
                 await self._handle_message_revoked(data)
             elif ev_type == "contact.updated":
@@ -566,6 +573,7 @@ class BridgeCore(
         *,
         from_outbox: bool = False,
         ev_id: int | None = None,
+        submitted_mono: float | None = None,
     ) -> None:
         thread_id = str(data.get("thread_id") or "").strip()
         if not thread_id or self.is_skipped_thread(thread_id):
@@ -641,8 +649,15 @@ class BridgeCore(
             and not quote
             and (data.get("media") or {}).get("available", True)
         ):
-            await self._enqueue_album_item(thread_id, tg_chat, tg_topic, data, ev_id=ev_id)
-            return
+            already_aged_alone = bool(
+                submitted_mono is not None
+                and thread_id not in self._album_buffers
+                and (time.monotonic() - float(submitted_mono)) >= float(self.config.album_window_sec)
+                and not self._dispatcher.has_queued_events_for_thread(thread_id)
+            )
+            if not already_aged_alone:
+                await self._enqueue_album_item(thread_id, tg_chat, tg_topic, data, ev_id=ev_id)
+                return
 
         # Flush or await any pending/in-flight album for this thread before sending a non-album message to keep FIFO
         if thread_id in self._album_buffers or thread_id in self._album_flush_locks:

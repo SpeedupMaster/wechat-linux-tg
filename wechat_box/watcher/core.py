@@ -2128,12 +2128,13 @@ class DBWatcher:
 
             last_scan_stats: dict[str, Any] = {}
 
-            def _scan_once() -> str | bytes | None:
+            def _scan_once(*, include_primary_wechat: bool = True) -> str | bytes | None:
                 primary_pid = self._wechat_pid_fn() if callable(self._wechat_pid_fn) else None
                 return scan_proc_for_channels_key(
                     enc_head,
                     proc_root=self._proc_root,
                     primary_wechat_pid=primary_pid,
+                    include_primary_wechat=include_primary_wechat,
                     raw_url=raw_url,
                     md5=item_md5,
                     object_id=object_id,
@@ -2147,8 +2148,9 @@ class DBWatcher:
                 )
 
             _scan_once.last_stats = last_scan_stats  # type: ignore[attr-defined]
-            found = await asyncio.to_thread(_scan_once)
-            if not found and norm_tier == "full" and callable(self._channels_ui_key_recover_fn):
+            has_ui_recover = bool(norm_tier == "full" and callable(self._channels_ui_key_recover_fn))
+            found = await asyncio.to_thread(_scan_once, include_primary_wechat=not has_ui_recover)
+            if not found and has_ui_recover and callable(self._channels_ui_key_recover_fn):
                 try:
                     found = await self._channels_ui_key_recover_fn(
                         thread_id,
