@@ -927,3 +927,244 @@ def test_english_logout_confirm_dialog_detected_and_not_misclassified() -> None:
     )
     assert detect_exit_confirm_dialog(zh_confirm) is True
     assert detect_logout_reason(zh_confirm) == ""
+
+
+def test_phone_call_on_another_device_banner_not_misclassified_as_kicked() -> None:
+    """Answering a call on mobile shows 'You are on a call on another device.' in main chat — must stay online."""
+    from wechat_box.ui.locators_chat import (
+        detect_login_state,
+        detect_logout_reason,
+        find_logout_notice_dismiss_button,
+    )
+
+    # 1. Exact reported English WeChat 4.x banner inside main chat window
+    en_call_banner_app = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 1322),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 1280, 1322),
+                states=frozenset({"visible", "showing", "active"}),
+                children=[
+                    AtspiNode(
+                        role="entry",
+                        name="Search",
+                        bounds=(80, 24, 200, 28),
+                        states=frozenset({"visible", "editable"}),
+                    ),
+                    AtspiNode(role="label", name="宝子", bounds=(320, 24, 120, 28)),
+                    AtspiNode(
+                        role="panel",
+                        name="",
+                        bounds=(301, 64, 978, 44),
+                        children=[
+                            AtspiNode(
+                                role="label",
+                                name="You are on a call on another device.",
+                                bounds=(320, 74, 280, 24),
+                            ),
+                            AtspiNode(role="push button", name="Switch", bounds=(610, 72, 68, 28)),
+                        ],
+                    ),
+                    AtspiNode(
+                        role="text",
+                        name="Input",
+                        bounds=(340, 1190, 900, 110),
+                        states=frozenset({"visible", "editable"}),
+                    ),
+                ],
+            )
+        ],
+    )
+    assert detect_logout_reason(en_call_banner_app) == ""
+    assert detect_login_state(en_call_banner_app, wechat_running=True) == "online"
+
+    # 2. Chinese equivalent call-on-another-device banner inside main chat window
+    zh_call_banner_app = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="微信",
+                bounds=(0, 0, 1280, 800),
+                states=frozenset({"visible", "showing", "active"}),
+                children=[
+                    AtspiNode(
+                        role="entry",
+                        name="搜索",
+                        bounds=(80, 24, 200, 28),
+                        states=frozenset({"visible", "editable"}),
+                    ),
+                    AtspiNode(role="label", name="宝子", bounds=(320, 24, 120, 28)),
+                    AtspiNode(role="label", name="你正在另一台设备上通话", bounds=(320, 74, 240, 24)),
+                    AtspiNode(role="push button", name="切换", bounds=(570, 72, 56, 28)),
+                    AtspiNode(
+                        role="text",
+                        name="输入",
+                        bounds=(340, 620, 820, 110),
+                        states=frozenset({"visible", "editable"}),
+                    ),
+                ],
+            )
+        ],
+    )
+    assert detect_logout_reason(zh_call_banner_app) == ""
+    assert detect_login_state(zh_call_banner_app, wechat_running=True) == "online"
+
+    # 3. Even standalone/floating call-on-another-device text without main workspace is NOT a kicked logout
+    standalone_en_banner = AtspiNode(
+        role="dialog",
+        name="Weixin",
+        bounds=(400, 80, 380, 60),
+        children=[
+            AtspiNode(role="label", name="You are on a call on another device.", bounds=(410, 95, 280, 24)),
+            AtspiNode(role="push button", name="Switch", bounds=(700, 92, 68, 28)),
+        ],
+    )
+    standalone_zh_banner = AtspiNode(
+        role="dialog",
+        name="微信",
+        bounds=(400, 80, 380, 60),
+        children=[
+            AtspiNode(role="label", name="你正在另一台设备上通话", bounds=(410, 95, 240, 24)),
+            AtspiNode(role="push button", name="切换", bounds=(660, 92, 56, 28)),
+        ],
+    )
+    assert detect_logout_reason(standalone_en_banner) == ""
+    assert detect_logout_reason(standalone_zh_banner) == ""
+
+    # 4. Chat messages / Moments content mentioning login/logout keywords must NOT spoof logout when online
+    chat_spoof_app = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 1280, 800),
+                children=[
+                    AtspiNode(
+                        role="entry",
+                        name="Search",
+                        bounds=(80, 24, 200, 28),
+                        states=frozenset({"visible", "editable"}),
+                    ),
+                    AtspiNode(
+                        role="list",
+                        name="Messages",
+                        bounds=(301, 81, 978, 520),
+                        children=[
+                            AtspiNode(
+                                role="list item",
+                                name="You have logged in to Weixin on another device.",
+                                bounds=(320, 200, 600, 40),
+                            ),
+                            AtspiNode(
+                                role="list item",
+                                name="已在手机上退出微信",
+                                bounds=(320, 260, 400, 40),
+                            ),
+                        ],
+                    ),
+                    AtspiNode(
+                        role="text",
+                        name="Input",
+                        bounds=(340, 620, 820, 110),
+                        states=frozenset({"visible", "editable"}),
+                    ),
+                ],
+            ),
+            AtspiNode(
+                role="frame",
+                name="Moments",
+                bounds=(100, 100, 540, 700),
+                children=[
+                    AtspiNode(role="label", name="你的账号在另一台电脑登录", bounds=(120, 200, 300, 30)),
+                ],
+            ),
+        ],
+    )
+    assert detect_logout_reason(chat_spoof_app) == ""
+    assert detect_login_state(chat_spoof_app, wechat_running=True) == "online"
+
+    # 5. Real English & Chinese kicked / signed-out modals floating over main workspace MUST still be detected
+    en_kicked_modal = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 1322),
+        children=[
+            en_call_banner_app.children[0],
+            AtspiNode(
+                role="dialog",
+                name="Weixin",
+                bounds=(430, 500, 420, 220),
+                states=frozenset({"visible", "showing", "active"}),
+                children=[
+                    AtspiNode(
+                        role="label",
+                        name="You have logged in to Weixin on another device.",
+                        bounds=(460, 540, 360, 60),
+                    ),
+                    AtspiNode(role="push button", name="OK", bounds=(580, 640, 110, 36)),
+                ],
+            ),
+        ],
+    )
+    assert detect_logout_reason(en_kicked_modal) == "kicked"
+    assert detect_login_state(en_kicked_modal, wechat_running=True) == "qr_ready"
+    dismiss_btn = find_logout_notice_dismiss_button(en_kicked_modal)
+    assert dismiss_btn is not None and dismiss_btn.display_text == "OK"
+
+    en_signed_out_modal = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 1322),
+        children=[
+            en_call_banner_app.children[0],
+            AtspiNode(
+                role="dialog",
+                name="Weixin",
+                bounds=(430, 500, 420, 220),
+                children=[
+                    AtspiNode(
+                        role="label",
+                        name="You have logged out of Weixin on your mobile device.",
+                        bounds=(460, 540, 360, 60),
+                    ),
+                    AtspiNode(role="push button", name="OK", bounds=(580, 640, 110, 36)),
+                ],
+            ),
+        ],
+    )
+    assert detect_logout_reason(en_signed_out_modal) == "signed_out"
+    assert detect_login_state(en_signed_out_modal, wechat_running=True) == "qr_ready"
+
+    # 6. Post-logout standalone login card (no main workspace) still reports kicked
+    post_logout_card = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(500, 200, 280, 370),
+                children=[
+                    AtspiNode(
+                        role="label",
+                        name="You have logged in to WeChat on another computer.",
+                        bounds=(520, 260, 240, 48),
+                    ),
+                    AtspiNode(role="push button", name="Log In", bounds=(560, 440, 160, 40)),
+                ],
+            )
+        ],
+    )
+    assert detect_logout_reason(post_logout_card) == "kicked"
+    assert detect_login_state(post_logout_card, wechat_running=True) == "qr_ready"

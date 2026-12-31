@@ -116,16 +116,47 @@ _CONFIRM_CANCEL_LABELS: tuple[str, ...] = (
 )
 
 _KICKED_LOGOUT_KEYWORDS: tuple[str, ...] = (
-    "另一台电脑",
-    "另一台设备",
+    "另一台电脑登录",
+    "另一台电脑上登录",
+    "另一台设备登录",
+    "另一台设备上登录",
+    "另一台電腦登入",
+    "另一台電腦上登入",
+    "另一台裝置登入",
+    "另一台裝置上登入",
     "其他设备登录",
+    "其他设备上登录",
     "其他电脑登录",
+    "其他电脑上登录",
+    "其他裝置登入",
+    "其他電腦登入",
     "已在别处登录",
     "在别处登录",
+    "已在別處登入",
+    "在別處登入",
     "logged in on another",
-    "another device",
-    "another computer",
+    "signed in on another",
 )
+
+_KICKED_OTHER_DEVICE_RE = re.compile(
+    r"(?:"
+    r"\b(?:log(?:ged|ging)?\s+in|sign(?:ed|ing)?\s+in|logged\s+out|signed\s+out)\b.*\banother\s+(?:device|computer|desktop|pc|mac|windows|linux)\b"
+    r"|"
+    r"\banother\s+(?:device|computer|desktop|pc|mac|windows|linux)\b.*\b(?:log(?:ged|ging)?\s+in|sign(?:ed|ing)?\s+in|logged\s+out|signed\s+out)\b"
+    r"|"
+    r"(?:另一台电脑|另一台设备|另一台電腦|另一台裝置|其他设备|其他电脑|其他裝置|其他電腦).*(?:登录|登入|下线|下線)"
+    r"|"
+    r"(?:登录|登入|下线|下線).*(?:另一台电脑|另一台设备|另一台電腦|另一台裝置|其他设备|其他电脑|其他裝置|其他電腦)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _matches_kicked_logout_texts(texts: Sequence[str]) -> bool:
+    """Return True iff visible texts describe an account takeover / login on another device."""
+    if _contains_any(texts, _KICKED_LOGOUT_KEYWORDS):
+        return True
+    return any(_KICKED_OTHER_DEVICE_RE.search(t) is not None for t in texts)
 
 _SIGNED_OUT_KEYWORDS: tuple[str, ...] = (
     "已退出微信",
@@ -716,7 +747,7 @@ def _is_standalone_voip_window(node: AtspiNode) -> bool:
     if (
         _contains_any(texts, _EXIT_CONFIRM_KEYWORDS)
         or _contains_any(texts, _SIGNED_OUT_KEYWORDS)
-        or _contains_any(texts, _KICKED_LOGOUT_KEYWORDS)
+        or _matches_kicked_logout_texts(texts)
         or _contains_any(texts, _PAYMENT_UNSUPPORTED_KEYWORDS)
         or _contains_any(texts, _PAYMENT_ALREADY_DONE_KEYWORDS)
     ):
@@ -813,7 +844,7 @@ def detect_exit_confirm_dialog(root: AtspiNode | None) -> bool:
         sub_texts = _collect_visible_texts(node)
         if not sub_texts:
             continue
-        if _contains_any(sub_texts, _SIGNED_OUT_KEYWORDS) or _contains_any(sub_texts, _KICKED_LOGOUT_KEYWORDS):
+        if _contains_any(sub_texts, _SIGNED_OUT_KEYWORDS) or _matches_kicked_logout_texts(sub_texts):
             continue
         if _contains_any(sub_texts, _EXIT_CONFIRM_KEYWORDS):
             return True
@@ -1233,6 +1264,32 @@ def detect_file_chooser_dialog(root: AtspiNode | None) -> bool:
     return False
 
 
+def _iter_logout_notice_scopes(root: AtspiNode) -> list[AtspiNode]:
+    """Return candidate containers that may host a sign-out or kicked-login notice.
+
+    When the main chat workspace is visible, inspect only non-workspace dialogs/alerts
+    or separate non-workspace windows so inline banners (e.g. 'You are on a call on
+    another device.') and chat/Moments content never spoof a logout. When no main
+    workspace is present (e.g. post-logout login card), inspect `root`.
+    """
+    if not _has_main_workspace_markers(root):
+        return [root]
+
+    voip_ids = _collect_voip_excluded_ids(root)
+    scopes: list[AtspiNode] = []
+    for node in root.iter_descendants(include_self=False):
+        if not node.is_visible or id(node) in voip_ids:
+            continue
+        if node.role not in {"dialog", "alert", "frame", "window"}:
+            continue
+        if node.role in {"frame", "window"} and node.name.strip().lower() in _MOMENTS_WINDOW_NAMES:
+            continue
+        if _has_main_workspace_markers(node):
+            continue
+        scopes.append(node)
+    return scopes
+
+
 def detect_logout_reason(root: AtspiNode | None) -> str:
     """Detect whether a sign-out or another-device takeover dialog is visible.
 
@@ -1240,8 +1297,12 @@ def detect_logout_reason(root: AtspiNode | None) -> str:
     """
     if root is None:
         return ""
-    texts = _collect_visible_texts(root)
-    if _contains_any(texts, _KICKED_LOGOUT_KEYWORDS):
+    texts: list[str] = []
+    for scope in _iter_logout_notice_scopes(root):
+        texts.extend(_collect_visible_texts(scope))
+    if not texts:
+        return ""
+    if _matches_kicked_logout_texts(texts):
         return "kicked"
     if _contains_any(texts, _SIGNED_OUT_KEYWORDS):
         return "signed_out"
@@ -1252,11 +1313,12 @@ def find_logout_notice_dismiss_button(root: AtspiNode | None) -> AtspiNode | Non
     """Locate a modal confirmation button ('确定' / 'OK') on a WeChat sign-out alert dialog."""
     if root is None:
         return None
-    for node in root.iter_descendants():
-        if not node.is_visible:
-            continue
-        if node.role in {"push button", "button"} and node.display_text.strip().lower() in _LOGOUT_DISMISS_LABELS:
-            return node
+    for scope in _iter_logout_notice_scopes(root):
+        for node in scope.iter_descendants():
+            if not node.is_visible:
+                continue
+            if node.role in {"push button", "button"} and node.display_text.strip().lower() in _LOGOUT_DISMISS_LABELS:
+                return node
     return None
 
 
