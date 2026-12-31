@@ -1,4 +1,86 @@
 # syntax=docker/dockerfile:1.7
+
+# Stage 1: Build purpose-built stripped FFmpeg for tg_bridge media/stickers/moments (~10 MB)
+# replacing the 135.5 MB mwader/static-ffmpeg bundle while keeping multi-arch support.
+FROM python:3.12-slim AS ffmpeg-builder
+
+ARG TARGETARCH
+ARG FFMPEG_VERSION="7.1.1"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Force static linkage of codec libraries shipping .a archives (libopus, libvpx, libmp3lame,
+# and libdav1d when available) while keeping system libc/libm/libz dynamic; if Debian omits
+# a static archive (e.g. libdav1d-dev ships shared only), stage its runtime .so.* (~1.5 MB).
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && EXTRA_PKGS="" \
+    && if [ "${ARCH}" = "amd64" ]; then EXTRA_PKGS="nasm"; fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+       ca-certificates \
+       curl \
+       gcc \
+       libc6-dev \
+       make \
+       pkg-config \
+       xz-utils \
+       zlib1g-dev \
+       libopus-dev \
+       libvpx-dev \
+       libmp3lame-dev \
+       libdav1d-dev \
+       ${EXTRA_PKGS} \
+    && mkdir -p /tmp/ffmpeg-src /out/ffmpeg-libs \
+    && for lib in opus vpx mp3lame dav1d; do \
+         if ls /usr/lib/*-linux-gnu/lib"${lib}".a >/dev/null 2>&1; then \
+           rm -f /usr/lib/*-linux-gnu/lib"${lib}".so; \
+         else \
+           (cd / && cp -a --parents usr/lib/*-linux-gnu/lib"${lib}".so.* /out/ffmpeg-libs/); \
+         fi; \
+       done \
+    && curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+         | tar -xJ --strip-components=1 -C /tmp/ffmpeg-src \
+    && cd /tmp/ffmpeg-src \
+    && (./configure \
+         --prefix=/usr/local \
+         --pkg-config-flags="--static" \
+         --enable-static \
+         --disable-shared \
+         --disable-everything \
+         --disable-debug \
+         --disable-doc \
+         --disable-network \
+         --disable-ffplay \
+         --disable-ffprobe \
+         --disable-avdevice \
+         --disable-postproc \
+         --enable-small \
+         --enable-ffmpeg \
+         --enable-avcodec \
+         --enable-avformat \
+         --enable-avfilter \
+         --enable-swscale \
+         --enable-swresample \
+         --enable-zlib \
+         --enable-libopus \
+         --enable-libvpx \
+         --enable-libmp3lame \
+         --enable-libdav1d \
+         --enable-protocol=file,pipe \
+         --enable-demuxer=aac,amr,apng,avi,flac,flv,gif,h264,hevc,image2,image2pipe,m4v,matroska,mjpeg,mov,mp3,mpegts,ogg,pcm_s16le,pcm_f32le,pcm_u8,rawvideo,wav \
+         --enable-muxer=adts,apng,gif,image2,image2pipe,ipod,matroska,mjpeg,mov,mp3,mp4,null,ogg,pcm_s16le,rawvideo,wav,webm \
+         --enable-decoder=aac,ac3,alac,amrnb,amrwb,apng,bmp,eac3,flac,gif,h264,hevc,libdav1d,libopus,libvpx_vp8,libvpx_vp9,mjpeg,mp3,mp3float,mpeg4,opus,pam,pcm_alaw,pcm_f32be,pcm_f32le,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,png,rawvideo,vorbis,vp8,vp9,webp \
+         --enable-encoder=aac,apng,gif,libmp3lame,libopus,libvpx_vp8,libvpx_vp9,mjpeg,pam,pcm_s16le,png,rawvideo \
+         --enable-parser=aac,av1,bmp,flac,gif,h264,hevc,mjpeg,mpegaudio,mpeg4video,opus,png,vorbis,vp8,vp9,webp \
+         --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb,null,vp9_superframe,vp9_superframe_split \
+         --enable-filter=abuffer,abuffersink,aformat,alphamerge,anull,aresample,atrim,buffer,buffersink,color,crop,format,fps,hflip,null,overlay,pad,palettegen,paletteuse,premultiply,rotate,scale,select,setpts,split,transpose,trim,unpremultiply,vflip \
+       || { tail -n 80 ffbuild/config.log >&2; exit 1; }) \
+    && make -j"$(nproc)" ffmpeg \
+    && strip --strip-unneeded ffmpeg \
+    && install -m 0755 ffmpeg /usr/local/bin/ffmpeg \
+    && ! ldd /usr/local/bin/ffmpeg | grep -Eq "lib(opus|vpx|mp3lame)\.so" \
+    && cd / && rm -rf /tmp/ffmpeg-src /var/lib/apt/lists/*
+
+# Stage 2: Build tg_bridge Python 3.12 virtualenv and strip DWARF debug info from C/C++/Rust .so wheels.
 FROM python:3.12-slim AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -25,8 +107,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        "segno>=1.6" \
        "pilk>=0.2.4" \
        "py-tgcalls>=3.0.1,<4" \
+    && rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so \
+    && find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} + \
     && rm -rf /var/lib/apt/lists/*
 
+# Stage 3: Minimal tg_bridge runtime.
 FROM python:3.12-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -35,14 +120,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MALLOC_ARENA_MAX=2 \
     PATH="/opt/venv/bin:${PATH}"
 
-# Static multi-arch FFmpeg binary only (tg_bridge never invokes ffprobe) + gifsicle & CJK/Emoji fonts.
-COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg
+# Purpose-built FFmpeg binary only (tg_bridge never invokes ffprobe) + any staged runtime codec .so.
+COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=ffmpeg-builder /out/ffmpeg-libs/ /
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-noto-color-emoji \
-    fonts-wqy-zenhei \
+    fonts-wqy-microhei \
     gifsicle \
+    && ldconfig \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -51,10 +138,17 @@ COPY tg_bridge /app/tg_bridge
 COPY config.example.toml /etc/wxbridge/config.example.toml
 
 RUN mkdir -p /app/data /run/wxbridge \
+    && ldd /usr/local/bin/ffmpeg >/dev/null && ! ldd /usr/local/bin/ffmpeg | grep -q "not found" \
     && ffmpeg -version >/dev/null \
-    && ffmpeg -encoders | grep -q libvpx-vp9 \
-    && ffmpeg -encoders | grep -q libopus \
-    && ffmpeg -decoders | grep -q hevc \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, curl_cffi, python_socks, telethon, pytgcalls, ntgcalls, rlottie_python, tg_bridge, tg_bridge.core, tg_bridge.stickers, tg_bridge.mem, tg_bridge.article, tg_bridge.xhs, tg_bridge.douyin, tg_bridge.bilibili; from telethon.network.connection.connection import Connection; from tg_bridge.config import parse_proxy_url; assert Connection._parse_proxy(**parse_proxy_url('socks5://127.0.0.1:1080')) is not None; from tg_bridge.cards import render_link_card; from tg_bridge.moments import load_moments_html_bytes; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None; assert len(load_moments_html_bytes()) > 100000"
+    && for enc in libvpx-vp9 libopus libmp3lame aac gif mjpeg pam png; do \
+         ffmpeg -hide_banner -encoders | grep -qE "[[:space:]]${enc}[[:space:]]" || { echo "Missing encoder: ${enc}" >&2; exit 1; }; \
+       done \
+    && for dec in hevc h264 libvpx-vp9 libdav1d; do \
+         ffmpeg -hide_banner -decoders | grep -qE "[[:space:]]${dec}[[:space:]]" || { echo "Missing decoder: ${dec}" >&2; exit 1; }; \
+       done \
+    && for flt in alphamerge palettegen paletteuse premultiply unpremultiply; do \
+         ffmpeg -hide_banner -filters | grep -qE "[[:space:]]${flt}[[:space:]]" || { echo "Missing filter: ${flt}" >&2; exit 1; }; \
+       done \
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import os, subprocess, tempfile, pilk, cryptg, curl_cffi, python_socks, telethon, pytgcalls, ntgcalls, rlottie_python, tg_bridge, tg_bridge.core, tg_bridge.stickers, tg_bridge.mem, tg_bridge.article, tg_bridge.xhs, tg_bridge.douyin, tg_bridge.bilibili; from telethon.network.connection.connection import Connection; from tg_bridge.config import parse_proxy_url; assert Connection._parse_proxy(**parse_proxy_url('socks5://127.0.0.1:1080')) is not None; from tg_bridge.cards import render_link_card; from tg_bridge.moments import load_moments_html_bytes; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None; assert len(load_moments_html_bytes()) > 100000; ogg = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 's16le', '-ar', '16000', '-ac', '1', '-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '24k', '-application', 'voip', '-f', 'ogg', 'pipe:1'], input=bytes(3200), capture_output=True, check=True).stdout; assert ogg.startswith(b'OggS') and len(ogg) > 64; wav = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', '-f', 'wav', 'pipe:1'], input=ogg, capture_output=True, check=True).stdout; assert wav.startswith(b'RIFF') and len(wav) > 100; td = tempfile.TemporaryDirectory(); gif_p = os.path.join(td.name, 's.gif'); webm_p = os.path.join(td.name, 's.webm'); f1 = bytes([255, 0, 0, 255]) * 128 + bytes([0, 0, 0, 0]) * 128; f2 = bytes([0, 255, 0, 255]) * 128 + bytes([0, 0, 255, 255]) * 128; subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '16x16', '-r', '10', '-i', 'pipe:0', '-vf', 'split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse', '-loop', '0', gif_p], input=f1 + f2, capture_output=True, check=True); gif_b = open(gif_p, 'rb').read(); assert gif_b.startswith(b'GIF8') and len(gif_b) > 32; subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', gif_p, '-an', '-vf', 'scale=32:32:flags=lanczos,format=yuva420p', '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-b:v', '0', '-crf', '32', '-auto-alt-ref', '0', '-f', 'webm', webm_p], capture_output=True, check=True); webm_b = open(webm_p, 'rb').read(); assert webm_b.startswith(bytes([0x1A, 0x45, 0xDF, 0xA3])) and len(webm_b) > 64; td.cleanup()"
 
 CMD ["python", "-m", "tg_bridge"]

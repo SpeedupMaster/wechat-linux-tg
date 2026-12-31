@@ -275,25 +275,49 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         assert token in ffmpeg_stage, f"Missing {token!r} in Dockerfile.wechat ffmpeg-builder stage"
     assert "dpkg-deb" not in ffmpeg_stage_lower
 
-    # Stage 2 (venv-builder): uses image's Python 3.12 (never uv python install) with --no-cache
+    # Stage 2 (venv-builder): uses image's Python 3.12 (never uv python install) with --no-cache,
+    # installs websockify with --no-deps (zero numpy/OpenBLAS), strips ELF debug info, extracts
+    # PulseAudio-only ALSA modules (no libavcodec59), and builds a 1 KB fonts-noto-cjk shim.
     assert "uv python install" not in df_lower
     assert "uv venv --python /usr/local/bin/python3.12 /opt/venv" in venv_stage
     assert "uv pip install --no-cache" in venv_stage
-    for pkg in (
+    for token in (
         "libc6-dev",
         "libglib2.0-dev",
         "PyGObject>=3.42,<3.50",
-        "websockify>=0.11",
         "sqlcipher3-binary",
         "sqlcipher3-wheels",
+        "uv pip install --no-cache --no-deps --python /opt/venv/bin/python",
+        '"websockify>=0.11"',
+        "! test -d /opt/venv/lib/python3.12/site-packages/numpy",
+        "rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so",
+        'find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} +',
+        "apt-get download libasound2-plugins",
+        "dpkg-deb -x",
+        "libasound_module_*_pulse.so",
+        "libasound_module_pcm_pulse.so",
+        "Package: fonts-noto-cjk",
+        "Version: 2:9999.0-1",
+        "Depends: fonts-wqy-microhei",
+        "Provides: fonts-noto-cjk-extra",
+        "dpkg-deb --build /tmp/noto-shim /out/fonts-noto-cjk-shim.deb",
     ):
-        assert pkg in venv_stage, f"Missing {pkg!r} in Dockerfile.wechat venv-builder stage"
+        assert token in venv_stage, f"Missing {token!r} in Dockerfile.wechat venv-builder stage"
 
-    # Stage 3 (runtime): copies artifacts cleanly, zero uv/build/bloat packages, official WeChat untouched
+    # Stage 3 (runtime): copies artifacts cleanly, single apt+wechat+purge layer, official WeChat untouched
     for token in (
+        "COPY --from=venv-builder /out/alsa-pulse/ /",
         "COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg",
         "COPY --from=ffmpeg-builder /out/novnc /usr/share/novnc",
         "COPY --from=venv-builder /opt/venv /opt/venv",
+        "--mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,target=/tmp/fonts-noto-cjk-shim.deb",
+        "dpkg -i /tmp/fonts-noto-cjk-shim.deb",
+        "rm -f /usr/lib/*-linux-gnu/imlib2/loaders/ps.so",
+        "dpkg --purge --force-depends",
+        "libspectre1",
+        "libgs10",
+        "perl-modules-5.36",
+        "python3.11",
     ):
         assert token in runtime_stage, f"Missing {token!r} in Dockerfile.wechat runtime stage"
 
@@ -312,9 +336,8 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "xdotool",
         "iproute2",
         "iptables",
-        "fonts-wqy-zenhei",
+        "fonts-wqy-microhei",
         "libasound2",
-        "libasound2-plugins",
         "pulseaudio",
         "pulseaudio-utils",
         "libxcb-shape0",
@@ -325,10 +348,16 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     for pkg in required_runtime_packages:
         assert pkg in runtime_stage, f"Missing required runtime component {pkg!r} in Dockerfile.wechat"
 
-    # Build-time self-check covers noVNC, websockify, ffmpeg devices + filtergraph smoke test, Atspi, SQLCipher 4
+    # Build-time self-check covers noVNC, Pulse ALSA module, openbox, Xtigervnc, websockify,
+    # zstandard, ffmpeg devices + filtergraph smoke test, Atspi, SQLCipher 4
     for check_token in (
         "test -f /usr/share/novnc/vnc.html",
+        "! ldd /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so | grep -q \"not found\"",
+        "! ldd /usr/bin/openbox | grep -q \"not found\"",
+        "openbox --version >/dev/null",
+        "! ldd /usr/bin/Xtigervnc | grep -q \"not found\"",
         "/opt/venv/bin/websockify --help",
+        "zstandard.ZstdDecompressor()",
         'grep -E "x11grab|xcbgrab"',
         "grep -q v4l2",
         "transpose=1,scale=32:32:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=32:32:(ow-iw)/2:(oh-ih)/2,crop=32:32,hflip,vflip",
@@ -342,21 +371,55 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     # `avformat_find_stream_info` in FFmpeg 7.x to unref/discard the lone probe packet).
     assert "'-fflags', 'nobuffer'" not in runtime_stage
 
-    # Anti-bloat invariants on final runtime stage (strip comment lines first)
+    # Anti-bloat & zero-modification invariants on final runtime stage (strip comment lines first)
     runtime_non_comment = "\n".join(
         line for line in runtime_stage_lower.splitlines() if not line.lstrip().startswith("#")
     )
     assert "astral-sh/uv" not in runtime_non_comment
     assert "/usr/local/bin/uv" not in runtime_non_comment
-    assert "fonts-noto-cjk" not in runtime_non_comment
+    assert "fonts-wqy-zenhei" not in runtime_non_comment
     assert "python3-gi" not in runtime_non_comment
     assert "libsqlcipher0" not in runtime_non_comment
     assert "strip " not in runtime_non_comment
+    # NEVER touch, strip, or modify /opt/wechat in any command
+    assert "/opt/wechat" not in runtime_non_comment
+    # Apt install + WeChat install + bloat purge must happen in a single RUN layer
+    runtime_run_blocks: list[str] = []
+    cur_run: list[str] | None = None
+    for line in runtime_non_comment.splitlines():
+        if cur_run is not None:
+            cur_run.append(line)
+            if not line.rstrip().endswith("\\"):
+                runtime_run_blocks.append("\n".join(cur_run))
+                cur_run = None
+        elif re.match(r"^\s*run\s+", line):
+            if line.rstrip().endswith("\\"):
+                cur_run = [line]
+            else:
+                runtime_run_blocks.append(line)
+    if cur_run is not None:
+        runtime_run_blocks.append("\n".join(cur_run))
+    apt_wechat_runs = [b for b in runtime_run_blocks if "apt-get install" in b or "/tmp/wechat.deb" in b]
+    assert len(apt_wechat_runs) == 1, (
+        f"Expected single combined apt + WeChat + purge RUN layer in Dockerfile.wechat, got {len(apt_wechat_runs)}"
+    )
+    assert "dpkg --purge --force-depends" in apt_wechat_runs[0]
+    assert "dpkg -i /tmp/fonts-noto-cjk-shim.deb" in apt_wechat_runs[0]
     # Apt install blocks in runtime stage must not pull bloated apt ffmpeg/novnc/websockify/sqlcipher/compilers
     runtime_apt_blocks = re.findall(r"apt-get install[^\n]*(?:\\\n[^\n]*)*", runtime_non_comment)
     assert runtime_apt_blocks, "Expected apt-get install in Dockerfile.wechat runtime stage"
     runtime_apt_joined = "\n".join(runtime_apt_blocks)
-    for forbidden_apt in ("ffmpeg", "novnc", "websockify", "sqlcipher", "python3-gi", "fonts-noto-cjk", "gcc"):
+    for forbidden_apt in (
+        "ffmpeg",
+        "novnc",
+        "websockify",
+        "sqlcipher",
+        "python3-gi",
+        "fonts-noto-cjk",
+        "fonts-wqy-zenhei",
+        "libasound2-plugins",
+        "gcc",
+    ):
         assert not re.search(rf"(?<![a-z0-9_-]){re.escape(forbidden_apt)}(?![a-z0-9_-])", runtime_apt_joined), (
             f"Forbidden bloated apt package {forbidden_apt!r} found in Dockerfile.wechat runtime stage"
         )
@@ -401,15 +464,62 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
 def test_dockerfile_bridge_requirements() -> None:
     df_text = (REPO_ROOT / "Dockerfile.bridge").read_text(encoding="utf-8")
     stages = _split_dockerfile_stages(df_text)
-    assert len(stages) == 2, f"Expected 2-stage Dockerfile.bridge (builder, runtime), got {len(stages)}"
-    builder_stage, runtime_stage = stages
+    assert len(stages) == 3, (
+        f"Expected 3-stage Dockerfile.bridge (ffmpeg-builder, builder, runtime), got {len(stages)}"
+    )
+    ffmpeg_stage, builder_stage, runtime_stage = stages
+    ffmpeg_lower = ffmpeg_stage.lower()
     builder_lower = builder_stage.lower()
     runtime_lower = runtime_stage.lower()
 
+    assert "from python:3.12-slim as ffmpeg-builder" in ffmpeg_lower
     assert "from python:3.12-slim as builder" in builder_lower
     assert runtime_lower.splitlines()[0].strip() == "from python:3.12-slim"
 
-    # Builder stage: uv + build-essential + --no-cache venv build against image Python 3.12
+    # Stage 1 (ffmpeg-builder): purpose-built stripped FFmpeg replacing mwader/static-ffmpeg
+    bridge_non_comment = "\n".join(
+        line for line in df_text.lower().splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "mwader/static-ffmpeg" not in bridge_non_comment
+    for token in (
+        "ARG TARGETARCH",
+        'ARG FFMPEG_VERSION="7.1.1"',
+        "libc6-dev",
+        "zlib1g-dev",
+        "libopus-dev",
+        "libvpx-dev",
+        "libmp3lame-dev",
+        "libdav1d-dev",
+        "https://ffmpeg.org/releases/ffmpeg-",
+        '--pkg-config-flags="--static"',
+        "--enable-static",
+        "--disable-shared",
+        "--disable-everything",
+        "--disable-debug",
+        "--disable-doc",
+        "--disable-network",
+        "--disable-ffplay",
+        "--disable-ffprobe",
+        "--disable-avdevice",
+        "--disable-postproc",
+        "--enable-small",
+        "--enable-libopus",
+        "--enable-libvpx",
+        "--enable-libmp3lame",
+        "--enable-libdav1d",
+        "--enable-protocol=file,pipe",
+        "alphamerge",
+        "palettegen",
+        "paletteuse",
+        "premultiply",
+        "unpremultiply",
+        "tail -n 80 ffbuild/config.log",
+        "strip --strip-unneeded ffmpeg",
+        "install -m 0755 ffmpeg /usr/local/bin/ffmpeg",
+    ):
+        assert token in ffmpeg_stage, f"Missing {token!r} in Dockerfile.bridge ffmpeg-builder stage"
+
+    # Stage 2 (builder): uv + build-essential + --no-cache venv build + ELF strip
     for token in (
         "UV_PYTHON_DOWNLOADS=never",
         "COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv",
@@ -423,21 +533,32 @@ def test_dockerfile_bridge_requirements() -> None:
         "rlottie-python",
         "curl_cffi",
         "python-socks[asyncio]",
+        "rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so",
+        'find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} +',
     ):
         assert token in builder_stage, f"Missing {token!r} in Dockerfile.bridge builder stage"
 
-    # Runtime stage: static FFmpeg binary only (no ffprobe, no apt ffmpeg, no uv, no build-essential)
+    # Stage 3 (runtime): custom FFmpeg + fonts-wqy-microhei + live FFmpeg & C-ext self-checks
     for token in (
-        "COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg",
+        "COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg",
         "COPY --from=builder /opt/venv /opt/venv",
         "ca-certificates",
         "gifsicle",
-        "fonts-wqy-zenhei",
+        "fonts-wqy-microhei",
         "fonts-noto-color-emoji",
+        '! ldd /usr/local/bin/ffmpeg | grep -q "not found"',
         "ffmpeg -version >/dev/null",
-        "ffmpeg -encoders | grep -q libvpx-vp9",
-        "ffmpeg -encoders | grep -q libopus",
-        "ffmpeg -decoders | grep -q hevc",
+        "libvpx-vp9",
+        "libopus",
+        "libmp3lame",
+        "libdav1d",
+        "alphamerge",
+        "palettegen",
+        "paletteuse",
+        "yuva420p",
+        "OggS",
+        "RIFF",
+        "GIF8",
         'CMD ["python", "-m", "tg_bridge"]',
     ):
         assert token in runtime_stage, f"Missing {token!r} in Dockerfile.bridge runtime stage"
@@ -449,12 +570,15 @@ def test_dockerfile_bridge_requirements() -> None:
     assert "astral-sh/uv" not in runtime_non_comment
     assert "/usr/local/bin/uv" not in runtime_non_comment
     assert "build-essential" not in runtime_non_comment
+    assert "fonts-wqy-zenhei" not in runtime_non_comment
     assert "uv python install" not in df_text.lower()
     runtime_apt_blocks = re.findall(r"apt-get install[^\n]*(?:\\\n[^\n]*)*", runtime_non_comment)
     assert runtime_apt_blocks, "Expected apt-get install in Dockerfile.bridge runtime stage"
-    assert not re.search(r"(?<![a-z0-9_-])ffmpeg(?![a-z0-9_-])", "\n".join(runtime_apt_blocks)), (
-        "Dockerfile.bridge runtime stage must use static-ffmpeg instead of apt ffmpeg"
-    )
+    runtime_apt_joined = "\n".join(runtime_apt_blocks)
+    for forbidden_apt in ("ffmpeg", "fonts-wqy-zenhei"):
+        assert not re.search(rf"(?<![a-z0-9_-]){re.escape(forbidden_apt)}(?![a-z0-9_-])", runtime_apt_joined), (
+            f"Forbidden bloated apt package {forbidden_apt!r} found in Dockerfile.bridge runtime stage"
+        )
 
 
 def test_open_source_license_and_github_ghcr_workflow() -> None:
