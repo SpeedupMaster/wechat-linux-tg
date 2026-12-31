@@ -2087,3 +2087,430 @@ def test_key_extractor_skips_redundant_cache_disk_writes(tmp_path: Path) -> None
     assert save_calls == 2
 
 
+# ---------------------------------------------------------------------------
+# 6. WeChat Linux 4.1.13 Qt6 QML Incoming Call & Answer Button Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_atspi_voip_depth22_qml_window_and_unnamed_notification_banner() -> None:
+    from wechat_box.ui.atspi_driver import LinuxAtspiBackend
+
+    class _FakeAcc:
+        def __init__(
+            self,
+            role: str,
+            name: str = "",
+            *,
+            bounds: tuple[int, int, int, int] = (0, 0, 0, 0),
+            states: tuple[str, ...] = ("enabled", "showing", "visible"),
+            actions: tuple[str, ...] = (),
+            children: list[_FakeAcc] | None = None,
+        ) -> None:
+            self._role = role
+            self._name = name
+            self._bounds = bounds
+            self._states = states
+            self._actions = actions
+            self._children = list(children or [])
+
+        def get_role_name(self) -> str:
+            return self._role
+
+        def get_name(self) -> str:
+            return self._name
+
+        def get_description(self) -> str:
+            return ""
+
+        def get_text_iface(self) -> Any:
+            return None
+
+        def get_state_set(self) -> Any:
+            return SimpleNamespace(get_states=lambda: list(self._states))
+
+        def get_component_iface(self) -> Any:
+            bx, by, bw, bh = self._bounds
+            return SimpleNamespace(
+                get_extents=lambda _coord: SimpleNamespace(x=bx, y=by, width=bw, height=bh),
+            )
+
+        def get_action_iface(self) -> Any:
+            if not self._actions:
+                return None
+            return SimpleNamespace(
+                get_n_actions=lambda: len(self._actions),
+                get_action_name=lambda idx: self._actions[idx],
+                do_action=lambda _idx: True,
+            )
+
+        def get_child_count(self) -> int:
+            return len(self._children)
+
+        def get_child_at_index(self, idx: int) -> _FakeAcc:
+            return self._children[idx]
+
+    # Case A: Main "WeChat" frame (bounds 0,0,0,0) + secondary 22-layer Qt6 QML VoIP window ("WeChat", bounds 0,0,0,0)
+    # whose inner QML tree holds real bounds (892, 8, 380, 640) and depth-21 leaf controls in English UI.
+    leaf_row = _FakeAcc(
+        "panel",
+        "",
+        bounds=(892, 500, 380, 110),
+        children=[
+            _FakeAcc("static", "Alice", bounds=(980, 120, 120, 28)),
+            _FakeAcc("static", "Alice invites you to a video call", bounds=(930, 160, 280, 24)),
+            _FakeAcc("push button", "Decline", bounds=(950, 530, 60, 60), actions=("press",)),
+            _FakeAcc("push button", "Accept", bounds=(1150, 530, 60, 60), actions=("press",)),
+        ],
+    )
+    deep_qml = leaf_row
+    for _ in range(20):
+        deep_qml = _FakeAcc("panel", "", bounds=(892, 8, 380, 640), children=[deep_qml])
+
+    main_frame = _FakeAcc(
+        "frame",
+        "WeChat",
+        bounds=(0, 0, 0, 0),
+        children=[
+            _FakeAcc("entry", "Search", bounds=(70, 30, 200, 30), states=("editable", "showing", "visible")),
+        ],
+    )
+    voip_frame = _FakeAcc("window", "WeChat", bounds=(0, 0, 0, 0), children=[deep_qml])
+    app_a = _FakeAcc("application", "wechat", children=[main_frame, voip_frame])
+
+    be = LinuxAtspiBackend()
+    be._atspi = SimpleNamespace(
+        CoordType=SimpleNamespace(SCREEN=0),
+        state_get_name=lambda s: s,
+        get_desktop=lambda _idx: SimpleNamespace(
+            get_child_count=lambda: 1,
+            get_child_at_index=lambda _i: app_a,
+        ),
+    )
+
+    voip_root_a = be.get_voip_window_root()
+    snap_a = inspect_voip_window(voip_root_a)
+    assert snap_a.state == "ringing_in"
+    assert snap_a.media == "video"
+    assert snap_a.peer_name == "Alice"
+    assert snap_a.window_bounds == (892, 8, 380, 640)
+    assert snap_a.answer_button is not None
+    assert snap_a.answer_button.center == (1180, 560)
+
+    # Case B: Frameless unnamed top-level QML incoming-call banner (`role="panel"`, `name=""`)
+    # with icon-only unnamed circular Reject & Accept buttons!
+    toast_banner = _FakeAcc(
+        "panel",
+        "",
+        bounds=(912, 8, 360, 88),
+        children=[
+            _FakeAcc("static", "Bob", bounds=(968, 22, 120, 22)),
+            _FakeAcc("static", "invites you to a voice call", bounds=(968, 48, 180, 20)),
+            _FakeAcc("push button", "", bounds=(1180, 36, 32, 32), actions=("press",)),
+            _FakeAcc("push button", "", bounds=(1226, 36, 32, 32), actions=("press",)),
+        ],
+    )
+    app_b = _FakeAcc("application", "wechat", children=[main_frame, toast_banner])
+    be._atspi = SimpleNamespace(
+        CoordType=SimpleNamespace(SCREEN=0),
+        state_get_name=lambda s: s,
+        get_desktop=lambda _idx: SimpleNamespace(
+            get_child_count=lambda: 1,
+            get_child_at_index=lambda _i: app_b,
+        ),
+    )
+
+    voip_root_b = be.get_voip_window_root()
+    snap_b = inspect_voip_window(voip_root_b)
+    assert snap_b.state == "ringing_in"
+    assert snap_b.media == "voice"
+    assert snap_b.peer_name == "Bob"
+    assert snap_b.window_bounds == (912, 8, 360, 88)
+    assert snap_b.answer_button is not None
+    assert snap_b.answer_button.center == (1242, 52)
+    assert snap_b.reject_button is not None
+    assert snap_b.reject_button.center == (1196, 52)
+
+
+def test_qml_static_caption_below_circle_and_video_switch_priority() -> None:
+    # 1. Separate unnamed circular QML button (60x60) ABOVE `role="static"` caption ("接受" / "拒绝")
+    #    plus a "语音接听" / "切到语音接听" secondary control higher up in the incoming video call window.
+    voip_win = AtspiNode(
+        role="window",
+        name="视频通话",
+        bounds=(400, 80, 480, 640),
+        children=[
+            AtspiNode(role="static", name="Alice", bounds=(580, 140, 120, 28)),
+            AtspiNode(role="static", name="邀请你进行视频通话", bounds=(540, 180, 200, 24)),
+            # Secondary "switch to voice answer" appears EARLIER in pre-order traversal!
+            AtspiNode(role="panel", name="", bounds=(764, 410, 60, 48), actions=["press"]),
+            AtspiNode(role="static", name="语音接听", bounds=(764, 462, 60, 18)),
+            # Main Decline circular icon + static caption below it
+            AtspiNode(role="panel", name="", bounds=(456, 500, 60, 60)),
+            AtspiNode(role="static", name="拒绝", bounds=(464, 570, 44, 20)),
+            # Main Accept circular icon + static caption below it
+            AtspiNode(role="panel", name="", bounds=(764, 500, 60, 60)),
+            AtspiNode(role="static", name="接受", bounds=(772, 570, 44, 20)),
+        ],
+    )
+    snap = inspect_voip_window(AtspiNode(role="application", name="wechat", children=[voip_win]))
+    assert snap.state == "ringing_in"
+    assert snap.media == "video"
+    assert snap.answer_button is not None
+    # Click center MUST hit the 60x60 circular button (y=500..560), NOT "语音接听" (y=410..480) or caption (y=570..590)!
+    assert snap.answer_button.center == (794, 530)
+    assert snap.reject_button is not None
+    assert snap.reject_button.center == (486, 530)
+
+    # 2. Tall QML column container wrapping both upper circular icon and lower static text caption
+    col_voip_win = AtspiNode(
+        role="window",
+        name="Voice Call",
+        bounds=(880, 8, 360, 640),
+        children=[
+            AtspiNode(role="static", name="Charlie", bounds=(980, 110, 140, 26)),
+            AtspiNode(role="static", name="Waiting for Charlie to accept", bounds=(930, 150, 260, 22)),
+            AtspiNode(
+                role="panel",
+                name="",
+                bounds=(1030, 510, 60, 96),
+                children=[
+                    AtspiNode(role="image", name="", bounds=(1030, 510, 60, 60)),
+                    AtspiNode(role="static", name="Cancel", bounds=(1036, 584, 48, 20)),
+                ],
+            ),
+        ],
+    )
+    snap_dial = inspect_voip_window(AtspiNode(role="application", name="wechat", children=[col_voip_win]))
+    # "Waiting for Charlie to accept" MUST NOT match "accept" as answer_button!
+    assert snap_dial.state == "dialing_out"
+    assert snap_dial.answer_button is None
+    assert snap_dial.hangup_button is not None
+    assert snap_dial.hangup_button.center == (1060, 540)
+
+
+def test_pillow_voip_buttons_top_right_banner_4_1_13_green_and_green_noise_clustering() -> None:
+    # Case A: 1280x800 desktop with main chat noise (unread red dot, outgoing green bubbles, green Send(S) pill)
+    # AND a compact top-right incoming-call banner at (912, 8, 360, 84) with 30x30 Red & WeChat 4.1.13 Green circles.
+    desktop = Image.new("RGB", (1280, 800), (250, 250, 250))
+    draw = ImageDraw.Draw(desktop)
+    # Left session list unread red badge (16x16)
+    draw.ellipse((270, 140, 286, 156), fill=(250, 81, 81))
+    # Outgoing light-green 4.1.13 chat bubble (#A6F29C)
+    draw.rectangle((920, 420, 1210, 462), fill=(166, 242, 156))
+    # Active rectangular green Send(S) composer button (84x34, aspect ~2.47)
+    draw.rectangle((1156, 740, 1240, 774), fill=(7, 193, 96))
+    # Top-right incoming call toast banner (912, 8, 360, 84)
+    draw.rectangle((912, 8, 1272, 92), fill=(38, 40, 44))
+    # 30x30 Red Reject circle at (1184, 35, 30, 30) -> center (1199, 50) with white handset bar
+    draw.ellipse((1184, 35, 1214, 65), fill=(250, 81, 81))
+    draw.rectangle((1192, 48, 1206, 52), fill=(255, 255, 255))
+    # 30x30 4.1.13 sRGB Green Accept circle at (1228, 35, 30, 30) -> center (1243, 50) with white handset cutout
+    draw.ellipse((1228, 35, 1258, 65), fill=(76, 217, 100))
+    draw.rectangle((1237, 45, 1249, 55), fill=(255, 255, 255))
+
+    buf_a = io.BytesIO()
+    desktop.save(buf_a, format="PNG")
+    png_a = buf_a.getvalue()
+
+    for test_bounds in ((912, 8, 360, 84), (0, 0, 1280, 800), None):
+        pts_a = find_voip_action_buttons_pillow(png_a, bounds=test_bounds)
+        assert pts_a["accept"] is not None, f"Failed for bounds={test_bounds}"
+        assert 1233 <= pts_a["accept"][0] <= 1253 and 40 <= pts_a["accept"][1] <= 60
+        assert pts_a["hangup"] is not None, f"Failed hangup for bounds={test_bounds}"
+        assert 1189 <= pts_a["hangup"][0] <= 1209 and 40 <= pts_a["hangup"][1] <= 60
+
+    # Case B: Incoming video call window (880, 8, 380, 640) with large green blurred avatar patch above buttons
+    vid_img = Image.new("RGB", (1280, 800), (24, 26, 30))
+    vdraw = ImageDraw.Draw(vid_img)
+    # Green foliage in caller's blurred avatar / video preview inside lower-middle region
+    vdraw.rectangle((910, 300, 1180, 430), fill=(35, 178, 85))
+    # Actual bottom circular Red (940, 540, 60, 60) & Green (1140, 540, 60, 60) buttons
+    vdraw.ellipse((940, 540, 1000, 600), fill=(250, 81, 81))
+    vdraw.ellipse((1140, 540, 1200, 600), fill=(7, 193, 96))
+    buf_b = io.BytesIO()
+    vid_img.save(buf_b, format="PNG")
+
+    pts_b = find_voip_action_buttons_pillow(buf_b.getvalue(), bounds=(880, 8, 380, 640))
+    assert pts_b["accept"] is not None
+    assert 1158 <= pts_b["accept"][0] <= 1182 and 558 <= pts_b["accept"][1] <= 582
+    assert pts_b["hangup"] is not None
+    assert 958 <= pts_b["hangup"][0] <= 982 and 558 <= pts_b["hangup"][1] <= 582
+
+
+async def test_click_voip_control_answer_qml_atspi_noop_top_band_and_ring_banner_transition() -> None:
+    # Simulates real WeChat 4.1.13 Qt6 QML:
+    # 1) Top-right incoming call banner at y=4..68 where Accept button center is y=28 (< 36)!
+    # 2) AT-SPI `click_node` returns True (Qt6 QML pressAction no-op) WITHOUT answering the call.
+    # 3) First X11 click only focuses the unfocused popup window; second X11 click inside the green circle
+    #    actually answers and opens an accidentally-maximized 1280x800 connected video window!
+    state = {"phase": "ringing_unfocused", "x11_accept_clicks": 0}
+
+    def _render_live_png() -> bytes:
+        img = Image.new("RGB", (1280, 800), (245, 245, 245))
+        draw = ImageDraw.Draw(img)
+        if state["phase"] != "connected":
+            draw.rectangle((912, 4, 1272, 68), fill=(36, 38, 42))
+            draw.ellipse((1184, 13, 1214, 43), fill=(250, 81, 81))
+            draw.ellipse((1228, 13, 1258, 43), fill=(7, 193, 96))
+        else:
+            draw.rectangle((0, 0, 1280, 800), fill=(20, 22, 26))
+            draw.ellipse((608, 690, 672, 754), fill=(250, 81, 81))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _current_voip_tree() -> AtspiNode:
+        if state["phase"] != "connected":
+            win = AtspiNode(
+                role="window",
+                name="WeChat",
+                bounds=(912, 4, 360, 64),
+                children=[
+                    AtspiNode(role="static", name="Alice", bounds=(964, 12, 100, 20)),
+                    AtspiNode(role="static", name="invites you to a video call", bounds=(964, 36, 190, 18)),
+                    AtspiNode(role="push button", name="Decline", bounds=(1184, 13, 30, 30), actions=["press"]),
+                    AtspiNode(role="push button", name="Accept", bounds=(1228, 13, 30, 30), actions=["press"]),
+                ],
+            )
+        else:
+            win = AtspiNode(
+                role="window",
+                name="Video Call",
+                bounds=(0, 0, 1280, 800),
+                children=[
+                    AtspiNode(role="static", name="Alice", bounds=(580, 80, 120, 28)),
+                    AtspiNode(role="static", name="00:01", bounds=(600, 650, 80, 24)),
+                    AtspiNode(role="push button", name="Hang Up", bounds=(608, 690, 64, 64), actions=["press"]),
+                ],
+            )
+        return AtspiNode(role="application", name="wechat", children=[win])
+
+    class _QmlNoopAtspi:
+        def __init__(self) -> None:
+            self.atspi_clicks = 0
+
+        def get_wechat_root(self) -> AtspiNode:
+            return _current_voip_tree()
+
+        def get_voip_window_root(self) -> AtspiNode:
+            return _current_voip_tree()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            # Qt6 QQuickAccessibleAttached returns True for press without firing QML MouseArea!
+            self.atspi_clicks += 1
+            return True
+
+    class _FocusFirstX11(FakeX11):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raised: list[tuple[int, int, int, int]] = []
+            self.configured: list[tuple[tuple[int, int, int, int], int, int]] = []
+
+        async def capture_screen_png(self) -> bytes:
+            return _render_live_png()
+
+        async def raise_voip_window(
+            self,
+            bounds: tuple[int, int, int, int],
+        ) -> tuple[int, int, int, int] | None:
+            self.raised.append(bounds)
+            return (912, 4, 360, 64) if state["phase"] != "connected" else (0, 0, 1280, 800)
+
+        async def configure_voip_window(
+            self,
+            bounds: tuple[int, int, int, int],
+            target_width: int,
+            target_height: int,
+        ) -> tuple[int, int, int, int] | None:
+            self.configured.append((bounds, target_width, target_height))
+            return (1280 - target_width - 8, 8, target_width, target_height)
+
+        async def move_mouse(self, x: int, y: int) -> None:
+            self.events.append(("move_mouse", (x, y)))
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            await super().click(x, y, button=button, clicks=clicks)
+            if 1228 <= x <= 1258 and 13 <= y <= 43:
+                state["x11_accept_clicks"] += 1
+                if state["phase"] == "ringing_unfocused":
+                    state["phase"] = "ringing_focused"
+                elif state["phase"] == "ringing_focused":
+                    state["phase"] = "connected"
+
+    watcher = FakeWatcher()
+    qml_atspi = _QmlNoopAtspi()
+    fx11 = _FocusFirstX11()
+    ui = UIQueue(
+        atspi=qml_atspi,  # type: ignore[arg-type]
+        x11=fx11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.02,
+    )
+    fake_sup = SimpleNamespace(
+        is_wechat_running=True,
+        virtual_mic_ready=True,
+        virtual_spk_ready=True,
+        virtual_cam_ready=False,
+        config=SimpleNamespace(display=":1", vnc_geometry="1280x800"),
+    )
+    voip = VoipManager(atspi=qml_atspi, ui_queue=ui, watcher=watcher, supervisor=fake_sup)  # type: ignore[arg-type]
+
+    # 1. Detect inbound video call from compact top-right banner
+    await voip.poll_once()
+    assert voip.current_call is not None
+    assert voip.current_call.state == "ringing_in"
+
+    # 2. Answer call: must overcome y<36 top-band check, Qt6 AT-SPI no-op, AND unfocused first click!
+    await voip.answer()
+    assert state["phase"] == "connected"
+    assert state["x11_accept_clicks"] == 2
+
+    # 3. Simulate an intermediate poll if WeChat briefly hadn't closed the ring banner yet, followed by connected window:
+    #    poll_once on connected 1280x800 window MUST still configure/unmaximize it to 360x640!
+    await voip.poll_once()
+    assert len(fx11.configured) == 1
+    assert fx11.configured[0][1] == 360 and fx11.configured[0][2] >= 640
+
+
+async def test_x11_find_and_raise_voip_window_never_picks_fullscreen_main_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    from wechat_box.x11_input import LinuxX11Backend
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "xdotool" else None)
+    x11 = LinuxX11Backend(display=":1", viewport=(1280, 800), jitter=JitterConfig(enabled=False))
+    x11._xtest = None
+
+    ran_cmds: list[list[str]] = []
+
+    async def _fake_run_cmd(args: list[str]) -> bytes:
+        ran_cmds.append(list(args))
+        if args[:3] == ["xdotool", "search", "--onlyvisible"]:
+            return b"1001\n1002\n"
+        if args[:3] == ["xdotool", "getwindowgeometry", "--shell"]:
+            wid = args[3]
+            if wid == "1001":
+                return b"WINDOW=1001\nX=0\nY=0\nWIDTH=1280\nHEIGHT=800\n"
+            return b"WINDOW=1002\nX=912\nY=8\nWIDTH=360\nHEIGHT=88\n"
+        if args[:2] == ["xdotool", "getwindowname"]:
+            return b"WeChat\n"
+        return b""
+
+    monkeypatch.setattr(x11, "_run_cmd", _fake_run_cmd)
+
+    # Even when AT-SPI fallback passed fullscreen bounds (0, 0, 1280, 800) or (0, 0, 0, 0),
+    # _find_voip_x11_window / raise_voip_window MUST pick standalone VoIP window 1002, NEVER main window 1001!
+    for fallback_bounds in ((0, 0, 1280, 800), (0, 0, 0, 0)):
+        geom = await x11.raise_voip_window(fallback_bounds)
+        assert geom == (912, 8, 360, 88)
+        raise_calls = [c for c in ran_cmds if "windowraise" in c]
+        assert raise_calls
+        assert "1002" in raise_calls[-1]
+        assert "1001" not in raise_calls[-1]
+        assert "windowsize" not in raise_calls[-1]
+
+
+

@@ -637,11 +637,11 @@ class UIQueue:
         return root
 
     @staticmethod
-    def _is_forbidden_window_control(node: AtspiNode) -> bool:
+    def _is_forbidden_window_control(node: AtspiNode, *, allow_top_band: bool = False) -> bool:
         first_line = node.display_text.splitlines()[0].strip().lower() if node.display_text else ""
         if first_line in _WINDOW_CONTROL_LABELS:
             return True
-        if node.has_bounds and node.center[1] < 36:
+        if not allow_top_band and node.has_bounds and node.center[1] < 36:
             return True
         return False
 
@@ -652,7 +652,7 @@ class UIQueue:
         avoid_voip: bool = True,
     ) -> bool:
         first_line = node.display_text.splitlines()[0].strip() if node.display_text else ""
-        if self._is_forbidden_window_control(node):
+        if self._is_forbidden_window_control(node, allow_top_band=not avoid_voip):
             logger.warning(
                 "Blocked UI click in top window-control exclusion zone: role=%s label=%r bounds=%s",
                 node.role,
@@ -3236,6 +3236,60 @@ class UIQueue:
             if ws_root is None:
                 raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
         snap = inspect_voip_window(root)
+
+        x11_bounds: tuple[int, int, int, int] | None = None
+        raise_fn = getattr(self._x11, "raise_voip_window", None)
+        if callable(raise_fn):
+            hint_bounds = snap.window_bounds if snap.state != "idle" else (0, 0, 0, 0)
+            with contextlib.suppress(Exception):
+                raised = await raise_fn(hint_bounds)
+                if isinstance(raised, tuple) and len(raised) == 4 and raised[2] >= 64 and raised[3] >= 64:
+                    x11_bounds = raised
+
+        eff_bounds: tuple[int, int, int, int] | None = x11_bounds
+        if eff_bounds is None and snap.state != "idle" and snap.window_bounds[2] > 0 and snap.window_bounds[3] > 0:
+            eff_bounds = snap.window_bounds
+
+        async def _locate_pillow_action_pt() -> tuple[int, int] | None:
+            capture_fn = getattr(self._x11, "capture_screen_png", None)
+            if not callable(capture_fn):
+                return None
+            if eff_bounds is not None and self._switch_settle_sec > 0:
+                move_fn = getattr(self._x11, "move_mouse", None)
+                if callable(move_fn):
+                    with contextlib.suppress(Exception):
+                        await move_fn(
+                            eff_bounds[0] + eff_bounds[2] // 2,
+                            eff_bounds[1] + eff_bounds[3] // 2,
+                        )
+                        await asyncio.sleep(min(0.04, self._switch_settle_sec))
+            screen_png = await capture_fn()
+            pts = await asyncio.to_thread(find_voip_action_buttons_pillow, screen_png, bounds=eff_bounds)
+            key = "accept" if norm_action == "answer" else "hangup"
+            pt = pts[key]
+            if pt is None and eff_bounds is not None:
+                pts_full = await asyncio.to_thread(find_voip_action_buttons_pillow, screen_png, bounds=None)
+                pt = pts_full[key]
+            return pt
+
+        async def _reinforce_answer_click_if_still_ringing(fallback_pt: tuple[int, int] | None) -> None:
+            """Follow up with up to 2 real X11 clicks if Qt6 QML AT-SPI `press` was a no-op or unfocused."""
+            for _attempt in range(2):
+                await self._settle(min(max(self._switch_settle_sec, 0.04), 0.12))
+                after_root = await self._get_voip_root()
+                after_snap = inspect_voip_window(after_root)
+                if after_snap.state != "ringing_in":
+                    return
+                pt = await _locate_pillow_action_pt()
+                if pt is None:
+                    if after_snap.answer_button is not None and after_snap.answer_button.has_bounds:
+                        pt = after_snap.answer_button.center
+                    else:
+                        pt = fallback_pt
+                if pt is None:
+                    return
+                await self._x11.click(pt[0], pt[1])
+
         node_map = {
             "answer": snap.answer_button,
             "reject": snap.reject_button or snap.hangup_button,
@@ -3248,14 +3302,26 @@ class UIQueue:
         clicked_via = ""
         if btn_node is not None and await self._click_node_or_coords(btn_node, avoid_voip=False):
             clicked_via = "atspi"
+            if norm_action == "answer" and self._switch_settle_sec > 0:
+                await _reinforce_answer_click_if_still_ringing(
+                    btn_node.center if btn_node.has_bounds else None,
+                )
+            elif norm_action in {"reject", "hangup"} and self._switch_settle_sec > 0:
+                await self._settle(min(max(self._switch_settle_sec, 0.04), 0.12))
+                after_snap = inspect_voip_window(await self._get_voip_root())
+                if after_snap.state != "idle":
+                    pt = await _locate_pillow_action_pt()
+                    if pt is None and btn_node.has_bounds:
+                        pt = btn_node.center
+                    if pt is not None:
+                        await self._x11.click(pt[0], pt[1])
         elif norm_action in {"answer", "reject", "hangup"}:
-            screen_png = await self._x11.capture_screen_png()
-            bounds = snap.window_bounds if snap.state != "idle" else None
-            pts = await asyncio.to_thread(find_voip_action_buttons_pillow, screen_png, bounds=bounds)
-            pt = pts["accept"] if norm_action == "answer" else pts["hangup"]
+            pt = await _locate_pillow_action_pt()
             if pt is not None:
                 await self._x11.click(pt[0], pt[1])
                 clicked_via = "pillow"
+                if norm_action == "answer" and self._switch_settle_sec > 0:
+                    await _reinforce_answer_click_if_still_ringing(pt)
 
         if not clicked_via:
             if norm_action in {"hangup", "reject"} and snap.state == "idle":

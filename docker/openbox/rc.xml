@@ -201,6 +201,20 @@
       </position>
       <focus>yes</focus>
     </application>
+    <application class="wechat*" title="*Audio Call*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <layer>above</layer>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>-8</x>
+        <y>8</y>
+      </position>
+      <focus>yes</focus>
+    </application>
     <application class="wechat*" title="*Video Call*">
       <decor>no</decor>
       <maximized>no</maximized>

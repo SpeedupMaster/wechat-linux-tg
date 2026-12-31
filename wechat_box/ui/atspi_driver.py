@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from wechat_box.protocols import AtspiBackend
-from wechat_box.ui.locators_voip import _has_voip_control_button
+from wechat_box.ui.locators_voip import _is_voip_candidate_subtree
 from wechat_box.ui.models import _CLICKABLE_ITEM_ROLES, _INPUT_ROLES, AtspiNode
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,7 @@ _VOIP_TOP_WINDOW_NAME_HINTS: tuple[str, ...] = (
     "来电",
     "voice call",
     "video call",
+    "audio call",
     "通话",
 )
 
@@ -140,8 +141,8 @@ class LinuxAtspiBackend:
     async def async_get_voip_window_root(
         self,
         *,
-        max_depth: int = 12,
-        max_nodes: int = 250,
+        max_depth: int = 48,
+        max_nodes: int = 1500,
     ) -> AtspiNode | None:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -212,7 +213,7 @@ class LinuxAtspiBackend:
                 logger.exception("Failed reading AT-SPI2 desktop tree")
             return None
 
-    def get_voip_window_root(self, *, max_depth: int = 12, max_nodes: int = 250) -> AtspiNode | None:
+    def get_voip_window_root(self, *, max_depth: int = 48, max_nodes: int = 1500) -> AtspiNode | None:
         """Shallowly inspect WeChat top-level (`depth=1`) windows and snapshot only VoIP candidates."""
         with self._lock:
             try:
@@ -261,7 +262,7 @@ class LinuxAtspiBackend:
                         if c_name_l in _MAIN_CHAT_WINDOW_NAMES and (
                             not c_has_bounds or (c_bounds[2] >= 650 and c_bounds[3] >= 480)
                         ):
-                            area = (c_bounds[2] * c_bounds[3]) if c_has_bounds else 0
+                            area = (c_bounds[2] * c_bounds[3]) if c_has_bounds else (1280 * 800)
                             main_window_candidates.append((area, i, child_acc, c_role))
                             continue
                         prio = 0 if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS) else 2
@@ -269,9 +270,9 @@ class LinuxAtspiBackend:
                     elif c_role in {"dialog", "alert"}:
                         prio = 0 if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS) else 1
                         candidate_windows.append((prio, child_acc, c_role))
-                    elif c_role == "panel":
-                        if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS):
-                            candidate_windows.append((3, child_acc, c_role))
+                    elif c_role in {"panel", "filler", "notification", "tool tip"}:
+                        prio = 0 if any(k in c_name_l for k in _VOIP_TOP_WINDOW_NAME_HINTS) else 3
+                        candidate_windows.append((prio, child_acc, c_role))
                     elif c_role in _INPUT_ROLES or "editable" in c_states:
                         has_main_workspace_input = True
                         shallow_input_stubs.append(
@@ -308,7 +309,7 @@ class LinuxAtspiBackend:
                             budget=budget,
                             max_depth=max_depth,
                         )
-                        if cand_role == "panel" and not _has_voip_control_button(node):
+                        if cand_role in {"panel", "filler", "notification", "tool tip"} and not _is_voip_candidate_subtree(node):
                             continue
                         snapped_children.append(node)
                     if len(snapped_children) == len(shallow_input_stubs):
@@ -710,8 +711,8 @@ async def async_get_chat_workspace_root(
 async def async_get_voip_window_root(
     backend: AtspiBackend,
     *,
-    max_depth: int = 12,
-    max_nodes: int = 250,
+    max_depth: int = 48,
+    max_nodes: int = 1500,
 ) -> AtspiNode | None:
     """Invoke `get_voip_window_root` (or `get_wechat_root` fallback) without blocking the event loop."""
     async_fn = getattr(backend, "async_get_voip_window_root", None)

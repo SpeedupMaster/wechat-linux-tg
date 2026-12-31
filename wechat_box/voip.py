@@ -1983,6 +1983,20 @@ class VoipManager:
                     window_bounds=snap.window_bounds,
                     content_bounds=snap.content_bounds,
                 )
+                x11_in = getattr(self._ui_queue, "_x11", None)
+                raise_fn = getattr(x11_in, "raise_voip_window", None)
+                if callable(raise_fn):
+                    with contextlib.suppress(Exception):
+                        raised_geom = await raise_fn(snap.window_bounds)
+                        if (
+                            isinstance(raised_geom, tuple)
+                            and len(raised_geom) == 4
+                            and raised_geom[2] >= 64
+                            and raised_geom[3] >= 64
+                        ):
+                            call.window_bounds = raised_geom
+                            if call.content_bounds == snap.window_bounds:
+                                call.content_bounds = raised_geom
                 self._current = call
                 if call.media == "video":
                     await self._ensure_vcam_feeder()
@@ -2034,6 +2048,7 @@ class VoipManager:
                 changed = True
             if (
                 call.state in {"connected", "dialing_out"}
+                and snap.state != "ringing_in"
                 and not call.window_configured
                 and call.window_bounds[2] >= 64
                 and call.window_bounds[3] >= 64

@@ -956,10 +956,13 @@ class LinuxX11Backend:
 
         vp_w, vp_h = self._effective_viewport()
         bx, by, bw, bh = bounds
-        bounds_is_fullscreen = bw >= (vp_w - 24) and bh >= (vp_h - 24)
-        best_wid: str | None = None
-        best_geom: tuple[int, int, int, int] = bounds
-        best_dist = 10**9
+        has_specific_bounds = (
+            bw >= 64
+            and bh >= 64
+            and not (bx <= 8 and by <= 8 and bw >= (vp_w - 24) and bh >= (vp_h - 24))
+        )
+
+        win_entries: list[tuple[str, tuple[int, int, int, int], bool]] = []
         for wid in wids:
             try:
                 g_out = await self._run_cmd(["xdotool", "getwindowgeometry", "--shell", wid])
@@ -976,17 +979,78 @@ class LinuxX11Backend:
             if ww < 64 or wh < 64:
                 continue
             win_is_fullscreen = wx <= 8 and wy <= 8 and ww >= (vp_w - 24) and wh >= (vp_h - 24)
-            if win_is_fullscreen and not bounds_is_fullscreen:
-                continue
-            dist = abs(wx - bx) + abs(wy - by) + abs(ww - bw) + abs(wh - bh)
-            if dist <= best_dist:
-                best_dist = dist
-                best_wid = wid
-                best_geom = (wx, wy, ww, wh)
+            win_entries.append((wid, (wx, wy, ww, wh), win_is_fullscreen))
 
-        if best_wid is None:
+        if not win_entries:
             return None
-        return best_wid, best_geom
+
+        non_fullscreen = [(wid, geom) for wid, geom, is_fs in win_entries if not is_fs]
+        if non_fullscreen:
+            if not has_specific_bounds:
+                return non_fullscreen[-1]
+            best_wid, best_geom = min(
+                non_fullscreen,
+                key=lambda item: (
+                    abs(item[1][0] - bx)
+                    + abs(item[1][1] - by)
+                    + abs(item[1][2] - bw)
+                    + abs(item[1][3] - bh)
+                ),
+            )
+            return best_wid, best_geom
+
+        # All visible windows are fullscreen (e.g. Openbox accidentally maximized a secondary VoIP window):
+        # prefer a window whose X11 title matches VoIP hints, otherwise pick the secondary (`wids[-1]`) window.
+        voip_title_hints = ("voip", "通话", "通話", "来电", "來電", "call", "语音聊天", "视频聊天")
+        for wid, geom, _ in reversed(win_entries):
+            with contextlib.suppress(Exception):
+                t_raw = await self._run_cmd(["xdotool", "getwindowname", wid])
+                title_l = t_raw.decode("utf-8", errors="replace").strip().lower()
+                if any(h in title_l for h in voip_title_hints):
+                    return wid, geom
+        if len(win_entries) >= 2:
+            return win_entries[-1][0], win_entries[-1][1]
+        return None
+
+    async def raise_voip_window(
+        self,
+        bounds: tuple[int, int, int, int] = (0, 0, 0, 0),
+    ) -> tuple[int, int, int, int] | None:
+        """Pin a standalone WeChat VoIP window/banner `ABOVE`, raise & activate it without resizing."""
+        found = await self._find_voip_x11_window(bounds)
+        if found is None:
+            return None
+        best_wid, best_geom = found
+        try:
+            await self._run_cmd(
+                [
+                    "xdotool",
+                    "windowstate",
+                    "--add",
+                    "ABOVE",
+                    best_wid,
+                    "windowraise",
+                    best_wid,
+                    "windowactivate",
+                    best_wid,
+                ]
+            )
+            return best_geom
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self._run_cmd(
+                    [
+                        "xdotool",
+                        "windowstate",
+                        "--add",
+                        "ABOVE",
+                        best_wid,
+                        "windowraise",
+                        best_wid,
+                    ]
+                )
+                return best_geom
+            return None
 
     async def configure_voip_window(
         self,
