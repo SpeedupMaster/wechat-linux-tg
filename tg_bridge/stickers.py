@@ -1846,6 +1846,20 @@ class StickerDiskCache:
         except OSError as e:
             log.debug("Sticker disk cache write failed: %s", e)
 
+    def get_by_wechat_md5(self, md5: str) -> bytes | None:
+        """Retrieve cached plaintext sticker bytes by WeChat 32-hex content MD5."""
+        clean = (md5 or "").strip().lower()
+        if not clean:
+            return None
+        return self.get(f"wxmd5_{clean}")
+
+    def put_by_wechat_md5(self, md5: str, data: bytes) -> None:
+        """Index plaintext sticker bytes (GIF/PNG/WebP) by WeChat 32-hex content MD5."""
+        clean = (md5 or "").strip().lower()
+        if not clean or not data:
+            return
+        self.put(f"wxmd5_{clean}", data)
+
     def _prune(self) -> None:
         try:
             entries: list[tuple[int, int, Path]] = []

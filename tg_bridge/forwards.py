@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import html
 import io
 import json
@@ -705,6 +706,20 @@ class ForwardAggregator:
 
             if wtype == "sticker":
                 eff_uid = str(wcdb_item.get("msg_uid") or src_uid)
+                wcdb_media = wcdb_item.get("media") if isinstance(wcdb_item.get("media"), dict) else {}
+                wcdb_md5 = str(wcdb_media.get("md5") or "").strip().lower()
+                sticker_cache = getattr(self.core, "sticker_cache", None)
+
+                def _cache_resolved_sticker(payload_bytes: bytes) -> None:
+                    if sticker_cache is None or not payload_bytes:
+                        return
+                    put_md5 = getattr(sticker_cache, "put_by_wechat_md5", None)
+                    if not callable(put_md5):
+                        return
+                    if wcdb_md5:
+                        put_md5(wcdb_md5, payload_bytes)
+                    put_md5(hashlib.md5(payload_bytes).hexdigest(), payload_bytes)
+
                 candidates_stk: list[tuple[bytes, str]] = []
                 if eff_uid:
                     with contextlib.suppress(Exception):
@@ -718,6 +733,7 @@ class ForwardAggregator:
                             stk_mime,
                             sticker_thumb_fn=entry.sticker_thumb_fn,
                         )
+                        _cache_resolved_sticker(conv_bytes)
                         return {
                             "entry": entry,
                             "src_thread": src_thread,
@@ -739,6 +755,7 @@ class ForwardAggregator:
                                 entry.tg_media_mime,
                                 sticker_thumb_fn=entry.sticker_thumb_fn,
                             )
+                            _cache_resolved_sticker(conv_bytes)
                             return {
                                 "entry": entry,
                                 "src_thread": src_thread,

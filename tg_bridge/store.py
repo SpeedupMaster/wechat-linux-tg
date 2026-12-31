@@ -792,6 +792,24 @@ class Store:
         hit = self.tg_msgs_for_wx(wx_thread, wx_msg, wx_server, side=side, tg_chat=tg_chat)
         return (hit[0], hit[1][0]) if hit else None
 
+    def find_tg_msgs_by_wx_server(self, wx_server: str | None, *, limit: int = 8) -> list[tuple[int, str, int]]:
+        """Find `(tg_chat, side, tg_msg)` mappings matching a WeChat `svr_id` across `msgmap` and `tg_fwd_index`."""
+        norm = self._norm_id(wx_server)
+        if not norm:
+            return []
+        seen: set[tuple[int, str, int]] = set()
+        out: list[tuple[int, str, int]] = []
+        for sql in (
+            "SELECT tg_chat, side, tg_msg FROM msgmap WHERE wx_server=? ORDER BY rowid DESC LIMIT ?",
+            "SELECT tg_chat, side, tg_msg FROM tg_fwd_index WHERE wx_server=? ORDER BY rowid DESC LIMIT ?",
+        ):
+            for row in self.db.execute(sql, (norm, max(1, int(limit)))).fetchall():
+                item = (int(row[0]), str(row[1]), int(row[2]))
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+        return out
+
     def seen_wx_msg(self, wx_msg: str) -> bool:
         norm = self._norm_id(wx_msg)
         if not norm:

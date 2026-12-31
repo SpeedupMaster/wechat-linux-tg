@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import shutil
 import tempfile
@@ -382,6 +383,8 @@ class OutboundSenderMixin:
                         ffmpeg_bin=self.ffmpeg_bin,
                         cache=sticker_cache,
                     )
+                if sticker_cache is not None and conv_bytes:
+                    sticker_cache.put_by_wechat_md5(hashlib.md5(conv_bytes).hexdigest(), conv_bytes)
                 self.mark_recent_tg_media_out(thread_id)
                 try:
                     res = await self.wechat.send_media(
@@ -432,6 +435,8 @@ class OutboundSenderMixin:
                     )
                 if not isinstance(conv_gif, str):
                     _, out_gif_bytes = conv_gif
+                    if sticker_cache is not None and out_gif_bytes:
+                        sticker_cache.put_by_wechat_md5(hashlib.md5(out_gif_bytes).hexdigest(), out_gif_bytes)
                     out_gif_mime, out_gif_name = _stickers_mod.wechat_sticker_media_info(out_gif_bytes)
                     out_wx_kind = "image" if out_gif_mime == "image/png" else "sticker"
                     self.mark_recent_tg_media_out(thread_id)

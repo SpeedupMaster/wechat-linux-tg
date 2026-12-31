@@ -1422,3 +1422,200 @@ async def test_ui_queue_forward_native_send_reinforces_with_x11_click_when_atspi
     assert sm.send_clicked is True
     assert sm.stage == "sent"
 
+
+def test_sticker_disk_cache_wechat_md5_and_store_wx_server_lookup(tmp_path) -> None:
+    from tg_bridge.stickers import StickerDiskCache
+    from tg_bridge.store import Store
+
+    cache = StickerDiskCache(tmp_path / "stk_cache")
+    gif_bytes = _make_gif_bytes()
+    md5 = "295e248ddaf1912fdfe0ebacf56c8789"
+    assert cache.get_by_wechat_md5(md5) is None
+    cache.put_by_wechat_md5(md5, gif_bytes)
+    assert cache.get_by_wechat_md5(md5.upper()) == gif_bytes
+
+    store = Store(tmp_path / "bridge.db")
+    store.map_message(-100555, "user", 777, "wxid_3hfq3noest6p22", "wxid_3hfq3noest6p22:94", "5029848379401473420")
+    hits = store.find_tg_msgs_by_wx_server("5029848379401473420")
+    assert (-100555, "user", 777) in hits
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_history_web_recovers_encrypted_local_emoticon_via_sticker_cache_and_tg_source(tmp_path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import make_mocked_request
+
+    from tg_bridge.history_web import HistoryWebController
+    from tg_bridge.stickers import StickerDiskCache
+    from tg_bridge.store import Store
+    from tg_bridge.webapp.auth import make_stable_handoff_ticket
+
+    md5 = "295e248ddaf1912fdfe0ebacf56c8789"
+    svr_id = "5029848379401473420"
+    encrypted_cache_blob = bytes.fromhex("229f272165e79680d200e35d3d6bcf102d801ec907b7da47") * 10
+    real_gif = _make_gif_bytes()
+    real_webp = _make_webp_bytes()
+
+    class _FakeWeChat:
+        async def get_message_item(self, thread_id: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, object]:
+            return {
+                "msg_uid": msg_uid or f"{thread_id}:23",
+                "svr_id": svr_id or "8888",
+                "create_time": 1798730600,
+                "chat_history": {
+                    "title": "Chat History for Bowie and 淡淡定定有钱剩",
+                    "items": [
+                        {
+                            "sender": "淡淡定定有钱剩",
+                            "time": "2026-12-31 23:23",
+                            "type": "sticker",
+                            "content": "[Sticker]",
+                            "data_id": "ee4a58b445225500876f8e76cb27e101",
+                            "timestamp": 1798730598,
+                            "from_svr_id": "5029848379401473420",
+                            "md5": md5,
+                        }
+                    ],
+                },
+            }
+
+        async def history_item_media(self, wx_msg: str, item_id: str, *, tier: str = "full") -> tuple[bytes, str]:
+            _ = (wx_msg, item_id, tier)
+            # Simulate encrypted WeChat 4.x `cache/.../Emoticon/<md5>` returning HTTP 200 ciphertext!
+            return encrypted_cache_blob, "application/octet-stream"
+
+    class _FakeTgClient:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.fetched: list[tuple[int, int]] = []
+
+        async def get_messages(self, chat_id: int, *, ids: int) -> object:
+            self.fetched.append((chat_id, ids))
+            return SimpleNamespace(
+                id=ids,
+                media=object(),
+                sticker=object(),
+                document=SimpleNamespace(mime_type="image/webp"),
+                file=SimpleNamespace(mime_type="image/webp"),
+            )
+
+        async def download_media(self, msg: object, *, file: object = bytes) -> bytes:
+            _ = (msg, file)
+            return self.payload
+
+    async def _noop_refresh() -> None:
+        return None
+
+    # Case A: sticker_cache already has wxmd5_<md5> -> instant hit without touching Telegram
+    store_a = Store(tmp_path / "a.db")
+    cache_a = StickerDiskCache(tmp_path / "cache_a")
+    cache_a.put_by_wechat_md5(md5, real_gif)
+    hid_a = store_a.history_id("filehelper:23", "filehelper", "8888", source_json=json.dumps({"title": "t", "items": []}))
+    core_a = SimpleNamespace(
+        store=store_a,
+        wechat=_FakeWeChat(),
+        sticker_cache=cache_a,
+        ffmpeg_bin="ffmpeg",
+        config=SimpleNamespace(tg_bot_token="tok-a"),
+        _contacts={},
+        moments=SimpleNamespace(self_wxid="wxid_tc4mjbfe4jen22", self_nickname="淡淡定定有钱剩"),
+        refresh_contacts_if_empty=_noop_refresh,
+        user_ready=False,
+        user=None,
+        bot=None,
+    )
+    ctrl_a = HistoryWebController(core_a)  # type: ignore[arg-type]
+    ticket_a = make_stable_handoff_ticket(f"h:{hid_a}", "tok-a")
+    req_a = make_mocked_request(
+        "GET",
+        f"/history/{hid_a}/item/0/media?ticket={ticket_a}&variant=full",
+        match_info={"hid": hid_a, "item_id": "0"},
+    )
+    resp_a = await ctrl_a.handle_item_media(req_a)
+    assert resp_a.status == 200
+    assert bytes(resp_a.body or b"").startswith(b"GIF8")
+    store_a.close()
+
+    # Case B: sticker_cache cold -> retroactive lookup via Store `wx_server` -> Telegram sticker download -> cached & served!
+    store_b = Store(tmp_path / "b.db")
+    store_b.map_message(-100555, "user", 777, "wxid_3hfq3noest6p22", "wxid_3hfq3noest6p22:94", svr_id)
+    cache_b = StickerDiskCache(tmp_path / "cache_b")
+    hid_b = store_b.history_id("filehelper:23", "filehelper", "8888", source_json=json.dumps({"title": "t", "items": []}))
+    fake_user = _FakeTgClient(real_webp)
+    core_b = SimpleNamespace(
+        store=store_b,
+        wechat=_FakeWeChat(),
+        sticker_cache=cache_b,
+        ffmpeg_bin="ffmpeg",
+        config=SimpleNamespace(tg_bot_token="tok-b"),
+        _contacts={},
+        moments=SimpleNamespace(self_wxid="wxid_tc4mjbfe4jen22", self_nickname="淡淡定定有钱剩"),
+        refresh_contacts_if_empty=_noop_refresh,
+        user_ready=True,
+        user=fake_user,
+        bot=None,
+    )
+    ctrl_b = HistoryWebController(core_b)  # type: ignore[arg-type]
+    ticket_b = make_stable_handoff_ticket(f"h:{hid_b}", "tok-b")
+    req_b = make_mocked_request(
+        "GET",
+        f"/history/{hid_b}/item/0/media?ticket={ticket_b}&variant=full",
+        match_info={"hid": hid_b, "item_id": "0"},
+    )
+    resp_b = await ctrl_b.handle_item_media(req_b)
+    assert resp_b.status == 200
+    assert fake_user.fetched == [(-100555, 777)]
+    assert bytes(resp_b.body or b"").startswith((b"RIFF", b"GIF8", b"\x89PNG"))
+    # Must also backfill sticker_cache so subsequent opens don't hit Telegram again!
+    assert cache_b.get_by_wechat_md5(md5) is not None
+    store_b.close()
+
+
+@pytest.mark.asyncio
+async def test_forwards_caches_sticker_by_wcdb_md5_during_resolution(tmp_path) -> None:
+    from tg_bridge.forwards import ForwardAggregator, ForwardEntry
+    from tg_bridge.stickers import StickerDiskCache
+
+    md5 = "295e248ddaf1912fdfe0ebacf56c8789"
+    gif_stk = _make_gif_bytes()
+
+    class _FakeWeChat:
+        async def get_message_item(self, tid: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, object]:
+            return {
+                "msg_uid": msg_uid,
+                "svr_id": svr_id,
+                "msg_type": "sticker",
+                "sender_name": "淡淡定定有钱剩",
+                "is_sender": True,
+                "create_time": 1798730598,
+                "media": {"md5": md5},
+            }
+
+        async def download_media(self, msg_uid: str, *, tier: str = "full") -> tuple[bytes, str]:
+            # Encrypted ciphertext on WeChat side -> fails decode, falls back to TG download_fn!
+            return b"\x22\x9f\x27\x21" * 16, "application/octet-stream"
+
+    core = _FakeBridgeCoreForForwards(tmp_path, wechat=_FakeWeChat())
+    core.sticker_cache = StickerDiskCache(tmp_path / "stk_cache")
+    agg = ForwardAggregator(core)  # type: ignore[arg-type]
+
+    async def _dl() -> bytes:
+        return gif_stk
+
+    entry = ForwardEntry(
+        tg_msg_id=901,
+        side="user",
+        msg=object(),
+        fwd_info={"date": 1798730598},
+        raw_text="",
+        tg_media_kind="sticker",
+        tg_media_mime="image/gif",
+        download_fn=_dl,
+    )
+    res = await agg._resolve_item(entry, (-1001, 1, "wxid_baozi", "wxid_baozi:94", "5029848379401473420"))
+    assert res["kind"] == "media"
+    assert core.sticker_cache.get_by_wechat_md5(md5) is not None
+

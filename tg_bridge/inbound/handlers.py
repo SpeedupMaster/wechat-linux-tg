@@ -3132,6 +3132,7 @@ class InboundHandlersMixin:
         aes_key: str = "",
         source_label: str = "local_cache",
         md5_prefix: str = "",
+        full_md5: str = "",
     ) -> tuple[bytes, str, str] | None:
         """Validate/decrypt raw sticker bytes by magic header & decode check, returning `(bytes, mime, filename)`."""
         import tg_bridge.core as _core_mod
@@ -3168,6 +3169,8 @@ class InboundHandlersMixin:
             wxgf_raw = payload[1:] if (len(payload) >= 9 and payload[1:5] == b"wxgf") else payload
             try:
                 out_bytes, out_mime = await _core_mod.wxgf_to_sticker(wxgf_raw, ffmpeg_bin=self.ffmpeg_bin)
+                if full_md5 and getattr(self, "sticker_cache", None) is not None:
+                    await asyncio.to_thread(self.sticker_cache.put_by_wechat_md5, full_md5, wxgf_raw)
                 out_name = "sticker.webm" if out_mime == "video/webm" else "sticker.webp"
                 return out_bytes, out_mime, out_name
             except MediaConversionError as exc:
@@ -3209,6 +3212,8 @@ class InboundHandlersMixin:
             return None
 
         _pil_fmt, width, height, n_frames = img_info
+        if full_md5 and getattr(self, "sticker_cache", None) is not None:
+            await asyncio.to_thread(self.sticker_cache.put_by_wechat_md5, full_md5, payload)
         if fmt in ("gif", "webp") and n_frames > 1:
             try:
                 out_bytes, out_mime = await animated_to_webm_sticker(payload, ffmpeg_bin=self.ffmpeg_bin)
@@ -3260,7 +3265,8 @@ class InboundHandlersMixin:
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
         media = dict(data.get("media")) if isinstance(data.get("media"), dict) else {}
-        md5_prefix = str(media.get("md5") or "").strip().lower()[:8]
+        full_md5 = str(media.get("md5") or "").strip().lower()
+        md5_prefix = full_md5[:8]
 
         hdr = format_sender_header(
             sender_name,
@@ -3291,6 +3297,7 @@ class InboundHandlersMixin:
                     aes_key=aes_key,
                     source_label="local_cache",
                     md5_prefix=md5_prefix,
+                    full_md5=full_md5,
                 )
 
         # Enrich CDN/AES metadata on-demand if local cache was missing or undecodable and URLs were omitted
@@ -3311,6 +3318,17 @@ class InboundHandlersMixin:
                     aes_key = str(media.get("aes_key") or aes_key).strip()
 
         # 2. Multi-tier CDN fallback (`cdn_url` -> `extern_url` -> `encrypt_url` -> `thumb_url`)
+        # 3. Local MD5 sticker cache fallback (recovers self-sent custom stickers whose WeChat cache file is encrypted)
+        if resolved_sticker is None and full_md5 and getattr(self, "sticker_cache", None) is not None:
+            cached_stk = await asyncio.to_thread(self.sticker_cache.get_by_wechat_md5, full_md5)
+            if cached_stk:
+                resolved_sticker = await self._normalize_sticker_candidate(
+                    cached_stk,
+                    preset_mime="",
+                    source_label="sticker_cache",
+                    md5_prefix=md5_prefix,
+                )
+
         if resolved_sticker is None:
             seen_urls: set[str] = set()
             for url_field in ("cdn_url", "extern_url", "encrypt_url", "thumb_url"):
@@ -3335,6 +3353,7 @@ class InboundHandlersMixin:
                     aes_key=aes_key,
                     source_label=f"cdn:{url_field}",
                     md5_prefix=md5_prefix,
+                    full_md5=full_md5,
                 )
                 if resolved_sticker is not None:
                     log.info(
@@ -3347,6 +3366,17 @@ class InboundHandlersMixin:
                         len(resolved_sticker[0]),
                     )
                     break
+
+        # 3. Local MD5 sticker cache fallback (recovers self-sent custom stickers whose WeChat cache file is encrypted)
+        if resolved_sticker is None and full_md5 and getattr(self, "sticker_cache", None) is not None:
+            cached_stk = await asyncio.to_thread(self.sticker_cache.get_by_wechat_md5, full_md5)
+            if cached_stk:
+                resolved_sticker = await self._normalize_sticker_candidate(
+                    cached_stk,
+                    preset_mime="",
+                    source_label="sticker_cache",
+                    md5_prefix=md5_prefix,
+                )
 
         if resolved_sticker is None:
             fallback_tag = "🙂 [动态表情，下载失败]" if attempted_download_or_decode else "🙂 [表情]"

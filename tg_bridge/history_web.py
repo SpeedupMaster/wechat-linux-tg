@@ -693,7 +693,9 @@ class HistoryWebController:
                     st_aes = str(
                         it.get("aes_key") or it.get("cdn_data_key") or it.get("cdn_thumb_key") or ""
                     ).strip()
-                    if wx_msg or st_urls:
+                    st_md5 = str(it.get("md5") or "").strip().lower()
+                    st_svr = str(it.get("from_svr_id") or "").strip()
+                    if wx_msg or st_urls or st_md5 or st_svr:
                         allowed_item_media[item_id] = {
                             "kind": "sticker",
                             "title": "sticker.gif",
@@ -701,6 +703,8 @@ class HistoryWebController:
                             "ext_url": st_urls[0] if st_urls else "",
                             "cdn_urls": "\n".join(st_urls),
                             "aes_key": st_aes,
+                            "md5": st_md5,
+                            "from_svr_id": st_svr,
                         }
                         media_url = f"{base_media}&variant=full"
                 elif kind == "channels":
@@ -993,6 +997,61 @@ class HistoryWebController:
 
         return payload, _sniff_image_mime(payload, preset_mime)
 
+    async def _recover_sticker_from_tg_source(self, from_svr_id: str) -> tuple[bytes, str] | None:
+        """Recover plaintext sticker bytes from the originally bridged Telegram message mapped to `from_svr_id`."""
+        find_fn = getattr(self.core.store, "find_tg_msgs_by_wx_server", None)
+        if not callable(find_fn):
+            return None
+        hits = find_fn(from_svr_id)
+        if not hits:
+            return None
+
+        user_client = getattr(self.core, "user", None) if getattr(self.core, "user_ready", False) else None
+        bot_client = getattr(self.core, "bot", None)
+        sticker_cache = getattr(self.core, "sticker_cache", None)
+
+        for tg_chat, side, tg_msg_id in hits[:4]:
+            clients = (
+                [c for c in (user_client, bot_client) if c is not None]
+                if side == "user"
+                else [c for c in (bot_client, user_client) if c is not None]
+            )
+            for client in clients:
+                if not callable(getattr(client, "get_messages", None)) or not callable(
+                    getattr(client, "download_media", None)
+                ):
+                    continue
+                msg = None
+                with contextlib.suppress(Exception):
+                    msg = await client.get_messages(tg_chat, ids=tg_msg_id)
+                if msg is None or (getattr(msg, "media", None) is None and getattr(msg, "sticker", None) is None):
+                    continue
+                raw_tg: bytes | None = None
+                with contextlib.suppress(Exception):
+                    dl = await client.download_media(msg, file=bytes)
+                    if isinstance(dl, (bytes, bytearray)) and dl:
+                        raw_tg = bytes(dl)
+                if not raw_tg:
+                    continue
+                mime_hint = str(
+                    getattr(getattr(msg, "file", None), "mime_type", "")
+                    or getattr(getattr(msg, "document", None), "mime_type", "")
+                    or ""
+                ).strip()
+                decoded = await self._decode_web_visual_bytes(raw_tg, kind="sticker", preset_mime=mime_hint)
+                if decoded is not None:
+                    return decoded
+                with contextlib.suppress(MediaConversionError, Exception):
+                    conv_b, _fn, _wk = await tg_sticker_to_png_or_gif(
+                        raw_tg,
+                        mime_hint or "image/webp",
+                        ffmpeg_bin=self.core.ffmpeg_bin,
+                        cache=sticker_cache,
+                    )
+                    if conv_b:
+                        return conv_b, _sniff_image_mime(conv_b, "image/gif")
+        return None
+
     async def handle_item_media(self, request: web.Request) -> web.StreamResponse:
         hid = request.match_info.get("hid", "")
         item_id = request.match_info.get("item_id", "")
@@ -1034,7 +1093,22 @@ class HistoryWebController:
 
             decoded: tuple[bytes, str] | None = None
             aes_key = meta.get("aes_key", "")
-            if wx_msg:
+            st_md5 = meta.get("md5", "")
+            st_svr = meta.get("from_svr_id", "")
+            sticker_cache = getattr(self.core, "sticker_cache", None)
+
+            if kind == "sticker" and st_md5 and sticker_cache is not None:
+                get_md5 = getattr(sticker_cache, "get_by_wechat_md5", None)
+                if callable(get_md5):
+                    cached_stk = await asyncio.to_thread(get_md5, st_md5)
+                    if cached_stk:
+                        decoded = await self._decode_web_visual_bytes(
+                            cached_stk,
+                            kind="sticker",
+                            preset_mime="image/gif",
+                        )
+
+            if decoded is None and wx_msg:
                 local_raw: bytes | None = None
                 local_mime = "image/jpeg"
                 try:
@@ -1053,6 +1127,7 @@ class HistoryWebController:
                         preset_mime=local_mime,
                     )
 
+            seen_cdn: set[str] = set()
             if decoded is None:
                 cdn_candidates: list[tuple[str, str]] = []
                 if kind == "sticker":
@@ -1074,7 +1149,6 @@ class HistoryWebController:
                 elif ext_url:
                     cdn_candidates.append((ext_url, ""))
 
-                seen_cdn: set[str] = set()
                 for cand_url, cand_key in cdn_candidates:
                     cu = (cand_url or "").strip()
                     if not cu.startswith(("http://", "https://")) or cu in seen_cdn:
@@ -1091,6 +1165,11 @@ class HistoryWebController:
                     )
                     if decoded is not None:
                         break
+
+            # Retroactive Telegram source lookup for self-sent / custom stickers whose local WeChat
+            # `cache/YYYY-MM/Emoticon/<md5>` file is AES-encrypted without a WCDB/emoticon.db `aes_key`.
+            if decoded is None and kind == "sticker" and st_svr:
+                decoded = await self._recover_sticker_from_tg_source(st_svr)
 
             if decoded is None:
                 log.warning(
@@ -1110,6 +1189,10 @@ class HistoryWebController:
                 )
 
             raw, mime = decoded
+            if kind == "sticker" and st_md5 and sticker_cache is not None:
+                put_md5 = getattr(sticker_cache, "put_by_wechat_md5", None)
+                if callable(put_md5):
+                    await asyncio.to_thread(put_md5, st_md5, raw)
 
             if len(raw) <= 4 * 1024 * 1024:
                 if prev := self._media_cache.pop(cache_key, None):
