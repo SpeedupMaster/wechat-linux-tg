@@ -1517,14 +1517,78 @@ class UIQueue:
         """Capture the current :1 X11 root window PNG under the global UI lock."""
         return await self._x11.capture_screen_png()
 
+    async def _click_login_target_and_wait(
+        self,
+        *,
+        node: AtspiNode | None,
+        center: tuple[int, int] | None,
+        is_done: Callable[[str, dict[str, Any]], bool],
+        label: str = "",
+    ) -> tuple[AtspiNode | None, str, dict[str, Any]]:
+        """Click a login control and wait for state transition, retrying with direct X11 click if AT-SPI was a no-op."""
+        x11_clicked = False
+        fallback_xy: tuple[int, int] | None = (
+            node.center if (isinstance(node, AtspiNode) and node.has_bounds) else center
+        )
+
+        if isinstance(node, AtspiNode):
+            if not self._is_forbidden_window_control(node):
+                if await async_click_node(self._atspi, node):
+                    logger.info("Login UI click via AT-SPI action: label=%r bounds=%s", label or node.display_text, node.bounds)
+                elif fallback_xy is not None:
+                    logger.info("Login UI click via X11 coords: label=%r coords=%s", label or node.display_text, fallback_xy)
+                    await self._x11.click(fallback_xy[0], fallback_xy[1])
+                    x11_clicked = True
+        elif fallback_xy is not None:
+            logger.info("Login UI click via X11 coords: label=%r coords=%s", label, fallback_xy)
+            await self._x11.click(fallback_xy[0], fallback_xy[1])
+            x11_clicked = True
+
+        async def _sample() -> tuple[AtspiNode | None, str, dict[str, Any]]:
+            r = await self._get_root()
+            st = detect_login_state(r, self._wechat_running_fn())
+            tgt = find_relogin_or_qr_target(r) if r is not None else {"kind": "none"}
+            return r, st, tgt
+
+        if self._switch_settle_sec <= 0:
+            return await _sample()
+
+        total_wait = min(2.5, max(self._switch_settle_sec * 10.0, self._switch_settle_sec))
+        poll_step = max(0.01, min(self._switch_settle_sec, 0.30))
+        retry_at = min(total_wait * 0.35, 0.65)
+        elapsed = 0.0
+        new_root: AtspiNode | None = None
+        new_state = "offline"
+        new_target: dict[str, Any] = {"kind": "none"}
+
+        while elapsed < total_wait:
+            sleep_for = min(poll_step, max(0.0, total_wait - elapsed))
+            if sleep_for > 0:
+                await self._settle(sleep_for)
+            elapsed += sleep_for
+            new_root, new_state, new_target = await _sample()
+            if is_done(new_state, new_target):
+                break
+            if not x11_clicked and fallback_xy is not None and elapsed >= retry_at:
+                logger.info(
+                    "Login control %r did not transition after AT-SPI click; retrying via X11 coords %s",
+                    label,
+                    fallback_xy,
+                )
+                await self._x11.click(fallback_xy[0], fallback_xy[1])
+                x11_clicked = True
+
+        return new_root, new_state, new_target
+
     @serialized_ui_op
     async def trigger_login_action(
         self,
         *,
         template_png: bytes | None = None,
         allow_qr: bool = True,
+        force_qr: bool = False,
     ) -> dict[str, Any]:
-        """Trigger one-click relogin if available, or capture QR login image when `allow_qr=True`."""
+        """Trigger one-click relogin if available, switch to QR when `force_qr=True`, or capture QR when `allow_qr=True`."""
         running = self._wechat_running_fn()
         root = await self._get_root() if running else None
         state = detect_login_state(root, running)
@@ -1535,6 +1599,8 @@ class UIQueue:
                 "ok": True,
                 "action": "offline",
                 "login_state": "offline",
+                "login_ui_kind": "offline",
+                "can_switch_account": False,
                 "logout_reason": logout_reason,
                 "image_png_b64": "",
                 "message": "WeChat is currently offline or starting up.",
@@ -1549,6 +1615,8 @@ class UIQueue:
                 "ok": True,
                 "action": "already_online",
                 "login_state": "online",
+                "login_ui_kind": "online",
+                "can_switch_account": False,
                 "logout_reason": "",
                 "image_png_b64": img_b64,
                 "message": "WeChat is already logged in.",
@@ -1559,10 +1627,26 @@ class UIQueue:
                 "ok": True,
                 "action": "kicked",
                 "login_state": state,
+                "login_ui_kind": state,
+                "can_switch_account": False,
                 "logout_reason": "kicked",
                 "image_png_b64": "",
                 "message": "检测到微信已在另一台设备登录，跳过自动重新登录。",
             }
+
+        # When force_qr is requested during phone confirmation, back out via Switch Account / Cancel first.
+        if force_qr and allow_qr and state == "confirm_wait" and root is not None:
+            confirm_target = find_relogin_or_qr_target(root)
+            back_node = confirm_target.get("switch_button") or confirm_target.get("cancel_button")
+            back_center = confirm_target.get("switch_account_center")
+            if isinstance(back_node, AtspiNode) or back_center is not None:
+                root, state, _ = await self._click_login_target_and_wait(
+                    node=back_node if isinstance(back_node, AtspiNode) else None,
+                    center=back_center,
+                    is_done=lambda st, _tgt: st != "confirm_wait",
+                    label=back_node.display_text if isinstance(back_node, AtspiNode) else "switch_or_cancel",
+                )
+                logout_reason = detect_logout_reason(root)
 
         if state == "qr_ready" and root is not None:
             target = find_relogin_or_qr_target(root)
@@ -1575,29 +1659,83 @@ class UIQueue:
                     state = detect_login_state(root, self._wechat_running_fn())
                     target = find_relogin_or_qr_target(root) if root is not None else target
 
+            if force_qr and allow_qr and target["kind"] == "relogin_button":
+                sw_node = target.get("switch_button")
+                sw_center = target.get("switch_account_center")
+                if isinstance(sw_node, AtspiNode) or sw_center is not None:
+                    root, state, target = await self._click_login_target_and_wait(
+                        node=sw_node if isinstance(sw_node, AtspiNode) else None,
+                        center=sw_center,
+                        is_done=lambda st, tgt: st != "qr_ready" or tgt.get("kind") != "relogin_button",
+                        label=sw_node.display_text if isinstance(sw_node, AtspiNode) else "Switch Account",
+                    )
+                if target.get("qr_expired") and target.get("refresh_button") is not None:
+                    ref_btn = target["refresh_button"]
+                    if isinstance(ref_btn, AtspiNode):
+                        await self._click_node_or_coords(ref_btn)
+                        await self._settle(max(self._switch_settle_sec, 0.35) if self._switch_settle_sec > 0 else 0.0)
+                        refreshed_root = await self._get_root()
+                        if refreshed_root is not None:
+                            root = refreshed_root
+                            state = detect_login_state(root, self._wechat_running_fn())
+                            target = find_relogin_or_qr_target(root)
+                screen = await self._x11.capture_screen_png()
+                img_bytes, crop_valid = await asyncio.to_thread(_select_login_qr_png, screen, target)
+                if not crop_valid and self._switch_settle_sec > 0:
+                    await self._settle(max(self._switch_settle_sec, 0.35))
+                    retry_screen = await self._x11.capture_screen_png()
+                    retry_img, retry_valid = await asyncio.to_thread(_select_login_qr_png, retry_screen, target)
+                    if retry_valid:
+                        img_bytes = retry_img
+                still_relogin = state == "qr_ready" and target.get("kind") == "relogin_button"
+                can_switch = bool(
+                    target.get("switch_button") is not None or target.get("switch_account_center") is not None
+                )
+                return {
+                    "ok": True,
+                    "action": "relogin_prompt" if still_relogin else "switched_to_qr",
+                    "login_state": state,
+                    "login_ui_kind": "relogin_prompt" if still_relogin else ("qr_code" if state == "qr_ready" else state),
+                    "can_switch_account": can_switch,
+                    "logout_reason": detect_logout_reason(root),
+                    "image_png_b64": base64.b64encode(img_bytes).decode("ascii"),
+                    "message": (
+                        "Still on quick-login prompt; inspect desktop or retry Switch Account."
+                        if still_relogin
+                        else "Switched to QR login; scan the QR code with WeChat on your phone."
+                    ),
+                }
+
             if target["kind"] == "relogin_button":
                 node = target.get("node")
-                if isinstance(node, AtspiNode):
-                    await self._click_node_or_coords(node)
-                elif target["center"] is not None:
-                    cx, cy = target["center"]
-                    await self._x11.click(cx, cy)
-                await self._settle(self._switch_settle_sec)
-                new_root = await self._get_root()
-                new_state = detect_login_state(new_root, self._wechat_running_fn())
+                new_root, new_state, new_target = await self._click_login_target_and_wait(
+                    node=node if isinstance(node, AtspiNode) else None,
+                    center=target.get("center"),
+                    is_done=lambda st, tgt: st != "qr_ready" or tgt.get("kind") != "relogin_button",
+                    label=str(target.get("label") or "Log In"),
+                )
                 img_b64 = ""
                 if allow_qr:
                     screen = await self._x11.capture_screen_png()
                     if new_state in ("qr_ready", "confirm_wait") and new_root is not None:
-                        new_target = find_relogin_or_qr_target(new_root)
                         img_bytes, _ = await asyncio.to_thread(_select_login_qr_png, screen, new_target)
                     else:
                         img_bytes = screen
                     img_b64 = base64.b64encode(img_bytes).decode("ascii")
+                still_relogin = new_state == "qr_ready" and new_target.get("kind") == "relogin_button"
+                can_switch = bool(
+                    new_target.get("switch_button") is not None
+                    or new_target.get("switch_account_center") is not None
+                    or new_target.get("cancel_button") is not None
+                )
                 return {
                     "ok": True,
                     "action": "clicked_relogin",
                     "login_state": new_state,
+                    "login_ui_kind": (
+                        "relogin_prompt" if still_relogin else ("qr_code" if new_state == "qr_ready" else new_state)
+                    ),
+                    "can_switch_account": can_switch,
                     "logout_reason": detect_logout_reason(new_root),
                     "image_png_b64": img_b64,
                     "message": f"Clicked {target['label']!r}; current state is {new_state}.",
@@ -1608,6 +1746,8 @@ class UIQueue:
                     "ok": True,
                     "action": "qr_required",
                     "login_state": state,
+                    "login_ui_kind": "qr_code",
+                    "can_switch_account": False,
                     "logout_reason": logout_reason,
                     "image_png_b64": "",
                     "message": "当前需要扫码登录，无法自动完成",
@@ -1637,6 +1777,8 @@ class UIQueue:
                         "ok": True,
                         "action": "clicked_template_fallback",
                         "login_state": new_state,
+                        "login_ui_kind": new_state,
+                        "can_switch_account": False,
                         "image_png_b64": base64.b64encode(screen).decode("ascii"),
                         "message": f"Clicked modal button via Pillow fallback; state is {new_state}.",
                     }
@@ -1652,6 +1794,10 @@ class UIQueue:
                 "ok": True,
                 "action": "qr_captured",
                 "login_state": "qr_ready",
+                "login_ui_kind": "qr_code",
+                "can_switch_account": bool(
+                    target.get("switch_button") is not None or target.get("switch_account_center") is not None
+                ),
                 "image_png_b64": base64.b64encode(img_bytes).decode("ascii"),
                 "message": "Scan the QR code with WeChat on your phone to log in.",
             }
@@ -1664,6 +1810,8 @@ class UIQueue:
             "ok": True,
             "action": state,
             "login_state": state,
+            "login_ui_kind": state,
+            "can_switch_account": state == "confirm_wait",
             "logout_reason": logout_reason,
             "image_png_b64": img_b64,
             "message": (

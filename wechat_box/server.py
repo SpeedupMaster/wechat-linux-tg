@@ -435,6 +435,7 @@ class WeChatdServer:
 
     async def _handle_auth_login(self, request: web.Request) -> web.Response:
         allow_qr = True
+        force_qr = False
         if request.can_read_body:
             raw = await request.read()
             if raw.strip():
@@ -445,7 +446,8 @@ class WeChatdServer:
                 if not isinstance(body, dict):
                     return _error_response("bad_request", "JSON body must be an object", 400)
                 allow_qr = bool(body.get("allow_qr", True))
-        result = await self._ui_queue.trigger_login_action(allow_qr=allow_qr)
+                force_qr = bool(body.get("force_qr", False))
+        result = await self._ui_queue.trigger_login_action(allow_qr=allow_qr, force_qr=force_qr)
         return web.json_response(result)
 
     async def _handle_auth_screen(self, _request: web.Request) -> web.Response:

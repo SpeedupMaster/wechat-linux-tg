@@ -641,6 +641,8 @@ class WeChatLoginFlow:
         self.store = store
         self.config = config
         self.active_qr_message: tuple[int, int] | None = None
+        self._active_disconnect_message: tuple[int, int] | None = None
+        self._disconnect_alert_sent: bool = False
 
         # Optional per-instance overrides (otherwise read live from `self.config`)
         self.delay_min_sec: float | None = None
@@ -716,13 +718,20 @@ class WeChatLoginFlow:
         return [[Button.inline("🔄 手动重新登录", f"{WX_AUTH_CALLBACK_PREFIX}manual")]]
 
     @staticmethod
-    def _qr_action_buttons(*, retry_label: str = "🔄 刷新二维码") -> list[list[Any]]:
-        return [
+    def _qr_action_buttons(
+        *,
+        retry_label: str = "🔄 刷新二维码",
+        include_switch_qr: bool = False,
+    ) -> list[list[Any]]:
+        rows: list[list[Any]] = [
             [
                 Button.inline(retry_label, f"{WX_AUTH_CALLBACK_PREFIX}manual"),
                 Button.inline("🖥️ 查看完整桌面", f"{WX_AUTH_CALLBACK_PREFIX}screen"),
             ]
         ]
+        if include_switch_qr:
+            rows.append([Button.inline("🔀 切换账号扫码", f"{WX_AUTH_CALLBACK_PREFIX}switch_qr")])
+        return rows
 
     @staticmethod
     def _waiting_auto_buttons() -> list[list[Any]]:
@@ -742,7 +751,19 @@ class WeChatLoginFlow:
                 await self.bot.delete_messages(chat_id, [msg_id])
 
     @staticmethod
-    def _format_login_caption(login_state: str, *, action: str = "", message: str = "") -> str:
+    def _format_login_caption(
+        login_state: str,
+        *,
+        action: str = "",
+        message: str = "",
+        login_ui_kind: str = "",
+    ) -> str:
+        if login_state == "qr_ready" and login_ui_kind == "relogin_prompt":
+            return (
+                "🔑 <b>微信处于快速登录界面</b>\n"
+                "已尝试点击「登录」，当前界面尚未切换。\n"
+                "若手机未收到登录确认，请点击下方「🔀 切换账号扫码」获取二维码，或查看桌面排查。"
+            )
         if login_state == "qr_ready":
             return (
                 "📱 <b>微信扫码登录</b>\n"
@@ -752,7 +773,8 @@ class WeChatLoginFlow:
         if login_state == "confirm_wait":
             return (
                 "📲 <b>请在手机微信确认登录</b>\n"
-                "已检测到登录请求，请在手机端点击「登录」。"
+                "已触发登录请求，请在手机端点击「登录」。\n"
+                "如手机未收到确认弹窗，可点击下方「🔀 切换账号扫码」改用二维码登录。"
             )
         if login_state == "security_verify":
             return (
@@ -784,12 +806,17 @@ class WeChatLoginFlow:
                 await task
         self._auto_phase = ""
 
-    async def trigger_login(self, chat_id: int) -> dict[str, Any]:
+    async def trigger_login(self, chat_id: int, *, force_qr: bool = False) -> dict[str, Any]:
         """Request login QR / one-click relogin from `wechatd` and push result to `chat_id`."""
         self._cancel_auto_task()
         async with self._login_lock:
-            res = await self.wechat.auth_login(allow_qr=True)
+            if force_qr:
+                res = await self.wechat.auth_login(allow_qr=True, force_qr=True)
+            else:
+                res = await self.wechat.auth_login(allow_qr=True)
         login_state = str(res.get("login_state") or "offline")
+        login_ui_kind = str(res.get("login_ui_kind") or "")
+        can_switch_account = bool(res.get("can_switch_account", False))
         action = str(res.get("action") or "")
         message = str(res.get("message") or "")
         img_b64 = str(res.get("image_png_b64") or "").strip()
@@ -797,15 +824,32 @@ class WeChatLoginFlow:
         if login_state == "online":
             self._was_online = True
             self._auto_attempted = False
+            self._disconnect_alert_sent = False
+            self._active_disconnect_message = None
             await self._cleanup_active_qr_message()
             text = "✅ <b>微信已在线</b>，无需重复登录。"
             await self.bot.send_message(chat_id, text, parse_mode="html")
             return res
 
         await self._cleanup_active_qr_message()
-        caption = self._format_login_caption(login_state, action=action, message=message)
-        retry_label = "🔄 重新获取" if login_state in ("offline", "security_verify") else "🔄 刷新二维码"
-        buttons = self._qr_action_buttons(retry_label=retry_label)
+        caption = self._format_login_caption(
+            login_state,
+            action=action,
+            message=message,
+            login_ui_kind=login_ui_kind,
+        )
+        if login_state in ("offline", "security_verify"):
+            retry_label = "🔄 重新获取"
+        elif login_state == "confirm_wait" or login_ui_kind == "relogin_prompt":
+            retry_label = "🔄 重新点击登录"
+        else:
+            retry_label = "🔄 刷新二维码"
+        include_switch_qr = (
+            login_state == "confirm_wait"
+            or login_ui_kind == "relogin_prompt"
+            or can_switch_account
+        )
+        buttons = self._qr_action_buttons(retry_label=retry_label, include_switch_qr=include_switch_qr)
 
         if img_b64:
             png_bytes = base64.b64decode(img_b64)
@@ -828,7 +872,7 @@ class WeChatLoginFlow:
         chat_id: int,
         msg_id: int,
     ) -> dict[str, Any]:
-        """Handle `wxauth:manual`, `wxauth:screen`, and `wxauth:cancel_auto` inline buttons."""
+        """Handle `wxauth:manual`, `wxauth:switch_qr`, `wxauth:screen`, and `wxauth:cancel_auto` inline buttons."""
         raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
         if not raw.startswith(WX_AUTH_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
@@ -858,7 +902,14 @@ class WeChatLoginFlow:
             self._cancel_auto_task()
             target_chat = int(owner or chat_id)
             await self.trigger_login(target_chat)
-            return {"status": "manual_triggered", "toast": "📱 已刷新登录二维码"}
+            return {"status": "manual_triggered", "toast": "🔄 已触发微信登录"}
+
+        if action == "switch_qr":
+            self._auto_attempted = True
+            self._cancel_auto_task()
+            target_chat = int(owner or chat_id)
+            await self.trigger_login(target_chat, force_qr=True)
+            return {"status": "switch_qr_triggered", "toast": "🔀 正在切换账号并获取二维码"}
 
         if action == "screen":
             target_chat = int(owner or chat_id)
@@ -890,6 +941,8 @@ class WeChatLoginFlow:
             self._was_online = True
             self._last_state = "online"
             self._auto_attempted = False
+            self._disconnect_alert_sent = False
+            self._active_disconnect_message = None
             self._online_event.set()
             if self._auto_phase == "waiting":
                 self._cancel_auto_task()
@@ -921,8 +974,8 @@ class WeChatLoginFlow:
                     await self.bot.edit_message(
                         chat_id,
                         msg_id,
-                        "📲 <b>已扫码，请在手机微信上点击确认登录…</b>",
-                        buttons=self._qr_action_buttons(),
+                        "📲 <b>请在手机微信上点击确认登录…</b>",
+                        buttons=self._qr_action_buttons(retry_label="🔄 重新点击登录", include_switch_qr=True),
                         parse_mode="html",
                     )
             return
@@ -930,6 +983,8 @@ class WeChatLoginFlow:
         if login_state == "security_verify":
             self._last_state = login_state
             self._auto_attempted = True
+            self._disconnect_alert_sent = False
+            self._active_disconnect_message = None
             self._cancel_auto_task()
             if owner:
                 await self.bot.send_message(
@@ -950,6 +1005,8 @@ class WeChatLoginFlow:
         # 1. Kicked by another computer/device -> NEVER auto-relogin so we don't kick the other device offline!
         if logout_reason == "kicked":
             self._auto_attempted = True
+            self._disconnect_alert_sent = False
+            self._active_disconnect_message = None
             self._cancel_auto_task()
             if owner:
                 extra = "为避免把另一台设备顶下线，本次<b>不会自动重新登录</b>；" if self.auto_relogin_enabled else ""
@@ -968,14 +1025,34 @@ class WeChatLoginFlow:
             # Before first login completes, avoid spamming redundant `qr_ready` alerts while user is already onboarding.
             if not has_account and (self.active_qr_message is not None or login_state == "qr_ready"):
                 return
+            # While the user already has an active login/QR prompt displayed, suppress redundant `qr_ready` alerts.
+            if self.active_qr_message is not None and login_state == "qr_ready":
+                return
             if owner and login_state in ("offline", "qr_ready"):
-                hint = "请点击下方按钮重新扫码，或查看桌面排查。"
-                await self.bot.send_message(
-                    owner,
-                    f"⚠️ <b>微信已断开连接</b>（<code>{login_state}</code>）\n{hint}",
-                    buttons=self._qr_action_buttons(retry_label="🔄 重新登录微信"),
-                    parse_mode="html",
+                hint = (
+                    "微信客户端正在启动或未就绪，请稍候或点击下方按钮重试。"
+                    if login_state == "offline"
+                    else "请点击下方按钮重新登录，或切换账号扫码。"
                 )
+                text = f"⚠️ <b>微信已断开连接</b>（<code>{login_state}</code>）\n{hint}"
+                buttons = self._qr_action_buttons(
+                    retry_label="🔄 重新登录微信",
+                    include_switch_qr=(login_state == "qr_ready"),
+                )
+                if self._active_disconnect_message is not None:
+                    alert_chat, alert_mid = self._active_disconnect_message
+                    edit_fn = getattr(self.bot, "edit_message", None)
+                    if callable(edit_fn):
+                        with contextlib.suppress(Exception):
+                            await edit_fn(alert_chat, alert_mid, text, buttons=buttons, parse_mode="html")
+                    return
+                if self._disconnect_alert_sent:
+                    return
+                sent = await self.bot.send_message(owner, text, buttons=buttons, parse_mode="html")
+                self._disconnect_alert_sent = True
+                sent_id = getattr(sent, "id", None)
+                if sent_id is not None:
+                    self._active_disconnect_message = (int(owner), int(sent_id))
             return
 
         # 3. Auto-relogin already waiting/running or already attempted in this sign-out episode

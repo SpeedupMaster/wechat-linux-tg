@@ -200,8 +200,13 @@ class WeChatdClient:
     async def status(self) -> dict[str, Any]:
         return await self._request_json("GET", "/v1/status")
 
-    async def auth_login(self, *, allow_qr: bool = True) -> dict[str, Any]:
-        json_body = None if allow_qr else {"allow_qr": False}
+    async def auth_login(self, *, allow_qr: bool = True, force_qr: bool = False) -> dict[str, Any]:
+        if allow_qr and not force_qr:
+            json_body: dict[str, Any] | None = None
+        else:
+            json_body = {"allow_qr": allow_qr}
+            if force_qr:
+                json_body["force_qr"] = True
         return await self._request_json("POST", "/v1/auth/login", json_body=json_body, timeout=60.0)
 
     async def auth_screen(self) -> bytes:

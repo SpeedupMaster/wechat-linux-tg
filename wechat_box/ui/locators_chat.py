@@ -31,14 +31,22 @@ _SECURITY_KEYWORDS: tuple[str, ...] = (
 
 _CONFIRM_WAIT_KEYWORDS: tuple[str, ...] = (
     "请在手机上确认",
+    "请在手机端确认",
+    "请在手机确认",
     "手机确认登录",
     "手机确认",
+    "等待手机确认",
     "扫描成功",
     "已扫码",
     "正在登录",
     "登录中",
     "confirm on phone",
+    "confirm on your phone",
+    "confirm on mobile",
+    "confirm on your mobile",
     "confirm login",
+    "logging in",
+    "waiting for confirmation",
     "scan successful",
 )
 
@@ -93,6 +101,13 @@ _RELOGIN_BUTTON_LABELS: tuple[str, ...] = (
 _SWITCH_ACCOUNT_LABELS: tuple[str, ...] = (
     "切换账号",
     "switch account",
+)
+
+_CONFIRM_CANCEL_LABELS: tuple[str, ...] = (
+    "取消登录",
+    "取消",
+    "cancel",
+    "cancel login",
 )
 
 _KICKED_LOGOUT_KEYWORDS: tuple[str, ...] = (
@@ -1150,8 +1165,11 @@ def _find_login_window_bounds(root: AtspiNode) -> tuple[int, int, int, int] | No
 def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
     """Locate '进入微信'/'登录'/'切换账号' button coordinates, QR region bounds, login card bounds, and expired refresh."""
     relogin_btn: AtspiNode | None = None
+    relogin_btn_fallback: AtspiNode | None = None
     switch_btn: AtspiNode | None = None
+    switch_btn_fallback: AtspiNode | None = None
     refresh_btn: AtspiNode | None = None
+    cancel_btn: AtspiNode | None = None
     qr_node: AtspiNode | None = None
     qr_expired = False
 
@@ -1161,16 +1179,36 @@ def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
         label_l = node.display_text.lower()
         if label_l and any(k in label_l for k in _QR_EXPIRED_KEYWORDS):
             qr_expired = True
-        if node.role in {"push button", "button", "link"}:
+        if node.role in {"push button", "button", "link", "toggle button"}:
             if any(lbl == label_l or lbl in label_l for lbl in _SWITCH_ACCOUNT_LABELS):
                 if switch_btn is None:
                     switch_btn = node
             elif any(lbl == label_l or lbl in label_l for lbl in _QR_REFRESH_LABELS):
                 if refresh_btn is None:
                     refresh_btn = node
-            elif any(lbl == label_l or lbl in label_l for lbl in _RELOGIN_BUTTON_LABELS):
+            elif label_l in _CONFIRM_CANCEL_LABELS:
+                if cancel_btn is None:
+                    cancel_btn = node
+            elif (
+                label_l in _RELOGIN_BUTTON_LABELS
+                or (
+                    not any(k in label_l for k in ("scan", "扫码", "二维码"))
+                    and any(lbl in label_l for lbl in _RELOGIN_BUTTON_LABELS)
+                )
+            ):
                 if relogin_btn is None:
                     relogin_btn = node
+        elif node.has_bounds and label_l:
+            # Qt6 WeChat 4.x may expose clickable 'Switch Account' / 'Log In' links as label/panel nodes.
+            if switch_btn_fallback is None and label_l in _SWITCH_ACCOUNT_LABELS:
+                switch_btn_fallback = node
+            elif (
+                relogin_btn_fallback is None
+                and label_l in _RELOGIN_BUTTON_LABELS
+                and 40 <= node.width <= 360
+                and 18 <= node.height <= 80
+            ):
+                relogin_btn_fallback = node
         if qr_node is None and node.has_bounds:
             # Guard against thin text labels like "QR code expired" (e.g. 190x24) or huge containers.
             aspect = node.width / max(1, node.height)
@@ -1185,6 +1223,11 @@ def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
             if is_qr_named or is_qr_shape:
                 qr_node = node
 
+    if relogin_btn is None:
+        relogin_btn = relogin_btn_fallback
+    if switch_btn is None:
+        switch_btn = switch_btn_fallback
+
     switch_center = switch_btn.center if (switch_btn and switch_btn.has_bounds) else None
     window_bounds = _find_login_window_bounds(root)
 
@@ -1195,7 +1238,9 @@ def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
             "bounds": relogin_btn.bounds if relogin_btn.has_bounds else None,
             "center": relogin_btn.center if relogin_btn.has_bounds else None,
             "node": relogin_btn,
+            "switch_button": switch_btn,
             "switch_account_center": switch_center,
+            "cancel_button": cancel_btn,
             "window_bounds": window_bounds,
             "qr_expired": qr_expired,
             "refresh_button": refresh_btn,
@@ -1208,7 +1253,9 @@ def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
             "bounds": qr_node.bounds,
             "center": qr_node.center,
             "node": qr_node,
+            "switch_button": switch_btn,
             "switch_account_center": switch_center,
+            "cancel_button": cancel_btn,
             "window_bounds": window_bounds,
             "qr_expired": qr_expired,
             "refresh_button": refresh_btn,
@@ -1220,7 +1267,9 @@ def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
         "bounds": None,
         "center": None,
         "node": None,
+        "switch_button": switch_btn,
         "switch_account_center": switch_center,
+        "cancel_button": cancel_btn,
         "window_bounds": window_bounds,
         "qr_expired": qr_expired,
         "refresh_button": refresh_btn,

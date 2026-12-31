@@ -504,3 +504,275 @@ async def test_wechat_login_flow_buttons_screen_callback_and_no_initial_spam(tmp
         await flow.stop()
         await wechat.close()
         store.close()
+
+
+def _extract_button_data(buttons: Any) -> list[str]:
+    out: list[str] = []
+    for row in buttons or []:
+        for b in row:
+            raw = getattr(b, "data", None)
+            if raw is None and hasattr(b, "type"):
+                raw = getattr(b.type, "data", None)
+            if raw is None and hasattr(b, "button"):
+                raw = getattr(b.button, "data", None)
+            out.append(raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or ""))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6. Disconnect alerts must deduplicate across offline -> qr_ready restart sequence
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_disconnect_alerts_deduped_across_offline_to_qr_ready_restart(tmp_path: Path) -> None:
+    bot = _FakeBot()
+    store = Store(tmp_path / "dedup.db")
+    store.owner = 42
+    store.set("self_wxid", "wxid_existing")
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True, "login_state": "qr_ready"})),
+    )
+    flow = WeChatLoginFlow(wechat, bot, store)
+
+    try:
+        # Restart emits offline -> qr_ready back-to-back: must send ONE message and update it in-place
+        await flow.on_auth_changed({"login_state": "offline"})
+        assert len(bot.sent_messages) == 1
+        first_id = bot.sent_messages[0]["id"]
+        assert "offline" in bot.sent_messages[0]["text"]
+
+        await flow.on_auth_changed({"login_state": "qr_ready"})
+        assert len(bot.sent_messages) == 1
+        assert len(bot.edited_messages) == 1
+        assert bot.edited_messages[0]["msg_id"] == first_id
+        assert "qr_ready" in bot.edited_messages[0]["text"]
+        assert f"{WX_AUTH_CALLBACK_PREFIX}switch_qr" in _extract_button_data(bot.edited_messages[0].get("buttons"))
+
+        # Repeated offline/qr_ready flicker during same outage must not send new messages
+        await flow.on_auth_changed({"login_state": "offline"})
+        assert len(bot.sent_messages) == 1
+
+        # After reconnecting online, a subsequent real disconnect MUST send a fresh alert
+        await flow.on_auth_changed({"login_state": "online", "wxid": "wxid_existing", "nickname": "Me"})
+        sent_after_online = len(bot.sent_messages)
+        await flow.on_auth_changed({"login_state": "qr_ready"})
+        assert len(bot.sent_messages) == sent_after_online + 1
+    finally:
+        await flow.stop()
+        await wechat.close()
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Cached-account Log In screen: X11 click fallback, relogin_prompt tagging, and force_qr Switch Account
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_trigger_login_relogin_fallback_and_force_qr_switch_account() -> None:
+    desktop_png = _make_realistic_desktop_with_login_card(card_box=(0, 0, 280, 370))
+
+    relogin_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 280, 370),
+                children=[
+                    AtspiNode(role="label", name="淡淡定定有钱剩", bounds=(60, 140, 160, 28)),
+                    AtspiNode(role="push button", name="Log In", bounds=(40, 260, 200, 40), actions=["click"]),
+                    # WeChat 4.x may expose Switch Account as a clickable label rather than push button
+                    AtspiNode(role="label", name="Switch Account", bounds=(12, 320, 110, 24)),
+                    AtspiNode(role="label", name="Transfer files only", bounds=(140, 320, 130, 24)),
+                ],
+            )
+        ],
+    )
+    confirm_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 280, 370),
+                children=[
+                    AtspiNode(role="label", name="Confirm login on your mobile Weixin", bounds=(20, 180, 240, 40)),
+                    AtspiNode(role="push button", name="Cancel", bounds=(90, 290, 100, 34), actions=["click"]),
+                ],
+            )
+        ],
+    )
+    qr_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 280, 370),
+                children=[
+                    AtspiNode(role="label", name="Scan to log in", bounds=(70, 260, 140, 24)),
+                    AtspiNode(role="image", name="QR", bounds=(60, 70, 160, 160)),
+                ],
+            )
+        ],
+    )
+
+    # Case A: AT-SPI do_action returns True silently without moving off Log In -> X11 coord click triggers confirm_wait
+    atspi_a = _FakeAtspi(relogin_tree)
+
+    class _X11WithHook(_FakeX11):
+        def __init__(self, png_bytes: bytes, on_click_xy: Any = None) -> None:
+            super().__init__(png_bytes)
+            self._on_click_xy = on_click_xy
+
+        async def click(self, x: int, y: int) -> None:
+            await super().click(x, y)
+            if callable(self._on_click_xy):
+                self._on_click_xy(x, y)
+
+    x11_a = _X11WithHook(
+        desktop_png,
+        on_click_xy=lambda x, y: setattr(atspi_a, "root", confirm_tree) if (40 <= x <= 240 and 260 <= y <= 300) else None,
+    )
+    queue_a = UIQueue(
+        atspi=atspi_a,
+        x11=x11_a,
+        watcher=SimpleNamespace(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.01,
+    )
+    res_a = await queue_a.trigger_login_action(allow_qr=True)
+    assert res_a["action"] == "clicked_relogin"
+    assert res_a["login_state"] == "confirm_wait"
+    assert len(x11_a.clicks) == 1
+    assert 40 <= x11_a.clicks[0][0] <= 240 and 260 <= x11_a.clicks[0][1] <= 300
+
+    # Case B: Screen stays on Log In card -> tagged explicitly as relogin_prompt (never falsely treated as QR)
+    atspi_b = _FakeAtspi(relogin_tree)
+    x11_b = _X11WithHook(desktop_png)
+    queue_b = UIQueue(
+        atspi=atspi_b,
+        x11=x11_b,
+        watcher=SimpleNamespace(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.01,
+    )
+    res_b = await queue_b.trigger_login_action(allow_qr=True)
+    assert res_b["login_state"] == "qr_ready"
+    assert res_b["login_ui_kind"] == "relogin_prompt"
+    assert res_b["can_switch_account"] is True
+
+    # Case C: force_qr=True clicks Switch Account (even when exposed as a label) and captures real QR screen
+    atspi_c = _FakeAtspi(relogin_tree)
+    x11_c = _X11WithHook(
+        desktop_png,
+        on_click_xy=lambda x, y: setattr(atspi_c, "root", qr_tree) if (12 <= x <= 122 and 320 <= y <= 344) else None,
+    )
+    queue_c = UIQueue(
+        atspi=atspi_c,
+        x11=x11_c,
+        watcher=SimpleNamespace(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.01,
+    )
+    res_c = await queue_c.trigger_login_action(allow_qr=True, force_qr=True)
+    assert res_c["action"] == "switched_to_qr"
+    assert res_c["login_state"] == "qr_ready"
+    assert res_c["login_ui_kind"] == "qr_code"
+    assert any(12 <= cx <= 122 and 320 <= cy <= 344 for cx, cy in x11_c.clicks)
+
+    # Case D: force_qr=True from confirm_wait backs out via Cancel, then clicks Switch Account -> QR code!
+    atspi_d = _FakeAtspi(confirm_tree)
+    atspi_d.on_click = lambda n: setattr(atspi_d, "root", relogin_tree) if n.display_text == "Cancel" else None
+    x11_d = _X11WithHook(
+        desktop_png,
+        on_click_xy=lambda x, y: setattr(atspi_d, "root", qr_tree) if (12 <= x <= 122 and 320 <= y <= 344) else None,
+    )
+    queue_d = UIQueue(
+        atspi=atspi_d,
+        x11=x11_d,
+        watcher=SimpleNamespace(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.01,
+    )
+    res_d = await queue_d.trigger_login_action(allow_qr=True, force_qr=True)
+    assert "Cancel" in atspi_d.clicked
+    assert res_d["action"] == "switched_to_qr"
+    assert res_d["login_state"] == "qr_ready"
+    assert res_d["login_ui_kind"] == "qr_code"
+
+
+# ---------------------------------------------------------------------------
+# 8. TG login UX: relogin_prompt caption must not claim QR code, and wxauth:switch_qr passes force_qr=True
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_tg_login_relogin_prompt_caption_and_switch_qr_callback(tmp_path: Path) -> None:
+    desktop_png = _make_realistic_desktop_with_login_card(card_box=(0, 0, 280, 370))
+    img_b64 = base64.b64encode(desktop_png).decode("ascii")
+    login_requests: list[dict[str, Any] | None] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/auth/login":
+            raw = req.content.decode("utf-8").strip()
+            body = None if not raw else httpx.Response(200, content=req.content).json()
+            login_requests.append(body)
+            if isinstance(body, dict) and body.get("force_qr"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "action": "switched_to_qr",
+                        "login_state": "qr_ready",
+                        "login_ui_kind": "qr_code",
+                        "can_switch_account": False,
+                        "image_png_b64": img_b64,
+                        "message": "Scan the QR code with WeChat on your phone to log in.",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "action": "clicked_relogin",
+                    "login_state": "qr_ready",
+                    "login_ui_kind": "relogin_prompt",
+                    "can_switch_account": True,
+                    "image_png_b64": img_b64,
+                    "message": "Clicked 'Log In'; current state is qr_ready.",
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    bot = _FakeBot()
+    store = Store(tmp_path / "switch_qr.db")
+    store.owner = 42
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    flow = WeChatLoginFlow(wechat, bot, store)
+
+    try:
+        # 1. Manual login while still on Log In card: caption must NOT say "请使用手机微信扫描上方二维码",
+        #    and buttons must include wxauth:switch_qr!
+        await flow.trigger_login(42)
+        assert len(bot.sent_files) == 1
+        first_file = bot.sent_files[0]
+        assert "扫描上方二维码" not in first_file["caption"]
+        assert f"{WX_AUTH_CALLBACK_PREFIX}switch_qr" in _extract_button_data(first_file.get("buttons"))
+
+        # 2. Clicking wxauth:switch_qr calls /v1/auth/login with force_qr=True and renders QR caption!
+        cb_res = await flow.handle_callback(
+            f"{WX_AUTH_CALLBACK_PREFIX}switch_qr",
+            sender_id=42,
+            chat_id=42,
+            msg_id=first_file["id"],
+        )
+        assert cb_res["status"] == "switch_qr_triggered"
+        assert login_requests[-1] == {"allow_qr": True, "force_qr": True}
+        assert len(bot.sent_files) == 2
+        assert "扫描上方二维码" in bot.sent_files[1]["caption"]
+    finally:
+        await flow.stop()
+        await wechat.close()
+        store.close()

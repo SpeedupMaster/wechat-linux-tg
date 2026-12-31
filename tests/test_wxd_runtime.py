@@ -1814,6 +1814,21 @@ async def test_detect_logout_reason_and_silent_relogin(tmp_path: Path) -> None:
                 manual_body = await r.json()
                 assert manual_body["action"] == "qr_captured"
                 assert len(manual_body["image_png_b64"]) > 20
+
+            # 4. force_qr=True via HTTP endpoint clicks Switch Account on relogin_card and captures QR
+            atspi.root = relogin_card
+            atspi.clicked_nodes.clear()
+            atspi.on_click_hook = lambda n: setattr(atspi, "root", qr_only_tree) if n.display_text == "切换账号" else None
+            async with session.post(
+                f"{base}/v1/auth/login",
+                headers=headers,
+                json={"allow_qr": True, "force_qr": True},
+            ) as r:
+                assert r.status == 200
+                switch_body = await r.json()
+                assert switch_body["action"] == "switched_to_qr"
+                assert switch_body["login_ui_kind"] == "qr_code"
+                assert "切换账号" in atspi.clicked_nodes
     finally:
         await server.stop()
 
