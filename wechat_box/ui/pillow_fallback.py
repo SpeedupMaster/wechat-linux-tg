@@ -91,13 +91,52 @@ def find_payment_modal_button_pillow(screen_png: bytes, *, kind: str) -> tuple[i
     return (cx, cy)
 
 
+def _is_outgoing_green_bubble_rgb(r: int, g: int, b: int) -> bool:
+    """Match WeChat 4.x outgoing green bubbles across 4.1.13 sRGB (#A6F29C/#B1F3A8), classic (#95EC69), and dark (#2AAE67)."""
+    if g >= 185 and 75 <= r <= 195 and 60 <= b <= 185 and (g - r) >= 38 and (g - b) >= 45:
+        return True
+    if 150 <= g <= 215 and 25 <= r <= 85 and 75 <= b <= 140 and (g - r) >= 95 and (g - b) >= 45:
+        return True
+    return False
+
+
+def _is_chat_fg_pixel(
+    r: int,
+    g: int,
+    b: int,
+    bg_r: int,
+    bg_g: int,
+    bg_b: int,
+    *,
+    diff_thresh: int = 12,
+) -> bool:
+    """Return True if pixel `(r, g, b)` belongs to a chat bubble/photo rather than flat pane background."""
+    if (
+        abs(r - bg_r) >= diff_thresh
+        or abs(g - bg_g) >= diff_thresh
+        or abs(b - bg_b) >= diff_thresh
+    ):
+        return True
+    # WeChat 4.1.13 light chat pane uses `#FAFAFA` (250, 250, 250) while incoming bubbles are pure `#FFFFFF`
+    if (
+        244 <= bg_r <= 251
+        and 244 <= bg_g <= 251
+        and 244 <= bg_b <= 251
+        and r >= 253
+        and g >= 253
+        and b >= 253
+    ):
+        return True
+    return False
+
+
 def find_outgoing_bubble_pillow(
     screen_png: bytes,
     *,
     outbound_offset: int = 0,
     viewport: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int] | None:
-    """Pure-Pillow fallback locating the N-th from bottom WeChat green (#95EC69) self-sent bubble."""
+    """Pure-Pillow fallback locating the N-th from bottom WeChat green (#95EC69 / #A6F29C) self-sent bubble."""
     if not screen_png:
         return None
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
@@ -106,29 +145,49 @@ def find_outgoing_bubble_pillow(
         vp_l, vp_t, vp_r, vp_b = viewport
         vp_w = max(200, vp_r - vp_l)
         left = max(0, min(w - 1, vp_l + int(vp_w * 0.25)))
-        right = max(left + 1, min(w, vp_r - 50))
+        right = max(left + 1, min(w, vp_r - 48))
         top = max(0, min(h - 1, vp_t))
         bottom = max(top + 1, min(h, vp_b))
     else:
-        left = max(0, int(w * 0.48))
-        right = min(w, int(w * 0.92))
+        left = max(0, int(w * 0.45))
+        right = max(left + 1, min(w, w - 48 if w >= 240 else int(w * 0.94)))
         top = max(0, int(h * 0.10))
         bottom = min(h, int(h * 0.825))
     raw = img.tobytes()
 
     step = 3
+    max_gap = 27  # bridges dark duration text & speaker wave icon inside a short green voice bubble
     matching_rows: list[tuple[int, int, int]] = []
     for y in range(top, bottom, step):
         row_off = y * w * 3
         xs: list[int] = []
         for x in range(left, right, step):
             idx = row_off + x * 3
-            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
-            # Official WeChat 4.x outgoing green bubble (#95EC69 / #89D961)
-            if g >= 185 and 80 <= r <= 180 and 65 <= b <= 145 and (g - b) >= 55 and (g - r) >= 40:
+            if _is_outgoing_green_bubble_rgb(raw[idx], raw[idx + 1], raw[idx + 2]):
                 xs.append(x)
-        if len(xs) >= 8 and (xs[-1] - xs[0]) >= 30:
-            matching_rows.append((y, xs[0], xs[-1]))
+        if len(xs) < 6:
+            continue
+
+        best_seg: tuple[int, int] | None = None
+        seg_start = xs[0]
+        seg_prev = xs[0]
+        for x in xs[1:]:
+            if x - seg_prev <= max_gap:
+                seg_prev = x
+            else:
+                if (seg_prev - seg_start) >= 24 and (
+                    best_seg is None or (seg_prev - seg_start) >= (best_seg[1] - best_seg[0])
+                ):
+                    best_seg = (seg_start, seg_prev)
+                seg_start = x
+                seg_prev = x
+        if (seg_prev - seg_start) >= 24 and (
+            best_seg is None or (seg_prev - seg_start) >= (best_seg[1] - best_seg[0])
+        ):
+            best_seg = (seg_start, seg_prev)
+
+        if best_seg is not None:
+            matching_rows.append((y, best_seg[0], best_seg[1]))
 
     if len(matching_rows) < 6:
         return None
@@ -428,13 +487,9 @@ def refine_bubble_point_in_rows_pillow(
         xs: list[int] = []
         for x in range(scan_x0, scan_x1, 2):
             idx_px = row_off + x * 3
-            if (
-                abs(raw[idx_px] - bg_r) >= 12
-                or abs(raw[idx_px + 1] - bg_g) >= 12
-                or abs(raw[idx_px + 2] - bg_b) >= 12
-            ):
+            if _is_chat_fg_pixel(raw[idx_px], raw[idx_px + 1], raw[idx_px + 2], bg_r, bg_g, bg_b):
                 xs.append(x)
-        if len(xs) >= 8 and (xs[-1] - xs[0]) >= 32:
+        if len(xs) >= 7 and (xs[-1] - xs[0]) >= 24:
             fg_rows.append((y, xs[0], xs[-1]))
 
     if len(fg_rows) < 6:
@@ -489,13 +544,9 @@ def find_media_bubble_pillow(
         xs: list[int] = []
         for x in range(scan_x0, scan_x1, step):
             idx_px = row_off + x * 3
-            if (
-                abs(raw[idx_px] - bg_r) >= 12
-                or abs(raw[idx_px + 1] - bg_g) >= 12
-                or abs(raw[idx_px + 2] - bg_b) >= 12
-            ):
+            if _is_chat_fg_pixel(raw[idx_px], raw[idx_px + 1], raw[idx_px + 2], bg_r, bg_g, bg_b):
                 xs.append(x)
-        if len(xs) < 10:
+        if len(xs) < 8:
             continue
 
         segments: list[tuple[int, int]] = []
@@ -505,11 +556,11 @@ def find_media_bubble_pillow(
             if x - seg_prev <= max_gap:
                 seg_prev = x
             else:
-                if (seg_prev - seg_start) >= 40:
+                if (seg_prev - seg_start) >= 32:
                     segments.append((seg_start, seg_prev))
                 seg_start = x
                 seg_prev = x
-        if (seg_prev - seg_start) >= 40:
+        if (seg_prev - seg_start) >= 32:
             segments.append((seg_start, seg_prev))
 
         anchored = [
@@ -521,7 +572,7 @@ def find_media_bubble_pillow(
             best_seg = max(anchored, key=lambda seg: seg[1] - seg[0])
             matching_rows.append((y, best_seg[0], best_seg[1]))
 
-    if len(matching_rows) < 8:
+    if len(matching_rows) < 7:
         return None
 
     clusters: list[list[tuple[int, int, int]]] = []
@@ -534,8 +585,8 @@ def find_media_bubble_pillow(
             cur = [row_info]
     clusters.append(cur)
 
-    # Minimum height 32px filters out ~14px group sender nickname headers above incoming bubbles
-    valid = [c for c in clusters if (c[-1][0] - c[0][0]) >= 32]
+    # Minimum height 22px admits 30..32px voice/text bubbles while filtering ~14px group nickname headers
+    valid = [c for c in clusters if (c[-1][0] - c[0][0]) >= 22]
     if not valid:
         return None
 
@@ -979,6 +1030,7 @@ def find_voice_button_pillow(
                 h,
                 (scan_x0, scan_y0, scan_x1, scan_y1),
                 bg,
+                diff_thresh=8,
             )
             send_cy = sy + sh // 2
             valid_left = [
@@ -1029,6 +1081,7 @@ def find_voice_button_pillow(
         h,
         (scan_x0, bar_y0, scan_x1, bar_y1),
         bg,
+        diff_thresh=8,
         min_col_hits=3,
     )
     valid_btns = [
@@ -1099,8 +1152,284 @@ def has_composer_recording_bar_changed_pillow(
     return (changed / total_px) >= 0.18
 
 
+def find_voice_recording_bar_pillow(
+    screen_png: bytes | None,
+    *,
+    input_bounds: tuple[int, int, int, int] | None = None,
+    window_bounds: tuple[int, int, int, int] | None = None,
+) -> dict[str, tuple[int, int]] | None:
+    """Locate WeChat 4.1.13+ active/stale `[ (×)  [ N\" ((•  (↑) ] ]` recording bar controls.
+
+    Distinguishes the circular WeChat-green `(↑)` send button (`~28x28px`) inside a wide recording pill
+    from the rectangular `[Send(S)]` composer button, returning `{"send": (sx, sy), "cancel": (cx, cy)}`.
+    """
+    if not screen_png:
+        return None
+    try:
+        with Image.open(io.BytesIO(screen_png)) as opened:
+            img = opened.convert("RGB")
+    except Exception:
+        return None
+
+    w, h = img.size
+    if w < 320 or h < 120:
+        return None
+    raw = img.tobytes()
+
+    if (
+        window_bounds is not None
+        and window_bounds[2] >= 640
+        and window_bounds[3] >= 480
+    ):
+        win_x, win_y, win_w, win_h = window_bounds
+    else:
+        win_x, win_y, win_w, win_h = 0, 0, w, h
+    win_right = min(w, win_x + win_w)
+    win_bottom = min(h, win_y + win_h)
+
+    if (
+        input_bounds is not None
+        and input_bounds[2] >= 200
+        and input_bounds[3] >= 24
+        and input_bounds[0] < w
+        and input_bounds[1] < h
+    ):
+        ix, iy, _iw, ih = input_bounds
+        below_space = win_bottom - (iy + ih)
+        if below_space >= 28:
+            bar_y0 = max(0, iy + ih - 8)
+            bar_y1 = min(h, min(win_bottom - 2, iy + ih + 72))
+        else:
+            bar_y0 = max(0, max(iy + ih // 3, win_bottom - 72))
+            bar_y1 = min(h, win_bottom - 2)
+        min_bar_x = max(0, ix)
+    else:
+        bar_y0 = max(0, win_bottom - 76 if win_h >= 480 else int(h * 0.45))
+        bar_y1 = min(h, win_bottom - 2)
+        min_bar_x = max(0, win_x + 300 if win_w >= 640 else 0)
+
+    green_scan_x0 = max(min_bar_x, win_right - 140)
+    green_scan_x1 = min(w, win_right - 4)
+    if green_scan_x1 - green_scan_x0 < 24 or bar_y1 - bar_y0 < 20:
+        return None
+
+    gx0, gy0, gx1, gy1 = w, h, -1, -1
+    green_count = 0
+    for y in range(bar_y0, bar_y1):
+        row_off = y * w * 3
+        for x in range(green_scan_x0, green_scan_x1):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if g >= 155 and r <= 95 and b <= 145 and (g - r) >= 90 and (g - b) >= 45:
+                green_count += 1
+                if x < gx0:
+                    gx0 = x
+                if x > gx1:
+                    gx1 = x
+                if y < gy0:
+                    gy0 = y
+                if y > gy1:
+                    gy1 = y
+
+    if green_count < 140 or gx1 < gx0 or gy1 < gy0:
+        return None
+
+    gw = gx1 - gx0 + 1
+    gh = gy1 - gy0 + 1
+    # Must be a round circle (~24..44px), NOT the wide rectangular Send(S) pill (~84x34px)
+    if not (18 <= gw <= 48 and 18 <= gh <= 48 and abs(gw - gh) <= 12):
+        return None
+
+    send_cx = (gx0 + gx1) // 2
+    send_cy = (gy0 + gy1) // 2
+
+    # Estimate flat composer background to the left of the recording bar (or just above it on narrow crops)
+    left_bg_x0 = max(min_bar_x, gx0 - 380)
+    left_bg_x1 = max(left_bg_x0 + 1, gx0 - 250)
+    if left_bg_x1 - left_bg_x0 >= 32:
+        bg_box = (left_bg_x0, max(0, gy0 - 6), left_bg_x1, min(h, gy1 + 6))
+    else:
+        above_y0 = max(0, gy0 - 44)
+        above_y1 = max(above_y0 + 1, gy0 - 12)
+        bg_box = (max(0, gx0 - 220), above_y0, min(w, gx1), above_y1)
+    bg_r, bg_g, bg_b = _estimate_box_bg_rgb(raw, w, h, bg_box)
+
+    band_y0 = max(0, gy0 - 6)
+    band_y1 = min(h, gy1 + 7)
+    pill_scan_x0 = max(min_bar_x, gx0 - 310)
+    pill_scan_x1 = min(w, gx1 + 10)
+    active_cols: list[int] = []
+    for x in range(pill_scan_x0, pill_scan_x1):
+        hits = 0
+        for y in range(band_y0, band_y1):
+            idx = (y * w + x) * 3
+            if (
+                abs(raw[idx] - bg_r) >= 7
+                or abs(raw[idx + 1] - bg_g) >= 7
+                or abs(raw[idx + 2] - bg_b) >= 7
+            ):
+                hits += 1
+        if hits >= 6:
+            active_cols.append(x)
+
+    if not active_cols:
+        return None
+
+    col_groups: list[tuple[int, int]] = []
+    g_start = active_cols[0]
+    g_prev = active_cols[0]
+    for x in active_cols[1:]:
+        if x - g_prev <= 3:
+            g_prev = x
+        else:
+            col_groups.append((g_start, g_prev))
+            g_start = x
+            g_prev = x
+    col_groups.append((g_start, g_prev))
+
+    pill_grp: tuple[int, int] | None = None
+    pill_idx = -1
+    for idx_g, (cx0, cx1) in enumerate(col_groups):
+        if cx0 <= gx0 - 55 and cx1 >= gx1 - 3 and 95 <= (cx1 - cx0 + 1) <= 360:
+            pill_grp = (cx0, cx1)
+            pill_idx = idx_g
+            break
+
+    if pill_grp is None:
+        return None
+
+    px0, _px1 = pill_grp
+    cancel_cx: int | None = None
+    if pill_idx > 0:
+        prev_x0, prev_x1 = col_groups[pill_idx - 1]
+        prev_w = prev_x1 - prev_x0 + 1
+        gap = px0 - prev_x1 - 1
+        if 14 <= prev_w <= 52 and 2 <= gap <= 36:
+            cancel_cx = (prev_x0 + prev_x1) // 2
+
+    if cancel_cx is None:
+        # Fallback: scan for high-contrast `×` glyph immediately left of the recording pill
+        glyph_xs: list[int] = []
+        for x in range(max(min_bar_x, px0 - 56), max(min_bar_x, px0 - 6)):
+            for y in range(max(0, send_cy - 10), min(h, send_cy + 11)):
+                idx = (y * w + x) * 3
+                if (
+                    abs(raw[idx] - bg_r) >= 24
+                    or abs(raw[idx + 1] - bg_g) >= 24
+                    or abs(raw[idx + 2] - bg_b) >= 24
+                ):
+                    glyph_xs.append(x)
+                    break
+        if len(glyph_xs) >= 4:
+            cancel_cx = (glyph_xs[0] + glyph_xs[-1]) // 2
+        else:
+            cancel_cx = max(min_bar_x + 12, px0 - 24)
+
+    return {
+        "send": (send_cx, send_cy),
+        "cancel": (cancel_cx, send_cy),
+    }
+
+
+def find_context_menu_first_item_pillow(
+    pre_png: bytes | None,
+    post_png: bytes | None,
+    anchor_point: tuple[int, int],
+) -> tuple[int, int] | None:
+    """Locate the first menu row (`Audio to Text` / `转文字`) of a newly opened QML popup menu near `anchor_point`."""
+    if not pre_png or not post_png or pre_png == post_png:
+        return None
+    try:
+        with Image.open(io.BytesIO(pre_png)) as i1, Image.open(io.BytesIO(post_png)) as i2:
+            if i1.size != i2.size or i1.size[0] < 320 or i1.size[1] < 240:
+                return None
+            w, h = i1.size
+            ax, ay = anchor_point
+            bx0 = max(0, ax - 260)
+            by0 = max(0, ay - 240)
+            bx1 = min(w, ax + 260)
+            by1 = min(h, ay + 260)
+            bw = bx1 - bx0
+            bh = by1 - by0
+            if bw < 96 or bh < 72:
+                return None
+            c1 = i1.convert("RGB").crop((bx0, by0, bx1, by1)).tobytes()
+            c2 = i2.convert("RGB").crop((bx0, by0, bx1, by1)).tobytes()
+    except Exception:
+        return None
+
+    col_hits = [0] * bw
+    row_hits = [0] * bh
+    total_diff = 0
+    for ry in range(bh):
+        roff = ry * bw * 3
+        rhits = 0
+        for rx in range(bw):
+            idx = roff + rx * 3
+            if (
+                abs(c1[idx] - c2[idx]) >= 2
+                or abs(c1[idx + 1] - c2[idx + 1]) >= 2
+                or abs(c1[idx + 2] - c2[idx + 2]) >= 2
+            ):
+                rhits += 1
+                col_hits[rx] += 1
+        row_hits[ry] = rhits
+        total_diff += rhits
+
+    # Menu popup card is ~120..260px wide and >= 72px tall
+    if total_diff < 3500:
+        return None
+
+    active_cols = [rx for rx, cnt in enumerate(col_hits) if cnt >= 40]
+    if not active_cols:
+        return None
+    best_cseg = (active_cols[0], active_cols[0])
+    cs = active_cols[0]
+    cp = active_cols[0]
+    for rx in active_cols[1:]:
+        if rx - cp <= 4:
+            cp = rx
+        else:
+            if (cp - cs) > (best_cseg[1] - best_cseg[0]):
+                best_cseg = (cs, cp)
+            cs = rx
+            cp = rx
+    if (cp - cs) > (best_cseg[1] - best_cseg[0]):
+        best_cseg = (cs, cp)
+
+    mw = best_cseg[1] - best_cseg[0] + 1
+    if not (90 <= mw <= 300):
+        return None
+
+    active_rows = [ry for ry, cnt in enumerate(row_hits) if cnt >= int(mw * 0.35)]
+    if not active_rows:
+        return None
+    best_rseg = (active_rows[0], active_rows[0])
+    rs = active_rows[0]
+    rp = active_rows[0]
+    for ry in active_rows[1:]:
+        if ry - rp <= 4:
+            rp = ry
+        else:
+            if (rp - rs) > (best_rseg[1] - best_rseg[0]):
+                best_rseg = (rs, rp)
+            rs = ry
+            rp = ry
+    if (rp - rs) > (best_rseg[1] - best_rseg[0]):
+        best_rseg = (rs, rp)
+
+    mh = best_rseg[1] - best_rseg[0] + 1
+    if not (64 <= mh <= 420):
+        return None
+
+    menu_left = bx0 + best_cseg[0]
+    menu_top = by0 + best_rseg[0]
+    return (menu_left + mw // 2, menu_top + 22)
+
+
 __all__ = [
     "find_chat_bubble_pillow",
+    "find_context_menu_first_item_pillow",
     "find_login_window_pillow",
     "find_media_bubble_pillow",
     "find_orange_payment_bubble_pillow",
@@ -1108,6 +1437,7 @@ __all__ = [
     "find_payment_modal_button_pillow",
     "find_voice_bubble_pillow",
     "find_voice_button_pillow",
+    "find_voice_recording_bar_pillow",
     "find_voip_action_buttons_pillow",
     "has_composer_recording_bar_changed_pillow",
     "is_valid_login_card_crop",

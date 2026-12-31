@@ -892,3 +892,472 @@ async def test_e2e_bidirectional_voice_bridge_media_db_to_tg_opus_and_tg_to_qml_
         await watcher.stop()
         pool.close()
 
+
+def _render_active_recording_bar_screenshot(
+    *,
+    width: int = 1280,
+    height: int = 1322,
+    dark_mode: bool = False,
+) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
+    """Render WeChat 4.1.13 icon-only `[ (×)  [ 60\" ((•  (↑) ] ]` recording bar (measured from real X11 desktop)."""
+    bg_main = (25, 25, 25) if dark_mode else (250, 250, 250)
+    bg_composer = (30, 30, 30) if dark_mode else (250, 250, 250)
+    pill_fill = (52, 52, 54) if dark_mode else (238, 238, 240)
+    glyph_dark = (210, 210, 210) if dark_mode else (72, 72, 72)
+    green_send = (63, 197, 115)
+
+    img = Image.new("RGB", (width, height), bg_main)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 60, height - 1], fill=(46, 46, 46))
+    draw.rectangle([61, 0, 300, height - 1], fill=(38, 38, 38) if dark_mode else (235, 235, 235))
+    draw.rectangle([301, height - 142, width - 1, height - 1], fill=bg_composer)
+
+    cy = height - 41
+    # Pill `[ 60" ((•  (↑) ]`: width=223, height=42 -> x in [width-248, width-26]
+    px0, py0, px1, py1 = width - 248, cy - 21, width - 26, cy + 21
+    draw.rounded_rectangle([px0, py0, px1, py1], radius=20, fill=pill_fill)
+    # Center duration + wave glyph inside pill (around where old mic button used to be!)
+    mid_x = (px0 + px1) // 2 - 10
+    draw.rectangle([mid_x - 16, cy - 6, mid_x + 4, cy + 6], fill=glyph_dark)
+    draw.rectangle([mid_x + 14, cy - 7, mid_x + 22, cy + 7], fill=glyph_dark)
+
+    # Green `(↑)` circle at right end of pill: 28x29 circle centered at (px1 - 19, cy)
+    gx_c = px1 - 19
+    draw.ellipse([gx_c - 14, cy - 14, gx_c + 14, cy + 14], fill=green_send)
+    draw.line([(gx_c, cy + 7), (gx_c, cy - 7)], fill=(255, 255, 255), width=2)
+
+    # Grey `(×)` Cancel circle 10px left of pill: 28x28 centered at (px0 - 24, cy)
+    cx_c = px0 - 24
+    draw.ellipse([cx_c - 14, cy - 14, cx_c + 14, cy + 14], fill=pill_fill)
+    draw.line([(cx_c - 5, cy - 5), (cx_c + 5, cy + 5)], fill=glyph_dark, width=2)
+    draw.line([(cx_c - 5, cy + 5), (cx_c + 5, cy - 5)], fill=glyph_dark, width=2)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), (gx_c, cy), (cx_c, cy)
+
+
+def _render_filehelper_voice_chat_screenshot(
+    *,
+    width: int = 1280,
+    height: int = 1322,
+    is_outbound_voice: bool = True,
+    photo_below_voice: bool = False,
+    photo_outbound: bool = True,
+    open_menu_at: tuple[int, int] | None = None,
+) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int] | None]:
+    """Render WeChat 4.1.13 `#FAFAFA` chat pane with 32px `#A6F29C` / `#FFFFFF` voice bubble + photo + popup menu."""
+    img = Image.new("RGB", (width, height), (250, 250, 250))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 60, height - 1], fill=(46, 46, 46))
+    draw.rectangle([61, 0, 300, height - 1], fill=(235, 235, 235))
+    draw.rectangle([301, 0, width - 1, 80], fill=(245, 245, 245))
+    draw.rectangle([301, height - 142, width - 1, height - 1], fill=(250, 250, 250))
+
+    def _draw_photo(top_y: int) -> None:
+        if photo_outbound:
+            draw.rectangle([width - 54, top_y, width - 18, top_y + 36], fill=(95, 110, 135))
+            px0 = width - 284
+        else:
+            draw.rectangle([318, top_y, 354, top_y + 36], fill=(135, 110, 95))
+            px0 = 368
+        draw.rectangle([px0, top_y, px0 + 216, top_y + 220], fill=(122, 92, 68))
+        draw.rectangle([px0 + 44, top_y + 40, px0 + 174, top_y + 180], fill=(215, 205, 195))
+
+    if not photo_below_voice:
+        _draw_photo(180)
+        vy0 = 450
+    else:
+        vy0 = 320
+        _draw_photo(410)
+
+    # 32px-tall short 2" voice bubble (exact measured RGB(166, 242, 156) for outbound, #FFFFFF for inbound)
+    vh = 32
+    vw = 68
+    if is_outbound_voice:
+        draw.rectangle([width - 54, vy0, width - 18, vy0 + 36], fill=(95, 110, 135))
+        vx0, vx1 = width - 68 - vw, width - 68
+        v_fill = (166, 242, 156)
+    else:
+        draw.rectangle([318, vy0, 354, vy0 + 36], fill=(135, 110, 95))
+        vx0, vx1 = 368, 368 + vw
+        v_fill = (255, 255, 255)
+
+    draw.rounded_rectangle([vx0, vy0, vx1, vy0 + vh - 1], radius=6, fill=v_fill)
+    # Dark duration + speaker wave glyph inside the 32px voice bubble
+    vcx = (vx0 + vx1) // 2
+    vcy = vy0 + vh // 2
+    draw.rectangle([vcx - 16, vcy - 5, vcx - 6, vcy + 5], fill=(45, 55, 45))
+    draw.rectangle([vcx + 6, vcy - 6, vcx + 14, vcy + 6], fill=(45, 55, 45))
+    voice_box = (vx0, vy0, vx1, vy0 + vh - 1)
+
+    first_item_center: tuple[int, int] | None = None
+    if open_menu_at is not None:
+        mx, my = open_menu_at
+        mw, mh = 182, 148
+        m_left = min(width - mw - 8, max(310, mx))
+        m_top = min(height - mh - 20, max(90, my - 36))
+        draw.rectangle([m_left, m_top, m_left + mw, m_top + mh], fill=(247, 247, 247), outline=(230, 230, 230))
+        # Subtle divider + text bars for 'Audio to Text', 'Add to Favorites', 'Select...'
+        draw.rectangle([m_left + 16, m_top + 16, m_left + 132, m_top + 26], fill=(45, 45, 45))
+        draw.line([(m_left + 12, m_top + 42), (m_left + mw - 12, m_top + 42)], fill=(234, 234, 234), width=1)
+        draw.rectangle([m_left + 16, m_top + 56, m_left + 144, m_top + 66], fill=(55, 55, 55))
+        draw.rectangle([m_left + 16, m_top + 96, m_left + 98, m_top + 106], fill=(55, 55, 55))
+        first_item_center = (m_left + mw // 2, m_top + 22)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), voice_box, first_item_center
+
+
+async def test_qml_voice_transcribe_self_sent_green_bubble_and_english_audio_to_text_menu(
+    tmp_path: Path,
+) -> None:
+    """Reproduces production voice-to-text failures on WeChat Linux 4.1.13:
+    1) Self-sent (`is_outbound=True`) 32px `#A6F29C` (`RGB(166, 242, 156)`) green voice bubble below a cat photo
+       with English context menu `'Audio to Text'` (`role='static'`).
+    2) Zero-AT-SPI QML popup menu fallback + `side_offset=1` when a newer photo sits below the 32px voice bubble.
+    3) Incoming `#FFFFFF` 32px white voice bubble on `#FAFAFA` (`RGB(250, 250, 250)`) chat background with `side_offset=1`.
+    """
+    _ = tmp_path
+    state: dict[str, Any] = {
+        "is_outbound": True,
+        "side_offset": 0,
+        "total_offset": 0,
+        "expose_atspi_menu": True,
+        "menu_open_at": None,
+        "transcribe_triggered": False,
+    }
+
+    def _current_screen() -> bytes:
+        png, _, _ = _render_filehelper_voice_chat_screenshot(
+            is_outbound_voice=state["is_outbound"],
+            photo_below_voice=(state["total_offset"] > 0),
+            photo_outbound=state.get("photo_outbound", True),
+            open_menu_at=state["menu_open_at"] if not state["expose_atspi_menu"] else None,
+        )
+        return png
+
+    def _expected_box_and_menu() -> tuple[tuple[int, int, int, int], tuple[int, int] | None]:
+        _, vbox, item_pt = _render_filehelper_voice_chat_screenshot(
+            is_outbound_voice=state["is_outbound"],
+            photo_below_voice=(state["total_offset"] > 0),
+            photo_outbound=state.get("photo_outbound", True),
+            open_menu_at=state["menu_open_at"] if not state["expose_atspi_menu"] else None,
+        )
+        return vbox, item_pt
+
+    def _build_tree() -> AtspiNode:
+        extra: list[AtspiNode] = []
+        if state["menu_open_at"] is not None and state["expose_atspi_menu"]:
+            mx, my = state["menu_open_at"]
+            extra.append(
+                AtspiNode(
+                    role="popup menu",
+                    name="",
+                    bounds=(mx, my - 30, 182, 148),
+                    children=[
+                        AtspiNode(role="static", name="Audio to Text", bounds=(mx + 6, my - 24, 170, 34)),
+                        AtspiNode(role="static", name="Add to Favorites", bounds=(mx + 6, my + 16, 170, 34)),
+                        AtspiNode(role="static", name="Select...", bounds=(mx + 6, my + 56, 170, 34)),
+                    ],
+                )
+            )
+        return AtspiNode(
+            role="frame",
+            name="WeChat",
+            bounds=(0, 0, 1280, 1322),
+            states=frozenset({"enabled", "active", "showing", "visible"}),
+            children=[
+                AtspiNode(role="label", name="File Transfer", bounds=(320, 38, 180, 26)),
+                AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 1099)),
+                AtspiNode(
+                    role="text",
+                    name="Input",
+                    bounds=(320, 1190, 920, 70),
+                    states=frozenset({"enabled", "editable", "showing", "visible"}),
+                ),
+                *extra,
+            ],
+        )
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return _build_tree()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return _build_tree()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _X11:
+        async def capture_screen_png(self) -> bytes:
+            return _current_screen()
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            _ = clicks
+            vbox, item_pt = _expected_box_and_menu()
+            if button == 3:
+                if (vbox[0] - 4) <= x <= (vbox[2] + 4) and (vbox[1] - 4) <= y <= (vbox[3] + 4):
+                    state["menu_open_at"] = (x, y)
+            elif button == 1 and state["menu_open_at"] is not None:
+                if state["expose_atspi_menu"]:
+                    mx, my = state["menu_open_at"]
+                    if mx <= x <= (mx + 182) and (my - 26) <= y <= (my + 12):
+                        state["transcribe_triggered"] = True
+                        state["menu_open_at"] = None
+                elif item_pt is not None:
+                    if abs(x - item_pt[0]) <= 70 and abs(y - item_pt[1]) <= 18:
+                        state["transcribe_triggered"] = True
+                        state["menu_open_at"] = None
+
+        async def key_press(self, key: str) -> None:
+            if key == "Escape":
+                state["menu_open_at"] = None
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "filehelper",
+                "search_term": "File Transfer",
+                "expected_titles": ["文件传输助手", "File Transfer"],
+                "is_group": False,
+            }
+
+        def inspect_voice_message(self, _tid: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, Any]:
+            _ = (msg_uid, svr_id)
+            return {
+                "is_voice": True,
+                "local_id": 201,
+                "svr_id": "8800201",
+                "msg_type": "voice",
+                "is_outbound": state["is_outbound"],
+                "side_offset": state["side_offset"],
+                "total_offset": state["total_offset"],
+                "duration_sec": 2,
+                "transcript": None,
+            }
+
+        async def wait_for_voice_transcript(self, _tid: str, _lid: int, *, timeout: float = 5.0) -> dict[str, str] | None:
+            _ = timeout
+            if state["transcribe_triggered"]:
+                return {"status": "done", "text": "测试语音转文字成功"}
+            return None
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+
+    # Case 1: Self-sent 32px `#A6F29C` green voice bubble below cat photo + English `'Audio to Text'` QML static node
+    res1 = await q.transcribe_voice("filehelper", msg_uid="filehelper:201", timeout=0.2)
+    assert res1["ok"] is True
+    assert res1["text"] == "测试语音转文字成功"
+
+    # Case 2: Newer photo sent BELOW the 32px `#A6F29C` voice bubble (`side_offset=1`) + zero-AT-SPI QML popup menu
+    state.update(
+        {
+            "is_outbound": True,
+            "side_offset": 1,
+            "total_offset": 1,
+            "expose_atspi_menu": False,
+            "menu_open_at": None,
+            "transcribe_triggered": False,
+        }
+    )
+    res2 = await q.transcribe_voice("filehelper", msg_uid="filehelper:201", timeout=0.2)
+    assert res2["ok"] is True
+    assert res2["text"] == "测试语音转文字成功"
+
+    # Case 3: Incoming `#FFFFFF` 32px white voice bubble on `#FAFAFA` chat pane with incoming photo below (`side_offset=1`)
+    state.update(
+        {
+            "is_outbound": False,
+            "side_offset": 1,
+            "total_offset": 1,
+            "photo_outbound": False,
+            "expose_atspi_menu": True,
+            "menu_open_at": None,
+            "transcribe_triggered": False,
+        }
+    )
+    res3 = await q.transcribe_voice("filehelper", msg_uid="filehelper:201", timeout=0.2)
+    assert res3["ok"] is True
+    assert res3["text"] == "测试语音转文字成功"
+
+
+async def test_qml_voice_recording_bar_icon_only_green_send_stale_cleanup_and_timeout_cancel(
+    tmp_path: Path,
+) -> None:
+    """Reproduces production TG->WeChat voice send failures on WeChat Linux 4.1.13:
+    1) Stale `60\"` icon-only `[ (×)  60\" ((•  (↑) ]` recording bar already stuck open before sending.
+    2) AT-SPI finds unnamed `[🎙️]` sibling left of `Send(S)`, while active recording bar exposes ZERO AT-SPI nodes
+       and its green `(↑)` Send circle sits ~105px to the RIGHT of `[🎙️]` (clicking `[🎙️]` hits pill body!).
+    3) WAV is played ONCE while the recording bar is open (accurate duration), then green `(↑)` is clicked.
+    4) If DB confirmation times out while recording bar is open, `(×)` Cancel is clicked so WeChat never runs to `60\"`.
+    """
+    wav_path = _write_wav(tmp_path / "tg_2s.wav", duration_sec=2.0)
+    normal_png, expected_mic_center = _render_composer_screenshot(include_mic_button=True)
+    rec_png, green_send_center, cancel_center = _render_active_recording_bar_screenshot()
+
+    state: dict[str, Any] = {
+        "recording_bar": True,  # Starts with a STALE 60" recording bar already open!
+        "play_calls_total": 0,
+        "play_calls_during_rec": 0,
+        "sent": False,
+        "simulate_db_failure": False,
+        "cancelled_count": 0,
+    }
+
+    def _build_qml_root() -> AtspiNode:
+        composer_nodes: list[AtspiNode] = []
+        if not state["recording_bar"]:
+            # AT-SPI exposes unnamed QML image mic + static Send(S), so `find_voice_button` succeeds WITHOUT Pillow!
+            composer_nodes.extend(
+                [
+                    AtspiNode(
+                        role="image",
+                        name="",
+                        bounds=(expected_mic_center[0] - 23, expected_mic_center[1] - 17, 46, 34),
+                    ),
+                    AtspiNode(
+                        role="static",
+                        name="Send(S)",
+                        bounds=(expected_mic_center[0] + 37, expected_mic_center[1] - 17, 84, 34),
+                    ),
+                ]
+            )
+        # When `recording_bar` is True, QML exposes ZERO recording bar nodes in AT-SPI2!
+        return AtspiNode(
+            role="frame",
+            name="WeChat",
+            bounds=(0, 0, 1280, 1322),
+            states=frozenset({"enabled", "active", "showing", "visible"}),
+            children=[
+                AtspiNode(role="label", name="File Transfer", bounds=(320, 38, 180, 26)),
+                AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 1099)),
+                AtspiNode(
+                    role="text",
+                    name="Input",
+                    bounds=(320, 1190, 920, 70),
+                    states=frozenset({"enabled", "editable", "showing", "visible"}),
+                ),
+                *composer_nodes,
+            ],
+        )
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return _build_qml_root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return _build_qml_root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    down_xy: list[tuple[int, int]] = []
+
+    class _X11:
+        async def capture_screen_png(self) -> bytes:
+            return rec_png if state["recording_bar"] else normal_png
+
+        async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+            _ = button
+            down_xy.append((x, y))
+
+        async def mouse_up(self, *, button: int = 1) -> None:
+            _ = button
+            if (
+                not state["recording_bar"]
+                and down_xy
+                and abs(down_xy[-1][0] - expected_mic_center[0]) <= 20
+                and abs(down_xy[-1][1] - expected_mic_center[1]) <= 16
+            ):
+                state["recording_bar"] = True
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            _ = (button, clicks)
+            if state["recording_bar"]:
+                if abs(x - cancel_center[0]) <= 15 and abs(y - cancel_center[1]) <= 15:
+                    state["recording_bar"] = False
+                    state["cancelled_count"] += 1
+                    return
+                if abs(x - green_send_center[0]) <= 15 and abs(y - green_send_center[1]) <= 15:
+                    if not state["simulate_db_failure"] and state["play_calls_during_rec"] > 0:
+                        state["recording_bar"] = False
+                        state["sent"] = True
+                    return
+            elif abs(x - expected_mic_center[0]) <= 20 and abs(y - expected_mic_center[1]) <= 16:
+                state["recording_bar"] = True
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "filehelper",
+                "search_term": "File Transfer",
+                "expected_titles": ["文件传输助手", "File Transfer"],
+                "is_group": False,
+            }
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 50
+
+        async def wait_for_outbound_message(self, _tid: str, _after: int, *, timeout: float = 1.0) -> dict[str, Any] | None:
+            if state["sent"]:
+                return {"local_id": 51, "svr_id": "990051", "msg_uid": "filehelper:51"}
+            await asyncio.sleep(min(0.02, timeout))
+            return None
+
+    class _Player:
+        def is_available(self) -> bool:
+            return True
+
+        async def play_wav(self, _path: Path) -> None:
+            state["play_calls_total"] += 1
+            if state["recording_bar"]:
+                state["play_calls_during_rec"] += 1
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        audio_player=_Player(),
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=0.15,
+        switch_settle_sec=0.0,
+        voice_pre_roll_sec=0.0,
+        voice_post_roll_sec=0.0,
+    )
+
+    # 1) Cancels stale `60"` bar first, opens fresh recording bar, plays WAV ONCE while open, clicks green `(↑)`!
+    res = await q.send_voice("filehelper", wav_path)
+    assert res["ok"] is True
+    assert res["msg_uid"] == "filehelper:51"
+    assert state["cancelled_count"] == 1
+    assert state["play_calls_total"] == 1
+    assert state["play_calls_during_rec"] == 1
+    assert state["recording_bar"] is False
+
+    # 2) On DB timeout while recording bar remains open, clicks `(×)` Cancel so WeChat never runs to `60"`!
+    state.update(
+        {
+            "recording_bar": False,
+            "play_calls_total": 0,
+            "play_calls_during_rec": 0,
+            "sent": False,
+            "simulate_db_failure": True,
+            "cancelled_count": 0,
+        }
+    )
+    with pytest.raises(UIQueueError) as exc_to:
+        await q.send_voice("filehelper", wav_path)
+    assert exc_to.value.code == "db_confirm_timeout"
+    assert state["recording_bar"] is False
+    assert state["cancelled_count"] >= 1
+
+

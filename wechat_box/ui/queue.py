@@ -68,6 +68,7 @@ from wechat_box.ui.locators_chat import (
     find_visible_session_item,
     find_voice_button,
     find_voice_message_bubble,
+    find_voice_recording_cancel_button,
     find_voice_recording_finish_button,
     inspect_friend_accept_dialog,
     inspect_media_preview_controls,
@@ -95,13 +96,14 @@ from wechat_box.ui.locators_voip import find_voip_dial_button, inspect_voip_wind
 from wechat_box.ui.models import AtspiNode, titles_match
 from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
+    find_context_menu_first_item_pillow,
     find_login_window_pillow,
     find_media_bubble_pillow,
     find_orange_payment_bubble_pillow,
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
-    find_voice_bubble_pillow,
     find_voice_button_pillow,
+    find_voice_recording_bar_pillow,
     find_voip_action_buttons_pillow,
     has_composer_recording_bar_changed_pillow,
     is_valid_login_card_crop,
@@ -474,6 +476,8 @@ class UIQueue:
         self._active_op_started_at: float | None = None
         self._last_root: AtspiNode | None = None
         self._last_root_at: float = 0.0
+        self._last_locate_screen: bytes | None = None
+        self._voice_click_to_record_learned: bool = False
 
         set_ch_hooks = getattr(self._watcher, "set_channels_recovery_hooks", None)
         if callable(set_ch_hooks) and getattr(self._watcher, "_channels_ui_key_recover_fn", None) is None:
@@ -1306,14 +1310,23 @@ class UIQueue:
         msg_type: str = "",
         is_group: bool = False,
     ) -> tuple[AtspiNode | None, tuple[int, int] | None, str, tuple[int, int, int, int]]:
+        self._last_locate_screen = None
+        norm_mtype = (msg_type or "").strip().lower()
         viewport = detect_messages_viewport_bounds(root)
         rows = list_chat_message_rows(root)
-        bubble = find_chat_message_bubble(
-            root,
-            is_outbound=is_outbound,
-            side_offset=side_offset,
-            hint_text=hint_text,
-        )
+        if norm_mtype == "voice" and not hint_text:
+            bubble = find_voice_message_bubble(
+                root,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+            )
+        else:
+            bubble = find_chat_message_bubble(
+                root,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+                hint_text=hint_text,
+            )
         if bubble is not None and bubble.has_bounds and rows:
             newer_full_rows = sum(1 for r in rows if r.y >= bubble.bottom - 4)
             if newer_full_rows > max(0, int(total_offset)):
@@ -1324,8 +1337,10 @@ class UIQueue:
             return bubble, bubble.center, "atspi_bubble", viewport
 
         screen: bytes | None = None
+        capture_fn = getattr(self._x11, "capture_screen_png", None)
         if rows:
-            screen = await self._x11.capture_screen_png()
+            screen = await capture_fn() if callable(capture_fn) else None
+            self._last_locate_screen = screen
             if screen:
                 refined = await asyncio.to_thread(
                     refine_bubble_point_in_rows_pillow,
@@ -1351,12 +1366,21 @@ class UIQueue:
                 )
                 return target_row, anchor_pt, "atspi_row_anchor", viewport
 
-        if screen is None:
-            screen = await self._x11.capture_screen_png()
+        if screen is None and callable(capture_fn):
+            screen = await capture_fn()
+            self._last_locate_screen = screen
         if screen:
-            norm_mtype = (msg_type or "").strip().lower()
-            is_visual_media = norm_mtype in {"image", "video", "file", "sticker", "channels", "channels_live"}
-            if is_visual_media:
+            # When `side_offset > 0` for voice/text, newer messages on the same side may be non-green photos/cards;
+            # `find_media_bubble_pillow` counts ALL visual bubbles 1:1 with WCDB `side_offset`.
+            prefer_all_bubble_diff = norm_mtype in {
+                "image",
+                "video",
+                "file",
+                "sticker",
+                "channels",
+                "channels_live",
+            } or (norm_mtype == "voice" and side_offset > 0)
+            if prefer_all_bubble_diff:
                 media_pt = await asyncio.to_thread(
                     find_media_bubble_pillow,
                     screen,
@@ -1377,7 +1401,7 @@ class UIQueue:
             if coords is not None:
                 return None, coords, "pillow_bubble", viewport
 
-            if not is_visual_media:
+            if not prefer_all_bubble_diff:
                 media_pt = await asyncio.to_thread(
                     find_media_bubble_pillow,
                     screen,
@@ -2412,9 +2436,60 @@ class UIQueue:
             )
 
         use_alt_key = mode == "alt_key"
+        capture_fn = getattr(self._x11, "capture_screen_png", None)
         btn_coords: tuple[int, int] | None = None
         pre_screen: bytes | None = None
+        voice_btn: AtspiNode | None = None
+
+        async def _detect_open_recording_bar(
+            cur_root: AtspiNode | None,
+            screen_png: bytes | None,
+        ) -> tuple[AtspiNode | None, AtspiNode | None, dict[str, tuple[int, int]] | None]:
+            fin_node = find_voice_recording_finish_button(cur_root)
+            can_node = find_voice_recording_cancel_button(cur_root)
+            if fin_node is not None and can_node is not None:
+                return fin_node, can_node, None
+            bar_pts: dict[str, tuple[int, int]] | None = None
+            if screen_png:
+                m_win = _resolve_main_workspace_frame(cur_root) if cur_root is not None else None
+                in_box = find_chat_input_box(m_win) if m_win is not None else None
+                bar_pts = await asyncio.to_thread(
+                    find_voice_recording_bar_pillow,
+                    screen_png,
+                    input_bounds=in_box.bounds if (in_box and in_box.has_bounds) else None,
+                    window_bounds=m_win.bounds if (m_win and m_win.has_bounds) else None,
+                )
+            return fin_node, can_node, bar_pts
+
+        async def _cancel_recording_bar_if_open(
+            cur_root: AtspiNode | None,
+            screen_png: bytes | None,
+        ) -> bool:
+            _fin_node, can_node, bar_pts = await _detect_open_recording_bar(cur_root, screen_png)
+            if can_node is not None and await self._click_node_or_coords(can_node):
+                return True
+            if bar_pts is not None:
+                safe_cancel = await self._resolve_safe_node_or_point_coords(None, bar_pts["cancel"])
+                if safe_cancel is not None:
+                    await self._x11.click(safe_cancel[0], safe_cancel[1])
+                    return True
+            return False
+
         if not use_alt_key:
+            # Fast path: check AT-SPI for active `[🎙️]` button first (when a stale `60"` recording bar
+            # is open, `[🎙️]` and `[Send(S)]` are hidden so `find_voice_button` returns `None`).
+            if await _cancel_recording_bar_if_open(root, None):
+                if self._switch_settle_sec > 0:
+                    await self._settle(min(max(self._switch_settle_sec, 0.08), 0.20))
+                refreshed = await self._get_workspace_root(
+                    include_messages=False,
+                    include_chats_list=False,
+                    max_depth=48,
+                )
+                if refreshed is not None:
+                    self._guard_no_exit_confirm(refreshed)
+                    root = refreshed
+
             voice_btn = find_voice_button(root)
             if voice_btn is None:
                 deeper_root = await self._get_workspace_root(
@@ -2426,28 +2501,47 @@ class UIQueue:
                     self._guard_no_exit_confirm(deeper_root)
                     root = deeper_root
                     voice_btn = find_voice_button(deeper_root)
+
+            if voice_btn is None and callable(capture_fn):
+                pre_screen = await capture_fn()
+                # Clean up any stale icon-only `60"` recording bar left over from an earlier attempt
+                if await _cancel_recording_bar_if_open(root, pre_screen):
+                    if self._switch_settle_sec > 0:
+                        await self._settle(min(max(self._switch_settle_sec, 0.08), 0.20))
+                    refreshed = await self._get_workspace_root(
+                        include_messages=False,
+                        include_chats_list=False,
+                        max_depth=48,
+                    )
+                    if refreshed is not None:
+                        self._guard_no_exit_confirm(refreshed)
+                        root = refreshed
+                        voice_btn = find_voice_button(refreshed)
+                    pre_screen = await capture_fn() if voice_btn is None else None
+
             if voice_btn is not None and voice_btn.has_bounds:
                 btn_coords = await self._resolve_safe_bounds_click(voice_btn.bounds)
             elif template_png is not None:
-                pre_screen = await self._x11.capture_screen_png()
-                btn_coords = await asyncio.to_thread(match_template_pillow, pre_screen, template_png)
-            else:
-                capture_fn = getattr(self._x11, "capture_screen_png", None)
-                if callable(capture_fn):
+                if pre_screen is None and callable(capture_fn):
                     pre_screen = await capture_fn()
-                    if pre_screen:
-                        main_win = _resolve_main_workspace_frame(root)
-                        send_btn = find_send_button(main_win)
-                        input_box = find_chat_input_box(main_win)
-                        raw_pt = await asyncio.to_thread(
-                            find_voice_button_pillow,
-                            pre_screen,
-                            send_bounds=send_btn.bounds if (send_btn and send_btn.has_bounds) else None,
-                            input_bounds=input_box.bounds if (input_box and input_box.has_bounds) else None,
-                            window_bounds=main_win.bounds if main_win.has_bounds else None,
-                        )
-                        if raw_pt is not None:
-                            btn_coords = await self._resolve_safe_node_or_point_coords(None, raw_pt)
+                if pre_screen:
+                    btn_coords = await asyncio.to_thread(match_template_pillow, pre_screen, template_png)
+            else:
+                if pre_screen is None and callable(capture_fn):
+                    pre_screen = await capture_fn()
+                if pre_screen:
+                    main_win = _resolve_main_workspace_frame(root)
+                    send_btn = find_send_button(main_win)
+                    input_box = find_chat_input_box(main_win)
+                    raw_pt = await asyncio.to_thread(
+                        find_voice_button_pillow,
+                        pre_screen,
+                        send_bounds=send_btn.bounds if (send_btn and send_btn.has_bounds) else None,
+                        input_bounds=input_box.bounds if (input_box and input_box.has_bounds) else None,
+                        window_bounds=main_win.bounds if main_win.has_bounds else None,
+                    )
+                    if raw_pt is not None:
+                        btn_coords = await self._resolve_safe_node_or_point_coords(None, raw_pt)
 
             if btn_coords is None:
                 raise UIQueueError(
@@ -2455,62 +2549,34 @@ class UIQueue:
                     "Hold-to-talk voice button not found in WeChat UI (requires WeChat >= 4.1.13)",
                 )
 
-        pressed = False
-        try:
-            if use_alt_key:
-                await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
-                await self._x11.key_down("alt")
-            else:
-                assert btn_coords is not None
-                await self._x11.mouse_down(btn_coords[0], btn_coords[1], button=1)
-            pressed = True
-
+        async def _play_wav_with_rolls() -> None:
+            assert self._audio_player is not None
             if self._voice_pre_roll_sec > 0:
                 await asyncio.sleep(self._voice_pre_roll_sec)
-
             await self._audio_player.play_wav(path)
-
             if self._voice_post_roll_sec > 0:
                 await asyncio.sleep(self._voice_post_roll_sec)
-        finally:
-            if pressed:
-                with contextlib.suppress(Exception):
-                    if use_alt_key:
-                        await self._x11.key_up("alt")
-                    else:
-                        await self._x11.mouse_up(button=1)
 
-        confirm_wait = (
-            self._db_confirm_timeout
-            if self._db_confirm_timeout < 1.0
-            else max(self._db_confirm_timeout, 5.0)
-        )
-        first_wait = min(confirm_wait, 0.85)
-        confirmed = await self._watcher.wait_for_outbound_message(
-            thread_id,
-            before_local_id,
-            timeout=first_wait,
-        )
-        clicked_finish = False
-        if confirmed is None and not use_alt_key:
+        async def _record_and_send_on_open_bar() -> bool:
             rec_root = await self._get_workspace_root(
                 include_messages=False,
                 include_chats_list=False,
                 max_depth=48,
             )
-            finish_btn = find_voice_recording_finish_button(rec_root)
+            post_screen = await capture_fn() if callable(capture_fn) else None
+            finish_btn, _cancel_btn, bar_pts = await _detect_open_recording_bar(rec_root, post_screen)
             if finish_btn is not None:
-                # WeChat QML click-to-record (`onClicked`) started recording upon `mouse_up`;
-                # play the WAV while the recording bar is actively open before clicking Finish/Send.
-                if self._voice_pre_roll_sec > 0:
-                    await asyncio.sleep(self._voice_pre_roll_sec)
-                await self._audio_player.play_wav(path)
-                if self._voice_post_roll_sec > 0:
-                    await asyncio.sleep(self._voice_post_roll_sec)
-                clicked_finish = await self._click_node_or_coords(finish_btn)
-            elif pre_screen is not None and btn_coords is not None:
-                capture_fn = getattr(self._x11, "capture_screen_png", None)
-                post_screen = await capture_fn() if callable(capture_fn) else None
+                self._voice_click_to_record_learned = True
+                await _play_wav_with_rolls()
+                return await self._click_node_or_coords(finish_btn)
+            if bar_pts is not None:
+                self._voice_click_to_record_learned = True
+                await _play_wav_with_rolls()
+                safe_send = await self._resolve_safe_node_or_point_coords(None, bar_pts["send"])
+                if safe_send is not None:
+                    await self._x11.click(safe_send[0], safe_send[1])
+                    return True
+            if pre_screen is not None and post_screen is not None and btn_coords is not None:
                 bar_changed = await asyncio.to_thread(
                     has_composer_recording_bar_changed_pillow,
                     pre_screen,
@@ -2518,26 +2584,118 @@ class UIQueue:
                     btn_coords,
                 )
                 if bar_changed:
-                    if self._voice_pre_roll_sec > 0:
-                        await asyncio.sleep(self._voice_pre_roll_sec)
-                    await self._audio_player.play_wav(path)
-                    if self._voice_post_roll_sec > 0:
-                        await asyncio.sleep(self._voice_post_roll_sec)
+                    self._voice_click_to_record_learned = True
+                    await _play_wav_with_rolls()
                     await self._x11.click(btn_coords[0], btn_coords[1])
-                    clicked_finish = True
+                    return True
+            return False
 
-        remaining_wait = confirm_wait - first_wait
-        if confirmed is None and (clicked_finish or remaining_wait > 0):
-            confirmed = await self._watcher.wait_for_outbound_message(
-                thread_id,
-                before_local_id,
-                timeout=max(0.5 if clicked_finish else 0.05, remaining_wait),
-            )
-        if confirmed is None:
-            raise UIQueueError(
-                "db_confirm_timeout",
-                f"Timed out waiting for outbound voice DB confirmation on {thread_id}",
-            )
+        voice_lbl_l = (
+            f"{voice_btn.name} {voice_btn.text} {voice_btn.display_text}".strip().lower()
+            if voice_btn is not None
+            else ""
+        )
+        use_click_to_record_first = (not use_alt_key) and (
+            mode in {"click", "click_to_record"}
+            or self._voice_click_to_record_learned
+            or not voice_lbl_l
+        )
+
+        confirmed: dict[str, Any] | None = None
+        clicked_finish = False
+        may_have_open_recording_bar = False
+        confirm_wait = (
+            self._db_confirm_timeout
+            if self._db_confirm_timeout < 1.0
+            else max(self._db_confirm_timeout, 5.0)
+        )
+        try:
+            if use_click_to_record_first:
+                assert btn_coords is not None
+                pressed = False
+                try:
+                    await self._x11.mouse_down(btn_coords[0], btn_coords[1], button=1)
+                    pressed = True
+                finally:
+                    if pressed:
+                        with contextlib.suppress(Exception):
+                            await self._x11.mouse_up(button=1)
+                may_have_open_recording_bar = True
+                if self._switch_settle_sec > 0:
+                    await self._settle(min(max(self._switch_settle_sec, 0.05), 0.12))
+                clicked_finish = await _record_and_send_on_open_bar()
+                if not clicked_finish:
+                    confirmed = await self._watcher.wait_for_outbound_message(
+                        thread_id,
+                        before_local_id,
+                        timeout=0.05,
+                    )
+                    if confirmed is None:
+                        # Fallback to hold-to-talk if clicking did not open a QML recording bar
+                        pressed = False
+                        try:
+                            await self._x11.mouse_down(btn_coords[0], btn_coords[1], button=1)
+                            pressed = True
+                            await _play_wav_with_rolls()
+                        finally:
+                            if pressed:
+                                with contextlib.suppress(Exception):
+                                    await self._x11.mouse_up(button=1)
+            else:
+                pressed = False
+                try:
+                    if use_alt_key:
+                        await self._focus_chat_input(
+                            root,
+                            expected_titles=target.get("expected_titles"),
+                            target=target,
+                        )
+                        await self._x11.key_down("alt")
+                    else:
+                        assert btn_coords is not None
+                        await self._x11.mouse_down(btn_coords[0], btn_coords[1], button=1)
+                    pressed = True
+                    await _play_wav_with_rolls()
+                finally:
+                    if pressed:
+                        with contextlib.suppress(Exception):
+                            if use_alt_key:
+                                await self._x11.key_up("alt")
+                            else:
+                                await self._x11.mouse_up(button=1)
+
+                if not use_alt_key:
+                    may_have_open_recording_bar = True
+                    quick_probe = min(confirm_wait, 0.06)
+                    confirmed = await self._watcher.wait_for_outbound_message(
+                        thread_id,
+                        before_local_id,
+                        timeout=quick_probe,
+                    )
+                    if confirmed is None:
+                        clicked_finish = await _record_and_send_on_open_bar()
+
+            if confirmed is None:
+                confirmed = await self._watcher.wait_for_outbound_message(
+                    thread_id,
+                    before_local_id,
+                    timeout=max(0.5 if clicked_finish else 0.05, confirm_wait),
+                )
+            if confirmed is None:
+                raise UIQueueError(
+                    "db_confirm_timeout",
+                    f"Timed out waiting for outbound voice DB confirmation on {thread_id}",
+                )
+        finally:
+            if not use_alt_key and may_have_open_recording_bar and confirmed is None:
+                with contextlib.suppress(Exception):
+                    cleanup_root = await self._get_workspace_root(
+                        include_messages=False,
+                        include_chats_list=False,
+                        max_depth=48,
+                    )
+                    cleanup_screen = await capture_fn() if callable(capture_fn) else None
+                    await _cancel_recording_bar_if_open(cleanup_root, cleanup_screen)
 
         local_id = int(confirmed["local_id"])
         svr_id = str(confirmed["svr_id"])
@@ -2853,7 +3011,6 @@ class UIQueue:
         is_outbound = bool(meta.get("is_outbound"))
         side_offset = int(meta.get("side_offset") or 0)
         total_offset = int(meta.get("total_offset") or 0)
-        duration_sec = int(meta.get("duration_sec") or 0)
 
         if total_offset > 15 or side_offset > 12:
             raise UIQueueError(
@@ -2865,33 +3022,36 @@ class UIQueue:
         if callable(suppress_fn):
             suppress_fn(clean_tid, duration_sec=10.0)
         try:
+            is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
             root = await self._ensure_active_chat(target, include_messages=True)
 
-            bubble_node = find_voice_message_bubble(
+            bubble_node, coords, _loc_kind, viewport = await self._locate_chat_bubble_with_diag(
                 root,
                 is_outbound=is_outbound,
                 side_offset=side_offset,
-                duration_sec=duration_sec,
+                total_offset=total_offset,
+                msg_type="voice",
+                is_group=is_group,
             )
-            coords: tuple[int, int] | None = (
-                bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
-            )
-            if coords is None:
-                screen = await self._x11.capture_screen_png()
-                coords = await asyncio.to_thread(
-                    find_voice_bubble_pillow,
-                    screen,
-                    is_outbound=is_outbound,
-                    side_offset=side_offset,
-                )
             if coords is None:
                 raise UIQueueError(
                     "voice_transcribe_ui_failed",
                     "未能在当前聊天可视区定位到目标语音气泡，请在手机微信查看",
                 )
 
-            coords = await self._resolve_safe_node_or_point_coords(bubble_node, coords)
+            pane_w = max(200, viewport[2] - viewport[0])
+            narrow_bubble = (
+                bubble_node
+                if (bubble_node is not None and bubble_node.has_bounds and bubble_node.width < int(pane_w * 0.72))
+                else None
+            )
+            coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
             assert coords is not None
+            pre_menu_screen = self._last_locate_screen
+            capture_fn = getattr(self._x11, "capture_screen_png", None)
+            if pre_menu_screen is None and callable(capture_fn):
+                pre_menu_screen = await capture_fn()
+
             await self._x11.click(coords[0], coords[1], button=3)
             await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
 
@@ -2918,13 +3078,34 @@ class UIQueue:
                         root=menu_root,
                     )
             else:
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_voice_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
+                clicked_pillow_menu = False
+                if (
+                    not is_context_menu_open(menu_root)
+                    and pre_menu_screen is not None
+                    and callable(capture_fn)
+                ):
+                    post_menu_screen = await capture_fn()
+                    first_item_pt = await asyncio.to_thread(
+                        find_context_menu_first_item_pillow,
+                        pre_menu_screen,
+                        post_menu_screen,
+                        coords,
                     )
-                raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
+                    if first_item_pt is not None:
+                        safe_item_pt = await self._resolve_safe_node_or_point_coords(None, first_item_pt)
+                        if safe_item_pt is not None:
+                            await self._x11.click(safe_item_pt[0], safe_item_pt[1], button=1)
+                            clicked_pillow_menu = True
+                            await self._settle(self._switch_settle_sec)
+
+                if not clicked_pillow_menu:
+                    with contextlib.suppress(Exception):
+                        await self._dismiss_overlay_escape(
+                            reason="close_voice_context_menu",
+                            allowed_contexts=frozenset({"context_menu"}),
+                            root=menu_root,
+                        )
+                    raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
 
             return target_local_id, resolved_svr, None
         finally:

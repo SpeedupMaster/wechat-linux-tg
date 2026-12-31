@@ -376,6 +376,7 @@ _VOICE_EXCLUDE_KEYWORDS: tuple[str, ...] = (
     "audio call",
     "video call",
     "voice input",
+    "audio to text",
     "voice to text",
     "speech to text",
     "dictation",
@@ -385,7 +386,11 @@ _VOICE_RECORDING_CANCEL_LABELS: frozenset[str] = frozenset(
     {
         "取消",
         "取消发送",
+        "取消录制",
         "cancel",
+        "discard",
+        "×",
+        "✕",
     }
 )
 
@@ -474,15 +479,29 @@ _VOICE_TRANSCRIBE_MENU_LABELS: tuple[str, ...] = (
     "语音转文字",
     "重新转文字",
     "转换文字",
+    "轉文字",
+    "語音轉文字",
+    "重新轉文字",
+    "轉換文字",
+    "audio to text",
+    "voice to text",
+    "speech to text",
     "convert to text",
+    "re-convert to text",
     "transcribe",
 )
 _VOICE_COLLAPSE_MENU_LABELS: tuple[str, ...] = (
     "收起文字",
     "隐藏文字",
     "关闭转文字",
+    "收起",
+    "隱藏文字",
+    "關閉轉文字",
     "hide text",
     "collapse text",
+    "hide audio to text",
+    "close audio to text",
+    "cancel audio to text",
 )
 
 _CONTACTS_NAV_LABELS: frozenset[str] = frozenset({"通讯录", "联系人", "contacts"})
@@ -710,7 +729,8 @@ def is_context_menu_open(root: AtspiNode | None) -> bool:
         if node.has_bounds:
             return True
         if any(
-            child.is_visible and child.role in {"menu item", "push button", "button", "list item", "label"}
+            child.is_visible
+            and child.role in {"menu item", "push button", "button", "list item", "label", "static", "text"}
             for child in node.iter_descendants(include_self=False)
         ):
             return True
@@ -1944,16 +1964,18 @@ def find_voice_button(root: AtspiNode) -> AtspiNode | None:
     return None
 
 
-def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | None:
-    """Return the composer finish/send button if WeChat 4.1.13 is actively showing a click-to-record bar."""
+def _scan_voice_recording_bar_nodes(
+    root: AtspiNode | None,
+) -> tuple[AtspiNode | None, AtspiNode | None]:
+    """Return `(finish_btn, cancel_btn)` if WeChat 4.1.13+ exposes recording bar controls in AT-SPI2."""
     if root is None:
-        return None
+        return None, None
     main_win = _resolve_main_workspace_frame(root)
     pane_left, _pane_top, _pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
     voip_ids = _collect_voip_excluded_ids(root)
     msg_ids = _collect_messages_container_ids(main_win)
-    btn_roles = {"push button", "button", "toggle button", "tool button"}
-    qml_roles = {"panel", "filler", "static", "label"}
+    btn_roles = {"push button", "button", "toggle button", "tool button", "icon"}
+    qml_roles = {"panel", "filler", "static", "label", "image", "graphic", "canvas"}
 
     cancel_btn: AtspiNode | None = None
     finish_candidates: list[tuple[int, int, AtspiNode]] = []
@@ -1964,7 +1986,7 @@ def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | No
             continue
         is_pref = node.role in btn_roles
         if not is_pref:
-            if node.role not in qml_roles or not (16 <= node.width <= 180 and 14 <= node.height <= 60):
+            if node.role not in qml_roles or not (14 <= node.width <= 180 and 14 <= node.height <= 60):
                 continue
         if node.x < pane_left - 12 or node.y < pane_bottom - 16:
             continue
@@ -1977,10 +1999,24 @@ def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | No
             prio = 2 if lbl in {"完成", "发送语音", "done", "send voice"} else 1
             finish_candidates.append((prio, 1 if is_pref else 0, node))
 
-    if cancel_btn is None or not finish_candidates:
-        return None
+    if cancel_btn is None:
+        return None, None
+    if not finish_candidates:
+        return None, cancel_btn
     finish_candidates.sort(key=lambda item: (item[0], item[1], item[2].x), reverse=True)
-    return finish_candidates[0][2]
+    return finish_candidates[0][2], cancel_btn
+
+
+def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Return the composer finish/send button if WeChat 4.1.13 is actively showing a click-to-record bar."""
+    finish_btn, _cancel_btn = _scan_voice_recording_bar_nodes(root)
+    return finish_btn
+
+
+def find_voice_recording_cancel_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Return the composer cancel (`取消` / `Cancel` / `×`) button if a recording bar is open."""
+    _finish_btn, cancel_btn = _scan_voice_recording_bar_nodes(root)
+    return cancel_btn
 
 
 def _resolve_main_workspace_frame(root: AtspiNode) -> AtspiNode:
@@ -2402,7 +2438,7 @@ def find_voice_message_bubble(
 
 
 def inspect_voice_context_menu(root: AtspiNode | None) -> dict[str, Any]:
-    """Inspect an open message context menu for WeChat native '转文字' action (excluding '翻译')."""
+    """Inspect an open message context menu for WeChat native '转文字' / 'Audio to Text' action (excluding '翻译')."""
     if root is None:
         return {"state": "missing", "item": None}
 
@@ -2412,19 +2448,34 @@ def inspect_voice_context_menu(root: AtspiNode | None) -> dict[str, Any]:
         if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
     ]
     search_roots = menus if menus else [root]
+    item_roles = {
+        "menu item",
+        "check menu item",
+        "radio menu item",
+        "push button",
+        "button",
+        "label",
+        "static",
+        "text",
+        "list item",
+        "panel",
+    }
 
     collapse_item: AtspiNode | None = None
     for sr in search_roots:
         for node in sr.iter_descendants():
-            if not node.is_visible:
+            if not node.is_visible or node.role not in item_roles:
                 continue
-            if node.role not in {"menu item", "push button", "button", "label", "list item"}:
-                continue
-            label = node.display_text.strip().lower()
-            if label in _VOICE_TRANSCRIBE_MENU_LABELS:
-                return {"state": "transcribe", "item": node}
-            if collapse_item is None and label in _VOICE_COLLAPSE_MENU_LABELS:
-                collapse_item = node
+            candidates = {
+                node.display_text.strip().lower(),
+                _extract_compact_button_label(node).strip().lower(),
+            }
+            candidates.discard("")
+            for label in candidates:
+                if label in _VOICE_TRANSCRIBE_MENU_LABELS:
+                    return {"state": "transcribe", "item": node}
+                if collapse_item is None and label in _VOICE_COLLAPSE_MENU_LABELS:
+                    collapse_item = node
 
     if collapse_item is not None:
         return {"state": "already_expanded", "item": collapse_item}
