@@ -223,9 +223,11 @@ def format_link_card(
 
 
 def _convert_webp_to_jpeg(raw: bytes) -> bytes:
+    from PIL import ImageOps
+
     with Image.open(io.BytesIO(raw)) as img:
         out = io.BytesIO()
-        img.convert("RGB").save(out, format="JPEG", quality=90)
+        ImageOps.exif_transpose(img).convert("RGB").save(out, format="JPEG", quality=90)
         return out.getvalue()
 
 

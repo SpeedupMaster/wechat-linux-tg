@@ -1363,19 +1363,19 @@ def test_auto_fetch_self_images_config_loading_from_toml_and_env(tmp_path: Path)
     }
     missing_toml = tmp_path / "missing.toml"
     cfg_default = load_config(env=base_env, toml_path=missing_toml, dotenv_path=tmp_path / ".env.none")
-    assert cfg_default.auto_fetch_self_images is False
+    assert cfg_default.auto_fetch_self_images is True
 
     toml_file = tmp_path / "config.toml"
-    toml_file.write_text("[media]\nauto_fetch_self_images = true\n", encoding="utf-8")
+    toml_file.write_text("[media]\nauto_fetch_self_images = false\n", encoding="utf-8")
     cfg_toml = load_config(env=base_env, toml_path=toml_file, dotenv_path=tmp_path / ".env.none")
-    assert cfg_toml.auto_fetch_self_images is True
+    assert cfg_toml.auto_fetch_self_images is False
 
     cfg_env = load_config(
-        env={**base_env, "MEDIA_AUTO_FETCH_SELF_IMAGES": "false"},
+        env={**base_env, "MEDIA_AUTO_FETCH_SELF_IMAGES": "true"},
         toml_path=toml_file,
         dotenv_path=tmp_path / ".env.none",
     )
-    assert cfg_env.auto_fetch_self_images is False
+    assert cfg_env.auto_fetch_self_images is True
 
 
 @pytest.mark.asyncio

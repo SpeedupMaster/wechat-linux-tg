@@ -27,6 +27,7 @@ from .media import (
     MediaConversionError,
     format_human_bytes,
     normalize_image_bytes_and_filename,
+    normalize_image_file_in_place,
     probe_image_dimensions,
     should_send_image_as_document,
 )
@@ -1046,14 +1047,23 @@ class ActionsMixin:
                         await edit_fn(chat_id, msg_id, base_text, buttons=run_buttons, parse_mode="html")
                 return {"status": "error", "error": exc.code, "toast": f"⚠️ {exc.message[:60]}", "alert": True}
 
-            if msg_type == "image" and raw_bytes is not None:
-                raw_bytes, dl_mime, fname = await asyncio.to_thread(
-                    normalize_image_bytes_and_filename,
-                    raw_bytes,
-                    dl_mime,
-                    fname,
-                    ffmpeg_bin=self.ffmpeg_bin,
-                )
+            if msg_type == "image":
+                if raw_bytes is not None:
+                    raw_bytes, dl_mime, fname = await asyncio.to_thread(
+                        normalize_image_bytes_and_filename,
+                        raw_bytes,
+                        dl_mime,
+                        fname,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                    )
+                elif streamed_path is not None:
+                    streamed_path, dl_mime, fname = await asyncio.to_thread(
+                        normalize_image_file_in_place,
+                        streamed_path,
+                        dl_mime,
+                        fname,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                    )
 
             actual_size = streamed_path.stat().st_size if streamed_path is not None else len(raw_bytes or b"")
             dims = (

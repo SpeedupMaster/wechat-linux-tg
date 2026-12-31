@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import stickers as _stickers_mod
 
@@ -761,7 +761,8 @@ def normalize_avatar_jpeg(
             raise MediaConversionError("Failed to transcode WXGF avatar payload")
         payload = conv[0]
 
-    with Image.open(io.BytesIO(payload)) as img:
+    with Image.open(io.BytesIO(payload)) as raw_img:
+        img = ImageOps.exif_transpose(raw_img)
         w, h = img.size
         if w <= 0 or h <= 0:
             raise MediaConversionError("Invalid avatar dimensions")
@@ -794,7 +795,8 @@ def normalize_static_sticker_webp(data: bytes, *, max_bytes: int = 512 * 1024) -
     if not data:
         raise MediaConversionError("Empty static sticker payload")
     try:
-        with Image.open(io.BytesIO(data)) as img:
+        with Image.open(io.BytesIO(data)) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
             w, h = img.size
             if w <= 0 or h <= 0:
                 raise MediaConversionError("Invalid sticker image dimensions")
@@ -1255,6 +1257,81 @@ def transcode_wxgf_to_png_or_gif(
 
 TELEGRAM_PHOTO_MAX_BYTES = 10_000_000
 TELEGRAM_PHOTO_MAX_ASPECT_RATIO = 20.0
+_EXIF_ORIENTATION_TAG = 0x0112
+_EXIF_ROTATED_ORIENTATIONS = frozenset({2, 3, 4, 5, 6, 7, 8})
+_EXIF_SWAP_AXIS_ORIENTATIONS = frozenset({5, 6, 7, 8})
+_MAX_FILE_NORMALIZE_BYTES = 40 * 1024 * 1024
+
+
+def _transpose_exif_orientation_bytes(raw: bytes) -> tuple[bytes, str] | None:
+    """Bake EXIF `Orientation` (`2..8`) into upright JPEG/PNG pixels, preserving ICC profile & camera EXIF.
+
+    Returns `None` in ~0.03 ms (header-only check, zero pixel decode) when `Orientation` is `1` or absent.
+    Telegram's `InputMediaUploadedPhoto` pipeline strips/ignores EXIF Orientation tags and Telethon's
+    `_resize_photo_if_needed` thumbnails raw un-transposed pixels, so camera originals (`_h.dat`) would
+    otherwise appear rotated 90°/180° in Telegram.
+    """
+    is_jpeg = raw.startswith(b"\xff\xd8\xff")
+    is_png = raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if not is_jpeg and not is_png:
+        return None
+
+    with contextlib.suppress(Exception):
+        with Image.open(io.BytesIO(raw)) as img:
+            orient = int(img.getexif().get(_EXIF_ORIENTATION_TAG, 1) or 1)
+            if orient not in _EXIF_ROTATED_ORIENTATIONS:
+                return None
+            fmt_upper = (img.format or "").upper()
+            if fmt_upper != "MPO" and getattr(img, "is_animated", False) and int(getattr(img, "n_frames", 1) or 1) > 1:
+                return None
+
+            icc_profile = img.info.get("icc_profile")
+            transposed = ImageOps.exif_transpose(img)
+            clean_exif = transposed.info.get("exif")
+
+            if is_png:
+                out_png = io.BytesIO()
+                png_kw: dict[str, Any] = {"format": "PNG"}
+                if icc_profile:
+                    png_kw["icc_profile"] = icc_profile
+                if clean_exif:
+                    png_kw["exif"] = clean_exif
+                transposed.save(out_png, **png_kw)
+                return out_png.getvalue(), "image/png"
+
+            if transposed.mode in ("RGBA", "LA") or (transposed.mode == "P" and "transparency" in transposed.info):
+                rgba = transposed.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                target_img = bg
+            elif transposed.mode not in ("RGB", "L"):
+                target_img = transposed.convert("RGB")
+            else:
+                target_img = transposed
+
+            keep_within_photo_cap = len(raw) <= TELEGRAM_PHOTO_MAX_BYTES
+            quality_tiers: tuple[tuple[int, int], ...] = (
+                ((95, 0), (92, 2), (85, 2), (78, 2)) if keep_within_photo_cap else ((95, 0),)
+            )
+            last_bytes = b""
+            for quality, subsampling in quality_tiers:
+                out_jpg = io.BytesIO()
+                jpg_kw: dict[str, Any] = {
+                    "format": "JPEG",
+                    "quality": quality,
+                    "subsampling": subsampling,
+                }
+                if icc_profile:
+                    jpg_kw["icc_profile"] = icc_profile
+                if clean_exif:
+                    jpg_kw["exif"] = clean_exif
+                target_img.save(out_jpg, **jpg_kw)
+                last_bytes = out_jpg.getvalue()
+                if not keep_within_photo_cap or len(last_bytes) <= TELEGRAM_PHOTO_MAX_BYTES:
+                    return last_bytes, "image/jpeg"
+            if last_bytes:
+                return last_bytes, "image/jpeg"
+    return None
 
 
 def normalize_image_bytes_and_filename(
@@ -1264,7 +1341,7 @@ def normalize_image_bytes_and_filename(
     *,
     ffmpeg_bin: str = "ffmpeg",
 ) -> tuple[bytes, str, str]:
-    """Decode proprietary WXGF (and static WebP/BMP) so Telegram displays chat images inline as Photos."""
+    """Decode proprietary WXGF (and static WebP/BMP) and bake EXIF Orientation so Telegram renders upright Photos."""
     mime_l = (mime or "").strip().lower()
     if (
         (len(raw) >= 4 and raw[:4] == b"wxgf")
@@ -1286,10 +1363,19 @@ def normalize_image_bytes_and_filename(
                     raw = _animated_webp_to_gif_bytes(raw)
                     mime = "image/gif"
                 else:
+                    icc_profile = img.info.get("icc_profile")
+                    transposed = ImageOps.exif_transpose(img)
                     out = io.BytesIO()
-                    img.save(out, format="PNG")
+                    png_kw: dict[str, Any] = {"format": "PNG"}
+                    if icc_profile:
+                        png_kw["icc_profile"] = icc_profile
+                    transposed.save(out, **png_kw)
                     raw = out.getvalue()
                     mime = "image/png"
+    else:
+        transposed_hit = _transpose_exif_orientation_bytes(raw)
+        if transposed_hit is not None:
+            raw, mime = transposed_hit
 
     detected_mime = mime or "image/jpeg"
     valid_exts: tuple[str, ...] = ()
@@ -1322,8 +1408,68 @@ def normalize_image_bytes_and_filename(
     return raw, detected_mime, clean_name
 
 
+def normalize_image_file_in_place(
+    path: Path,
+    mime: str,
+    filename: str,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+) -> tuple[Path, str, str]:
+    """Normalize a streamed temporary image file on disk (`WXGF`/`WebP`/`BMP` or EXIF `Orientation` `2..8`).
+
+    Performs a header-only check first so upright JPEG/PNG/GIF files incur zero full-file RAM reads or rewrites.
+    """
+    file_path = Path(path)
+    try:
+        st = file_path.stat()
+        if st.st_size <= 0:
+            return file_path, mime or "image/jpeg", Path(filename or file_path.name).name
+        with file_path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return file_path, mime or "image/jpeg", Path(filename or file_path.name).name
+
+    mime_l = (mime or "").strip().lower()
+    needs_rewrite = (
+        (len(head) >= 4 and head[:4] == b"wxgf")
+        or (len(head) >= 8 and head[1:5] == b"wxgf")
+        or "wxgf" in mime_l
+        or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+        or head.startswith(b"BM")
+    )
+    if not needs_rewrite and (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG\r\n\x1a\n")):
+        with contextlib.suppress(Exception):
+            with Image.open(file_path) as img:
+                orient = int(img.getexif().get(_EXIF_ORIENTATION_TAG, 1) or 1)
+                needs_rewrite = orient in _EXIF_ROTATED_ORIENTATIONS
+
+    if needs_rewrite and st.st_size <= _MAX_FILE_NORMALIZE_BYTES:
+        raw_in = file_path.read_bytes()
+        norm_bytes, norm_mime, clean_name = normalize_image_bytes_and_filename(
+            raw_in,
+            mime,
+            filename,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        dest = file_path.with_name(clean_name)
+        dest.write_bytes(norm_bytes)
+        if dest != file_path:
+            with contextlib.suppress(OSError):
+                file_path.unlink()
+        return dest, norm_mime, clean_name
+
+    # Upright JPEG/PNG/GIF fast-path: canonicalize extension without reading/rewriting payload
+    _, detected_mime, clean_name = normalize_image_bytes_and_filename(head, mime, filename, ffmpeg_bin=ffmpeg_bin)
+    dest = file_path.with_name(clean_name)
+    if dest != file_path:
+        with contextlib.suppress(OSError):
+            file_path.replace(dest)
+            file_path = dest
+    return file_path, detected_mime, clean_name
+
+
 def probe_image_dimensions(source: bytes | Path | None) -> tuple[int, int] | None:
-    """Read `(width, height)` from image header without decoding full pixels."""
+    """Read display `(width, height)` from image header (accounting for EXIF Orientation) without decoding pixels."""
     if source is None:
         return None
     with contextlib.suppress(Exception):
@@ -1331,6 +1477,9 @@ def probe_image_dimensions(source: bytes | Path | None) -> tuple[int, int] | Non
         with Image.open(target) as img:
             w, h = img.size
             if w > 0 and h > 0:
+                orient = int(img.getexif().get(_EXIF_ORIENTATION_TAG, 1) or 1)
+                if orient in _EXIF_SWAP_AXIS_ORIENTATIONS:
+                    w, h = h, w
                 return int(w), int(h)
     return None
 

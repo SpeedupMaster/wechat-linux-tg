@@ -709,3 +709,438 @@ async def test_incoming_wechat_images_display_inline_photo_with_long_screenshot_
         await core.stop()
         await wechat.close()
         store.close()
+
+
+def _make_exif_quadrant_jpeg(
+    raw_w: int = 400,
+    raw_h: int = 300,
+    *,
+    orientation: int = 6,
+    icc_profile: bytes | None = b"DISPLAY_P3_ICC_TEST",
+) -> bytes:
+    """Build a raw landscape JPEG with 4 distinct color quadrants and an EXIF Orientation tag.
+
+    Raw quadrants before rotation:
+      top-left     = RED    (240,  20,  20)
+      top-right    = GREEN  ( 20, 220,  20)
+      bottom-right = BLUE   ( 20,  40, 240)
+      bottom-left  = YELLOW (240, 220,  20)
+    After Orientation=6 (Rotate 90 CW -> portrait raw_h x raw_w):
+      top-left     = YELLOW
+      top-right    = RED
+      bottom-right = GREEN
+      bottom-left  = BLUE
+    """
+    im = Image.new("RGB", (raw_w, raw_h))
+    half_w, half_h = raw_w // 2, raw_h // 2
+    im.paste((240, 20, 20), (0, 0, half_w, half_h))
+    im.paste((20, 220, 20), (half_w, 0, raw_w, half_h))
+    im.paste((20, 40, 240), (half_w, half_h, raw_w, raw_h))
+    im.paste((240, 220, 20), (0, half_h, half_w, raw_h))
+
+    exif = Image.Exif()
+    if orientation > 0:
+        exif[0x0112] = orientation
+    exif[0x010F] = "Apple"
+    buf = io.BytesIO()
+    save_kw: dict[str, Any] = {"format": "JPEG", "quality": 94, "subsampling": 0, "exif": exif.tobytes()}
+    if icc_profile is not None:
+        save_kw["icc_profile"] = icc_profile
+    im.save(buf, **save_kw)
+    return buf.getvalue()
+
+
+def _assert_rotated_90cw_pixels_upright(img_bytes: bytes, *, expected_w: int = 300, expected_h: int = 400) -> None:
+    with Image.open(io.BytesIO(img_bytes)) as img:
+        assert img.size == (expected_w, expected_h), f"Expected upright {(expected_w, expected_h)}, got {img.size}"
+        orient = img.getexif().get(0x0112)
+        assert orient in (None, 1), f"Expected EXIF Orientation cleared or 1, got {orient}"
+        rgb = img.convert("RGB")
+        tl = rgb.getpixel((15, 15))
+        tr = rgb.getpixel((expected_w - 15, 15))
+        br = rgb.getpixel((expected_w - 15, expected_h - 15))
+        bl = rgb.getpixel((15, expected_h - 15))
+        # Top-left YELLOW, top-right RED, bottom-right GREEN, bottom-left BLUE
+        assert tl[0] > 180 and tl[1] > 180 and tl[2] < 80, f"Top-left should be YELLOW, got {tl}"
+        assert tr[0] > 180 and tr[1] < 80 and tr[2] < 80, f"Top-right should be RED, got {tr}"
+        assert br[1] > 160 and br[0] < 80 and br[2] < 80, f"Bottom-right should be GREEN, got {br}"
+        assert bl[2] > 180 and bl[0] < 80 and bl[1] < 90, f"Bottom-left should be BLUE, got {bl}"
+
+
+async def test_self_sent_filehelper_auto_fetches_original_by_default(
+    tmp_path: Path,
+) -> None:
+    """Default config must auto-fetch cross-device self-sent (`is_sender=True`, e.g. `filehelper` `📱 我 (手机端)`)
+    original images without requiring manual button click.
+    """
+    from tg_bridge.config import load_config
+
+    base_env = {"TG_API_ID": "12345", "TG_API_HASH": "hash", "TG_BOT_TOKEN": "123:tok"}
+    repo_example_toml = Path(__file__).resolve().parents[1] / "config.example.toml"
+    cfg_from_missing = load_config(env=base_env, toml_path=tmp_path / "none.toml", dotenv_path=tmp_path / ".env.none")
+    cfg_from_example = load_config(env=base_env, toml_path=repo_example_toml, dotenv_path=tmp_path / ".env.none")
+    assert cfg_from_missing.auto_fetch_self_images is True
+    assert cfg_from_example.auto_fetch_self_images is True
+
+    attach_preview = _make_exif_quadrant_jpeg(150, 200, orientation=1)
+    hd_upright = _make_exif_quadrant_jpeg(300, 400, orientation=1)
+    fetch_calls: list[str] = []
+    landed_hd: set[str] = set()
+
+    def _wx_handler(req: httpx.Request) -> httpx.Response:
+        parts = req.url.path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["v1", "media"] and parts[3] == "fetch":
+            uid = parts[2]
+            fetch_calls.append(uid)
+            landed_hd.add(uid)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "status": "ready",
+                    "msg_uid": uid,
+                    "triggered": True,
+                    "filename": "5e109f3d2bb27c51a15f33f142261c54.jpg",
+                    "mime": "image/jpeg",
+                    "size": len(hd_upright),
+                    "declared_size": len(hd_upright),
+                    "quality": "original",
+                    "is_original": True,
+                },
+            )
+        if len(parts) == 3 and parts[:2] == ["v1", "media"]:
+            uid = parts[2]
+            body = hd_upright if uid in landed_hd else attach_preview
+            return httpx.Response(200, content=body, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    sent_files: list[dict[str, Any]] = []
+
+    class _BotStub:
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            raw = file.getvalue() if hasattr(file, "getvalue") else b""
+            sent_files.append({"chat_id": chat_id, "raw": raw, "name": getattr(file, "name", ""), **kw})
+            return SimpleNamespace(id=len(sent_files))
+
+        async def edit_message(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(id=1)
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="groups",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path / "bridge_self",
+        album_window_sec=0.0,
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.link("filehelper", -100777888, "文件传输助手")
+    wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_handler))
+    core = BridgeCore(cfg, store, wechat, _BotStub(), None)
+    try:
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "filehelper",
+                    "msg_uid": "filehelper:1",
+                    "svr_id": "9001",
+                    "is_sender": True,
+                    "is_group": False,
+                    "sender_name": "",
+                    "msg_type": "image",
+                    "media": {
+                        "available": True,
+                        "has_thumb": True,
+                        "is_original": False,
+                        "quality": "attach",
+                        "size": len(attach_preview),
+                        "declared_size": 5_662_310,
+                        "filename": "5e109f3d2bb27c51a15f33f142261c54.jpg",
+                    },
+                },
+            }
+        )
+        assert fetch_calls == ["filehelper:1"]
+        assert len(sent_files) == 1
+        assert "已回传当前可用版本" not in str(sent_files[0].get("caption") or "")
+        assert sent_files[0]["force_document"] is False
+        assert sent_files[0]["raw"] == hd_upright
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_exif_orientation_transposed_across_inline_streamed_album_and_clipboard(
+    tmp_path: Path,
+) -> None:
+    """EXIF Orientation (2..8) must be baked into upright pixels while preserving Make/ICC across single,
+    manual callback, streamed (`>8 MiB`), album, and TG->WeChat clipboard pipelines; Orientation=1 stays untouched.
+    """
+    from tg_bridge.media import normalize_image_bytes_and_filename, probe_image_dimensions
+    from wechat_box.ui.queue import _is_static_image_to_png
+
+    # 1. Orientation=1 JPEG is byte-for-byte untouched; Orientation=6 JPEG is transposed to 300x400 keeping Make & ICC
+    upright_raw = _make_exif_quadrant_jpeg(300, 400, orientation=1)
+    norm_same, _, _ = normalize_image_bytes_and_filename(upright_raw, "image/jpeg", "plain.jpg")
+    assert norm_same == upright_raw
+
+    exif_rot_jpg = _make_exif_quadrant_jpeg(400, 300, orientation=6, icc_profile=b"DISPLAY_P3_ICC_TEST")
+    assert probe_image_dimensions(exif_rot_jpg) == (300, 400)
+    norm_rot, norm_mime, norm_name = normalize_image_bytes_and_filename(exif_rot_jpg, "image/jpeg", "5e109f3d.jpg")
+    assert norm_mime == "image/jpeg"
+    assert norm_name == "5e109f3d.jpg"
+    _assert_rotated_90cw_pixels_upright(norm_rot, expected_w=300, expected_h=400)
+    with Image.open(io.BytesIO(norm_rot)) as chk_im:
+        assert chk_im.getexif().get(0x010F) == "Apple"
+        assert chk_im.info.get("icc_profile") == b"DISPLAY_P3_ICC_TEST"
+
+    # 2. Outbound TG -> WeChat clipboard PNG conversion also honors EXIF Orientation=6
+    src_jpg_path = tmp_path / "tg_orig_doc.jpg"
+    src_jpg_path.write_bytes(exif_rot_jpg)
+    clip_png = _is_static_image_to_png(src_jpg_path)
+    assert clip_png is not None
+    _assert_rotated_90cw_pixels_upright(clip_png, expected_w=300, expected_h=400)
+
+    # 3. Inbound streamed (>8 MiB threshold) single delivery, manual `[📥 让微信下载并回传]` callback, and album
+    def _wx_handler(req: httpx.Request) -> httpx.Response:
+        parts = req.url.path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["v1", "media"] and parts[3] == "fetch":
+            uid = parts[2]
+            reported_sz = (9 * 1024 * 1024) if uid.endswith(":2") else len(exif_rot_jpg)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "status": "ready",
+                    "msg_uid": uid,
+                    "triggered": True,
+                    "filename": "5e109f3d2bb27c51a15f33f142261c54.jpg",
+                    "mime": "image/jpeg",
+                    "size": reported_sz,
+                    "declared_size": reported_sz,
+                    "quality": "original",
+                    "is_original": True,
+                },
+            )
+        if len(parts) == 3 and parts[:2] == ["v1", "media"]:
+            return httpx.Response(200, content=exif_rot_jpg, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    sent_files: list[dict[str, Any]] = []
+
+    class _BotStub:
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def upload_file(self, file_data: Any, *, file_name: str = "") -> Any:
+            raw = Path(file_data).read_bytes() if isinstance(file_data, Path) else bytes(file_data)
+            bio = io.BytesIO(raw)
+            bio.name = file_name or "uploaded.jpg"
+            return bio
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            if isinstance(file, list):
+                raws = [f.getvalue() for f in file]
+                sent_files.append({"chat_id": chat_id, "raws": raws, **kw})
+                return [SimpleNamespace(id=len(sent_files) * 10 + i) for i in range(len(file))]
+            raw = file.getvalue() if hasattr(file, "getvalue") else (Path(file).read_bytes() if isinstance(file, Path) else b"")
+            sent_files.append({"chat_id": chat_id, "raw": raw, "name": getattr(file, "name", ""), **kw})
+            return SimpleNamespace(id=len(sent_files))
+
+        async def edit_message(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(id=1)
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="groups",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path / "bridge_exif",
+        album_window_sec=0.0,
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.link("wxid_alice", -100777999, "Alice")
+    wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_handler))
+    core = BridgeCore(cfg, store, wechat, _BotStub(), None)
+    try:
+        # A. Streamed (>8 MiB declared_size) single inbound original image
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "wxid_alice",
+                    "msg_uid": "wxid_alice:1",
+                    "svr_id": "8001",
+                    "is_sender": False,
+                    "is_group": False,
+                    "sender_name": "Alice",
+                    "msg_type": "image",
+                    "media": {
+                        "available": True,
+                        "is_original": True,
+                        "size": 9 * 1024 * 1024,
+                        "declared_size": 9 * 1024 * 1024,
+                        "filename": "streamed_orig.jpg",
+                    },
+                },
+            }
+        )
+        assert sent_files[-1]["force_document"] is False
+        _assert_rotated_90cw_pixels_upright(sent_files[-1]["raw"], expected_w=300, expected_h=400)
+
+        # B. Manual `[📥 让微信下载并回传]` streamed (>8 MiB) callback reports 300×400 and delivers upright pixels
+        core._remember_unlanded_media(
+            -100777999,
+            99,
+            msg_type="image",
+            filename="5e109f3d2bb27c51a15f33f142261c54.jpg",
+            base_text="<b>📱 我 (手机端)</b>",
+        )
+        store.map_message(-100777999, "bot", 99, "wxid_alice", "wxid_alice:2", "8002")
+        cb_res = await core.handle_media_fetch_callback(
+            f"{MEDIA_FETCH_CALLBACK_PREFIX}run",
+            sender_id=42,
+            chat_id=-100777999,
+            msg_id=99,
+        )
+        assert cb_res["status"] == "delivered"
+        assert cb_res["is_original"] is True
+        assert "300×400" in str(sent_files[-1].get("caption") or "")
+        assert sent_files[-1]["force_document"] is False
+        _assert_rotated_90cw_pixels_upright(sent_files[-1]["raw"], expected_w=300, expected_h=400)
+
+        # C. Multi-image album with EXIF Orientation=6 JPEGs
+        core.config.album_window_sec = 5.0
+        for idx in (3, 4):
+            await core.handle_event(
+                {
+                    "id": idx,
+                    "type": "message.created",
+                    "data": {
+                        "thread_id": "wxid_alice",
+                        "msg_uid": f"wxid_alice:{idx}",
+                        "svr_id": f"800{idx}",
+                        "is_sender": False,
+                        "is_group": False,
+                        "sender_name": "Alice",
+                        "msg_type": "image",
+                        "media": {"available": True, "is_original": True, "filename": f"alb_{idx}.jpg"},
+                    },
+                }
+            )
+        await core.flush_album("wxid_alice")
+        assert len(sent_files[-1]["raws"]) == 2
+        for raw_item in sent_files[-1]["raws"]:
+            _assert_rotated_90cw_pixels_upright(raw_item, expected_w=300, expected_h=400)
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+async def test_ui_queue_waits_for_slow_qml_preview_original_button_under_production_settle() -> None:
+    """When QML Image Viewer opens immediately on fresh image arrival but renders '查看原图 (5.4M)' after ~0.85s,
+    UIQueue (`switch_settle_sec=0.22`) must wait up to the extended preview budget and click it.
+    """
+    peer = "文件传输助手"
+    opened_at: dict[str, float] = {"t": 0.0}
+    state = {"preview_open": False}
+    clicks: list[tuple[int, int, int]] = []
+
+    class _SlowPreviewAtspi:
+        def _root(self) -> AtspiNode:
+            if state["preview_open"]:
+                extra: list[AtspiNode] = []
+                if (time.monotonic() - opened_at["t"]) >= 0.80:
+                    extra.append(
+                        AtspiNode(
+                            role="push button",
+                            name="查看原图 (5.4M)",
+                            text="查看原图 (5.4M)",
+                            bounds=(570, 1240, 140, 34),
+                            states=frozenset({"enabled", "sensitive", "showing", "visible"}),
+                        )
+                    )
+                pwin = _build_english_preview_window(extra_children=extra).children[1]
+                return _build_main_chat_root(peer, preview_win=pwin)
+            return _build_main_chat_root(peer)
+
+        def get_wechat_root(self) -> AtspiNode:
+            return self._root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return self._root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _SlowPreviewX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks_n: int = 1) -> None:
+            _ = clicks_n
+            clicks.append((x, y, button))
+            if button == 1 and not state["preview_open"] and x >= 350 and 180 <= y <= 360:
+                state["preview_open"] = True
+                opened_at["t"] = time.monotonic()
+
+        async def key_press(self, key: str) -> None:
+            if key == "Escape":
+                state["preview_open"] = False
+
+        async def hotkey(self, *_keys: str) -> None:
+            pass
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    class _WatcherStub:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "filehelper",
+                "search_term": peer,
+                "expected_titles": [peer, "File Transfer"],
+                "unique_display_title": peer,
+                "is_group": False,
+            }
+
+        def inspect_target_message(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "local_id": 1,
+                "svr_id": "9001",
+                "msg_uid": "filehelper:1",
+                "msg_type": "image",
+                "is_outbound": True,
+                "side_offset": 0,
+                "total_offset": 0,
+                "filename": "",
+                "text": "",
+            }
+
+        async def wait_for_media_landing(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    q = UIQueue(
+        atspi=_SlowPreviewAtspi(),  # type: ignore[arg-type]
+        x11=_SlowPreviewX11(),  # type: ignore[arg-type]
+        watcher=_WatcherStub(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.22,
+    )
+    res = await q.trigger_media_download("filehelper", msg_uid="filehelper:1")
+    assert res["button_clicked"] is True
+    assert res["trigger_method"] == "preview_original_button"
+    assert res["matched_control"] == "查看原图 (5.4M)"
+    assert (640, 1257, 1) in clicks
+

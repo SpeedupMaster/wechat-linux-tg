@@ -43,8 +43,8 @@ voip_video_quality = "360p"
 native_voice_out = true
 # 普通图片（.dat）先落盘时，额外异步等待高清原图（_h.dat）落盘的宽限秒数（0 表示关闭）
 original_grace_s = 0.0
-# 允许对手机等其他设备同步来的自发图片主动触发原图下载
-auto_fetch_self_images = false
+# 允许对手机等其他设备同步来的自发图片主动触发原图下载（内置三重 TG 出站回显防循环保护）
+auto_fetch_self_images = true
 
 [logging]
 # 双容器日志级别："DEBUG" / "INFO" / "WARNING" / "ERROR"

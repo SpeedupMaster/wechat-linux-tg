@@ -308,7 +308,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `media.voip_video_quality` | `"360p"` | 单聊实时视频通话画质档位：`"240p"`（`"eco"`，`12fps`）、`"360p"`（`15fps`）、`"480p"`（`20fps`）或 `"720p"`（`24fps`） |
 | `media.native_voice_out` | `true` | 开启 Telegram → 微信 PulseAudio 虚拟麦克风原生「按住说话」语音条（`false` 则发 `.m4a` 音频文件） |
 | `media.original_grace_s` | `0.0` | 普通图片先落盘时额外异步等待高清原图（`_h.dat`）的宽限秒数（`0` 表示关闭） |
-| `media.auto_fetch_self_images` | `false` | 允许对手机等其他设备同步来的自发图片主动触发原图下载 |
+| `media.auto_fetch_self_images` | `true` | 允许对手机等其他设备同步来的自发图片（含文件传输助手）主动触发原图下载（内置三重 TG 出站回显防循环保护） |
 | `logging.level` | `"INFO"` | 双容器日志级别（`"DEBUG"` / `"INFO"` / `"WARNING"` / `"ERROR"`） |
 
 ### 3. 可选：内置轻量阅读器与微信朋友圈 Telegram Mini App

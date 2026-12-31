@@ -69,6 +69,7 @@ from ..media import (
     decrypt_wechat_emoticon_aes,
     format_human_bytes,
     normalize_image_bytes_and_filename,
+    normalize_image_file_in_place,
     normalize_static_sticker_webp,
     probe_image_dimensions,
     probe_sticker_image,
@@ -2035,14 +2036,23 @@ class InboundHandlersMixin:
                                 exc.message,
                             )
 
-            if msg_type == "image" and raw is not None and not used_thumb_fallback:
-                raw, dl_mime, fname = await asyncio.to_thread(
-                    normalize_image_bytes_and_filename,
-                    raw,
-                    dl_mime,
-                    fname,
-                    ffmpeg_bin=self.ffmpeg_bin,
-                )
+            if msg_type == "image" and not used_thumb_fallback:
+                if raw is not None:
+                    raw, dl_mime, fname = await asyncio.to_thread(
+                        normalize_image_bytes_and_filename,
+                        raw,
+                        dl_mime,
+                        fname,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                    )
+                elif streamed_path is not None:
+                    streamed_path, dl_mime, fname = await asyncio.to_thread(
+                        normalize_image_file_in_place,
+                        streamed_path,
+                        dl_mime,
+                        fname,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                    )
 
             if msg_type == "image" and not used_thumb_fallback and (raw is not None or streamed_path is not None):
                 force_document = await asyncio.to_thread(
