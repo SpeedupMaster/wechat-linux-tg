@@ -121,11 +121,13 @@ def _detect_page_size() -> int:
 
 
 _RSS_LINE_RE = re.compile(r"^Rss:\s*(\d+)\s*kB", re.IGNORECASE)
+_HEX_FIRST_CHARS = frozenset("0123456789abcdefABCDEF")
 _PAGE_SIZE = _detect_page_size()
 _ZERO_64K = b"\x00" * 65536
 _ZERO_4M = b"\x00" * (4 * 1024 * 1024)
 _PAGEMAP_MIN_VMA_BYTES = 256 * 1024  # 256 KiB
 _PAGEMAP_BLOCK_BYTES = 65536  # 64 KiB (16 pages = 128 pagemap bytes)
+_PAGEMAP_COALESCE_GAP_BYTES = 256 * 1024  # Merge resident blocks separated by <= 256 KiB to cut lseek/read syscalls
 _HUGE_VMA_THRESHOLD = 64 * 1024 * 1024  # 64 MiB
 _MAX_HUGE_VMA_FALLBACK_SCAN = 256 * 1024 * 1024  # 256 MiB when pagemap is unavailable
 _MAX_SAFE_JS_INT_FLOAT = 9007199254740992.0
@@ -274,13 +276,14 @@ def _parse_candidate_regions_with_smaps(pid_dir: Path) -> tuple[list[tuple[Memor
             parsed.append((cur_region, cur_rss))
 
         for line in smaps_text.splitlines():
-            hdr_list = parse_proc_maps(line)
-            if hdr_list:
-                _commit_current()
-                cur_region = hdr_list[0]
-                cur_rss = None
-                continue
-            if cur_region is not None and cur_rss is None:
+            if line and line[0] in _HEX_FIRST_CHARS and "-" in line[:24]:
+                hdr_list = parse_proc_maps(line)
+                if hdr_list:
+                    _commit_current()
+                    cur_region = hdr_list[0]
+                    cur_rss = None
+                    continue
+            if cur_region is not None and cur_rss is None and line.startswith(("Rss:", "rss:")):
                 m_rss = _RSS_LINE_RE.match(line)
                 if m_rss:
                     cur_rss = int(m_rss.group(1), 10)
@@ -394,7 +397,7 @@ def _resolve_region_scan_spans(
                 block_idx = pm_off // pm_block_stride
                 b_start = region.start + block_idx * _PAGEMAP_BLOCK_BYTES
                 b_end = min(region.end, b_start + _PAGEMAP_BLOCK_BYTES)
-                if spans and b_start <= spans[-1][1]:
+                if spans and b_start <= spans[-1][1] + _PAGEMAP_COALESCE_GAP_BYTES:
                     spans[-1] = (spans[-1][0], max(spans[-1][1], b_end))
                 elif b_end > b_start:
                     spans.append((b_start, b_end))
@@ -485,12 +488,17 @@ def discover_channels_pids(
             continue
         # Only skip the crashpad daemon itself — NEVER `"crashpad" in combined`, because every Linux Chromium
         # child (`--type=renderer`, `--type=utility`, `--type=zygote`) carries `--crashpad-handler-pid=<N>`!
+        # Note: Linux truncates `/proc/<pid>/comm` to 15 chars (`"crashpad_handler"` -> `"crashpad_handle"`).
         is_crashpad_daemon = (
-            comm in {"chrome_crashpad", "chrome_crashpad_handler", "crashpad_handler"}
-            or "chrome_crashpad_handler" in cmd_text
+            comm.startswith(("chrome_crashpad", "crashpad_handl"))
+            or "crashpad_handler" in cmd_text
             or "--type=crashpad-handler" in cmd_text
         )
         if is_crashpad_daemon:
+            continue
+
+        # Skip unrelated WeChat sidecar helpers (`wxocr`, `wxplayer`, `wxutility`) that never hold Channels keys
+        if comm in {"wxocr", "wxplayer", "wxutility"}:
             continue
 
         is_primary_wx = bool(
@@ -503,10 +511,9 @@ def discover_channels_pids(
             )
             or cmd_text == "/opt/wechat/wechat"
         )
+        is_appex = "wechatappex" in combined or "radiumwmpf" in combined or "qtwebengineprocess" in combined
         is_helper = (
-            "wechatappex" in combined
-            or "radiumwmpf" in combined
-            or "qtwebengineprocess" in combined
+            is_appex
             or "/opt/wechat/" in cmd_text
             or ".xwechat" in cmd_text
             or pid in wx_descendants
@@ -517,18 +524,20 @@ def discover_channels_pids(
             # trailing `--type=zygote` bytes in `/proc/<pid>/cmdline` when the new argv string is shorter!
             if "--type=gpu-process" in cmd_text and "--type=renderer" not in cmd_text:
                 continue
-            if "--type=renderer" in cmd_text:
+            if is_appex and "--type=renderer" in cmd_text:
                 prio = 0
-            elif ("--type=utility" in cmd_text and "network" in cmd_text) or "--type=" not in cmd_text:
+            elif is_appex and (("--type=utility" in cmd_text and "network" in cmd_text) or "--type=" not in cmd_text):
                 prio = 1
-            elif "--type=utility" in cmd_text:
+            elif is_appex and "--type=utility" in cmd_text:
                 prio = 2
-            else:
+            elif is_appex:
                 prio = 3
+            else:
+                prio = 4
             prioritized.append((prio, pid))
             seen_pids.add(pid)
         elif is_primary_wx and include_primary_wechat:
-            prioritized.append((4, pid))
+            prioritized.append((5, pid))
             seen_pids.add(pid)
 
     if (
@@ -537,7 +546,7 @@ def discover_channels_pids(
         and primary_wechat_pid > 0
         and primary_wechat_pid not in seen_pids
     ):
-        prioritized.append((4, int(primary_wechat_pid)))
+        prioritized.append((5, int(primary_wechat_pid)))
 
     prioritized.sort(key=lambda item: (item[0], -item[1]))
     return [pid for _, pid in prioritized]
@@ -1053,18 +1062,22 @@ def scan_proc_for_channels_key(
     total_rss_kb_seen = 0
     truncated_by_budget = False
     open_failed_pids: dict[int, int] = {}
+    scanned_pids: dict[int, float] = {}
     eff_win = max(512, int(window_bytes))
     back_win = min(4096, eff_win)
     overlap = max(512, min(eff_win + 512, 16384))
     eff_chunk = max(65536, int(chunk_size))
 
-    def _budget_exceeded() -> bool:
+    def _budget_exceeded(local_deadline: float | None = None) -> bool:
         nonlocal truncated_by_budget
         if should_abort is not None and should_abort():
             truncated_by_budget = True
             return True
-        if deadline is not None and time.monotonic() >= deadline:
+        now_t = time.monotonic()
+        if deadline is not None and now_t >= deadline:
             truncated_by_budget = True
+            return True
+        if local_deadline is not None and now_t >= local_deadline:
             return True
         return False
 
@@ -1073,11 +1086,13 @@ def scan_proc_for_channels_key(
             payload: dict[str, Any] = {
                 "pids": pids,
                 "pid_comms": pid_comms,
+                "scanned_pids": dict(scanned_pids),
                 "regions_scanned": regions_scanned,
                 "regions_skipped_zero_rss": regions_skipped_zero_rss,
                 "rss_mb": round(total_rss_kb_seen / 1024.0, 1),
                 "read_mb": round(bytes_read_total / (1024.0 * 1024.0), 1),
                 "tagged_evals": tagged_evals,
+                "tagged_seeds_seen": len(all_tagged_seeds_seen),
                 "anchor_evals": anchor_evals,
                 "stream_candidates": len(stream_candidates_by_key),
                 "truncated_by_budget": truncated_by_budget,
@@ -1172,10 +1187,44 @@ def scan_proc_for_channels_key(
                     return hit
         return None
 
-    for pid in pids:
+    cached_pid_spans: list[tuple[int, list[tuple[int, int]]]] = []
+    verified_stream_keys: set[tuple[str, str]] = set()
+    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+
+    def _verify_new_stream_candidates(*, limit: int = 8) -> Any:
+        if stream_verifier is None or not stream_candidates_by_key:
+            return None
+        ordered_cands = sorted(
+            (
+                (k, c)
+                for k, c in stream_candidates_by_key.items()
+                if k not in verified_stream_keys
+            ),
+            key=lambda item: (1 if item[1].matched_feed_anchor else 0, item[1].affinity, len(item[1].seeds)),
+            reverse=True,
+        )
+        shared_tagged = tuple(all_tagged_seeds_seen)
+        for cand_key, cand in ordered_cands[:limit]:
+            if should_abort is not None and should_abort():
+                break
+            verified_stream_keys.add(cand_key)
+            verified_override = stream_verifier(cand, shared_tagged)
+            if verified_override is not None:
+                _record_stats()
+                logger.info(
+                    "Recovered Channels paired CDN stream + decode_key from memory (matched_anchor=%s, affinity=%d, stats=%s)",
+                    cand.matched_feed_anchor,
+                    cand.affinity,
+                    stats_out,
+                )
+                return verified_override
+        return None
+
+    # Phase 1: Ultra-fast tagged `decode_key` + 128K keystream + paired `stodownload` sweep across ALL PIDs first.
+    # Gives each PID a fair time slice so one busy renderer never starves sibling renderers or NetworkService!
+    for pid_idx, pid in enumerate(pids):
         if _budget_exceeded():
             break
-        pid_anchor_evals = 0
         pid_dir = root / str(pid)
         regions_with_rss, pid_rss_kb, pid_skipped = _parse_candidate_regions_with_smaps(pid_dir)
         total_rss_kb_seen += pid_rss_kb
@@ -1183,22 +1232,31 @@ def scan_proc_for_channels_key(
         if not regions_with_rss:
             continue
 
-        open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        pid_local_deadline: float | None = None
+        if deadline is not None and len(pids) > 1:
+            rem_total = max(0.0, deadline - time.monotonic())
+            rem_pids = max(1, len(pids) - pid_idx)
+            # Fair per-PID cap (at least 0.55s, reserving room for remaining PIDs)
+            pid_local_deadline = min(deadline, time.monotonic() + max(0.55, (rem_total * 0.85) / rem_pids))
+
+        pid_spans: list[tuple[int, int]] = []
+        pid_bytes_read = 0
         mem_path = pid_dir / "mem"
         mem_fd = -1
         try:
             mem_fd = os.open(str(mem_path), open_flags)
             for region, rss_kb in regions_with_rss:
-                if _budget_exceeded():
+                if _budget_exceeded(pid_local_deadline):
                     break
                 regions_scanned += 1
                 spans = _resolve_region_scan_spans(pid_dir, region, rss_kb=rss_kb)
                 for span_start, span_end in spans:
-                    if _budget_exceeded():
+                    if _budget_exceeded(pid_local_deadline):
                         break
+                    pid_spans.append((span_start, span_end))
                     addr = span_start
                     while addr < span_end:
-                        if _budget_exceeded():
+                        if _budget_exceeded(pid_local_deadline):
                             break
                         to_read = min(eff_chunk, span_end - addr)
                         try:
@@ -1208,7 +1266,9 @@ def scan_proc_for_channels_key(
                             break
                         if not chunk:
                             break
-                        bytes_read_total += len(chunk)
+                        clen = len(chunk)
+                        bytes_read_total += clen
+                        pid_bytes_read += clen
 
                         active, active_off = _trim_zero_64k_edges(chunk)
                         if active:
@@ -1217,6 +1277,7 @@ def scan_proc_for_channels_key(
                                 for u in _iter_ascii_tagged_seeds(active):
                                     found = _check_tagged_seed(u)
                                     if found is not None:
+                                        scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
                                         _record_stats()
                                         logger.info(
                                             "Recovered Channels decode_key via tagged literal (pid=%d, stats=%s)",
@@ -1227,6 +1288,7 @@ def scan_proc_for_channels_key(
                                 for u in _iter_utf16le_tagged_seeds(active):
                                     found = _check_tagged_seed(u)
                                     if found is not None:
+                                        scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
                                         _record_stats()
                                         logger.info(
                                             "Recovered Channels decode_key via UTF-16LE tagged literal (pid=%d, stats=%s)",
@@ -1235,48 +1297,7 @@ def scan_proc_for_channels_key(
                                         )
                                         return found
 
-                            # 2. Deduplicated 8 KiB anchor-proximity windows (`md5`, `encfilekey`, `objectId`, `stodownload`)
-                            if has_enc_head and pid_anchor_evals < max_candidates and anchors:
-                                raw_hits: list[tuple[int, int, int]] = []
-                                act_len = len(active)
-                                for anchor in anchors:
-                                    pos = 0
-                                    a_len = len(anchor)
-                                    while True:
-                                        idx = active.find(anchor, pos)
-                                        if idx == -1:
-                                            break
-                                        pos = idx + a_len
-                                        w0 = max(0, idx - back_win)
-                                        w1 = min(act_len, idx + a_len + eff_win)
-                                        raw_hits.append((w0, w1, idx))
-
-                                if raw_hits:
-                                    raw_hits.sort(key=lambda item: item[0])
-                                    merged_wins: list[tuple[int, int, list[int]]] = []
-                                    for w0, w1, a_idx in raw_hits:
-                                        if merged_wins and w0 <= merged_wins[-1][1]:
-                                            prev_w0, prev_w1, prev_offs = merged_wins[-1]
-                                            prev_offs.append(a_idx)
-                                            merged_wins[-1] = (prev_w0, max(prev_w1, w1), prev_offs)
-                                        else:
-                                            merged_wins.append((w0, w1, [a_idx]))
-
-                                    for w0, w1, abs_offs in merged_wins:
-                                        if pid_anchor_evals >= max_candidates:
-                                            break
-                                        rel_offs = [off - w0 for off in abs_offs]
-                                        found = _scan_anchor_window(active[w0:w1], rel_offs)
-                                        if found is not None:
-                                            _record_stats()
-                                            logger.info(
-                                                "Recovered Channels decode_key via anchor proximity (pid=%d, stats=%s)",
-                                                pid,
-                                                stats_out,
-                                            )
-                                            return found
-
-                            # 3. Direct 131,072-byte ISAAC-64 keystream buffer (`Uint8Array` or WASM `WxIsaac64`)
+                            # 2. Direct 131,072-byte ISAAC-64 keystream buffer (`Uint8Array` or WASM `WxIsaac64`)
                             if is_video and has_enc_head:
                                 raw_ks = _try_extract_direct_video_keystream(
                                     mem_fd,
@@ -1286,6 +1307,7 @@ def scan_proc_for_channels_key(
                                     enc_head=enc_head,
                                 )
                                 if raw_ks is not None:
+                                    scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
                                     _record_stats()
                                     logger.info(
                                         "Recovered Channels 128 KiB ISAAC-64 keystream directly from memory (pid=%d, stats=%s)",
@@ -1294,7 +1316,7 @@ def scan_proc_for_channels_key(
                                     )
                                     return raw_ks
 
-                            # 4. Collect paired `(url, url_token, decode_key)` streams when WeChatAppEx rotated `encfilekey`/`web=1`
+                            # 3. Collect paired `(url, url_token, decode_key)` streams when WeChatAppEx rotated `encfilekey`/`web=1`
                             if is_video and stream_verifier is not None and len(stream_candidates_by_key) < 32:
                                 _collect_slice_stream_candidates(
                                     active,
@@ -1305,9 +1327,9 @@ def scan_proc_for_channels_key(
                                     out_by_key=stream_candidates_by_key,
                                 )
 
-                        if addr + len(chunk) >= span_end:
+                        if addr + clen >= span_end:
                             break
-                        step = max(1, len(chunk) - overlap)
+                        step = max(1, clen - overlap)
                         addr += step
         except OSError as exc:
             open_failed_pids[pid] = int(exc.errno) if exc.errno is not None else -1
@@ -1319,26 +1341,99 @@ def scan_proc_for_channels_key(
                 except OSError:
                     pass
 
-    if stream_verifier is not None and stream_candidates_by_key:
-        ordered_cands = sorted(
-            stream_candidates_by_key.values(),
-            key=lambda c: (1 if c.matched_feed_anchor else 0, c.affinity, len(c.seeds)),
-            reverse=True,
-        )
-        shared_tagged = tuple(all_tagged_seeds_seen)
-        for cand in ordered_cands[:8]:
-            if should_abort is not None and should_abort():
+        scanned_pids[pid] = round(pid_bytes_read / (1024.0 * 1024.0), 1)
+        if pid_spans:
+            cached_pid_spans.append((pid, pid_spans))
+
+        # Immediately verify any newly discovered paired `(url, url_token, decode_key)` stream from this PID!
+        hit_stream = _verify_new_stream_candidates(limit=4)
+        if hit_stream is not None:
+            return hit_stream
+
+    # Verify any remaining unverified stream candidates with the full cross-PID `all_tagged_seeds_seen` pool
+    hit_stream = _verify_new_stream_candidates(limit=8)
+    if hit_stream is not None:
+        return hit_stream
+
+    # Phase 2: Deep anchor-proximity & binary protobuf/V8 HeapNumber sweep (only if Phase 1 didn't recover key)
+    if has_enc_head and anchors and not _budget_exceeded():
+        for pid, pid_spans in cached_pid_spans:
+            if _budget_exceeded():
                 break
-            verified_override = stream_verifier(cand, shared_tagged)
-            if verified_override is not None:
-                _record_stats()
-                logger.info(
-                    "Recovered Channels paired CDN stream + decode_key from memory (matched_anchor=%s, affinity=%d, stats=%s)",
-                    cand.matched_feed_anchor,
-                    cand.affinity,
-                    stats_out,
-                )
-                return verified_override
+            pid_anchor_evals = 0
+            mem_path = root / str(pid) / "mem"
+            mem_fd = -1
+            try:
+                mem_fd = os.open(str(mem_path), open_flags)
+                for span_start, span_end in pid_spans:
+                    if _budget_exceeded() or pid_anchor_evals >= max_candidates:
+                        break
+                    addr = span_start
+                    while addr < span_end:
+                        if _budget_exceeded() or pid_anchor_evals >= max_candidates:
+                            break
+                        to_read = min(eff_chunk, span_end - addr)
+                        try:
+                            os.lseek(mem_fd, addr, os.SEEK_SET)
+                            chunk = os.read(mem_fd, to_read)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        clen = len(chunk)
+                        active, _active_off = _trim_zero_64k_edges(chunk)
+                        if active:
+                            raw_hits: list[tuple[int, int, int]] = []
+                            act_len = len(active)
+                            for anchor in anchors:
+                                pos = 0
+                                a_len = len(anchor)
+                                while True:
+                                    idx = active.find(anchor, pos)
+                                    if idx == -1:
+                                        break
+                                    pos = idx + a_len
+                                    w0 = max(0, idx - back_win)
+                                    w1 = min(act_len, idx + a_len + eff_win)
+                                    raw_hits.append((w0, w1, idx))
+
+                            if raw_hits:
+                                raw_hits.sort(key=lambda item: item[0])
+                                merged_wins: list[tuple[int, int, list[int]]] = []
+                                for w0, w1, a_idx in raw_hits:
+                                    if merged_wins and w0 <= merged_wins[-1][1]:
+                                        prev_w0, prev_w1, prev_offs = merged_wins[-1]
+                                        prev_offs.append(a_idx)
+                                        merged_wins[-1] = (prev_w0, max(prev_w1, w1), prev_offs)
+                                    else:
+                                        merged_wins.append((w0, w1, [a_idx]))
+
+                                for w0, w1, abs_offs in merged_wins:
+                                    if pid_anchor_evals >= max_candidates:
+                                        break
+                                    rel_offs = [off - w0 for off in abs_offs]
+                                    found = _scan_anchor_window(active[w0:w1], rel_offs)
+                                    if found is not None:
+                                        _record_stats()
+                                        logger.info(
+                                            "Recovered Channels decode_key via anchor proximity (pid=%d, stats=%s)",
+                                            pid,
+                                            stats_out,
+                                        )
+                                        return found
+
+                        if addr + clen >= span_end:
+                            break
+                        step = max(1, clen - overlap)
+                        addr += step
+            except OSError:
+                continue
+            finally:
+                if mem_fd >= 0:
+                    try:
+                        os.close(mem_fd)
+                    except OSError:
+                        pass
 
     _record_stats()
     return None

@@ -2918,4 +2918,115 @@ def test_channels_scanner_records_open_failed_pids_on_eacces(
     assert stats.get("open_failed_pids") == {4200: errno.EACCES}
 
 
+def test_discover_channels_pids_skips_truncated_crashpad_and_ranks_appex_ahead_of_wx_helpers(
+    tmp_path: Path,
+) -> None:
+    from wechat_box.channels_key_scanner import discover_channels_pids
+
+    proc_root = tmp_path / "proc_order"
+    _write_fake_proc_pid(proc_root, 42, cmdline=["/opt/wechat/wechat"], comm="wechat", mem_payload=b"\x00" * 64, base_addr=0x10000)
+    # Linux truncates /proc/<pid>/comm to 15 chars: "crashpad_handler" -> "crashpad_handle"
+    _write_fake_proc_pid(
+        proc_root,
+        136,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/crashpad_handler", "--no-rate-limit"],
+        comm="crashpad_handle",
+        mem_payload=b"\x00" * 64,
+        base_addr=0x10000,
+    )
+    _write_fake_proc_pid(proc_root, 124, cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"], comm="WeChatAppEx.bin", mem_payload=b"\x00" * 64, base_addr=0x10000)
+    _write_fake_proc_pid(
+        proc_root,
+        156,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=utility", "--utility-sub-type=network.mojom.NetworkService"],
+        comm="WeChatAppEx.bin",
+        mem_payload=b"\x00" * 64,
+        base_addr=0x10000,
+    )
+    _write_fake_proc_pid(proc_root, 242, cmdline=["/opt/wechat/wxocr", "--crashpad-handler-pid=46"], comm="wxocr", mem_payload=b"\x00" * 64, base_addr=0x10000)
+    _write_fake_proc_pid(proc_root, 283, cmdline=["/opt/wechat/wxplayer", "--crashpad-handler-pid=46"], comm="wxplayer", mem_payload=b"\x00" * 64, base_addr=0x10000)
+    _write_fake_proc_pid(proc_root, 302, cmdline=["/opt/wechat/wxutility", "--crashpad-handler-pid=46"], comm="wxutility", mem_payload=b"\x00" * 64, base_addr=0x10000)
+    _write_fake_proc_pid(proc_root, 361, cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], comm="WeChatAppEx.bin", mem_payload=b"\x00" * 64, base_addr=0x10000)
+    _write_fake_proc_pid(proc_root, 416, cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], comm="WeChatAppEx.bin", mem_payload=b"\x00" * 64, base_addr=0x10000)
+
+    pids = discover_channels_pids(proc_root, primary_wechat_pid=42, include_primary_wechat=False)
+    assert 136 not in pids, "15-char truncated crashpad_handle must never be scanned"
+    assert pids[:4] == [416, 361, 156, 124], f"AppEx renderers + NetworkService + browser must precede wxocr/wxplayer/wxutility, got {pids}"
+
+
+def test_channels_scanner_two_phase_reaches_second_renderer_and_records_scanned_pids(
+    tmp_path: Path,
+) -> None:
+    from wechat_box.channels_key_scanner import scan_proc_for_channels_key
+
+    seed = 77889911223344
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x44" * 4096)
+    enc_mp4 = xor_keystream(plain_mp4, isaac64_keystream(seed, len(plain_mp4)))
+
+    proc_root = tmp_path / "proc_two_phase"
+    # Higher PID (416): full of noisy fake anchor hits (no tagged decode_key)
+    noisy_block = (
+        b"https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=NOISEKEY1234567890&m=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "
+        + b" 11111111 22222222 33333333 44444444 55555555 "
+    ) * 400
+    _write_fake_proc_pid(
+        proc_root,
+        416,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"],
+        comm="WeChatAppEx.bin",
+        mem_payload=noisy_block,
+        base_addr=0x20000,
+    )
+    # Lower PID (361): holds the real tagged decode_key
+    _write_fake_proc_pid(
+        proc_root,
+        361,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"],
+        comm="WeChatAppEx.bin",
+        mem_payload=f'{{"decode_key":"{seed}"}}'.encode(),
+        base_addr=0x30000,
+    )
+
+    stats: dict[str, object] = {}
+    found = scan_proc_for_channels_key(
+        enc_mp4[:256],
+        proc_root=proc_root,
+        include_primary_wechat=False,
+        is_video=True,
+        raw_url="https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=NOISEKEY1234567890&m=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        stats_out=stats,
+    )
+    assert found == str(seed)
+    # Phase 1 fast sweep MUST find decode_key in PID 361 WITHOUT running expensive anchor_evals on PID 416!
+    assert stats.get("anchor_evals") == 0
+    scanned_pids = stats.get("scanned_pids")
+    assert isinstance(scanned_pids, dict)
+    assert 416 in scanned_pids and 361 in scanned_pids
+
+
+def test_pagemap_coalesces_nearby_resident_blocks_while_skipping_large_holes(tmp_path: Path) -> None:
+    from wechat_box.channels_key_scanner import _resolve_region_scan_spans
+    from wechat_box.key_extractor import MemoryRegion
+
+    pid_dir = tmp_path / "proc_pm"
+    pid_dir.mkdir(parents=True, exist_ok=True)
+    # 16 MiB VMA = 4096 pages = 32768 pagemap bytes
+    vma_size = 16 * 1024 * 1024
+    pm = bytearray((vma_size // 4096) * 8)
+    # Mark page 0 (0 KiB) and page 48 (192 KiB -> gap of 128 KiB <= 256 KiB coalesce) resident
+    pm[0 * 8 + 7] = 0x80
+    pm[48 * 8 + 7] = 0x80
+    # Mark page 2048 (8 MiB -> huge > 7 MiB hole) resident
+    pm[2048 * 8 + 7] = 0x80
+    (pid_dir / "pagemap").write_bytes(pm)
+
+    reg = MemoryRegion(start=0, end=vma_size, perms="rw-p", offset=0, pathname="")
+    spans = _resolve_region_scan_spans(pid_dir, reg, rss_kb=192)
+    # Nearby blocks at 0 KiB and 192 KiB coalesce into 1 span; 8 MiB block stays a separate 2nd span
+    assert len(spans) == 2
+    assert spans[0] == (0, 256 * 1024)
+    assert spans[1] == (8 * 1024 * 1024, 8 * 1024 * 1024 + 64 * 1024)
+
+
+
 
