@@ -29,6 +29,7 @@ def _make_config(tmp_path: Path, *, web_app_url: str = "") -> BridgeConfig:
         wechatd_url="http://wechatd",
         wechatd_token="tok",
         render_image_cards=True,
+        call_relay_enabled=True,
         web_app_url=web_app_url,
         tg_forward_window_sec=0.03,
         tg_forward_max_wait_sec=0.2,

@@ -111,6 +111,7 @@ class BridgeConfig:
     web_app_url: str = ""
     web_app_name: str = ""
     web_app_listen: str = "127.0.0.1:8780"
+    call_relay_enabled: bool = False
     call_ring_timeout_sec: int = 55
     voip_video_quality: str = "360p"
     voip_auto_orientation: bool = True
@@ -415,6 +416,7 @@ def load_config(
             ).strip()
             or "127.0.0.1:8780"
         ),
+        call_relay_enabled=merged_env.get("CALL_RELAY_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"),
         call_ring_timeout_sec=int(
             _get(
                 "CALL_RING_TIMEOUT_SEC",

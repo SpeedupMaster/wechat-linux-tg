@@ -336,6 +336,8 @@ class BridgeCore(
         return [[Button.inline("📱 下一步：扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")]]
 
     def _mark_relay_authorized(self) -> None:
+        if not self.relay_enabled:
+            return
         self.relay_authorized = True
         self._spawn_bg_task(self.calls.ensure_driver_ready(), name="relay-driver-ready")
 
@@ -386,8 +388,12 @@ class BridgeCore(
         return bool(fn()) if callable(fn) else True
 
     @property
+    def relay_enabled(self) -> bool:
+        return bool(getattr(self.config, "call_relay_enabled", True))
+
+    @property
     def relay_ready(self) -> bool:
-        if self.relay is None:
+        if not self.relay_enabled or self.relay is None:
             return False
         if self.relay_login.session.stage == "done":
             return True

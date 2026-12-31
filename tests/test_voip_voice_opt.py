@@ -55,7 +55,13 @@ async def test_sse_call_priority_fifo_prevents_ghost_ringing_and_stuck_session(t
     store.owner = owner_id
     bot = FakeBotClient()
     p2p_driver = FakeTgP2PDriver(connect_outcome="timeout")
-    cfg = BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path)
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        data_dir=tmp_path,
+        call_relay_enabled=True,
+    )
     core = BridgeCore(
         config=cfg,
         store=store,
@@ -222,7 +228,13 @@ async def test_media_ws_auto_reconnect_orphan_cleanup_and_downlink_pacat_self_he
     p2p_driver = FakeTgP2PDriver(connect_outcome="connected")
     client = WeChatdClient(base_url=f"http://127.0.0.1:{server.bound_port}", token="ws-heal-tok")
     core = BridgeCore(
-        config=BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path),
+        config=BridgeConfig(
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_bot_token="1:A",
+            data_dir=tmp_path,
+            call_relay_enabled=True,
+        ),
         store=store,
         wechat=client,
         bot=FakeBotClient(),
@@ -319,7 +331,13 @@ async def test_zero_first_word_clipping_instant_unbound_ring_and_contact_sync_de
     p2p_driver = FakeTgP2PDriver(connect_outcome="connected")
     client = WeChatdClient(base_url=f"http://127.0.0.1:{server.bound_port}", token="fast-ring-tok")
     core = BridgeCore(
-        config=BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path),
+        config=BridgeConfig(
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_bot_token="1:A",
+            data_dir=tmp_path,
+            call_relay_enabled=True,
+        ),
         store=store,
         wechat=client,
         bot=bot,
@@ -659,7 +677,13 @@ async def test_outbound_pending_mute_sync_busy_call_notice_and_missed_call_callb
     p2p_driver = _GatedDriver(connect_outcome="connected")
     client = WeChatdClient(base_url=f"http://127.0.0.1:{server.bound_port}", token="ux-tok")
     core = BridgeCore(
-        config=BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path),
+        config=BridgeConfig(
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_bot_token="1:A",
+            data_dir=tmp_path,
+            call_relay_enabled=True,
+        ),
         store=store,
         wechat=client,
         bot=bot,

@@ -462,6 +462,12 @@ class CommandRouter:
             text, _buttons = await self.core.tg_login.start(sender_id, method=method)
             return text
         if tokens and tokens[0] in ("relay", "call", "voip", "helper"):
+            if not getattr(self.core, "relay_enabled", True):
+                return await self._reply(
+                    chat_id,
+                    "⚠️ <b>TG 小号音视频通话功能已关闭</b>（<code>CALL_RELAY_ENABLED=0</code>）。\n"
+                    "如需登录辅助通话小号，请先在 <code>.env</code> 中设置 <code>CALL_RELAY_ENABLED=1</code> 并重启 <code>tg-bridge</code>。",
+                )
             if self.core.relay is None:
                 return await self._reply(
                     chat_id,

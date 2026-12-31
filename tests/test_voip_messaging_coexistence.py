@@ -905,7 +905,13 @@ async def test_e2e_video_call_live_streaming_with_concurrent_same_chat_other_cha
     driver = FakeTgP2PDriver(connect_outcome="connected")
     client = WeChatdClient(base_url=f"http://127.0.0.1:{server.bound_port}", token="coexist-tok")
     core = BridgeCore(
-        config=BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path),
+        config=BridgeConfig(
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_bot_token="1:A",
+            data_dir=tmp_path,
+            call_relay_enabled=True,
+        ),
         store=store,
         wechat=client,
         bot=bot,

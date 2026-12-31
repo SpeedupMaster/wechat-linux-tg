@@ -150,6 +150,7 @@ async def test_downlink_shm_ring_no_overwrite_or_wrong_dims_on_slow_reader(tmp_p
         tg_api_hash="hash",
         tg_bot_token="123:ABC",
         data_dir=tmp_path,
+        call_relay_enabled=True,
         voip_video_quality="360p",
         voip_auto_orientation=True,
     )
@@ -264,6 +265,7 @@ async def test_uplink_shm_ring_no_overwrite_or_wrong_dims_on_slow_wechatd(tmp_pa
         tg_api_hash="hash",
         tg_bot_token="123:ABC",
         data_dir=tmp_path,
+        call_relay_enabled=True,
         voip_video_quality="360p",
         voip_auto_orientation=True,
     )
@@ -416,6 +418,7 @@ async def test_tg_bridge_slow_send_video_does_not_block_audio_and_keeps_latest_v
         tg_api_hash="hash",
         tg_bot_token="123:ABC",
         data_dir=tmp_path,
+        call_relay_enabled=True,
         voip_video_quality="240p",
         voip_auto_orientation=True,
     )
@@ -1053,6 +1056,7 @@ async def test_shm_v2_downlink_and_uplink_recover_after_media_mismatch_ignores_4
         tg_api_hash="hash",
         tg_bot_token="123:ABC",
         data_dir=tmp_path,
+        call_relay_enabled=True,
         voip_video_quality="360p",
         voip_auto_orientation=True,
     )

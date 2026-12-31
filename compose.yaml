@@ -107,6 +107,7 @@ services:
       TG_API_HASH: ${TG_API_HASH:?TG_API_HASH is required}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
       TG_PROXY: ${TG_PROXY:-}
+      CALL_RELAY_ENABLED: ${CALL_RELAY_ENABLED:-0}
       CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
       CF_API_TOKEN: ${CF_API_TOKEN:-}
       NOVNC_PORT: ${NOVNC_PORT:-6080}

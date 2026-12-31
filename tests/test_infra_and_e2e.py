@@ -64,6 +64,7 @@ def test_env_and_config_examples() -> None:
         "NOVNC_PORT",
         "WECHAT_HOSTNAME",
         "WECHAT_V4L2_DEVICE",
+        "CALL_RELAY_ENABLED",
         "WECHAT_DAT_AES_KEY",
         "TZ",
         "WECHAT_DEB_URL",
@@ -86,6 +87,8 @@ def test_env_and_config_examples() -> None:
     flat_toml_keys = {f"{sec}.{k}" for sec, vals in cfg.items() if isinstance(vals, dict) for k in vals}
     for forbidden_dup in (
         "bridge.article_proxy",
+        "bridge.call_relay_enabled",
+        "media.call_relay_enabled",
         "bridge.novnc_port",
         "wechat_box.v4l2_device",
         "wechat_box.wechat_proxy",
@@ -120,6 +123,7 @@ def test_env_and_config_examples() -> None:
         toml_path=REPO_ROOT / "config.example.toml",
     )
     assert not hasattr(bcfg, "article_proxy")
+    assert bcfg.call_relay_enabled is False
     assert bcfg.call_ring_timeout_sec == 55
     assert bcfg.tg_album_window_sec == pytest.approx(0.7)
     assert bcfg.auto_relogin is False
@@ -190,6 +194,7 @@ def test_compose_topology_security_and_memory_budget() -> None:
 
     # Multi-arch compose: must not hardcode a single platform so amd64 & arm64 hosts pull natively
     assert "platform: linux/amd64" not in compose_text
+    assert "CALL_RELAY_ENABLED: ${CALL_RELAY_ENABLED:-0}" in compose_text
 
     # Compose must not inject env defaults that shadow config.toml settings or removed ARTICLE_PROXY
     assert "ARTICLE_PROXY" not in compose_text

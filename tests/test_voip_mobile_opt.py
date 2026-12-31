@@ -118,6 +118,7 @@ async def test_uplink_4_3_1080p_and_qhd_stay_on_shm_without_ws_flood(tmp_path: P
             tg_api_hash="hash",
             tg_bot_token="123:ABC",
             data_dir=tmp_path,
+            call_relay_enabled=True,
             voip_video_quality="720p",
         ),
         store=store,
@@ -1020,7 +1021,13 @@ async def test_parallel_cold_start_ringing_and_midcall_video_to_voice_and_camera
     driver = _SlowParallelDriver()
     client = WeChatdClient(base_url=f"http://127.0.0.1:{server.bound_port}", token="m4-tok")
     core = BridgeCore(
-        config=BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", data_dir=tmp_path),
+        config=BridgeConfig(
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_bot_token="1:A",
+            data_dir=tmp_path,
+            call_relay_enabled=True,
+        ),
         store=store,
         wechat=client,
         bot=bot,

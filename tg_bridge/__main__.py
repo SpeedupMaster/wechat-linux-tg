@@ -61,12 +61,14 @@ async def run_bridge(config: BridgeConfig) -> None:
         config.tg_api_hash,
         proxy=proxy,
     )
-    relay = TelegramClient(
-        str(config.relay_session_path),
-        config.tg_api_id,
-        config.tg_api_hash,
-        proxy=proxy,
-    )
+    relay: TelegramClient | None = None
+    if config.call_relay_enabled:
+        relay = TelegramClient(
+            str(config.relay_session_path),
+            config.tg_api_id,
+            config.tg_api_hash,
+            proxy=proxy,
+        )
 
     wechat = WeChatdClient(
         uds_path=config.wechatd_sock if not config.wechatd_url else None,
@@ -80,8 +82,12 @@ async def run_bridge(config: BridgeConfig) -> None:
     bot_me = await bot.get_me()
     await user.connect()
     user_authorized = bool(await user.is_user_authorized())
-    await relay.connect()
-    relay_authorized = bool(await relay.is_user_authorized())
+    relay_authorized = False
+    if relay is not None:
+        await relay.connect()
+        relay_authorized = bool(await relay.is_user_authorized())
+    else:
+        log.info("TG relay call bridge disabled via CALL_RELAY_ENABLED=0; skipping relay session connect")
 
     core = BridgeCore(
         config=config,
@@ -171,6 +177,9 @@ async def run_bridge(config: BridgeConfig) -> None:
 
     @bot.on(events.CallbackQuery(pattern=rf"^{RELAY_NUMPAD_PREFIX}"))
     async def _on_relay_login_numpad(event: events.CallbackQuery.Event) -> None:
+        if not core.relay_enabled:
+            await _answer_callback(event, "⚠️ TG 小号通话已关闭（CALL_RELAY_ENABLED=0）", alert=True)
+            return
         toast = ""
         text: str | None = None
         buttons: Any = None
@@ -603,8 +612,9 @@ async def run_bridge(config: BridgeConfig) -> None:
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         await wechat.close()
-        with contextlib.suppress(Exception):
-            await relay.disconnect()
+        if relay is not None:
+            with contextlib.suppress(Exception):
+                await relay.disconnect()
         with contextlib.suppress(Exception):
             await user.disconnect()
         with contextlib.suppress(Exception):

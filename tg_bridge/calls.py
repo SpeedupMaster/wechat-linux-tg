@@ -947,6 +947,8 @@ class CallBridgeManager:
 
     async def get_relay_summary(self) -> str:
         """Human-readable auxiliary relay account status line for `/status`."""
+        if not getattr(self.core, "relay_enabled", True):
+            return "已关闭（<code>CALL_RELAY_ENABLED=0</code>）"
         if self.core.relay is None or not self.core.relay_ready:
             return "未授权（发送 <code>/login relay</code> 配置后启用原生单聊电话）"
         try:
@@ -2524,6 +2526,8 @@ class CallBridgeManager:
 
         if self.core.relay_ready:
             detail = "📲 正在通过辅助号呼叫你的 Telegram，直接接听原生电话即可通话！"
+        elif not getattr(self.core, "relay_enabled", True):
+            detail = "ℹ️ 已关闭 TG 小号接听（<code>CALL_RELAY_ENABLED=0</code>），请在手机微信接听或点击下方拒接。"
         else:
             detail = (
                 "⚠️ 尚未授权辅助通话 TG 小号（私聊 Bot 发送 <code>/login relay</code> 配置后，"
@@ -2644,6 +2648,14 @@ class CallBridgeManager:
         owner = int(self.core.store.owner or 0)
         if not owner:
             return {"ok": False, "message": "⚠️ 桥接尚未绑定主人账号。"}
+        if not getattr(self.core, "relay_enabled", True):
+            return {
+                "ok": False,
+                "message": (
+                    "⚠️ <b>TG 小号音视频通话功能已关闭</b>（<code>CALL_RELAY_ENABLED=0</code>）\n"
+                    "如需启用，请在 <code>.env</code> 中设置 <code>CALL_RELAY_ENABLED=1</code> 后重启 <code>tg-bridge</code>。"
+                ),
+            }
         if not self.core.relay_ready or (self._driver is None and self.core.relay is None):
             return {
                 "ok": False,
@@ -2893,6 +2905,8 @@ class CallBridgeManager:
             return {"toast": "📞 已切换为语音通话", "alert": False}
 
         if action == "ring":
+            if not getattr(self.core, "relay_enabled", True):
+                return {"toast": "已关闭 TG 小号接听（CALL_RELAY_ENABLED=0）", "alert": True}
             if not self.core.relay_ready:
                 return {"toast": "请先私聊 Bot 发送 /login relay 登录辅助号", "alert": True}
             if sess.worker_task is None or sess.worker_task.done():

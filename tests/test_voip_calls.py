@@ -694,6 +694,7 @@ async def test_e2e_inbound_video_call_answer_full_duplex_media_mute_and_tg_hangu
         tg_api_hash="hash",
         tg_bot_token="123:ABC",
         data_dir=tmp_path,
+        call_relay_enabled=True,
     )
     core = BridgeCore(
         config=cfg,
@@ -815,7 +816,13 @@ async def test_e2e_inbound_decline_outbound_pinyin_call_and_relay_self_login_gua
     wrong_relay = FakeMTProtoAccount(owner_id, username="owner555")
     p2p_driver = FakeTgP2PDriver(connect_outcome="connected")
     client = WeChatdClient(base_url=f"http://127.0.0.1:{server.bound_port}", token="tok-2")
-    cfg = BridgeConfig(tg_api_id=123, tg_api_hash="abc", tg_bot_token="1:B", data_dir=tmp_path)
+    cfg = BridgeConfig(
+        tg_api_id=123,
+        tg_api_hash="abc",
+        tg_bot_token="1:B",
+        data_dir=tmp_path,
+        call_relay_enabled=True,
+    )
 
     core = BridgeCore(
         config=cfg,
@@ -1047,6 +1054,7 @@ async def test_voip_video_quality_presets_portrait_adaptation_and_midcall_rotati
         tg_api_hash="hash",
         tg_bot_token="123:ABC",
         data_dir=tmp_path,
+        call_relay_enabled=True,
         voip_video_quality="480p",
         voip_auto_orientation=True,
     )
@@ -1755,6 +1763,7 @@ async def test_voip_shm_e2e_downlink_uplink_unlink_and_inline_fallback(tmp_path:
             tg_api_hash="hash",
             tg_bot_token="123:ABC",
             data_dir=tmp_path,
+            call_relay_enabled=True,
             voip_video_quality="240p",
             voip_auto_orientation=True,
         )
@@ -1936,7 +1945,13 @@ async def test_tg_bridge_lazy_pytgcalls_and_raw_incoming_call_discard(tmp_path: 
     bot = FakeBotClient()
     owner_user = FakeMTProtoAccount(owner_id, username="owner_lazy", phone="15550001111")
     relay = _RelayWithEvents(20002)
-    cfg = BridgeConfig(tg_api_id=123, tg_api_hash="hash", tg_bot_token="123:ABC", data_dir=tmp_path)
+    cfg = BridgeConfig(
+        tg_api_id=123,
+        tg_api_hash="hash",
+        tg_bot_token="123:ABC",
+        data_dir=tmp_path,
+        call_relay_enabled=True,
+    )
     core = BridgeCore(
         config=cfg,
         store=store,
@@ -2511,6 +2526,130 @@ async def test_x11_find_and_raise_voip_window_never_picks_fullscreen_main_window
         assert "1002" in raise_calls[-1]
         assert "1001" not in raise_calls[-1]
         assert "windowsize" not in raise_calls[-1]
+
+
+async def test_call_relay_enabled_env_toggle(tmp_path: Path) -> None:
+    """CALL_RELAY_ENABLED controls whether auxiliary TG relay call answering/bridging is enabled."""
+    from tg_bridge.config import load_config
+
+    base_env = {"TG_API_ID": "123", "TG_API_HASH": "hash", "TG_BOT_TOKEN": "1:tok"}
+
+    # 1. Config parsing: env-only CALL_RELAY_ENABLED, default False; no alias and no config.toml duplication
+    cfg_default = load_config(env=base_env, dotenv_path=None, toml_path=None)
+    assert cfg_default.call_relay_enabled is False
+
+    cfg_env_on = load_config(env={**base_env, "CALL_RELAY_ENABLED": "1"}, dotenv_path=None, toml_path=None)
+    assert cfg_env_on.call_relay_enabled is True
+
+    cfg_env_true = load_config(env={**base_env, "CALL_RELAY_ENABLED": "true"}, dotenv_path=None, toml_path=None)
+    assert cfg_env_true.call_relay_enabled is True
+
+    cfg_env_off = load_config(env={**base_env, "CALL_RELAY_ENABLED": "0"}, dotenv_path=None, toml_path=None)
+    assert cfg_env_off.call_relay_enabled is False
+
+    cfg_unknown_alias = load_config(env={**base_env, "TG_RELAY_CALL_ENABLED": "1"}, dotenv_path=None, toml_path=None)
+    assert cfg_unknown_alias.call_relay_enabled is False
+
+    toml_file = tmp_path / "config.toml"
+    toml_file.write_text("[bridge]\ncall_relay_enabled = true\n[media]\ncall_relay_enabled = true\n", encoding="utf-8")
+    cfg_toml_ignored = load_config(env=base_env, dotenv_path=None, toml_path=toml_file)
+    assert cfg_toml_ignored.call_relay_enabled is False
+
+    # 2. Runtime behavior when call_relay_enabled=False
+    store = Store(tmp_path / "bridge_relay_off.db")
+    owner_id = 55509
+    peer_chat_id = -88901
+    store.owner = owner_id
+    store.link("wxid_alice", peer_chat_id, "Alice")
+
+    bot = FakeBotClient()
+    owner_user = FakeMTProtoAccount(owner_id, username="owner555")
+    valid_relay = FakeMTProtoAccount(77709, username="helper777")
+    p2p_driver = FakeTgP2PDriver(connect_outcome="connected")
+    wechat_stub = SimpleNamespace(
+        calls_current=lambda: asyncio.sleep(0, result={"active_call": None}),
+        hangup_call=lambda _cid: asyncio.sleep(0, result={"ok": True}),
+    )
+    cfg_off = BridgeConfig(
+        tg_api_id=123,
+        tg_api_hash="abc",
+        tg_bot_token="1:B",
+        data_dir=tmp_path,
+        call_relay_enabled=False,
+    )
+    core = BridgeCore(
+        config=cfg_off,
+        store=store,
+        wechat=wechat_stub,  # type: ignore[arg-type]
+        bot=bot,
+        user=owner_user,
+        relay=valid_relay,
+        user_authorized=True,
+        relay_authorized=True,
+        call_driver=p2p_driver,
+    )
+
+    try:
+        # relay_ready MUST be False even when a relay object was supplied
+        assert core.relay_enabled is False
+        assert core.relay_ready is False
+
+        # /status relay summary reports disabled cleanly
+        summary = await core.calls.get_relay_summary()
+        assert "CALL_RELAY_ENABLED" in summary and "已关闭" in summary
+
+        # /login relay refuses cleanly instead of starting login flow
+        login_reply = await core.commands.handle_command(
+            text="/login relay",
+            chat_id=owner_id,
+            sender_id=owner_id,
+            is_private=True,
+        )
+        assert login_reply is not None and "CALL_RELAY_ENABLED" in login_reply
+        assert core.relay_login.active is False
+
+        # /call and start_outbound_call refuse cleanly with CALL_RELAY_ENABLED hint
+        out_res = await core.calls.start_outbound_call(
+            thread_id="wxid_alice",
+            peer_name="Alice",
+            media="voice",
+            notify_chat_id=peer_chat_id,
+        )
+        assert out_res["ok"] is False
+        assert "CALL_RELAY_ENABLED" in str(out_res["message"])
+
+        # Incoming WeChat call sends card with reject button only, does NOT ring TG or nag /login relay
+        await core.calls.on_call_offered(
+            {
+                "call_id": "call_off_1",
+                "thread_id": "wxid_alice",
+                "peer_name": "Alice",
+                "media": "voice",
+                "state": "ringing_in",
+            }
+        )
+        await asyncio.sleep(0.05)
+        assert p2p_driver.connect_calls == []
+        assert bot.sent
+        card = bot.sent[-1]
+        assert "CALL_RELAY_ENABLED" in card["text"]
+        assert "/login relay" not in card["text"]
+        btn_texts = [btn.text for row in (card.get("buttons") or []) for btn in row]
+        assert any("拒接" in t for t in btn_texts)
+        assert not any("呼叫我的 TG" in t for t in btn_texts)
+
+        # Clicking a stale "ring" button returns disabled alert toast
+        ring_res = await core.calls.handle_callback(
+            f"{CALL_CALLBACK_PREFIX}ring:call_off_1",
+            sender_id=owner_id,
+            chat_id=peer_chat_id,
+            msg_id=card["id"],
+        )
+        assert ring_res["alert"] is True
+        assert "CALL_RELAY_ENABLED" in ring_res["toast"]
+    finally:
+        await core.stop()
+        store.close()
 
 
 
