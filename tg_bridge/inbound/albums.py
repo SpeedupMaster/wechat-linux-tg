@@ -44,7 +44,13 @@ class InboundAlbumMixin:
         ev_id: int | None = None,
     ) -> None:
         buf = self._album_buffers.get(thread_id)
-        if buf is None or buf.tg_chat != tg_chat or buf.tg_topic != tg_topic:
+        incoming_is_sender = bool(data.get("is_sender"))
+        if (
+            buf is None
+            or buf.tg_chat != tg_chat
+            or buf.tg_topic != tg_topic
+            or (buf.items and bool(buf.items[0].get("is_sender")) != incoming_is_sender)
+        ):
             if buf is not None:
                 await self.flush_album(thread_id)
             buf = _AlbumBuffer(thread_id=thread_id, tg_chat=tg_chat, tg_topic=tg_topic)
@@ -172,6 +178,7 @@ class InboundAlbumMixin:
                     data=item_copy,
                     thread_id=thread_id,
                     tg_chat=tg_chat,
+                    tg_topic=tg_topic,
                     send_kw=send_kw,
                     fallback_label=fallback_label,
                     force_document=(mtype == "file"),
@@ -295,46 +302,70 @@ class InboundAlbumMixin:
                 else:
                     sub_batches.append((valid_items, files, False))
 
+                use_user_for_album = bool(is_sender and self._can_send_as_user(need_file=True))
                 for batch_idx, (b_items, b_files, b_force_doc) in enumerate(sub_batches):
                     file_arg: Any = b_files if len(b_files) >= 2 else b_files[0]
                     b_cap = caption if batch_idx == 0 else None
                     b_hdr = short_hdr if batch_idx == 0 else None
-                    try:
-                        sent_list = await send_media_with_safe_caption(
-                            self.bot,
-                            target_chat,
-                            file_arg,
-                            caption=b_cap,
-                            short_header=b_hdr,
-                            force_document=b_force_doc,
-                            **send_kw,
-                        )
-                    except Exception as exc:
-                        if is_transient_error(exc):
-                            for item in b_items + unlanded:
-                                self.store.enqueue_outbox(
-                                    session_key=thread_id,
-                                    kind="message.created",
-                                    payload={"type": "message.created", "data": item},
-                                    dedupe_key=f"message.created:{thread_id}:{item.get('msg_uid') or item.get('svr_id')}",
-                                    next_retry_at=time.time() + max(1.0, float(getattr(exc, "seconds", 5.0))),
-                                    last_error=str(exc),
-                                    max_items=self.config.outbox_max_items,
-                                )
-                            return
-                        if buf.tg_topic > 0 and is_topic_deleted_error(exc):
-                            is_oa = self.is_official_account_thread(thread_id, first)
-                            fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
-                            target_chat, new_topic = await self._recreate_deleted_topic(
-                                thread_id,
-                                is_group=is_group,
-                                is_official_account=is_oa,
-                                fallback_name=fallback_name,
+                    sent_by_user = False
+                    sent_list: Any = None
+
+                    if use_user_for_album:
+                        u_reply_to = send_kw.get("reply_to")
+                        u_silent = bool(send_kw.get("silent", False))
+                        try:
+                            sent_list = await self._send_user_media_with_safe_caption(
+                                target_chat,
+                                file_arg,
+                                caption=None,
+                                force_document=b_force_doc,
+                                reply_to=u_reply_to,
+                                silent=u_silent,
                             )
-                            for bio in b_files:
-                                bio.seek(0)
-                            if new_topic > 0:
-                                send_kw["reply_to"] = new_topic
+                            sent_by_user = True
+                        except Exception as exc:
+                            if is_transient_error(exc):
+                                for item in b_items + unlanded:
+                                    self.store.enqueue_outbox(
+                                        session_key=thread_id,
+                                        kind="message.created",
+                                        payload={"type": "message.created", "data": item},
+                                        dedupe_key=f"message.created:{thread_id}:{item.get('msg_uid') or item.get('svr_id')}",
+                                        next_retry_at=time.time() + max(1.0, float(getattr(exc, "seconds", 5.0))),
+                                        last_error=str(exc),
+                                        max_items=self.config.outbox_max_items,
+                                    )
+                                return
+                            if buf.tg_topic > 0 and is_topic_deleted_error(exc):
+                                is_oa = self.is_official_account_thread(thread_id, first)
+                                fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
+                                target_chat, new_topic = await self._recreate_deleted_topic(
+                                    thread_id,
+                                    is_group=is_group,
+                                    is_official_account=is_oa,
+                                    fallback_name=fallback_name,
+                                )
+                                for bio in b_files:
+                                    bio.seek(0)
+                                if new_topic > 0:
+                                    send_kw["reply_to"] = new_topic
+                                sent_list = await self._send_user_media_with_safe_caption(
+                                    target_chat,
+                                    file_arg,
+                                    caption=None,
+                                    force_document=b_force_doc,
+                                    reply_to=new_topic if new_topic > 0 else None,
+                                    silent=u_silent,
+                                )
+                                sent_by_user = True
+                            else:
+                                log.debug("Could not send mobile album via user client (%s); falling back to bot", exc)
+                                for bio in b_files:
+                                    bio.seek(0)
+                                use_user_for_album = False
+
+                    if not sent_by_user:
+                        try:
                             sent_list = await send_media_with_safe_caption(
                                 self.bot,
                                 target_chat,
@@ -344,21 +375,67 @@ class InboundAlbumMixin:
                                 force_document=b_force_doc,
                                 **send_kw,
                             )
-                        else:
-                            raise
+                        except Exception as exc:
+                            if is_transient_error(exc):
+                                for item in b_items + unlanded:
+                                    self.store.enqueue_outbox(
+                                        session_key=thread_id,
+                                        kind="message.created",
+                                        payload={"type": "message.created", "data": item},
+                                        dedupe_key=f"message.created:{thread_id}:{item.get('msg_uid') or item.get('svr_id')}",
+                                        next_retry_at=time.time() + max(1.0, float(getattr(exc, "seconds", 5.0))),
+                                        last_error=str(exc),
+                                        max_items=self.config.outbox_max_items,
+                                    )
+                                return
+                            if buf.tg_topic > 0 and is_topic_deleted_error(exc):
+                                is_oa = self.is_official_account_thread(thread_id, first)
+                                fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
+                                target_chat, new_topic = await self._recreate_deleted_topic(
+                                    thread_id,
+                                    is_group=is_group,
+                                    is_official_account=is_oa,
+                                    fallback_name=fallback_name,
+                                )
+                                for bio in b_files:
+                                    bio.seek(0)
+                                if new_topic > 0:
+                                    send_kw["reply_to"] = new_topic
+                                sent_list = await send_media_with_safe_caption(
+                                    self.bot,
+                                    target_chat,
+                                    file_arg,
+                                    caption=b_cap,
+                                    short_header=b_hdr,
+                                    force_document=b_force_doc,
+                                    **send_kw,
+                                )
+                            else:
+                                raise
 
                     sent_msgs = sent_list if isinstance(sent_list, list) else [sent_list]
                     for msg_obj, item in zip(sent_msgs, b_items, strict=False):
                         item_svr = str(item.get("svr_id") or "")
-                        self._record_tg_msg(
-                            msg_obj,
-                            tg_chat=target_chat,
-                            thread_id=thread_id,
-                            msg_uid=str(item.get("msg_uid") or ""),
-                            svr_id=item_svr,
-                            sender_name=str(item.get("sender_name") or ""),
-                            snippet_text="[媒体]",
-                        )
+                        if sent_by_user:
+                            self._record_user_card_msg(
+                                msg_obj,
+                                tg_chat=target_chat,
+                                thread_id=thread_id,
+                                msg_uid=str(item.get("msg_uid") or ""),
+                                svr_id=item_svr,
+                                sender_name="我",
+                                snippet_text="[媒体]",
+                            )
+                        else:
+                            self._record_tg_msg(
+                                msg_obj,
+                                tg_chat=target_chat,
+                                thread_id=thread_id,
+                                msg_uid=str(item.get("msg_uid") or ""),
+                                svr_id=item_svr,
+                                sender_name=str(item.get("sender_name") or ""),
+                                snippet_text="[媒体]",
+                            )
                         if bool(item.get("is_sender")) and item_svr:
                             self.store.add_sent(thread_id, item_svr)
 

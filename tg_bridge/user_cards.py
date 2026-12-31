@@ -17,6 +17,12 @@ from telethon import errors, utils
 from telethon.tl import functions, types
 
 from .forwards import extract_tg_media_uid, extract_tg_msg_date, strip_html_plain
+from .utils.tg_helpers import (
+    _rewind_file_arg,
+    chunk_html_utf16,
+    is_photo_rejected_error,
+    utf16_len_of_html,
+)
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -94,7 +100,7 @@ class UserCardsMixin:
         if not has_media:
             has_media = any(
                 getattr(msg, attr, None) is not None
-                for attr in ("photo", "document", "video", "voice", "sticker")
+                for attr in ("photo", "document", "video", "voice", "sticker", "geo", "venue")
             )
         raw_text = str(getattr(msg, "message", None) or getattr(msg, "raw_text", None) or "")
         plain = strip_html_plain(raw_text)
@@ -104,13 +110,19 @@ class UserCardsMixin:
             if entry["has_media"] != has_media:
                 continue
             url = entry["url"]
+            is_album = bool(entry.get("is_album"))
             matched = (
                 (bool(url) and (url in urls or url in raw_text))
                 or plain == entry["plain"]
                 or raw_text.strip() == entry["plain"]
+                or (is_album and plain == "")
             )
             if matched:
-                pending.pop(idx)
+                rem = int(entry.get("remaining", 1)) - 1
+                if rem <= 0:
+                    pending.pop(idx)
+                else:
+                    entry["remaining"] = rem
                 if not pending:
                     self._pending_self_user_sends.pop(cid, None)
                 if msg_id is not None:
@@ -126,13 +138,17 @@ class UserCardsMixin:
         has_media: bool,
         html_text: str = "",
         url: str = "",
+        expected_count: int = 1,
     ) -> Any:
         """Send via `self.user` while suppressing any concurrent/late `UpdateNewMessage` self-echo."""
         cid = int(chat_id)
+        cnt = max(1, int(expected_count))
         entry = {
             "has_media": bool(has_media),
             "plain": strip_html_plain(html_text),
             "url": (url or "").strip(),
+            "remaining": cnt,
+            "is_album": cnt > 1,
             "expires": time.monotonic() + 30.0,
         }
         queue = self._pending_self_user_sends.setdefault(cid, [])
@@ -144,9 +160,149 @@ class UserCardsMixin:
                 queue.remove(entry)
             if not queue and self._pending_self_user_sends.get(cid) is queue:
                 self._pending_self_user_sends.pop(cid, None)
-        sent_id = getattr(sent, "id", None)
-        if sent_id is not None:
-            self._remember_self_sent_user_msg(cid, int(sent_id))
+        if isinstance(sent, list):
+            for item in sent:
+                item_id = getattr(item, "id", None)
+                if item_id is not None:
+                    self._remember_self_sent_user_msg(cid, int(item_id))
+        else:
+            sent_id = getattr(sent, "id", None)
+            if sent_id is not None:
+                self._remember_self_sent_user_msg(cid, int(sent_id))
+        return sent
+
+    def _resolve_user_reply_target(
+        self: BridgeCore,
+        *,
+        thread_id: str,
+        tg_chat: int,
+        tg_topic: int = 0,
+        quote: dict[str, Any] | None = None,
+        bot_reply_to: int | None = None,
+        bot_quote_mapped: bool = False,
+    ) -> tuple[int | None, bool]:
+        """Resolve `(reply_to, quote_mapped)` in `self.user`'s message-ID space.
+
+        Supergroups and Forum groups share message IDs between `bot` and `user`, while Basic Groups
+        (`-1000000000000 < tg_chat < 0`) have distinct message-ID spaces per account.
+        """
+        if int(tg_chat) < -1000000000000:
+            return bot_reply_to, bot_quote_mapped
+        if quote and quote.get("svr_id"):
+            hit = self.store.tg_for_wx(thread_id, None, str(quote["svr_id"]), side="user", tg_chat=tg_chat)
+            if hit:
+                return int(hit[1]), True
+        if tg_topic > 0:
+            return int(tg_topic), False
+        return None, False
+
+    async def _send_user_html_chunked(
+        self: BridgeCore,
+        chat_id: int,
+        rendered_html: str,
+        *,
+        reply_to: int | None = None,
+        silent: bool = True,
+        link_preview: bool = False,
+        max_units: int = 3800,
+    ) -> Any:
+        """Send HTML text via `self.user` (splitting > `max_units` UTF-16 units) with self-echo guard on every chunk."""
+        chunks = chunk_html_utf16(rendered_html, max_units=max_units)
+        if not chunks:
+            chunks = [rendered_html]
+
+        first_kw: dict[str, Any] = {
+            "parse_mode": "html",
+            "silent": bool(silent),
+            "link_preview": bool(link_preview),
+        }
+        if reply_to is not None:
+            first_kw["reply_to"] = int(reply_to)
+
+        first_sent = await self._send_as_user_guarded(
+            chat_id,
+            lambda: self.user.send_message(chat_id, chunks[0], **first_kw),
+            has_media=False,
+            html_text=chunks[0],
+        )
+        first_id = getattr(first_sent, "id", None)
+        for chunk in chunks[1:]:
+            follow_kw: dict[str, Any] = {
+                "parse_mode": "html",
+                "silent": True,
+                "link_preview": bool(link_preview),
+            }
+            if first_id is not None:
+                follow_kw["reply_to"] = int(first_id)
+            elif reply_to is not None:
+                follow_kw["reply_to"] = int(reply_to)
+            await self._send_as_user_guarded(
+                chat_id,
+                lambda c=chunk, kw=follow_kw: self.user.send_message(chat_id, c, **kw),
+                has_media=False,
+                html_text=chunk,
+            )
+        return first_sent
+
+    async def _send_user_media_with_safe_caption(
+        self: BridgeCore,
+        chat_id: int,
+        file_arg: Any,
+        *,
+        caption: str | None = None,
+        max_caption_units: int = 1024,
+        max_body_units: int = 3800,
+        force_document: bool = False,
+        reply_to: int | None = None,
+        silent: bool = True,
+        **extra_kw: Any,
+    ) -> Any:
+        """Send media/album via `self.user` with caption-limit splitting, photo fallback & self-echo guard."""
+        expected_count = len(file_arg) if isinstance(file_arg, list) else 1
+        base_kw: dict[str, Any] = {
+            "parse_mode": "html",
+            "force_document": bool(force_document),
+            "silent": bool(silent),
+            **extra_kw,
+        }
+        if reply_to is not None:
+            base_kw["reply_to"] = int(reply_to)
+
+        async def _send_file_once(cap_val: str | None) -> Any:
+            try:
+                return await self._send_as_user_guarded(
+                    chat_id,
+                    lambda: self.user.send_file(chat_id, file_arg, caption=cap_val, **base_kw),
+                    has_media=True,
+                    html_text=cap_val or "",
+                    expected_count=expected_count,
+                )
+            except Exception as exc:
+                if base_kw.get("force_document", False) or not is_photo_rejected_error(exc):
+                    raise
+                _rewind_file_arg(file_arg)
+                fb_kw = {**base_kw, "force_document": True}
+                return await self._send_as_user_guarded(
+                    chat_id,
+                    lambda: self.user.send_file(chat_id, file_arg, caption=cap_val, **fb_kw),
+                    has_media=True,
+                    html_text=cap_val or "",
+                    expected_count=expected_count,
+                )
+
+        if not caption or utf16_len_of_html(caption) <= max_caption_units:
+            return await _send_file_once(caption)
+
+        sent = await _send_file_once(None)
+        primary = sent[0] if isinstance(sent, list) and sent else sent
+        follow_reply = getattr(primary, "id", None) or reply_to
+        await self._send_user_html_chunked(
+            chat_id,
+            caption,
+            reply_to=int(follow_reply) if follow_reply is not None else None,
+            silent=True,
+            max_units=max_body_units,
+        )
         return sent
 
     async def on_bot_inline_query(self: BridgeCore, event: Any) -> None:

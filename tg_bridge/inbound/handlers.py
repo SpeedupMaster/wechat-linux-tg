@@ -150,6 +150,56 @@ class InboundMessageContext:
 HandlerFn = Callable[["BridgeCore", InboundMessageContext], Awaitable[None]]
 
 
+async def _try_send_self_html(
+    core: BridgeCore,
+    ctx: InboundMessageContext,
+    user_rendered_html: str,
+    *,
+    snippet_text: str = "",
+    link_preview: bool = False,
+    reply_to_override: int | None = None,
+    use_reply_override: bool = False,
+) -> bool:
+    """Attempt right-aligned `self.user` delivery for a mobile/self-sent HTML message."""
+    if not (ctx.is_sender and core._can_send_as_user(need_file=False)):
+        return False
+    if use_reply_override:
+        user_reply_to = reply_to_override
+    else:
+        user_reply_to, _ = core._resolve_user_reply_target(
+            thread_id=ctx.thread_id,
+            tg_chat=ctx.tg_chat,
+            tg_topic=ctx.tg_topic,
+            quote=ctx.quote,
+            bot_reply_to=ctx.reply_to,
+            bot_quote_mapped=ctx.quote_mapped,
+        )
+    silent = bool(ctx.send_kw.get("silent", False))
+    try:
+        sent = await core._send_user_html_chunked(
+            ctx.tg_chat,
+            user_rendered_html,
+            reply_to=user_reply_to,
+            silent=silent,
+            link_preview=link_preview,
+        )
+    except Exception as exc:
+        if is_topic_deleted_error(exc) or is_transient_error(exc):
+            raise
+        log.debug("Could not send mobile HTML message via user client (%s); falling back to bot", exc)
+        return False
+    core._record_user_card_msg(
+        sent,
+        tg_chat=ctx.tg_chat,
+        thread_id=ctx.thread_id,
+        msg_uid=ctx.msg_uid,
+        svr_id=ctx.svr_id,
+        sender_name="我",
+        snippet_text=snippet_text,
+    )
+    return True
+
+
 async def _handle_text(core: BridgeCore, ctx: InboundMessageContext) -> None:
     extracted_link = extract_text_link(ctx.text)
     if extracted_link is not None:
@@ -158,6 +208,7 @@ async def _handle_text(core: BridgeCore, ctx: InboundMessageContext) -> None:
             data=ctx.data,
             thread_id=ctx.thread_id,
             tg_chat=ctx.tg_chat,
+            tg_topic=ctx.tg_topic,
             send_kw=ctx.send_kw,
             quote=ctx.quote,
             quote_mapped=ctx.quote_mapped,
@@ -165,6 +216,34 @@ async def _handle_text(core: BridgeCore, ctx: InboundMessageContext) -> None:
             user_note=str(extracted_link.get("note") or ""),
         )
         return
+
+    if ctx.is_sender and core._can_send_as_user(need_file=False):
+        user_reply_to, user_quote_mapped = core._resolve_user_reply_target(
+            thread_id=ctx.thread_id,
+            tg_chat=ctx.tg_chat,
+            tg_topic=ctx.tg_topic,
+            quote=ctx.quote,
+            bot_reply_to=ctx.reply_to,
+            bot_quote_mapped=ctx.quote_mapped,
+        )
+        user_rendered = format_text_message(
+            ctx.text,
+            sender_name="",
+            is_group=False,
+            is_sender=False,
+            mentioned_me=False,
+            quote=ctx.quote,
+            quote_mapped=user_quote_mapped,
+        )
+        if await _try_send_self_html(
+            core,
+            ctx,
+            user_rendered,
+            snippet_text=ctx.text,
+            reply_to_override=user_reply_to,
+            use_reply_override=True,
+        ):
+            return
 
     rendered = format_text_message(
         ctx.text,
@@ -192,6 +271,7 @@ async def _handle_image(core: BridgeCore, ctx: InboundMessageContext) -> None:
         data=ctx.data,
         thread_id=ctx.thread_id,
         tg_chat=ctx.tg_chat,
+        tg_topic=ctx.tg_topic,
         send_kw=ctx.send_kw,
         fallback_label="[图片]",
         force_document=False,
@@ -205,6 +285,7 @@ async def _handle_voice(core: BridgeCore, ctx: InboundMessageContext) -> None:
         data=ctx.data,
         thread_id=ctx.thread_id,
         tg_chat=ctx.tg_chat,
+        tg_topic=ctx.tg_topic,
         send_kw=ctx.send_kw,
         mentioned_me=ctx.mentioned_me,
     )
@@ -215,6 +296,7 @@ async def _handle_video_or_file(core: BridgeCore, ctx: InboundMessageContext) ->
         data=ctx.data,
         thread_id=ctx.thread_id,
         tg_chat=ctx.tg_chat,
+        tg_topic=ctx.tg_topic,
         send_kw=ctx.send_kw,
         fallback_label="[视频]" if ctx.msg_type == "video" else "[文件]",
         force_document=(ctx.msg_type == "file"),
@@ -228,6 +310,7 @@ async def _handle_sticker(core: BridgeCore, ctx: InboundMessageContext) -> None:
         data=ctx.data,
         thread_id=ctx.thread_id,
         tg_chat=ctx.tg_chat,
+        tg_topic=ctx.tg_topic,
         send_kw=ctx.send_kw,
         mentioned_me=ctx.mentioned_me,
         quote=ctx.quote,
@@ -242,6 +325,7 @@ async def _handle_link(core: BridgeCore, ctx: InboundMessageContext) -> None:
         data=ctx.data,
         thread_id=ctx.thread_id,
         tg_chat=ctx.tg_chat,
+        tg_topic=ctx.tg_topic,
         send_kw=ctx.send_kw,
         quote=ctx.quote,
         quote_mapped=ctx.quote_mapped,
@@ -449,7 +533,7 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
         is_sender=ctx.is_sender,
         mentioned_me=ctx.mentioned_me,
     ).rstrip("\n") or None
-    sent = None
+    card_png: bytes | None = None
     if core.config.render_image_cards:
         card_wxid = str(card.get("wxid") or card.get("username") or "").strip()
         is_oa_card = bool(card.get("is_official")) or card_wxid.startswith("gh_")
@@ -467,27 +551,82 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
             region=str(card.get("region") or "") or None,
             avatar_bytes=avatar_bytes,
         )
-        if card_png is not None:
-            card_caption = core._build_card_caption(
-                sender_name=ctx.sender_name,
-                is_group=ctx.is_group,
-                is_sender=ctx.is_sender,
-                mentioned_me=ctx.mentioned_me,
-                quote=ctx.quote,
-                quote_mapped=ctx.quote_mapped,
-            )
-            buf = io.BytesIO(card_png)
-            buf.name = "contact_card.png"
-            sent = await send_media_with_safe_caption(
-                core.bot,
+
+    snippet = str(card.get("nickname") or "[名片]")
+    if ctx.is_sender and card_png is not None and core._can_send_as_user(need_file=True):
+        user_reply_to, user_quote_mapped = core._resolve_user_reply_target(
+            thread_id=ctx.thread_id,
+            tg_chat=ctx.tg_chat,
+            tg_topic=ctx.tg_topic,
+            quote=ctx.quote,
+            bot_reply_to=ctx.reply_to,
+            bot_quote_mapped=ctx.quote_mapped,
+        )
+        u_cap = core._build_card_caption(
+            sender_name="",
+            is_group=False,
+            is_sender=False,
+            mentioned_me=False,
+            quote=ctx.quote,
+            quote_mapped=user_quote_mapped,
+        )
+        buf = io.BytesIO(card_png)
+        buf.name = "contact_card.png"
+        try:
+            sent_u = await core._send_user_media_with_safe_caption(
                 ctx.tg_chat,
                 buf,
-                caption=card_caption,
-                short_header=short_hdr,
-                **ctx.send_kw,
+                caption=u_cap,
+                reply_to=user_reply_to,
+                silent=bool(ctx.send_kw.get("silent", False)),
             )
+            core._record_user_card_msg(
+                sent_u,
+                tg_chat=ctx.tg_chat,
+                thread_id=ctx.thread_id,
+                msg_uid=ctx.msg_uid,
+                svr_id=ctx.svr_id,
+                sender_name="我",
+                snippet_text=snippet,
+            )
+            return
+        except Exception as exc:
+            if is_topic_deleted_error(exc) or is_transient_error(exc):
+                raise
+            log.debug("Could not send mobile contact card via user client (%s); falling back to bot", exc)
+
+    sent = None
+    if card_png is not None:
+        card_caption = core._build_card_caption(
+            sender_name=ctx.sender_name,
+            is_group=ctx.is_group,
+            is_sender=ctx.is_sender,
+            mentioned_me=ctx.mentioned_me,
+            quote=ctx.quote,
+            quote_mapped=ctx.quote_mapped,
+        )
+        buf = io.BytesIO(card_png)
+        buf.name = "contact_card.png"
+        sent = await send_media_with_safe_caption(
+            core.bot,
+            ctx.tg_chat,
+            buf,
+            caption=card_caption,
+            short_header=short_hdr,
+            **ctx.send_kw,
+        )
 
     if sent is None:
+        if ctx.is_sender:
+            u_rendered = format_contact_card(
+                card,
+                sender_name="",
+                is_group=False,
+                is_sender=False,
+                mentioned_me=False,
+            )
+            if await _try_send_self_html(core, ctx, u_rendered, snippet_text=snippet):
+                return
         rendered = format_contact_card(
             card,
             sender_name=ctx.sender_name,
@@ -503,13 +642,94 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
         msg_uid=ctx.msg_uid,
         svr_id=ctx.svr_id,
         sender_name=ctx.sender_name,
-        snippet_text=str(card.get("nickname") or "[名片]"),
+        snippet_text=snippet,
     )
 
 
 async def _handle_location(core: BridgeCore, ctx: InboundMessageContext) -> None:
     loc = ctx.data.get("location") if isinstance(ctx.data.get("location"), dict) else {}
     lat, lng = loc.get("lat"), loc.get("lng")
+    snippet = str(loc.get("poi_name") or loc.get("label") or "[位置]")
+
+    if ctx.is_sender:
+        user_reply_to, _ = core._resolve_user_reply_target(
+            thread_id=ctx.thread_id,
+            tg_chat=ctx.tg_chat,
+            tg_topic=ctx.tg_topic,
+            quote=ctx.quote,
+            bot_reply_to=ctx.reply_to,
+            bot_quote_mapped=ctx.quote_mapped,
+        )
+        silent = bool(ctx.send_kw.get("silent", False))
+        if lat is not None and lng is not None and core._can_send_as_user(need_file=True):
+            venue_pair = build_location_venue(loc, sender_prefix="")
+            try:
+                if venue_pair is not None:
+                    v_title, v_addr = venue_pair
+                    venue = types.InputMediaVenue(
+                        geo_point=types.InputGeoPoint(lat=float(lat), long=float(lng)),
+                        title=v_title,
+                        address=v_addr,
+                        provider="",
+                        venue_id="",
+                        venue_type="",
+                    )
+                    u_kw: dict[str, Any] = {"silent": silent}
+                    if user_reply_to is not None:
+                        u_kw["reply_to"] = user_reply_to
+                    sent_u = await core._send_as_user_guarded(
+                        ctx.tg_chat,
+                        lambda: core.user.send_file(ctx.tg_chat, venue, **u_kw),
+                        has_media=True,
+                    )
+                else:
+                    geo = types.InputMediaGeoPoint(types.InputGeoPoint(lat=float(lat), long=float(lng)))
+                    u_rendered = format_location(
+                        loc,
+                        sender_name="",
+                        is_group=False,
+                        is_sender=False,
+                        mentioned_me=False,
+                    )
+                    sent_u = await core._send_user_media_with_safe_caption(
+                        ctx.tg_chat,
+                        geo,
+                        caption=u_rendered,
+                        reply_to=user_reply_to,
+                        silent=silent,
+                    )
+                core._record_user_card_msg(
+                    sent_u,
+                    tg_chat=ctx.tg_chat,
+                    thread_id=ctx.thread_id,
+                    msg_uid=ctx.msg_uid,
+                    svr_id=ctx.svr_id,
+                    sender_name="我",
+                    snippet_text=snippet,
+                )
+                return
+            except Exception as exc:
+                if is_topic_deleted_error(exc) or is_transient_error(exc):
+                    raise
+                log.debug("Could not send mobile location via user client (%s); falling back to bot", exc)
+        elif lat is None or lng is None:
+            u_rendered = format_location(
+                loc,
+                sender_name="",
+                is_group=False,
+                is_sender=False,
+                mentioned_me=False,
+            )
+            if await _try_send_self_html(
+                core,
+                ctx,
+                u_rendered,
+                snippet_text=snippet,
+                reply_to_override=user_reply_to,
+                use_reply_override=True,
+            ):
+                return
+
     rendered = format_location(
         loc,
         sender_name=ctx.sender_name,
@@ -552,7 +772,7 @@ async def _handle_location(core: BridgeCore, ctx: InboundMessageContext) -> None
         msg_uid=ctx.msg_uid,
         svr_id=ctx.svr_id,
         sender_name=ctx.sender_name,
-        snippet_text=str(loc.get("poi_name") or loc.get("label") or "[位置]"),
+        snippet_text=snippet,
     )
 
 
@@ -1202,6 +1422,11 @@ async def _handle_channels(core: BridgeCore, ctx: InboundMessageContext) -> None
 
 async def _handle_group_note(core: BridgeCore, ctx: InboundMessageContext) -> None:
     note = ctx.data.get("note") if isinstance(ctx.data.get("note"), dict) else {"title": "群接龙", "raw": ctx.text}
+    snippet = str(note.get("title") or "[群接龙]")
+    if ctx.is_sender:
+        u_rendered = format_group_note(note, sender_name="", is_group=False, is_sender=False, mentioned_me=False)
+        if await _try_send_self_html(core, ctx, u_rendered, snippet_text=snippet):
+            return
     rendered = format_group_note(
         note,
         sender_name=ctx.sender_name,
@@ -1217,12 +1442,19 @@ async def _handle_group_note(core: BridgeCore, ctx: InboundMessageContext) -> No
         msg_uid=ctx.msg_uid,
         svr_id=ctx.svr_id,
         sender_name=ctx.sender_name,
-        snippet_text=str(note.get("title") or "[群接龙]"),
+        snippet_text=snippet,
     )
 
 
 async def _handle_group_announcement(core: BridgeCore, ctx: InboundMessageContext) -> None:
     note = ctx.data.get("note") if isinstance(ctx.data.get("note"), dict) else {"text": ctx.text}
+    snippet = str(note.get("text") or "[群公告]")
+    if ctx.is_sender:
+        u_rendered = format_group_announcement(
+            note, sender_name="", is_group=False, is_sender=False, mentioned_me=False
+        )
+        if await _try_send_self_html(core, ctx, u_rendered, snippet_text=snippet):
+            return
     rendered = format_group_announcement(
         note,
         sender_name=ctx.sender_name,
@@ -1238,12 +1470,17 @@ async def _handle_group_announcement(core: BridgeCore, ctx: InboundMessageContex
         msg_uid=ctx.msg_uid,
         svr_id=ctx.svr_id,
         sender_name=ctx.sender_name,
-        snippet_text=str(note.get("text") or "[群公告]"),
+        snippet_text=snippet,
     )
 
 
 async def _handle_note(core: BridgeCore, ctx: InboundMessageContext) -> None:
     note = ctx.data.get("note") if isinstance(ctx.data.get("note"), dict) else {"title": "收藏笔记", "excerpt": ctx.text}
+    snippet = str(note.get("title") or "[收藏笔记]")
+    if ctx.is_sender:
+        u_rendered = format_favorite_note(note, sender_name="", is_group=False, is_sender=False, mentioned_me=False)
+        if await _try_send_self_html(core, ctx, u_rendered, snippet_text=snippet):
+            return
     rendered = format_favorite_note(
         note,
         sender_name=ctx.sender_name,
@@ -1259,7 +1496,7 @@ async def _handle_note(core: BridgeCore, ctx: InboundMessageContext) -> None:
         msg_uid=ctx.msg_uid,
         svr_id=ctx.svr_id,
         sender_name=ctx.sender_name,
-        snippet_text=str(note.get("title") or "[收藏笔记]"),
+        snippet_text=snippet,
     )
 
 
@@ -1289,6 +1526,11 @@ async def _handle_template_notification(core: BridgeCore, ctx: InboundMessageCon
 
 async def _handle_split_bill(core: BridgeCore, ctx: InboundMessageContext) -> None:
     payment = ctx.data.get("payment") if isinstance(ctx.data.get("payment"), dict) else None
+    snippet = ctx.text or "[群收款]"
+    if ctx.is_sender:
+        u_rendered = format_split_bill(payment, text=ctx.text, sender_name="", is_group=False, is_sender=False)
+        if await _try_send_self_html(core, ctx, u_rendered, snippet_text=snippet):
+            return
     rendered = format_split_bill(
         payment,
         text=ctx.text,
@@ -1304,11 +1546,15 @@ async def _handle_split_bill(core: BridgeCore, ctx: InboundMessageContext) -> No
         msg_uid=ctx.msg_uid,
         svr_id=ctx.svr_id,
         sender_name=ctx.sender_name,
-        snippet_text=ctx.text or "[群收款]",
+        snippet_text=snippet,
     )
 
 
 async def _handle_location_sharing(core: BridgeCore, ctx: InboundMessageContext) -> None:
+    if ctx.is_sender:
+        u_rendered = format_location_sharing(ctx.text, sender_name="", is_group=False, is_sender=False)
+        if await _try_send_self_html(core, ctx, u_rendered, snippet_text="[实时位置共享]"):
+            return
     rendered = format_location_sharing(
         ctx.text,
         sender_name=ctx.sender_name,
@@ -1333,6 +1579,35 @@ async def _handle_system(core: BridgeCore, ctx: InboundMessageContext) -> None:
 
 
 async def _handle_unknown(core: BridgeCore, ctx: InboundMessageContext) -> None:
+    if ctx.is_sender and core._can_send_as_user(need_file=False):
+        user_reply_to, user_quote_mapped = core._resolve_user_reply_target(
+            thread_id=ctx.thread_id,
+            tg_chat=ctx.tg_chat,
+            tg_topic=ctx.tg_topic,
+            quote=ctx.quote,
+            bot_reply_to=ctx.reply_to,
+            bot_quote_mapped=ctx.quote_mapped,
+        )
+        u_fallback = format_text_message(
+            ctx.text or f"[{ctx.msg_type}]",
+            sender_name="",
+            is_group=False,
+            is_sender=False,
+            mentioned_me=False,
+            quote=ctx.quote,
+            quote_mapped=user_quote_mapped,
+        )
+        if ctx.media and ctx.media.get("filename"):
+            u_fallback += f"\n📎 <code>{escape_html(str(ctx.media['filename']))}</code>"
+        if await _try_send_self_html(
+            core,
+            ctx,
+            u_fallback,
+            snippet_text=ctx.text or f"[{ctx.msg_type}]",
+            reply_to_override=user_reply_to,
+            use_reply_override=True,
+        ):
+            return
     fallback = format_text_message(
         ctx.text or f"[{ctx.msg_type}]",
         sender_name=ctx.sender_name,
@@ -1554,6 +1829,7 @@ class InboundHandlersMixin:
         data: dict[str, Any],
         thread_id: str,
         tg_chat: int,
+        tg_topic: int = 0,
         send_kw: dict[str, Any],
         quote: dict[str, Any] | None = None,
         quote_mapped: bool = False,
@@ -1987,6 +2263,75 @@ class InboundHandlersMixin:
                 thumbnail_bytes=thumb_bytes,
             )
             if card_png is not None:
+                if is_sender and self._can_send_as_user(need_file=True):
+                    user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                        thread_id=thread_id,
+                        tg_chat=tg_chat,
+                        tg_topic=tg_topic,
+                        quote=quote,
+                        bot_reply_to=send_kw.get("reply_to"),
+                        bot_quote_mapped=quote_mapped,
+                    )
+                    silent = bool(send_kw.get("silent", False))
+                    u_base_cap = (
+                        self._build_card_caption(
+                            sender_name="",
+                            is_group=False,
+                            is_sender=False,
+                            mentioned_me=False,
+                            quote=quote,
+                            quote_mapped=user_quote_mapped,
+                            extra_text=user_note,
+                            extra_html=mp_meta_html,
+                        )
+                        or ""
+                    )
+                    inline_ok = False
+                    sent_u: Any | None = None
+                    if lead_buttons:
+                        inline_ok, sent_u = await self._send_user_inline_card(
+                            tg_chat,
+                            card_png=card_png,
+                            caption_html=u_base_cap,
+                            buttons=lead_buttons,
+                            title=str(effective_link.get("title") or "分享链接"),
+                            reply_to=user_reply_to,
+                            silent=silent,
+                            file_name="link_card.png",
+                        )
+                    if not inline_ok:
+                        link_anchor = (
+                            f'<a href="{escape_html(effective_url)}"><b>{escape_html(src_info.button_label)}</b></a>'
+                            if effective_url
+                            else ""
+                        )
+                        u_cap = "\n".join(p for p in (u_base_cap, link_anchor) if p).strip() or None
+                        u_buf = io.BytesIO(card_png)
+                        u_buf.name = "link_card.png"
+                        try:
+                            sent_u = await self._send_user_media_with_safe_caption(
+                                tg_chat,
+                                u_buf,
+                                caption=u_cap,
+                                reply_to=user_reply_to,
+                                silent=silent,
+                            )
+                        except Exception as exc:
+                            if is_topic_deleted_error(exc) or is_transient_error(exc):
+                                raise
+                            log.debug("Could not send mobile link card via user client (%s); falling back to bot", exc)
+                            sent_u = None
+                    if inline_ok or sent_u is not None:
+                        self._record_user_card_msg(
+                            sent_u,
+                            tg_chat=tg_chat,
+                            thread_id=thread_id,
+                            msg_uid=msg_uid,
+                            svr_id=svr_id,
+                            sender_name="我",
+                            snippet_text=str(effective_link.get("title") or effective_url),
+                        )
+                        return
                 card_caption = self._build_card_caption(
                     sender_name=sender_name,
                     is_group=is_group,
@@ -2027,6 +2372,66 @@ class InboundHandlersMixin:
                 )
 
         if sent is None:
+            if is_sender and not is_oa_push and len(oa_articles) < 2 and self._can_send_as_user(need_file=False):
+                user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    quote=quote,
+                    bot_reply_to=send_kw.get("reply_to"),
+                    bot_quote_mapped=quote_mapped,
+                )
+                u_rendered, _, _ = format_link_card(
+                    effective_link,
+                    sender_name="",
+                    is_group=False,
+                    is_sender=False,
+                    mentioned_me=False,
+                    cached_article=cached,
+                )
+                if quote and not user_quote_mapped:
+                    u_rendered = f"{format_quote_blockquote(quote)}{u_rendered}"
+                if user_note.strip():
+                    u_rendered = f"{u_rendered}\n💬 {escape_html(convert_wechat_emojis(user_note.strip()))}"
+                if extra_html:
+                    u_rendered = f"{u_rendered}\n{extra_html}"
+                silent = bool(send_kw.get("silent", False))
+                inline_ok = False
+                sent_u = None
+                if lead_buttons:
+                    inline_ok, sent_u = await self._send_user_inline_card(
+                        tg_chat,
+                        card_png=None,
+                        caption_html=u_rendered,
+                        buttons=lead_buttons,
+                        title=str(effective_link.get("title") or "分享链接"),
+                        reply_to=user_reply_to,
+                        silent=silent,
+                    )
+                if not inline_ok:
+                    try:
+                        sent_u = await self._send_user_html_chunked(
+                            tg_chat,
+                            u_rendered,
+                            reply_to=user_reply_to,
+                            silent=silent,
+                        )
+                    except Exception as exc:
+                        if is_topic_deleted_error(exc) or is_transient_error(exc):
+                            raise
+                        log.debug("Could not send mobile link text via user client (%s); falling back to bot", exc)
+                        sent_u = None
+                if inline_ok or sent_u is not None:
+                    self._record_user_card_msg(
+                        sent_u,
+                        tg_chat=tg_chat,
+                        thread_id=thread_id,
+                        msg_uid=msg_uid,
+                        svr_id=svr_id,
+                        sender_name="我",
+                        snippet_text=str(effective_link.get("title") or effective_url),
+                    )
+                    return
             sent = await send_html_chunked(self.bot, tg_chat, rendered, **send_kw)
         self._record_tg_msg(
             sent,
@@ -2094,6 +2499,7 @@ class InboundHandlersMixin:
         data: dict[str, Any],
         thread_id: str,
         tg_chat: int,
+        tg_topic: int = 0,
         send_kw: dict[str, Any],
         fallback_label: str,
         force_document: bool = False,
@@ -2314,6 +2720,43 @@ class InboundHandlersMixin:
                     reason_tag = f"（解密失败：{escape_html(decrypt_error_msg[:80])}）"
                 else:
                     reason_tag = "（未下载）"
+                if is_sender and fetch_buttons is None and self._can_send_as_user(need_file=False):
+                    user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                        thread_id=thread_id,
+                        tg_chat=tg_chat,
+                        tg_topic=tg_topic,
+                        quote=quote,
+                        bot_reply_to=send_kw.get("reply_to"),
+                        bot_quote_mapped=quote_mapped,
+                    )
+                    u_parts: list[str] = []
+                    if quote and not user_quote_mapped:
+                        u_parts.append(format_quote_blockquote(quote).rstrip("\n"))
+                    if data.get("text"):
+                        u_parts.append(escape_html(str(data["text"])))
+                    u_cap_prefix = "\n".join(p for p in u_parts if p)
+                    u_notice = f"{u_cap_prefix}\n{fallback_label} {escape_html(orig_fname)}{size_hint}{reason_tag}".strip()
+                    try:
+                        sent_u = await self._send_user_html_chunked(
+                            tg_chat,
+                            u_notice,
+                            reply_to=user_reply_to,
+                            silent=bool(send_kw.get("silent", False)),
+                        )
+                        self._record_user_card_msg(
+                            sent_u,
+                            tg_chat=tg_chat,
+                            thread_id=thread_id,
+                            msg_uid=msg_uid,
+                            svr_id=svr_id,
+                            sender_name="我",
+                            snippet_text=fallback_label,
+                        )
+                        return
+                    except Exception as exc:
+                        if is_topic_deleted_error(exc) or is_transient_error(exc):
+                            raise
+                        log.debug("Could not send mobile unlanded media notice via user (%s); falling back to bot", exc)
                 notice = f"{caption}\n{fallback_label} {escape_html(orig_fname)}{size_hint}{reason_tag}".strip()
                 fb_kw = dict(send_kw)
                 if fetch_buttons is not None:
@@ -2331,27 +2774,69 @@ class InboundHandlersMixin:
                     )
                 return
 
-            if streamed_path is not None:
-                file_arg: Any = await upload_file_fast(
-                    self.bot,
-                    streamed_path,
-                    file_name=fname,
-                    workers=self.config.transfer_parallel_connections,
-                    part_size=self.config.transfer_part_size_bytes,
-                )
-            else:
+            async def _prepare_file_arg(client: Any) -> Any:
+                if streamed_path is not None:
+                    return await upload_file_fast(
+                        client,
+                        streamed_path,
+                        file_name=fname,
+                        workers=self.config.transfer_parallel_connections,
+                        part_size=self.config.transfer_part_size_bytes,
+                    )
                 assert raw is not None
                 if len(raw) > 10 * 1024 * 1024:
-                    file_arg = await upload_file_fast(
-                        self.bot,
+                    return await upload_file_fast(
+                        client,
                         raw,
                         file_name=fname,
                         workers=self.config.transfer_parallel_connections,
                         part_size=self.config.transfer_part_size_bytes,
                     )
-                else:
-                    file_arg = io.BytesIO(raw)
-                    file_arg.name = fname
+                buf_obj = io.BytesIO(raw)
+                buf_obj.name = fname
+                return buf_obj
+
+            if is_sender and fetch_buttons is None and self._can_send_as_user(need_file=True):
+                user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    quote=quote,
+                    bot_reply_to=send_kw.get("reply_to"),
+                    bot_quote_mapped=quote_mapped,
+                )
+                u_cap_parts: list[str] = []
+                if quote and not user_quote_mapped:
+                    u_cap_parts.append(format_quote_blockquote(quote).rstrip("\n"))
+                if data.get("text"):
+                    u_cap_parts.append(escape_html(str(data["text"])))
+                u_caption = "\n".join(p for p in u_cap_parts if p) or None
+                try:
+                    u_file_arg = await _prepare_file_arg(self.user)
+                    sent_u = await self._send_user_media_with_safe_caption(
+                        tg_chat,
+                        u_file_arg,
+                        caption=u_caption,
+                        force_document=force_document,
+                        reply_to=user_reply_to,
+                        silent=bool(send_kw.get("silent", False)),
+                    )
+                    self._record_user_card_msg(
+                        sent_u,
+                        tg_chat=tg_chat,
+                        thread_id=thread_id,
+                        msg_uid=msg_uid,
+                        svr_id=svr_id,
+                        sender_name="我",
+                        snippet_text=fallback_label,
+                    )
+                    return
+                except Exception as exc:
+                    if is_topic_deleted_error(exc) or is_transient_error(exc):
+                        raise
+                    log.debug("Could not send mobile media via user client (%s); falling back to bot", exc)
+
+            file_arg = await _prepare_file_arg(self.bot)
 
             file_kw = dict(send_kw)
             if fetch_buttons is not None:
@@ -2393,6 +2878,7 @@ class InboundHandlersMixin:
         data: dict[str, Any],
         thread_id: str,
         tg_chat: int,
+        tg_topic: int = 0,
         send_kw: dict[str, Any],
         mentioned_me: bool = False,
     ) -> None:
@@ -2454,6 +2940,63 @@ class InboundHandlersMixin:
         if msg_uid:
             with contextlib.suppress(WeChatdError):
                 raw, _ = await self.wechat.download_media(msg_uid, tier="full")
+
+        if is_sender:
+            user_reply_to, _ = self._resolve_user_reply_target(
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                quote=None,
+                bot_reply_to=send_kw.get("reply_to"),
+                bot_quote_mapped=False,
+            )
+            silent = bool(send_kw.get("silent", False))
+            u_overflow = ""
+            if presaved_text:
+                u_bq = f"<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
+                if utf16_len_of_html(u_bq) <= 1024:
+                    u_caption: str | None = u_bq
+                else:
+                    u_caption = None
+                    u_overflow = presaved_text
+            else:
+                u_caption = None
+
+            if not raw and self._can_send_as_user(need_file=False):
+                dur = media.get("duration_sec") or 0
+                u_line = f"🎙️ [语音 {dur}s]（音频未落盘）"
+                if presaved_text and not u_overflow:
+                    u_line = f"{u_line}\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
+                try:
+                    sent_u = await self._send_user_html_chunked(
+                        tg_chat,
+                        u_line,
+                        reply_to=user_reply_to,
+                        silent=silent,
+                    )
+                    self._record_user_card_msg(
+                        sent_u,
+                        tg_chat=tg_chat,
+                        thread_id=thread_id,
+                        msg_uid=msg_uid,
+                        svr_id=svr_id,
+                        sender_name="我",
+                        snippet_text=presaved_text or "[语音]",
+                    )
+                    sent_u_id = getattr(sent_u, "id", None)
+                    if sent_u_id is not None and u_overflow:
+                        await self._send_user_html_chunked(
+                            tg_chat,
+                            f"<blockquote>📝 {escape_html(u_overflow)}</blockquote>",
+                            reply_to=int(sent_u_id),
+                            silent=True,
+                        )
+                    return
+                except Exception as exc:
+                    if is_topic_deleted_error(exc) or is_transient_error(exc):
+                        raise
+                    log.debug("Could not send mobile unlanded voice via user (%s); falling back to bot", exc)
+
         if not raw:
             dur = media.get("duration_sec") or 0
             base_line = f"{header_html + chr(10) if header_html else ''}🎙️ [语音 {dur}s]（音频未落盘）"
@@ -2490,12 +3033,76 @@ class InboundHandlersMixin:
                     await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
             return
 
+        ogg_bytes: bytes | None = None
+        duration = 0.0
         try:
             ogg_bytes, duration = await _core_mod.silk_to_opus(
                 raw,
                 pilk_module=self.pilk_module,
                 ffmpeg_bin=self.ffmpeg_bin,
             )
+        except MediaConversionError as exc:
+            log.warning("SILK->Opus conversion failed (%s); falling back to raw attachment", exc)
+
+        if is_sender and self._can_send_as_user(need_file=True):
+            try:
+                if ogg_bytes is not None:
+                    u_buf = io.BytesIO(ogg_bytes)
+                    u_buf.name = "voice.ogg"
+                    u_vkw: dict[str, Any] = {
+                        "parse_mode": "html",
+                        "silent": silent,
+                        "voice_note": True,
+                        "attributes": [types.DocumentAttributeAudio(duration=int(round(duration or 1)), voice=True)],
+                    }
+                    if user_reply_to is not None:
+                        u_vkw["reply_to"] = user_reply_to
+                    sent_u = await self._send_as_user_guarded(
+                        tg_chat,
+                        lambda: self.user.send_file(tg_chat, u_buf, caption=u_caption, **u_vkw),
+                        has_media=True,
+                        html_text=u_caption or "",
+                    )
+                else:
+                    u_buf = io.BytesIO(raw)
+                    u_buf.name = str(media.get("filename") or "voice.silk")
+                    u_fb_cap = (
+                        f"🎙️ [语音原始文件]\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
+                        if (presaved_text and not u_overflow)
+                        else "🎙️ [语音原始文件]"
+                    )
+                    sent_u = await self._send_user_media_with_safe_caption(
+                        tg_chat,
+                        u_buf,
+                        caption=u_fb_cap,
+                        force_document=True,
+                        reply_to=user_reply_to,
+                        silent=silent,
+                    )
+                self._record_user_card_msg(
+                    sent_u,
+                    tg_chat=tg_chat,
+                    thread_id=thread_id,
+                    msg_uid=msg_uid,
+                    svr_id=svr_id,
+                    sender_name="我",
+                    snippet_text=presaved_text or "[语音]",
+                )
+                sent_u_id = getattr(sent_u, "id", None)
+                if sent_u_id is not None and u_overflow:
+                    await self._send_user_html_chunked(
+                        tg_chat,
+                        f"<blockquote>📝 {escape_html(u_overflow)}</blockquote>",
+                        reply_to=int(sent_u_id),
+                        silent=True,
+                    )
+                return
+            except Exception as exc:
+                if is_topic_deleted_error(exc) or is_transient_error(exc):
+                    raise
+                log.debug("Could not send mobile voice via user client (%s); falling back to bot", exc)
+
+        if ogg_bytes is not None:
             buf = io.BytesIO(ogg_bytes)
             buf.name = "voice.ogg"
             sent = await self.bot.send_file(
@@ -2507,8 +3114,7 @@ class InboundHandlersMixin:
                 **voice_send_kw,
             )
             remembered_hdr = header_html
-        except MediaConversionError as exc:
-            log.warning("SILK->Opus conversion failed (%s); falling back to raw attachment", exc)
+        else:
             buf = io.BytesIO(raw)
             buf.name = str(media.get("filename") or "voice.silk")
             fb_hdr = f"{header_html + chr(10) if header_html else ''}🎙️ [语音原始文件]"
@@ -2717,6 +3323,7 @@ class InboundHandlersMixin:
         data: dict[str, Any],
         thread_id: str,
         tg_chat: int,
+        tg_topic: int = 0,
         send_kw: dict[str, Any],
         mentioned_me: bool = False,
         quote: dict[str, Any] | None = None,
@@ -2818,6 +3425,38 @@ class InboundHandlersMixin:
 
         if resolved_sticker is None:
             fallback_tag = "🙂 [动态表情，下载失败]" if attempted_download_or_decode else "🙂 [表情]"
+            if is_sender and self._can_send_as_user(need_file=False):
+                user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                    thread_id=thread_id,
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    quote=quote,
+                    bot_reply_to=send_kw.get("reply_to"),
+                    bot_quote_mapped=quote_mapped,
+                )
+                u_quote = format_quote_blockquote(quote).rstrip("\n") if (quote and not user_quote_mapped) else ""
+                u_text = f"{u_quote}\n{fallback_tag}" if u_quote else fallback_tag
+                try:
+                    sent_u = await self._send_user_html_chunked(
+                        tg_chat,
+                        u_text,
+                        reply_to=user_reply_to,
+                        silent=bool(send_kw.get("silent", False)),
+                    )
+                    self._record_user_card_msg(
+                        sent_u,
+                        tg_chat=tg_chat,
+                        thread_id=thread_id,
+                        msg_uid=msg_uid,
+                        svr_id=svr_id,
+                        sender_name="我",
+                        snippet_text="[表情]",
+                    )
+                    return
+                except Exception as exc:
+                    if is_topic_deleted_error(exc) or is_transient_error(exc):
+                        raise
+                    log.debug("Could not send mobile sticker fallback text via user (%s); falling back to bot", exc)
             text = f"{pre_header_html + chr(10) if pre_header_html else ''}{fallback_tag}"
             sent = await send_html_chunked(self.bot, tg_chat, text, **send_kw)
             self._record_tg_msg(sent, tg_chat=tg_chat, thread_id=thread_id, msg_uid=msg_uid, svr_id=svr_id)
@@ -2828,9 +3467,10 @@ class InboundHandlersMixin:
         buf.name = out_filename
 
         is_native_sticker = cached_mime in ("video/webm", "image/webp")
+        sticker_attrs: list[Any] = []
         if is_native_sticker:
             sticker_alt = self.config.sticker_pack_emoji or "😊"
-            sticker_attrs: list[Any] = [
+            sticker_attrs = [
                 types.DocumentAttributeSticker(
                     alt=sticker_alt,
                     stickerset=types.InputStickerSetEmpty(),
@@ -2854,63 +3494,156 @@ class InboundHandlersMixin:
                 sticker_attrs.append(types.DocumentAttributeImageSize(w=int(s_w), h=int(s_h)))
             sticker_attrs.append(types.DocumentAttributeFilename(file_name=out_filename))
 
-            sticker_send_kw = {k: v for k, v in send_kw.items() if k != "parse_mode"}
-            # Option A: Telegram native stickers do not render captions; when group/self header (or quote)
-            # is non-empty, send a silent header line first and link the borderless sticker right below it.
-            if pre_header_html:
-                hdr_kw = dict(send_kw)
-                hdr_kw["silent"] = True
-                hdr_sent = await send_html_chunked(self.bot, tg_chat, pre_header_html, **hdr_kw)
-                hdr_msg_id = getattr(hdr_sent, "id", None)
-                if hdr_msg_id is not None:
-                    sticker_send_kw["reply_to"] = int(hdr_msg_id)
-
+        sent: Any | None = None
+        sent_by_user = False
+        if is_sender and self._can_send_as_user(need_file=True):
+            user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                thread_id=thread_id,
+                tg_chat=tg_chat,
+                tg_topic=tg_topic,
+                quote=quote,
+                bot_reply_to=send_kw.get("reply_to"),
+                bot_quote_mapped=quote_mapped,
+            )
+            u_quote = format_quote_blockquote(quote).rstrip("\n") if (quote and not user_quote_mapped) else ""
+            silent = bool(send_kw.get("silent", False))
             try:
-                sent = await self.bot.send_file(
-                    tg_chat,
-                    buf,
-                    caption=None,
-                    mime_type=cached_mime,
-                    attributes=sticker_attrs,
-                    nosound_video=(cached_mime == "video/webm"),
-                    **sticker_send_kw,
-                )
-            except errors.RPCError as exc:
+                if is_native_sticker:
+                    u_stk_reply_to = user_reply_to
+                    if u_quote:
+                        q_sent = await self._send_user_html_chunked(
+                            tg_chat,
+                            u_quote,
+                            reply_to=user_reply_to,
+                            silent=True,
+                        )
+                        q_id = getattr(q_sent, "id", None)
+                        if q_id is not None:
+                            u_stk_reply_to = int(q_id)
+                    u_stk_kw: dict[str, Any] = {"silent": silent}
+                    if u_stk_reply_to is not None:
+                        u_stk_kw["reply_to"] = u_stk_reply_to
+                    u_buf = io.BytesIO(cached_bytes)
+                    u_buf.name = out_filename
+                    try:
+                        sent = await self._send_as_user_guarded(
+                            tg_chat,
+                            lambda: self.user.send_file(
+                                tg_chat,
+                                u_buf,
+                                caption=None,
+                                mime_type=cached_mime,
+                                attributes=sticker_attrs,
+                                nosound_video=(cached_mime == "video/webm"),
+                                **u_stk_kw,
+                            ),
+                            has_media=True,
+                        )
+                    except errors.RPCError as exc:
+                        if is_topic_deleted_error(exc) or is_transient_error(exc):
+                            raise
+                        log.info(
+                            "Telegram refused user native sticker (%s); falling back to user media upload",
+                            exc,
+                        )
+                        fb_buf = io.BytesIO(cached_bytes)
+                        fb_buf.name = out_filename
+                        sent = await self._send_user_media_with_safe_caption(
+                            tg_chat,
+                            fb_buf,
+                            caption=None,
+                            reply_to=u_stk_reply_to,
+                            silent=silent,
+                        )
+                else:
+                    u_buf = io.BytesIO(cached_bytes)
+                    u_buf.name = out_filename
+                    sent = await self._send_user_media_with_safe_caption(
+                        tg_chat,
+                        u_buf,
+                        caption=u_quote or None,
+                        reply_to=user_reply_to,
+                        silent=silent,
+                    )
+                sent_by_user = True
+            except Exception as exc:
                 if is_topic_deleted_error(exc) or is_transient_error(exc):
                     raise
-                log.info("Telegram refused native sticker (%s); falling back to media/animation upload", exc)
-                fb_buf = io.BytesIO(cached_bytes)
-                fb_buf.name = out_filename
-                fb_kw = dict(send_kw)
-                if "reply_to" in sticker_send_kw:
-                    fb_kw["reply_to"] = sticker_send_kw["reply_to"]
+                log.debug("Could not send mobile sticker via user client (%s); falling back to bot", exc)
+                sent = None
+                sent_by_user = False
+
+        if not sent_by_user:
+            if is_native_sticker:
+                sticker_send_kw = {k: v for k, v in send_kw.items() if k != "parse_mode"}
+                # Option A: Telegram native stickers do not render captions; when group/self header (or quote)
+                # is non-empty, send a silent header line first and link the borderless sticker right below it.
+                if pre_header_html:
+                    hdr_kw = dict(send_kw)
+                    hdr_kw["silent"] = True
+                    hdr_sent = await send_html_chunked(self.bot, tg_chat, pre_header_html, **hdr_kw)
+                    hdr_msg_id = getattr(hdr_sent, "id", None)
+                    if hdr_msg_id is not None:
+                        sticker_send_kw["reply_to"] = int(hdr_msg_id)
+
+                try:
+                    sent = await self.bot.send_file(
+                        tg_chat,
+                        buf,
+                        caption=None,
+                        mime_type=cached_mime,
+                        attributes=sticker_attrs,
+                        nosound_video=(cached_mime == "video/webm"),
+                        **sticker_send_kw,
+                    )
+                except errors.RPCError as exc:
+                    if is_topic_deleted_error(exc) or is_transient_error(exc):
+                        raise
+                    log.info("Telegram refused native sticker (%s); falling back to media/animation upload", exc)
+                    fb_buf = io.BytesIO(cached_bytes)
+                    fb_buf.name = out_filename
+                    fb_kw = dict(send_kw)
+                    if "reply_to" in sticker_send_kw:
+                        fb_kw["reply_to"] = sticker_send_kw["reply_to"]
+                    sent = await send_media_with_safe_caption(
+                        self.bot,
+                        tg_chat,
+                        fb_buf,
+                        caption=None,
+                        short_header=None,
+                        **fb_kw,
+                    )
+            else:
+                # Verified decodable animated GIF fallback (`sticker.gif`)
                 sent = await send_media_with_safe_caption(
                     self.bot,
                     tg_chat,
-                    fb_buf,
-                    caption=None,
-                    short_header=None,
-                    **fb_kw,
+                    buf,
+                    caption=pre_header_html or None,
+                    short_header=hdr or None,
+                    **send_kw,
                 )
-        else:
-            # Verified decodable animated GIF fallback (`sticker.gif`)
-            sent = await send_media_with_safe_caption(
-                self.bot,
-                tg_chat,
-                buf,
-                caption=pre_header_html or None,
-                short_header=hdr or None,
-                **send_kw,
+
+        if sent_by_user:
+            self._record_user_card_msg(
+                sent,
+                tg_chat=tg_chat,
+                thread_id=thread_id,
+                msg_uid=msg_uid,
+                svr_id=svr_id,
+                sender_name="我",
+                snippet_text="[表情]",
             )
-        self._record_tg_msg(
-            sent,
-            tg_chat=tg_chat,
-            thread_id=thread_id,
-            msg_uid=msg_uid,
-            svr_id=svr_id,
-            sender_name=sender_name,
-            snippet_text="[表情]",
-        )
+        else:
+            self._record_tg_msg(
+                sent,
+                tg_chat=tg_chat,
+                thread_id=thread_id,
+                msg_uid=msg_uid,
+                svr_id=svr_id,
+                sender_name=sender_name,
+                snippet_text="[表情]",
+            )
         sent_id = getattr(sent, "id", None)
         if sent_id is not None:
             self._recent_stickers[(int(tg_chat), int(sent_id))] = (cached_bytes, cached_mime)
