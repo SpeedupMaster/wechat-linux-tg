@@ -827,7 +827,36 @@ class DBWatcher:
                         (cursor,),
                     )
                     if not new_rows:
-                        continue
+                        if cursor > 0:
+                            max_rows = self.pool.query(
+                                db_rel,
+                                f'SELECT COALESCE(MAX(local_id), 0) AS max_id FROM "{table_name}"',
+                            )
+                            max_id = int(max_rows[0]["max_id"]) if max_rows else 0
+                            if max_id < cursor:
+                                logger.warning(
+                                    "DBWatcher cursor rollover detected (chat cleared or truncated): "
+                                    "db=%s table=%s old_cursor=%d max_local_id=%d; resetting cursor to 0",
+                                    db_rel,
+                                    table_name,
+                                    cursor,
+                                    max_id,
+                                )
+                                cursor = 0
+                                is_runtime_new_table = not self.bootstrap_from_zero
+                                self._set_cursor(db_rel, table_name, 0)
+                                if max_id <= 0:
+                                    continue
+                                new_rows = self.pool.query(
+                                    db_rel,
+                                    f'SELECT * FROM "{table_name}" WHERE local_id > 0 ORDER BY local_id ASC',
+                                )
+                                if not new_rows:
+                                    continue
+                            else:
+                                continue
+                        else:
+                            continue
 
                     max_seen = cursor
                     table_emitted = 0

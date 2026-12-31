@@ -15,6 +15,7 @@ Performance & Completeness Guarantees:
 
 from __future__ import annotations
 
+import codecs
 import logging
 import math
 import os
@@ -76,7 +77,7 @@ _ASCII_STODOWNLOAD_NEEDLE = b"stodownload"
 _UTF16LE_STODOWNLOAD_NEEDLE = "stodownload".encode("utf-16le")
 
 _NORM_VIDEO_URL_RE = re.compile(
-    rb"https?://[A-Za-z0-9.:-]+/(?![A-Za-z0-9./_-]*20304/)[A-Za-z0-9./_-]*(?:stodownload|snsvideodownload)\?[A-Za-z0-9%_=&.+~:-]+"
+    rb"https?://[A-Za-z0-9.:-]+/(?![A-Za-z0-9./_-]*(?:20304|20350)/)[A-Za-z0-9./_-]*(?:stodownload|snsvideodownload)\?[A-Za-z0-9%_=&.+~:-]+"
 )
 _PRECEDING_THUMB_KEY_RE = re.compile(
     rb"""(?:thumb|cover)[A-Za-z_]*(?:%[0-9a-fA-F]{2}|\s|[\\:=><"']){1,20}$""",
@@ -106,6 +107,16 @@ class ChannelsStreamCandidate:
     seeds: tuple[int, ...]
     affinity: int = 0
     matched_feed_anchor: bool = False
+    has_tagged_seed: bool = False
+
+
+def _wx_channels_ctl_error_handler(exc: UnicodeError) -> tuple[bytes, int]:
+    return (b"\x1f" * (exc.end - exc.start), exc.end)
+
+
+codecs.register_error("wx_channels_ctl", _wx_channels_ctl_error_handler)
+_ASCII_COLLAPSE_TRANS = bytes(0 if b == 0 else (b if 0x20 <= b <= 0x7E else 0x1F) for b in range(256))
+_MAX_STREAM_CANDIDATES = 64
 
 
 def _detect_page_size() -> int:
@@ -246,6 +257,15 @@ def _iter_binary_numeric_u64s(buf: bytes, *, limit: int = 32) -> list[int]:
     return out
 
 
+def _region_scan_priority(region: MemoryRegion) -> tuple[int, int]:
+    path = region.pathname.strip()
+    if "partition_alloc" in path:
+        return (0, region.start)
+    if path in ("", "[heap]") or path.startswith("[anon"):
+        return (1, region.start)
+    return (2, region.start)
+
+
 def _parse_candidate_regions_with_smaps(
     pid_dir: Path,
     *,
@@ -298,7 +318,7 @@ def _parse_candidate_regions_with_smaps(
         _commit_current()
         if parsed or skipped_zero > 0:
             if not partition_alloc_only:
-                parsed.sort(key=lambda item: (0 if "partition_alloc" in item[0].pathname else 1, item[0].start))
+                parsed.sort(key=lambda item: _region_scan_priority(item[0]))
             return parsed, total_rss_kb, skipped_zero
 
     maps_path = pid_dir / "maps"
@@ -312,7 +332,7 @@ def _parse_candidate_regions_with_smaps(
         if _is_channels_candidate_region(r) and (not partition_alloc_only or "partition_alloc" in r.pathname)
     ]
     if not partition_alloc_only:
-        fallback.sort(key=lambda item: (0 if "partition_alloc" in item[0].pathname else 1, item[0].start))
+        fallback.sort(key=lambda item: _region_scan_priority(item[0]))
     return fallback, 0, 0
 
 
@@ -649,12 +669,12 @@ def build_channels_memory_anchors(
 def _normalize_escaped_json_window(buf: bytes) -> bytes:
     """Normalize JSON/JS/XML URL escapes (`\\/`, `\\u0026`, `\\u003d`, `\\u003f`, `&amp;`) without touching `\x00`."""
     out = buf
-    if b"\\" in out:
+    if b"\\/" in out:
         out = _ESCAPED_SLASH_RE.sub(b"/", out)
-        if b"u00" in out or b"U00" in out:
-            out = _ESCAPED_AMP_RE.sub(b"&", out)
-            out = _ESCAPED_EQ_RE.sub(b"=", out)
-            out = _ESCAPED_QMARK_RE.sub(b"?", out)
+    if b"\\u00" in out or b"\\U00" in out:
+        out = _ESCAPED_AMP_RE.sub(b"&", out)
+        out = _ESCAPED_EQ_RE.sub(b"=", out)
+        out = _ESCAPED_QMARK_RE.sub(b"?", out)
     if b"&amp;" in out:
         out = out.replace(b"&amp;", b"&")
     return out
@@ -665,11 +685,21 @@ def _collapse_utf16le_window_to_ascii(u16_buf: bytes) -> bytes:
     if len(u16_buf) < 2:
         return b""
     even_len = len(u16_buf) & ~1
-    lo_bytes = u16_buf[0:even_len:2]
-    hi_bytes = u16_buf[1:even_len:2]
-    return bytes(
-        lo if (hi == 0 and 0x20 <= lo <= 0x7E) else (0 if (lo == 0 and hi == 0) else 0x1F)
-        for lo, hi in zip(lo_bytes, hi_bytes, strict=False)
+    return (
+        u16_buf[:even_len]
+        .decode("utf-16le", errors="replace")
+        .encode("ascii", errors="wx_channels_ctl")
+        .translate(_ASCII_COLLAPSE_TRANS)
+    )
+
+
+def _stream_candidate_rank(cand: ChannelsStreamCandidate) -> tuple[int, int, int, int, int]:
+    return (
+        1 if cand.matched_feed_anchor else 0,
+        1 if cand.has_tagged_seed else 0,
+        1 if "finder.video.qq.com" in cand.raw_url.lower() else 0,
+        cand.affinity,
+        len(cand.seeds),
     )
 
 
@@ -683,12 +713,15 @@ def _extract_stream_candidates_from_norm_window(
     input_encfilekey: str,
     out_by_key: dict[tuple[str, str], ChannelsStreamCandidate],
 ) -> None:
-    """Extract `(url, url_token, candidate_seeds)` from a normalized ASCII window, rejecting conflicting `object.id`."""
+    """Extract `(url, url_token, candidate_seeds)` from a normalized ASCII window, rejecting thumbnails & foreign feeds."""
     for m_url in _NORM_VIDEO_URL_RE.finditer(norm_win):
         prefix_tail = norm_win[max(0, m_url.start() - 40) : m_url.start()]
         if _PRECEDING_THUMB_KEY_RE.search(prefix_tail) is not None:
             continue
         url_b = m_url.group(0).rstrip(b"\\")
+        url_low_b = url_b.lower()
+        if b"picformat=" in url_low_b or b"wxampicformat=" in url_low_b:
+            continue
         if b"finderfeed>" in norm_win[max(0, m_url.start() - 512) : min(len(norm_win), m_url.end() + 512)].lower():
             # Skip unmodified chat `<finderFeed>` XML copies that carry no fresh token/key
             if not any(
@@ -717,25 +750,47 @@ def _extract_stream_candidates_from_norm_window(
             if sep_idx != -1:
                 obj_end = sep_idx
 
-        seg_before = norm_win[seg_start : m_url.start()]
-        seg_full = norm_win[seg_start:obj_end]
+        # Bound feed header backward at previous feed's media end so adjacent cached feeds don't bleed IDs
+        hdr_start = seg_start
+        for prev_tok in (
+            b'"decode_key"',
+            b'\\"decode_key\\"',
+            b'"url_token"',
+            b'\\"url_token\\"',
+            b"20302/stodownload?",
+            b"</finderFeed>",
+            b"</finderfeed>",
+        ):
+            prev_idx = norm_win.rfind(prev_tok, hdr_start, m_url.start())
+            if prev_idx != -1:
+                hdr_start = max(hdr_start, prev_idx + len(prev_tok))
+
+        seg_before = norm_win[hdr_start : m_url.start()]
+        seg_full = norm_win[hdr_start:obj_end]
 
         matched_feed = False
         affinity = 0
-        before_oids = list(_NORM_OBJECT_ID_RE.finditer(seg_before))
-        nearest_oid_match = before_oids[-1] if before_oids else None
-        if nearest_oid_match is None:
-            after_oids = list(_NORM_OBJECT_ID_RE.finditer(norm_win[m_url.end() : obj_end]))
-            nearest_oid_match = after_oids[0] if after_oids else None
-        if nearest_oid_match is not None:
-            nearest_oid_s = nearest_oid_match.group(1).decode("ascii", errors="ignore")
-            nearest_oid_u64 = parse_isaac64_seed_u64(nearest_oid_s)
-            if target_oid_u64 is not None and nearest_oid_u64 is not None:
-                if nearest_oid_u64 != target_oid_u64:
-                    # Explicitly belongs to a DIFFERENT Channels feed cached in WeChatAppEx memory!
-                    continue
-                matched_feed = True
-                affinity += 200
+        before_oids = [
+            u
+            for mo in _NORM_OBJECT_ID_RE.finditer(seg_before)
+            if (u := parse_isaac64_seed_u64(mo.group(1).decode("ascii", errors="ignore"))) is not None
+        ]
+        after_oids = (
+            [
+                u
+                for mo in _NORM_OBJECT_ID_RE.finditer(norm_win[m_url.end() : obj_end])
+                if (u := parse_isaac64_seed_u64(mo.group(1).decode("ascii", errors="ignore"))) is not None
+            ]
+            if not before_oids
+            else []
+        )
+        header_oids = before_oids if before_oids else after_oids
+        if header_oids and target_oid_u64 is not None:
+            if target_oid_u64 not in header_oids:
+                # Explicitly belongs to a DIFFERENT Channels feed cached in WeChat / WeChatAppEx memory!
+                continue
+            matched_feed = True
+            affinity += 200
 
         if not matched_feed and feed_identity_tokens:
             if any(tok in seg_full or tok in raw_win for tok in feed_identity_tokens):
@@ -763,6 +818,8 @@ def _extract_stream_candidates_from_norm_window(
 
         if not q_dict.get("token") and not tok_str:
             continue
+        if url_parts.netloc.lower().endswith("finder.video.qq.com"):
+            affinity += 30
         if input_encfilekey and cand_efk and cand_efk == input_encfilekey:
             affinity += 40
 
@@ -785,6 +842,7 @@ def _extract_stream_candidates_from_norm_window(
                     else (mk.start() - url_rel_hi if mk.start() >= url_rel_hi else 0)
                 )
                 scored_seeds.append((0, max(0, dist), u))
+        has_tagged_seed = bool(scored_seeds)
 
         bare_lo = max(0, m_url.start() - 512)
         bare_hi = min(len(norm_win), m_url.end() + 1024)
@@ -801,19 +859,29 @@ def _extract_stream_candidates_from_norm_window(
 
         scored_seeds.sort(key=lambda item: (item[0], item[1]))
         cand_seeds = tuple(u for _t, _d, u in scored_seeds[:8])
-        if cand_seeds:
+        if has_tagged_seed:
+            affinity += 80
+        elif cand_seeds:
             affinity += 25
 
         dedup_key = (cand_efk or url_str, tok_str)
         existing = out_by_key.get(dedup_key)
         if existing is None:
-            out_by_key[dedup_key] = ChannelsStreamCandidate(
+            new_cand = ChannelsStreamCandidate(
                 raw_url=url_str,
                 token=tok_str,
                 seeds=cand_seeds,
                 affinity=affinity,
                 matched_feed_anchor=matched_feed,
+                has_tagged_seed=has_tagged_seed,
             )
+            if len(out_by_key) < _MAX_STREAM_CANDIDATES:
+                out_by_key[dedup_key] = new_cand
+            else:
+                worst_key = min(out_by_key, key=lambda k: _stream_candidate_rank(out_by_key[k]))
+                if _stream_candidate_rank(new_cand) > _stream_candidate_rank(out_by_key[worst_key]):
+                    del out_by_key[worst_key]
+                    out_by_key[dedup_key] = new_cand
         else:
             merged_seeds = list(existing.seeds)
             for s in cand_seeds:
@@ -825,6 +893,7 @@ def _extract_stream_candidates_from_norm_window(
                 seeds=tuple(merged_seeds),
                 affinity=max(existing.affinity, affinity),
                 matched_feed_anchor=existing.matched_feed_anchor or matched_feed,
+                has_tagged_seed=existing.has_tagged_seed or has_tagged_seed,
             )
 
 
@@ -837,17 +906,25 @@ def _collect_slice_stream_candidates(
     input_encfilekey: str,
     out_by_key: dict[tuple[str, str], ChannelsStreamCandidate],
 ) -> None:
-    """Fast C-level prefiltered extraction of `20302/stodownload` streams from ASCII & UTF-16LE memory slices."""
+    """Fast C-level prefiltered extraction of `20302/stodownload` streams with merged intervals (no overlapping re-parses)."""
     act_len = len(active)
-    # 1. ASCII / UTF-8 / escaped `resp_json`
+    # 1. ASCII / UTF-8 / escaped `resp_json`: merge overlapping windows before regex normalization
+    ascii_spans: list[tuple[int, int]] = []
     pos = 0
+    needle_len = len(_ASCII_STODOWNLOAD_NEEDLE)
     while True:
         idx = active.find(_ASCII_STODOWNLOAD_NEEDLE, pos)
         if idx == -1:
             break
         w0 = max(0, idx - 24576)
         w1 = min(act_len, idx + 24576)
-        pos = min(act_len, idx + 4096)
+        if ascii_spans and w0 <= ascii_spans[-1][1]:
+            ascii_spans[-1] = (ascii_spans[-1][0], max(ascii_spans[-1][1], w1))
+        else:
+            ascii_spans.append((w0, w1))
+        pos = idx + needle_len
+
+    for w0, w1 in ascii_spans:
         raw_win = active[w0:w1]
         norm_win = _normalize_escaped_json_window(raw_win)
         _extract_stream_candidates_from_norm_window(
@@ -860,8 +937,10 @@ def _collect_slice_stream_candidates(
             out_by_key=out_by_key,
         )
 
-    # 2. V8 UTF-16LE `SeqTwoByteString`
+    # 2. V8 / Qt UTF-16LE strings: merge overlapping windows per byte-alignment parity before C-speed collapse
+    u16_spans_by_parity: tuple[list[tuple[int, int]], list[tuple[int, int]]] = ([], [])
     pos = 0
+    u16_needle_len = len(_UTF16LE_STODOWNLOAD_NEEDLE)
     while True:
         idx = active.find(_UTF16LE_STODOWNLOAD_NEEDLE, pos)
         if idx == -1:
@@ -873,21 +952,28 @@ def _collect_slice_stream_candidates(
         w1 = min(act_len, idx + 49152)
         if ((w1 - w0) & 1) != 0:
             w1 -= 1
-        pos = min(act_len, idx + 8192)
-        if w1 <= w0 + 32:
-            continue
-        raw_u16 = active[w0:w1]
-        collapsed = _collapse_utf16le_window_to_ascii(raw_u16)
-        norm_win = _normalize_escaped_json_window(collapsed)
-        _extract_stream_candidates_from_norm_window(
-            norm_win,
-            raw_u16,
-            target_oid_u64=target_oid_u64,
-            feed_identity_tokens=feed_identity_tokens,
-            ignored_u64s=ignored_u64s,
-            input_encfilekey=input_encfilekey,
-            out_by_key=out_by_key,
-        )
+        if w1 > w0 + 32:
+            spans = u16_spans_by_parity[parity]
+            if spans and w0 <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], w1))
+            else:
+                spans.append((w0, w1))
+        pos = idx + u16_needle_len
+
+    for spans in u16_spans_by_parity:
+        for w0, w1 in spans:
+            raw_u16 = active[w0:w1]
+            collapsed = _collapse_utf16le_window_to_ascii(raw_u16)
+            norm_win = _normalize_escaped_json_window(collapsed)
+            _extract_stream_candidates_from_norm_window(
+                norm_win,
+                raw_u16,
+                target_oid_u64=target_oid_u64,
+                feed_identity_tokens=feed_identity_tokens,
+                ignored_u64s=ignored_u64s,
+                input_encfilekey=input_encfilekey,
+                out_by_key=out_by_key,
+            )
 
 
 def _try_extract_direct_video_keystream(
@@ -1249,7 +1335,7 @@ def scan_proc_for_channels_key(
                 for k, c in stream_candidates_by_key.items()
                 if k not in verified_stream_keys
             ),
-            key=lambda item: (1 if item[1].matched_feed_anchor else 0, item[1].affinity, len(item[1].seeds)),
+            key=lambda item: _stream_candidate_rank(item[1]),
             reverse=True,
         )
         shared_tagged = tuple(all_tagged_seeds_seen)
@@ -1377,8 +1463,8 @@ def scan_proc_for_channels_key(
                                     )
                                     return raw_ks
 
-                            # 3. Collect paired `(url, url_token, decode_key)` streams when WeChatAppEx rotated `encfilekey`/`web=1`
-                            if is_video and stream_verifier is not None and len(stream_candidates_by_key) < 32:
+                            # 3. Collect paired `(url, url_token, decode_key)` streams when WeChatAppEx / WeChat rotated `encfilekey`
+                            if is_video and stream_verifier is not None:
                                 _collect_slice_stream_candidates(
                                     active,
                                     target_oid_u64=target_oid_u64,
@@ -1407,12 +1493,12 @@ def scan_proc_for_channels_key(
             cached_pid_spans.append((pid, pid_spans))
 
         # Immediately verify any newly discovered paired `(url, url_token, decode_key)` stream from this PID!
-        hit_stream = _verify_new_stream_candidates(limit=6 if pa_only else 4)
+        hit_stream = _verify_new_stream_candidates(limit=8 if pa_only else 10)
         if hit_stream is not None:
             return hit_stream
 
     # Verify any remaining unverified stream candidates with the full cross-PID `all_tagged_seeds_seen` pool
-    hit_stream = _verify_new_stream_candidates(limit=8)
+    hit_stream = _verify_new_stream_candidates(limit=12)
     if hit_stream is not None:
         return hit_stream
 

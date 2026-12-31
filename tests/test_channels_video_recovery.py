@@ -3169,6 +3169,218 @@ def test_reap_idle_wechat_appex_renderers_include_browser_resets_idle_appex_safe
     assert all(sig == signal.SIGTERM for _, sig in killed)
 
 
+def test_channels_scanner_rejects_20350_and_picformat_thumbnail_urls() -> None:
+    """Channels CDN `20350/stodownload` and `picformat=`/`wxampicformat=` URLs are thumbnails, never videos."""
+    from wechat_box.channels_key_scanner import _collect_slice_stream_candidates
+
+    oid = "14264358459626428566"
+    payload = (
+        f'{{"id":"{oid}","object_desc":{{"media":[{{'
+        f'"url":"https://finder.video.qq.com/251/20350/stodownload?encfilekey=THUMB_20350_EFK&token=TOK_20350&picformat=200&wxampicformat=503",'
+        f'"cover_url":"https://finder.video.qq.com/251/20302/stodownload?encfilekey=THUMB_PICFMT_EFK&token=TOK_PIC&picformat=200",'
+        f'"decode_key":"1987654321"'
+        f'}}]}}}}'
+    ).encode()
+
+    out: dict[tuple[str, str], object] = {}
+    _collect_slice_stream_candidates(
+        payload,
+        target_oid_u64=int(oid),
+        feed_identity_tokens=(oid.encode(),),
+        ignored_u64s=set(),
+        input_encfilekey="",
+        out_by_key=out,
+    )
+    assert out == {}, f"Expected thumbnail URLs to be rejected, got: {list(out.keys())}"
+
+
+def test_channels_scanner_reaches_later_arena_past_32_earlier_candidates_and_nested_ids(
+    tmp_path: Path,
+) -> None:
+    """Reproduces live VPS `wechat` layout: `[heap]` has >32 unrelated/XML URLs before `''` arena `0x7c9524000000`
+    holding the target feed's `20302` video + nested `event.id` + `decode_key`."""
+    from wechat_box.channels_key_scanner import ChannelsStreamCandidate, scan_proc_for_channels_key
+    from wechat_box.sns.isaac64 import verify_isaac64_seed
+
+    target_oid = "14264358459626428566"
+    nested_event_id = "9999888877776666"
+    seed = 2345678901
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x33" * 4096)
+    xml_enc_head = b"\xaa\xbb\xcc\xdd" * 64
+    real_enc_head = xor_keystream(plain_mp4[:256], isaac64_keystream(seed, 256))
+
+    # Region 1 (`[heap]`): 40 unanchored wxapp.tc.qq.com URLs that would fill a 32-entry global cap
+    heap_urls = b"\x00".join(
+        f"https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=OLD_XML_EFK_{i:03d}&token=OLD_TOK_{i:03d}".encode()
+        for i in range(40)
+    )
+    # Region 2 (`''` anonymous arena, higher address): target feed with a nested `"event":{"id":"..."}` before `"media"`
+    spec_pad = ",".join(f'{{"file_format":"xWT12{i}","bit_rate":1000000}}' for i in range(60))
+    arena_json = (
+        f'{{"id":"{target_oid}","nickname":"Author","object_desc":{{"event":{{"id":"{nested_event_id}"}},'
+        f'"media":[{{'
+        f'"url":"https://finder.video.qq.com/251/20302/stodownload?encfilekey=TARGET_VIDEO_EFK_999",'
+        f'"spec":[{spec_pad}],'
+        f'"thumb_url":"https://finder.video.qq.com/251/20350/stodownload?encfilekey=TARGET_THUMB_EFK&token=THUMB_TOK&picformat=200&wxampicformat=503",'
+        f'"decode_key":"{seed}","url_token":"&token=TARGET_FRESH_TOKEN_999"'
+        f'}}]}}}}'
+    ).encode()
+
+    proc_root = tmp_path / "proc_two_arenas"
+    pdir = proc_root / "42"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text("wechat\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(b"/opt/wechat/wechat\x00")
+
+    heap_start = 0x20000
+    heap_end = heap_start + ((len(heap_urls) + 4095) // 4096) * 4096
+    arena_start = 0x80000
+    arena_end = arena_start + ((len(arena_json) + 4095) // 4096) * 4096
+    (pdir / "smaps").write_text(
+        f"{heap_start:x}-{heap_end:x} rw-p 00000000 00:00 0 [heap]\n"
+        f"Size:                 {(heap_end - heap_start) // 1024} kB\n"
+        f"Rss:                  {(heap_end - heap_start) // 1024} kB\n"
+        f"{arena_start:x}-{arena_end:x} rw-p 00000000 00:00 0 \n"
+        f"Size:                 {(arena_end - arena_start) // 1024} kB\n"
+        f"Rss:                  {(arena_end - arena_start) // 1024} kB\n",
+        encoding="utf-8",
+    )
+    with (pdir / "mem").open("wb") as fh:
+        fh.seek(heap_start)
+        fh.write(heap_urls)
+        fh.seek(arena_start)
+        fh.write(arena_json)
+        if fh.tell() < arena_end:
+            fh.seek(arena_end - 1)
+            fh.write(b"\x00")
+
+    probed_urls: list[str] = []
+
+    def _verifier(cand: ChannelsStreamCandidate, shared_seeds: tuple[int, ...]):
+        probed_urls.append(cand.raw_url)
+        for s in (*cand.seeds, *shared_seeds):
+            if s == seed and "TARGET_VIDEO_EFK_999" in cand.raw_url and verify_isaac64_seed(real_enc_head, s, is_video=True):
+                return ("OK_STREAM", cand.raw_url, cand.token, str(s))
+        return None
+
+    found = scan_proc_for_channels_key(
+        xml_enc_head,
+        proc_root=proc_root,
+        primary_wechat_pid=42,
+        include_primary_wechat=True,
+        include_primary_partition_alloc=False,
+        raw_url="https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=OLD_XML_EFK_000&token=OLD_TOK_000",
+        object_id=target_oid,
+        is_video=True,
+        stream_verifier=_verifier,
+    )
+    assert found == (
+        "OK_STREAM",
+        "https://finder.video.qq.com/251/20302/stodownload?encfilekey=TARGET_VIDEO_EFK_999",
+        "&token=TARGET_FRESH_TOKEN_999",
+        str(seed),
+    )
+    # Anchored `finder.video.qq.com/251/20302` + tagged `decode_key` MUST be probed FIRST before old XML copies!
+    assert probed_urls[0] == "https://finder.video.qq.com/251/20302/stodownload?encfilekey=TARGET_VIDEO_EFK_999"
+
+
+def test_channels_scanner_collect_stream_is_fast_on_dense_stodownload_chunk() -> None:
+    """Dense ASCII + UTF-16LE `stodownload` clusters must not incur 12x overlapping re-parses or slow Python byte loops."""
+    import time
+
+    from wechat_box.channels_key_scanner import _collect_slice_stream_candidates
+
+    url_a = b'"url":"https://finder.video.qq.com/251/20350/stodownload?encfilekey=ABC123&token=TOK123&picformat=200&wxampicformat=503"'
+    url_u = "https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=XYZ999&token=TOK999".encode("utf-16le")
+    chunk = ((url_a + b" " * 4000) * 100 + (url_u + b"\x00\x20" * 2000) * 50).ljust(4 * 1024 * 1024, b"A")
+
+    t0 = time.monotonic()
+    out: dict[tuple[str, str], object] = {}
+    _collect_slice_stream_candidates(
+        chunk,
+        target_oid_u64=123456789012345678,
+        feed_identity_tokens=(),
+        ignored_u64s=set(),
+        input_encfilekey="",
+        out_by_key=out,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert elapsed_ms < 250.0, f"Dense 4MiB stream collection took {elapsed_ms:.1f}ms (expected < 250ms)"
+
+
+@pytest.mark.asyncio
+async def test_db_watcher_resets_cursor_when_chat_cleared_and_local_id_restarts(tmp_path: Path) -> None:
+    """When a user clears a chat in WeChat and `local_id` restarts at 1 < saved cursor, DBWatcher must reset cursor
+    and emit new messages without re-emitting ancient pre-startup history."""
+    import time
+
+    db_dir = tmp_path / "wxid_rollover" / "db_storage"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("filehelper")
+    now_ts = int(time.time())
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'filehelper');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        INSERT INTO "{tname}" VALUES (10, 90010, 1, {now_ts - 7200}, 1, 'ancient history msg');
+        INSERT INTO "{tname}" VALUES (33, 90033, 1, {now_ts - 600}, 1, 'old msg before clear');
+        """,
+    )
+
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=False, self_wxid="wxid_self")
+    try:
+        # Initial poll sets high-watermark cursor = 33
+        await watcher.poll_once(force=True)
+        assert watcher._get_cursor("message_0.db", tname) == 33
+
+        # Case 1: User deletes only the latest message (33) -> max_id drops to 10 (ancient pre-startup msg)
+        # Cursor must roll back to 10 without re-emitting ancient pre-startup history.
+        conn = sqlite3.connect(str(msg_db))
+        conn.execute(f'DELETE FROM "{tname}" WHERE local_id = 33')
+        conn.commit()
+        conn.close()
+
+        emitted_after_del = await watcher.poll_once(force=True)
+        assert emitted_after_del == 0
+        assert watcher._get_cursor("message_0.db", tname) == 10
+
+        # Case 2: User clears chat history in WeChat -> table restarts at local_id = 1, 2
+        conn = sqlite3.connect(str(msg_db))
+        conn.execute(f'DELETE FROM "{tname}"')
+        conn.execute(
+            f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)',
+            (1, 91001, 1, now_ts + 1, 1, "fresh after clear #1"),
+        )
+        conn.execute(
+            f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)',
+            (2, 91002, 1, now_ts + 2, 1, "fresh after clear #2"),
+        )
+        conn.commit()
+        conn.close()
+
+        emitted = await watcher.poll_once(force=True)
+        assert emitted == 2
+        assert watcher._get_cursor("message_0.db", tname) == 2
+
+        events = watcher.get_events_after(0, limit=20)
+        msg_texts = [ev["data"].get("text") for ev in events if ev["type"] == "message.created"]
+        assert msg_texts == ["fresh after clear #1", "fresh after clear #2"]
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+
 
 
 

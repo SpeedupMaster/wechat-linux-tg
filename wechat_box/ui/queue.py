@@ -4519,10 +4519,16 @@ class UIQueue:
             return found
         # Run the slower primary-wechat process scan AFTER releasing UIQueue._lock so outbound
         # user messages (`send_text`/`send_media`/`send_voice`) are never starved behind a 10s scan.
-        found = await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0, post_click=True)
+        found = await asyncio.to_thread(_invoke_scan, True, max_duration_sec=6.0, post_click=True)
         if found:
             logger.info(
                 "Channels post-unlock primary scan recovered key for %s (stats=%s)",
+                clean_uid or clean_svr,
+                getattr(scan_fn, "last_stats", None),
+            )
+        else:
+            logger.warning(
+                "Channels post-unlock primary scan finished without decode_key for %s (stats=%s)",
                 clean_uid or clean_svr,
                 getattr(scan_fn, "last_stats", None),
             )
