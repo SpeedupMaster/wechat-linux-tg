@@ -5012,6 +5012,85 @@ async def test_outgoing_location_datum_reverse_geocoding_venue_reply_and_forward
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_cleared_chat_reused_msg_uid_with_new_svr_id_is_not_dropped_by_seen_or_echo(tmp_path: Path) -> None:
+    """When a WeChat chat (e.g. `filehelper`) is cleared and `local_id` restarts at 1..7, new messages with reused
+    `msg_uid` (`filehelper:5`, `filehelper:7`) but BRAND-NEW `svr_id` must NOT be dropped by `seen_wx_msg` or
+    stale `uid:` echo markers from before clearing."""
+    store = Store(str(tmp_path / "bridge_cleared.db"))
+    bot = FakeBot()
+    user = FakeUser()
+    wechat = WeChatdClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True})),
+        token="tok",
+    )
+    cfg = _make_config(tmp_path)
+    core = BridgeCore(cfg, store, wechat, bot, user=user)
+    try:
+        tg_chat = -1007778889
+        store.link("filehelper", tg_chat, "文件传输助手")
+
+        # Historical rows in bridge.db BEFORE the user cleared File Transfer in WeChat:
+        # 1) Old inbound/self-mirrored filehelper:5 (svr_id=111115)
+        store.map_message(tg_chat, "user", 501, "filehelper", "filehelper:5", "111115")
+        # 2) Old TG-originated outbound filehelper:7 (svr_id=111117, also had uid:filehelper:7 in sent)
+        store.map_message(tg_chat, "user", 502, "filehelper", "filehelper:7", "111117")
+        store.add_sent("filehelper", "111117", "filehelper:7")
+
+        # Same old svr_id must STILL be recognized as seen / echo!
+        assert store.seen_wx_msg("filehelper:5", "111115", wx_thread="filehelper") is True
+        assert store.is_sent("filehelper", "111117", "filehelper:7") is True
+
+        # After clearing File Transfer, WeChat restarts local_id at 1..7 with NEW svr_ids!
+        assert store.seen_wx_msg("filehelper:5", "222225", wx_thread="filehelper") is False
+        assert store.is_sent("filehelper", "222227", "filehelper:7") is False
+
+        # End-to-end handle_event MUST deliver both new messages to Telegram!
+        await core.handle_event(
+            {
+                "id": 467,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "filehelper",
+                    "local_id": 5,
+                    "msg_uid": "filehelper:5",
+                    "svr_id": "222225",
+                    "msg_type": "text",
+                    "is_sender": True,
+                    "text": "清空后新消息5",
+                },
+            }
+        )
+        await core.handle_event(
+            {
+                "id": 470,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "filehelper",
+                    "local_id": 7,
+                    "msg_uid": "filehelper:7",
+                    "svr_id": "222227",
+                    "msg_type": "text",
+                    "is_sender": True,
+                    "text": "测试",
+                },
+            }
+        )
+
+        delivered = [str(m.get("text") or "") for m in bot.sent_messages]
+        assert any("清空后新消息5" in t for t in delivered), f"Expected 清空后新消息5 in {delivered}"
+        assert any("测试" in t for t in delivered), f"Expected 测试 in {delivered}"
+
+        # Exact svr_id lookup in tg_msgs_for_wx must resolve the NEW message, not the stale cleared-chat row!
+        new_hit = store.tg_for_wx("filehelper", "filehelper:5", "222225", side="bot", tg_chat=tg_chat)
+        assert new_hit is not None and new_hit[1] != 501
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+
 
 
 

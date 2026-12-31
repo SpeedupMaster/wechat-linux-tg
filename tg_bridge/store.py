@@ -759,7 +759,7 @@ class Store:
         tg_chat: int | None = None,
     ) -> tuple[int, list[int]] | None:
         in_chat, chat_args = ("", ()) if tg_chat is None else (" AND tg_chat=?", (int(tg_chat),))
-        for col, val in (("wx_msg", self._norm_id(wx_msg)), ("wx_server", self._norm_id(wx_server))):
+        for col, val in (("wx_server", self._norm_id(wx_server)), ("wx_msg", self._norm_id(wx_msg))):
             if not val:
                 continue
             rows = self.db.execute(
@@ -810,11 +810,42 @@ class Store:
                     out.append(item)
         return out
 
-    def seen_wx_msg(self, wx_msg: str) -> bool:
-        norm = self._norm_id(wx_msg)
-        if not norm:
+    def seen_wx_msg(
+        self,
+        wx_msg: str | None,
+        wx_server: str | int | None = None,
+        *,
+        wx_thread: str | None = None,
+    ) -> bool:
+        norm_msg = self._norm_id(wx_msg)
+        norm_srv = self._norm_id(wx_server)
+        if not norm_msg and not norm_srv:
             return False
-        return self.db.execute("SELECT 1 FROM msgmap WHERE wx_msg=? LIMIT 1", (norm,)).fetchone() is not None
+        if norm_srv:
+            if wx_thread:
+                if (
+                    self.db.execute(
+                        "SELECT 1 FROM msgmap WHERE wx_thread=? AND wx_server=? LIMIT 1",
+                        (wx_thread, norm_srv),
+                    ).fetchone()
+                    is not None
+                ):
+                    return True
+            elif (
+                self.db.execute("SELECT 1 FROM msgmap WHERE wx_server=? LIMIT 1", (norm_srv,)).fetchone() is not None
+            ):
+                return True
+            if norm_msg:
+                return (
+                    self.db.execute(
+                        "SELECT 1 FROM msgmap WHERE wx_msg=? AND wx_server IS NULL LIMIT 1",
+                        (norm_msg,),
+                    ).fetchone()
+                    is not None
+                )
+            return False
+        assert norm_msg is not None
+        return self.db.execute("SELECT 1 FROM msgmap WHERE wx_msg=? LIMIT 1", (norm_msg,)).fetchone() is not None
 
     def add_sent(
         self,
@@ -855,6 +886,15 @@ class Store:
             ).fetchone()
             is not None
         ):
+            if norm_srv and (
+                self.db.execute(
+                    "SELECT 1 FROM msgmap WHERE wx_thread=? AND wx_msg=? AND wx_server IS NOT NULL AND wx_server!=? LIMIT 1",
+                    (wx_thread, norm_msg, norm_srv),
+                ).fetchone()
+                is not None
+            ):
+                # Chat was cleared and SQLite reused local_id for a brand-new svr_id; stale uid: marker does not apply.
+                return False
             return True
         return False
 
@@ -869,6 +909,10 @@ class Store:
         if norm_srv and norm_msg:
             with self._tx():
                 self.db.execute("INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)", (wx_thread, norm_srv))
+                self.db.execute(
+                    "DELETE FROM sent WHERE wx_thread=? AND wx_server=?",
+                    (wx_thread, f"uid:{norm_msg}"),
+                )
                 self.db.execute(
                     "UPDATE msgmap SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
                     (norm_msg, wx_thread, norm_srv),

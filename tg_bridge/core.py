@@ -600,8 +600,9 @@ class BridgeCore(
                 log.debug("Suppressed TG-originated echo thread=%s svr_id=%s msg_uid=%s", thread_id, svr_id, msg_uid)
                 return
 
-        # Skip already-delivered messages on cursor replay
-        if msg_uid and self.store.seen_wx_msg(msg_uid):
+        # Skip already-delivered messages on cursor replay (matching by svr_id when present so
+        # cleared chats that restart local_id at 1 don't collide with historical msg_uid rows)
+        if (msg_uid or svr_id) and self.store.seen_wx_msg(msg_uid, svr_id, wx_thread=thread_id):
             return
 
         # Suppress duplicate plain-text local 10000 recall/pat notice right after a TG-initiated action
