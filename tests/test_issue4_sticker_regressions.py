@@ -450,7 +450,7 @@ async def test_issue4_group_and_self_sent_option_a_silent_header_before_native_s
             assert stk_msg.get("reply_to") == hdr_msg["id"]
             assert any(isinstance(a, types.DocumentAttributeSticker) for a in (stk_msg.get("attributes") or []))
 
-            # 2. Phone self-sent sticker in direct chat -> silent `<b>📱 我 (手机端)</b>` + borderless sticker
+            # 2. Phone self-sent sticker in direct chat -> silent `<b>我 (手机端)</b>` + borderless sticker
             await core.handle_event(
                 {
                     "id": 2,
@@ -468,7 +468,7 @@ async def test_issue4_group_and_self_sent_option_a_silent_header_before_native_s
             )
             assert len(bot.sent_messages) == 2
             self_hdr = bot.sent_messages[1]
-            assert "📱" in self_hdr["text"]
+            assert self_hdr["text"] == "<b>我 (手机端)</b>"
             assert self_hdr.get("silent") is True
             assert len(bot.sent_files) == 2
             assert bot.sent_files[1].get("caption") is None

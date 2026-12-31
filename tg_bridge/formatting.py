@@ -98,7 +98,7 @@ def format_sender_header(
     mentioned_me: bool = False,
 ) -> str:
     if is_sender:
-        return "<b>📱 我 (手机端)</b>\n" if not is_group else f"<b>📱 {escape_html(sender_name or '我')}</b>\n"
+        return "<b>我 (手机端)</b>\n" if not is_group else f"<b>{escape_html(sender_name or '我')}</b>\n"
     if mentioned_me:
         who = escape_html(sender_name or ("群成员" if is_group else ""))
         return f"<b>🔔@我 · {who}</b>\n" if who else "<b>🔔@我</b>\n"

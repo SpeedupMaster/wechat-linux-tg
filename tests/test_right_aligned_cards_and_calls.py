@@ -559,10 +559,12 @@ async def test_outgoing_call_card_moves_right_and_merges_call_record_updates(tmp
         )
         assert len(user.sent_messages) == 2
         assert "微信视频通话" in user.sent_messages[1]["text"]
-        assert "03:45" in user.sent_messages[1]["text"]
+        assert "<blockquote>" in user.sent_messages[1]["text"]
+        assert "时长：<b>3:45</b>" in user.sent_messages[1]["text"]
         assert len(bot.sent_messages) == 1  # Still no bot message for outgoing call!
 
         # Part C: Inbound call answered on phone -> live bot card ends -> subsequent type-50 duration upgrades bot card in place!
+        # create_time = 2026-12-31 16:20:05 CST (1798705205) minus 42s => connected at 16:19 CST
         await core.calls.on_call_offered(
             {"call_id": "wxcall_in_phone", "thread_id": "wxid_alice", "peer_name": "Alice", "media": "voice"}
         )
@@ -577,6 +579,7 @@ async def test_outgoing_call_card_moves_right_and_merges_call_record_updates(tmp
                     "msg_uid": "wxid_alice:403",
                     "thread_id": "wxid_alice",
                     "svr_id": "sv_call_in_elsewhere",
+                    "create_time": 1798705205,
                     "is_sender": False,
                     "sender_name": "Alice",
                     "msg_type": "call",
@@ -586,7 +589,144 @@ async def test_outgoing_call_card_moves_right_and_merges_call_record_updates(tmp
             }
         )
         assert len(bot.sent_messages) == 2  # Merged into inbound bot card, no duplicate!
-        assert any(e["msg_id"] == inbound_bot_id and "00:42" in e["text"] for e in bot.edited_messages)
+        expected_elsewhere = (
+            "📞 <b>微信语音来电</b>\n"
+            "<blockquote>来电人：<b>Alice</b>\n"
+            "状态：⚪ 已在其他设备接听\n"
+            "时长：<b>0:42</b>（<code>16:19</code> 接通）</blockquote>"
+        )
+        assert any(e["msg_id"] == inbound_bot_id and e["text"] == expected_elsewhere for e in bot.edited_messages)
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_blockquote_call_card_hangup_actor_and_connect_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/calls/answer":
+            return httpx.Response(200, json={"ok": True, "call": {"revision": 2, "state": "connected"}})
+        if req.url.path == "/v1/calls/hangup":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"ok": True})
+
+    store = Store(tmp_path / "calls_bq.db")
+    store.owner = 42
+    tg_chat = -1009004
+    store.link("wxid_lipeng", tg_chat, "李鹏")
+
+    bot = _FakeBot()
+    user = _FakeUser(bot=bot, inline_enabled=False)
+    driver = _FakeCallDriver()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    core = BridgeCore(
+        _make_config(tmp_path),
+        store,
+        wechat,
+        bot,
+        user,
+        relay=SimpleNamespace(is_connected=lambda: True),
+        user_authorized=True,
+        relay_authorized=True,
+        call_driver=driver,
+    )
+
+    try:
+        # 1. Inbound voice call answered on TG at 10:44:08 CST, remote hangs up after 46s, then type-50 merges
+        await core.calls.on_call_offered(
+            {"call_id": "wxcall_lp_1", "thread_id": "wxid_lipeng", "peer_name": "李鹏", "media": "voice"}
+        )
+        await asyncio.wait_for(driver.connected_event.wait(), timeout=2.0)
+        for _ in range(20):
+            if core.calls.active_session is not None and core.calls.active_session.wx_state == "connected":
+                break
+            await asyncio.sleep(0.02)
+        sess = core.calls.active_session
+        assert sess is not None
+        conn_ts = 1798685048.0  # 2026-12-31 10:44:08 Asia/Shanghai
+        sess.connected_wall_ts = conn_ts
+
+        await core.calls.on_call_ended({"call_id": "wxcall_lp_1", "reason": "remote_ended", "duration_sec": 45})
+        want_remote_hangup_45 = (
+            "📞 <b>微信语音来电</b>\n"
+            "<blockquote>来电人：<b>李鹏</b>\n"
+            "状态：⚪ 通话已结束（对方已挂断）\n"
+            "时长：<b>0:45</b>（<code>10:44</code> 接通）</blockquote>"
+        )
+        assert bot.edited_messages[-1]["text"] == want_remote_hangup_45
+
+        # Trailing WCDB type-50 record refines duration to 0:46 while preserving（对方已挂断）and（10:44 接通）
+        await core.handle_event(
+            {
+                "id": 31,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_lipeng:501",
+                    "thread_id": "wxid_lipeng",
+                    "svr_id": "sv_lp_501",
+                    "create_time": int(conn_ts) + 46,
+                    "is_sender": False,
+                    "sender_name": "李鹏",
+                    "msg_type": "call",
+                    "text": "[语音通话] 通话时长 00:46",
+                    "call": {"media": "voice", "status": "completed", "duration_text": "00:46", "text": "通话时长 00:46"},
+                },
+            }
+        )
+        want_remote_hangup_46 = (
+            "📞 <b>微信语音来电</b>\n"
+            "<blockquote>来电人：<b>李鹏</b>\n"
+            "状态：⚪ 通话已结束（对方已挂断）\n"
+            "时长：<b>0:46</b>（<code>10:44</code> 接通）</blockquote>"
+        )
+        assert bot.edited_messages[-1]["text"] == want_remote_hangup_46
+
+        # 2. Inbound call where TG owner hangs up (/hangup) ->（已挂断）preserved across type-50 merge
+        driver.connected_event.clear()
+        await core.calls.on_call_offered(
+            {"call_id": "wxcall_lp_2", "thread_id": "wxid_lipeng", "peer_name": "李鹏", "media": "voice"}
+        )
+        await asyncio.wait_for(driver.connected_event.wait(), timeout=2.0)
+        for _ in range(20):
+            if core.calls.active_session is not None and core.calls.active_session.wx_state == "connected":
+                break
+            await asyncio.sleep(0.02)
+        sess2 = core.calls.active_session
+        assert sess2 is not None
+        sess2.connected_wall_ts = 1798688700.0  # 2026-12-31 11:45:00 Asia/Shanghai
+
+        ok, _msg = await core.calls.hangup_active_call()
+        assert ok is True
+        await core.handle_event(
+            {
+                "id": 32,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_lipeng:502",
+                    "thread_id": "wxid_lipeng",
+                    "svr_id": "sv_lp_502",
+                    "create_time": 1798688700 + 75,
+                    "is_sender": False,
+                    "sender_name": "李鹏",
+                    "msg_type": "call",
+                    "text": "[语音通话] 通话时长 01:15",
+                    "call": {"media": "voice", "status": "completed", "duration_text": "01:15", "text": "通话时长 01:15"},
+                },
+            }
+        )
+        want_local_hangup = (
+            "📞 <b>微信语音来电</b>\n"
+            "<blockquote>来电人：<b>李鹏</b>\n"
+            "状态：⚪ 通话已结束（已挂断）\n"
+            "时长：<b>1:15</b>（<code>11:45</code> 接通）</blockquote>"
+        )
+        assert bot.edited_messages[-1]["text"] == want_local_hangup
     finally:
         await core.stop()
         await wechat.close()

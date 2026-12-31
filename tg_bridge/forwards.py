@@ -187,12 +187,14 @@ def extract_tg_fwd_info(msg: Any) -> dict[str, Any] | None:
 
 
 def strip_bot_sender_header(raw_text: str, *, is_group_source: bool = False) -> tuple[str, str]:
-    """Strip bridge Bot's sender header (`📱 我 (手机端)`, `🔔@我 · 张三`, or group `张三`) from forwarded plain text."""
+    """Strip bridge Bot's sender header (`我 (手机端)`, `🔔@我 · 张三`, or group `张三`) from forwarded plain text."""
     norm = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not norm.strip():
         return "", ""
     first, sep, rest = norm.partition("\n")
     f = first.strip()
+    if f == "我 (手机端)":
+        return "我", (rest if sep else "")
     if f.startswith("📱 "):
         who = "我" if "手机端" in f else (f[2:].strip() or "我")
         return who, (rest if sep else "")

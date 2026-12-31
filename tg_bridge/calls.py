@@ -25,7 +25,9 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from telethon import Button, events
@@ -362,6 +364,67 @@ def _format_mmss(seconds: int) -> str:
     if hrs > 0:
         return f"{hrs:02d}:{mins:02d}:{rem:02d}"
     return f"{mins:02d}:{rem:02d}"
+
+
+_DEFAULT_CALL_TZ = timezone(timedelta(hours=8))
+_MIN_VALID_WALL_TS = 946_684_800  # 2000-01-01T00:00:00Z
+_CST_TZ_ALIASES = frozenset({
+    "asia/shanghai",
+    "asia/chongqing",
+    "asia/hong_kong",
+    "asia/taipei",
+    "prc",
+    "cst-8",
+})
+
+
+def _resolve_call_tz() -> tzinfo:
+    tz_name = (os.environ.get("TZ") or "").strip()
+    if tz_name:
+        low = tz_name.lower()
+        if low in _CST_TZ_ALIASES:
+            return _DEFAULT_CALL_TZ
+        if low in {"utc", "etc/utc", "gmt"}:
+            return UTC
+        with contextlib.suppress(Exception):
+            return ZoneInfo(tz_name)
+    local_tz = datetime.now().astimezone().tzinfo
+    if local_tz is not None:
+        off = local_tz.utcoffset(None)
+        if off and off.total_seconds() != 0:
+            return local_tz
+    return _DEFAULT_CALL_TZ
+
+
+def _format_call_duration(seconds: int) -> str:
+    """Format call duration compactly as `m:ss` (e.g. `0:46`, `3:45`) or `h:mm:ss`."""
+    sec = max(0, int(seconds))
+    mins, rem = divmod(sec, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}:{mins:02d}:{rem:02d}"
+    return f"{mins}:{rem:02d}"
+
+
+def _format_connect_hhmm(wall_ts: float | int | None) -> str:
+    if wall_ts is None:
+        return ""
+    ts = float(wall_ts)
+    if ts < _MIN_VALID_WALL_TS:
+        return ""
+    return datetime.fromtimestamp(ts, tz=_resolve_call_tz()).strftime("%H:%M")
+
+
+def _format_call_duration_line(
+    seconds: int,
+    *,
+    connected_wall_ts: float | int | None = None,
+) -> str:
+    dur_txt = _format_call_duration(seconds)
+    hhmm = _format_connect_hhmm(connected_wall_ts)
+    if hhmm:
+        return f"时长：<b>{dur_txt}</b>（<code>{hhmm}</code> 接通）"
+    return f"时长：<b>{dur_txt}</b>"
 
 
 @runtime_checkable
@@ -718,7 +781,10 @@ class BridgedCallSession:
     outgoing_finalized: bool = False
     started_at: float = field(default_factory=time.monotonic)
     connected_at: float | None = None
+    connected_wall_ts: float | None = None
     ended_at_mono: float | None = None
+    ended_wall_ts: float | None = None
+    end_reason: str = ""
     was_connected: bool = False
     ended_by_tg: bool = False
     record_merged: bool = False
@@ -1013,11 +1079,20 @@ class CallBridgeManager:
         except Exception:
             log.debug("Failed to sync mutual call contacts", exc_info=True)
 
+    @staticmethod
+    def _ended_connected_headline(sess: BridgedCallSession) -> str:
+        if sess.ended_by_tg or sess.end_reason in {"tg_hangup", "hangup"}:
+            return "⚪ 通话已结束（已挂断）"
+        if sess.end_reason == "remote_ended":
+            return "⚪ 通话已结束（对方已挂断）"
+        return "⚪ 通话已结束"
+
     def _render_call_card(
         self,
         sess: BridgedCallSession,
         *,
         headline: str,
+        duration_line: str = "",
         detail: str = "",
         ended: bool = False,
     ) -> tuple[str, list[list[Any]] | None]:
@@ -1031,19 +1106,22 @@ class CallBridgeManager:
         else:
             title = f"{icon} <b>{'微信视频来电' if is_video else '微信语音来电'}</b>"
             who_line = f"来电人：<b>{peer}</b>"
-        lines = [title, who_line, f"状态：{headline}"]
+        quote_lines = [who_line, f"状态：{headline}"]
         if sess.media == "video" and not ended and sess.video_width > 0 and sess.video_height > 0:
             orient = "竖屏" if sess.video_height > sess.video_width else "横屏"
             qname = escape_html(sess.video_quality or self.video_profile.name)
             fps = sess.video_fps or self.video_profile.fps
-            lines.append(f"画质：<code>{sess.video_width}×{sess.video_height} @ {fps}fps</code>（{qname} · {orient}）")
+            quote_lines.append(f"画质：<code>{sess.video_width}×{sess.video_height} @ {fps}fps</code>（{qname} · {orient}）")
         if sess.muted and not ended:
-            lines.append("麦克风：🔇 已静音")
+            quote_lines.append("麦克风：🔇 已静音")
         if sess.media == "video" and sess.virtual_cam_ready and not sess.camera_enabled and not ended:
-            lines.append("己方画面：📷 已关闭")
+            quote_lines.append("己方画面：📷 已关闭")
+        if duration_line:
+            quote_lines.append(duration_line)
+        quote_block = "<blockquote>" + "\n".join(quote_lines) + "</blockquote>"
+        text = f"{title}\n{quote_block}"
         if detail:
-            lines.append(detail)
-        text = "\n".join(lines)
+            text = f"{text}\n{detail}"
 
         if ended:
             return text, None
@@ -1157,6 +1235,8 @@ class CallBridgeManager:
     def _remember_recent_call(self, sess: BridgedCallSession) -> None:
         if sess.ended_at_mono is None:
             sess.ended_at_mono = time.monotonic()
+        if sess.ended_wall_ts is None:
+            sess.ended_wall_ts = time.time()
         if sess.connected_at is not None:
             sess.was_connected = True
         self._recent_calls[sess.call_id] = sess
@@ -1165,31 +1245,67 @@ class CallBridgeManager:
             self._recent_calls.popitem(last=False)
 
     @staticmethod
-    def render_outgoing_call_record_card(
+    def render_call_record_card(
         peer_name: str,
         call_info: dict[str, Any],
+        *,
+        is_outgoing: bool = False,
+        create_time: int = 0,
     ) -> str:
-        """Render a standalone outgoing WeChat call record (e.g. dialed on phone) as a clean right-side card."""
+        """Render a standalone WeChat `type=50` 1-on-1 call record in the blockquote call-card format."""
         media = str(call_info.get("media") or "").strip().lower()
         is_video = media == "video"
         icon = "📹" if is_video else "📞"
-        title = f"{icon} <b>{'微信视频通话' if is_video else '微信语音通话'}</b>"
         peer = escape_html(peer_name or "微信好友")
+        if is_outgoing:
+            title = f"{icon} <b>{'微信视频通话' if is_video else '微信语音通话'}</b>"
+            who_line = f"呼叫：<b>{peer}</b>"
+        else:
+            title = f"{icon} <b>{'微信视频来电' if is_video else '微信语音来电'}</b>"
+            who_line = f"来电人：<b>{peer}</b>"
 
         raw_text = str(call_info.get("text") or "").strip()
         dur_sec = _extract_call_duration_seconds(call_info)
         status_raw = str(call_info.get("status") or "").strip().lower()
-        lines = [title, f"呼叫：<b>{peer}</b>"]
+        quote_lines = [who_line]
         if dur_sec is not None and dur_sec > 0:
-            lines.append("状态：⚪ 通话已结束")
-            lines.append(f"通话时长：<code>{_format_mmss(dur_sec)}</code>")
+            if status_raw == "answered_elsewhere" or "其他设备" in raw_text:
+                quote_lines.append("状态：⚪ 已在其他设备接听")
+            else:
+                quote_lines.append("状态：⚪ 通话已结束")
+            conn_ts = (
+                float(max(_MIN_VALID_WALL_TS, int(create_time) - dur_sec))
+                if int(create_time or 0) >= _MIN_VALID_WALL_TS
+                else None
+            )
+            quote_lines.append(_format_call_duration_line(dur_sec, connected_wall_ts=conn_ts))
         elif status_raw in ("canceled", "cancelled") or raw_text == "已取消":
-            lines.append("状态：⚪ 已取消")
+            quote_lines.append("状态：⚪ 已取消" if is_outgoing else "状态：⚪ 对方已取消")
+        elif raw_text in ("通话结束", "通话已结束"):
+            quote_lines.append("状态：⚪ 通话已结束")
         elif raw_text:
-            lines.append(f"状态：⚪ {escape_html(raw_text)}")
+            clean_status = escape_html(raw_text)
+            prefix = "状态：" if clean_status.startswith("⚪") else "状态：⚪ "
+            quote_lines.append(f"{prefix}{clean_status}")
         else:
-            lines.append("状态：⚪ 通话已结束")
-        return "\n".join(lines)
+            quote_lines.append("状态：⚪ 通话已结束")
+        return f"{title}\n<blockquote>" + "\n".join(quote_lines) + "</blockquote>"
+
+    @classmethod
+    def render_outgoing_call_record_card(
+        cls,
+        peer_name: str,
+        call_info: dict[str, Any],
+        *,
+        create_time: int = 0,
+    ) -> str:
+        """Render a standalone outgoing WeChat call record (e.g. dialed on phone) as a clean right-side card."""
+        return cls.render_call_record_card(
+            peer_name,
+            call_info,
+            is_outgoing=True,
+            create_time=create_time,
+        )
 
     async def try_merge_call_record(self, data: dict[str, Any]) -> bool:
         """Absorb a live `type=50` call record into a recently ended direct call card and update it in place."""
@@ -1278,24 +1394,46 @@ class CallBridgeManager:
         if status_raw == "answered_elsewhere" or "其他设备" in raw_text:
             match.answered_elsewhere = True
 
+        create_time = int(data.get("create_time") or 0)
         new_headline = ""
+        new_duration_line = ""
         new_detail = ""
         if merged_elsewhere:
             match.duration_merged = True
             match.answered_elsewhere = True
             new_headline = "⚪ 已在其他设备接听"
             if dur_sec is not None and dur_sec > 0:
-                new_detail = f"通话时长：<code>{_format_mmss(dur_sec)}</code>"
-            elif raw_text:
+                conn_ts = (
+                    float(max(_MIN_VALID_WALL_TS, create_time - dur_sec))
+                    if create_time >= _MIN_VALID_WALL_TS
+                    else None
+                )
+                new_duration_line = _format_call_duration_line(dur_sec, connected_wall_ts=conn_ts)
+            elif raw_text and "其他设备" not in raw_text:
                 new_detail = escape_html(raw_text)
         elif dur_sec is not None and dur_sec > 0:
-            new_headline = "⚪ 通话已结束"
-            new_detail = f"通话时长：<code>{_format_mmss(dur_sec)}</code>"
+            if match.was_connected:
+                new_headline = self._ended_connected_headline(match)
+            elif match.ended_by_tg:
+                new_headline = "⚪ 通话已结束（已挂断）"
+            else:
+                new_headline = "⚪ 通话已结束"
+            conn_ts = match.connected_wall_ts
+            if conn_ts is None and create_time >= _MIN_VALID_WALL_TS:
+                conn_ts = float(max(_MIN_VALID_WALL_TS, create_time - dur_sec))
+            new_duration_line = _format_call_duration_line(dur_sec, connected_wall_ts=conn_ts)
         elif not match.ended_by_tg and raw_text:
-            new_headline = f"⚪ {escape_html(raw_text)}"
+            clean_txt = escape_html(raw_text)
+            new_headline = clean_txt if clean_txt.startswith("⚪") else f"⚪ {clean_txt}"
 
         if new_headline:
-            await self._send_or_update_card(match, headline=new_headline, detail=new_detail, ended=True)
+            await self._send_or_update_card(
+                match,
+                headline=new_headline,
+                duration_line=new_duration_line,
+                detail=new_detail,
+                ended=True,
+            )
 
         msg_uid = str(data.get("msg_uid") or "")
         svr_id = str(data.get("svr_id") or "")
@@ -1343,13 +1481,20 @@ class CallBridgeManager:
         sess: BridgedCallSession,
         *,
         headline: str,
+        duration_line: str = "",
         detail: str = "",
         ended: bool = False,
     ) -> None:
         if not sess.card_chat_id or self.core.bot is None:
             return
         async with sess.card_lock:
-            text, buttons = self._render_call_card(sess, headline=headline, detail=detail, ended=ended)
+            text, buttons = self._render_call_card(
+                sess,
+                headline=headline,
+                duration_line=duration_line,
+                detail=detail,
+                ended=ended,
+            )
             render_key = self._card_render_key(text, buttons)
 
             if ended and sess.direction == "outbound" and not sess.outgoing_finalized:
@@ -1403,12 +1548,19 @@ class CallBridgeManager:
         sess: BridgedCallSession,
         *,
         headline: str,
+        duration_line: str = "",
         detail: str = "",
         ended: bool = False,
     ) -> None:
         """Schedule a non-blocking Telegram call card edit so audio streaming starts with zero lag."""
         task = asyncio.create_task(
-            self._send_or_update_card(sess, headline=headline, detail=detail, ended=ended),
+            self._send_or_update_card(
+                sess,
+                headline=headline,
+                duration_line=duration_line,
+                detail=detail,
+                ended=ended,
+            ),
             name=f"call-card-{sess.call_id}",
         )
         self._card_tasks.add(task)
@@ -2005,11 +2157,13 @@ class CallBridgeManager:
             sess.wx_revision = max(sess.wx_revision, int(ans_call.get("revision") or 0))
             sess.wx_state = "connected"
             sess.connected_at = time.monotonic()
+            if sess.connected_wall_ts is None:
+                sess.connected_wall_ts = time.time()
             cam_note = ""
             if sess.media == "video" and not sess.virtual_cam_ready:
                 cam_note = "ℹ️ 当前容器未挂载虚拟摄像头（支持双向语音 + 观看对方实时视频）"
             # Update Telegram card in the background so audio streaming connects immediately with zero first-word clipping
-            self._schedule_card_update(sess, headline="微信单聊通话中", detail=cam_note)
+            self._schedule_card_update(sess, headline="🟢 通话中", detail=cam_note)
             await self._pump_wechat_media_ws(sess, drv)
             return
 
@@ -2025,7 +2179,7 @@ class CallBridgeManager:
         elif outcome in {"busy", "timeout", "discarded"} and not sess.closing and self._session is sess:
             await self._send_or_update_card(
                 sess,
-                headline="微信单聊来电未接起",
+                headline="🟡 来电未接起",
                 detail="提示：若微信仍在响铃，可点击下方按钮重新呼叫你的 Telegram 接听。",
             )
 
@@ -2054,6 +2208,7 @@ class CallBridgeManager:
             self._session = None
             sess.closing = True
             sess.ended_at_mono = time.monotonic()
+            sess.ended_wall_ts = time.time()
             sess.ended_by_tg = True
             self._remember_recent_call(sess)
             reason_map = {
@@ -2063,7 +2218,7 @@ class CallBridgeManager:
             }
             await self._send_or_update_card(
                 sess,
-                headline="单聊外呼已取消",
+                headline="⚪ 外呼已取消",
                 detail=reason_map.get(outcome, "Telegram 通话未建立，已取消外呼。"),
                 ended=True,
             )
@@ -2072,7 +2227,7 @@ class CallBridgeManager:
         sess.tg_state = "connected"
         self._schedule_card_update(
             sess,
-            headline="正在拨打微信好友...",
+            headline="🟡 正在拨打微信好友...",
             detail="已在微信端发起呼叫，请在电话中等待对方接听。",
         )
 
@@ -2084,7 +2239,7 @@ class CallBridgeManager:
             sess.closing = True
             await self._send_or_update_card(
                 sess,
-                headline="发起微信单聊通话失败",
+                headline="⚪ 发起通话失败",
                 detail=f"⚠️ {escape_html(str(exc))}",
                 ended=True,
             )
@@ -2101,6 +2256,8 @@ class CallBridgeManager:
             sess.peer_name = str(call_obj["peer_name"])
         if sess.wx_state == "connected" and sess.connected_at is None:
             sess.connected_at = time.monotonic()
+            if sess.connected_wall_ts is None:
+                sess.connected_wall_ts = time.time()
 
         if (sess.pending_mute_sync or sess.muted) and sess.call_id and not sess.call_id.startswith("pending_"):
             try:
@@ -2132,7 +2289,7 @@ class CallBridgeManager:
 
         self._schedule_card_update(
             sess,
-            headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+            headline="🟢 通话中" if sess.wx_state == "connected" else "🟡 正在等待对方接听...",
         )
         await self._pump_wechat_media_ws(sess, drv)
 
@@ -2151,6 +2308,8 @@ class CallBridgeManager:
             return
         sess.closing = True
         sess.ended_at_mono = time.monotonic()
+        sess.ended_wall_ts = time.time()
+        sess.end_reason = reason
         if reason in {"rejected", "tg_hangup", "hangup"}:
             sess.ended_by_tg = True
         if sess.connected_at is not None:
@@ -2190,19 +2349,33 @@ class CallBridgeManager:
         if elapsed is None and sess.connected_at is not None:
             elapsed = max(0, int(round(time.monotonic() - sess.connected_at)))
 
-        headline_map = {
-            "rejected": "已拒接微信来电",
-            "cancelled": "对方已取消来电" if sess.direction == "inbound" else "已取消呼叫",
-            "tg_hangup": "已挂断微信单聊通话",
-            "hangup": "已挂断微信单聊通话",
-            "remote_ended": "微信单聊通话已结束",
-            "wx_answer_failed": "接听微信来电失败",
-        }
-        headline = headline_map.get(reason, "微信单聊通话已结束")
-        detail = custom_detail
-        if not detail and elapsed and elapsed > 0:
-            detail = f"通话时长：<code>{_format_mmss(elapsed)}</code>"
-        await self._send_or_update_card(sess, headline=headline, detail=detail, ended=True)
+        has_connected = sess.was_connected or bool(elapsed and elapsed > 0)
+        if has_connected and reason in {"tg_hangup", "hangup", "remote_ended"}:
+            headline = self._ended_connected_headline(sess)
+        else:
+            headline_map = {
+                "rejected": "⚪ 已拒接",
+                "cancelled": "⚪ 对方已取消" if sess.direction == "inbound" else "⚪ 已取消",
+                "tg_hangup": "⚪ 通话已结束（已挂断）",
+                "hangup": "⚪ 通话已结束（已挂断）",
+                "remote_ended": "⚪ 通话已结束",
+                "wx_answer_failed": "⚪ 接听失败",
+            }
+            headline = headline_map.get(reason, "⚪ 通话已结束")
+
+        duration_line = ""
+        if not custom_detail and elapsed and elapsed > 0:
+            conn_ts = sess.connected_wall_ts
+            if conn_ts is None and sess.ended_wall_ts is not None:
+                conn_ts = sess.ended_wall_ts - elapsed
+            duration_line = _format_call_duration_line(elapsed, connected_wall_ts=conn_ts)
+        await self._send_or_update_card(
+            sess,
+            headline=headline,
+            duration_line=duration_line,
+            detail=custom_detail,
+            ended=True,
+        )
 
         if self._driver is not None:
             clear_fn = getattr(self._driver, "clear_buffers", None)
@@ -2356,7 +2529,7 @@ class CallBridgeManager:
                 "⚠️ 尚未授权辅助通话 TG 小号（私聊 Bot 发送 <code>/login relay</code> 配置后，"
                 "微信来电将直接触发手机原生电话响铃）。"
             )
-        await self._send_or_update_card(sess, headline="收到微信单聊来电", detail=detail)
+        await self._send_or_update_card(sess, headline="🟡 正在响铃", detail=detail)
 
     async def on_call_updated(self, data: dict[str, Any]) -> None:
         """Handle `call.updated` SSE event from `wechatd`."""
@@ -2402,6 +2575,8 @@ class CallBridgeManager:
                 sess.video_quality, sess.video_width, sess.video_height, sess.video_fps = qname, vw, vh, vfps
             if new_state == "connected" and sess.connected_at is None:
                 sess.connected_at = time.monotonic()
+                if sess.connected_wall_ts is None:
+                    sess.connected_wall_ts = time.time()
 
             if new_state == "connected":
                 should_update_card = True
@@ -2416,9 +2591,9 @@ class CallBridgeManager:
             await self._downgrade_tg_leg_to_voice(sess)
         if should_update_card and not sess.closing:
             headline = (
-                "微信单聊通话中"
+                "🟢 通话中"
                 if sess.wx_state == "connected"
-                else ("收到微信单聊来电" if sess.wx_state == "ringing_in" else "正在等待对方接听...")
+                else ("🟡 正在响铃" if sess.wx_state == "ringing_in" else "🟡 正在等待对方接听...")
             )
             await self._send_or_update_card(sess, headline=headline, detail=cam_note)
 
@@ -2540,7 +2715,7 @@ class CallBridgeManager:
 
         await self._send_or_update_card(
             sess,
-            headline="正在呼叫你的 Telegram...",
+            headline="🟡 正在呼叫你的 Telegram...",
             detail="📲 请先接听辅助号打来的 Telegram 原生电话，接通后将立即为你拨打微信好友。",
         )
         return {"ok": True, "call_id": sess.call_id}
@@ -2663,7 +2838,7 @@ class CallBridgeManager:
                     sess.pending_mute_sync = False
             await self._send_or_update_card(
                 sess,
-                headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+                headline="🟢 通话中" if sess.wx_state == "connected" else "🟡 正在等待对方接听...",
             )
             return {"toast": "🔇 已静音麦克风" if target_mute else "🔊 已取消静音", "alert": False}
 
@@ -2690,7 +2865,7 @@ class CallBridgeManager:
                     sess.pending_camera_sync = False
             await self._send_or_update_card(
                 sess,
-                headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+                headline="🟢 通话中" if sess.wx_state == "connected" else "🟡 正在等待对方接听...",
             )
             return {"toast": "📷 已开启己方画面" if target_cam else "📷 已关闭己方画面", "alert": False}
 
@@ -2713,7 +2888,7 @@ class CallBridgeManager:
             await self._downgrade_tg_leg_to_voice(sess)
             await self._send_or_update_card(
                 sess,
-                headline="微信单聊通话中" if sess.wx_state == "connected" else "正在等待对方接听...",
+                headline="🟢 通话中" if sess.wx_state == "connected" else "🟡 正在等待对方接听...",
             )
             return {"toast": "📞 已切换为语音通话", "alert": False}
 

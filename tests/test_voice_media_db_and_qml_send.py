@@ -858,7 +858,7 @@ async def test_e2e_bidirectional_voice_bridge_media_db_to_tg_opus_and_tg_to_qml_
             assert len(bot.sent_files) == 1
             assert bot.sent_files[0]["voice_note"] is True
             assert bot.sent_files[0]["name"] == "voice.ogg"
-            assert "📱 我 (手机端)" in (bot.sent_files[0].get("caption") or "")
+            assert (bot.sent_files[0].get("caption") or "").startswith("<b>我 (手机端)</b>")
             assert not any("音频未落盘" in m["text"] for m in bot.sent_messages)
 
             # 2. Outgoing Telegram voice note -> recorded natively in WeChat (zero `voice.m4a` paste!)

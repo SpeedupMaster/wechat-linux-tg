@@ -3165,7 +3165,7 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
         )
         assert not bot.sent_messages and not bot.sent_files
 
-        # 1. VoIP video call (`call`)
+        # 1. VoIP video call (`call`) -> standalone 1-on-1 call record uses blockquote card
         await core.handle_event(
             {
                 "id": 2,
@@ -3174,12 +3174,18 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
                     "msg_uid": "m_call_1",
                     "thread_id": "wxid_alice",
                     "svr_id": "sv_call_1",
+                    "create_time": 1798705695,  # 2026-12-31 16:28:15 CST; minus 8m15s => 16:20 CST
                     "msg_type": "call",
                     "call": {"media": "video", "text": "通话时长 08:15"},
                 },
             }
         )
-        assert "📹 <b>视频通话</b>：通话时长 08:15" in bot.sent_messages[-1]["text"]
+        assert bot.sent_messages[-1]["text"] == (
+            "📹 <b>微信视频来电</b>\n"
+            "<blockquote>来电人：<b>Alice</b>\n"
+            "状态：⚪ 通话已结束\n"
+            "时长：<b>8:15</b>（<code>16:20</code> 接通）</blockquote>"
+        )
 
         # 2. Channels post (`channels` with cover photo) & Channels Live (`channels_live`)
         await core.handle_event(

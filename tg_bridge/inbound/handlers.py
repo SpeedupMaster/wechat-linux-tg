@@ -519,7 +519,7 @@ async def _handle_location(core: BridgeCore, ctx: InboundMessageContext) -> None
     )
     if lat is not None and lng is not None:
         if ctx.is_sender:
-            sender_prefix = "📱 我: "
+            sender_prefix = "我: "
         elif ctx.mentioned_me:
             sender_prefix = f"🔔@我 · {ctx.sender_name or '群成员'}: "
         elif ctx.is_group and ctx.sender_name:
@@ -885,18 +885,25 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
         core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
 
 
+def _resolve_direct_call_peer_name(core: BridgeCore, ctx: InboundMessageContext) -> str:
+    fallback = "" if ctx.is_sender else (ctx.sender_name or "")
+    disp = core.contact_display_name(ctx.thread_id, fallback=fallback).strip()
+    if disp and disp != ctx.thread_id:
+        return disp
+    stored = (core.store.thread_title(ctx.thread_id) or core.store.topic_title(ctx.thread_id) or "").strip()
+    if stored and stored != ctx.thread_id:
+        return stored
+    if fallback and fallback != ctx.thread_id:
+        return fallback
+    return disp or ctx.thread_id or "微信好友"
+
+
 async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
     if not ctx.is_group and await core.calls.try_merge_call_record(ctx.data):
         return
 
     call_info = ctx.data.get("call") if isinstance(ctx.data.get("call"), dict) else {"text": ctx.text}
-    rendered = format_call_record(
-        call_info,
-        sender_name=ctx.sender_name,
-        is_group=ctx.is_group,
-        is_sender=ctx.is_sender,
-        mentioned_me=ctx.mentioned_me,
-    )
+    create_time = int(ctx.data.get("create_time") or 0)
     is_direct_peer = bool(
         not ctx.is_group
         and ctx.thread_id
@@ -904,7 +911,11 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
         and not ctx.thread_id.startswith("gh_")
     )
     media = "video" if str(call_info.get("media") or "") == "video" else "voice"
-    peer = core.contact_display_name(ctx.thread_id) if ctx.is_sender else (ctx.sender_name or core.contact_display_name(ctx.thread_id))
+    peer = (
+        _resolve_direct_call_peer_name(core, ctx)
+        if is_direct_peer
+        else (ctx.sender_name or core.contact_display_name(ctx.thread_id))
+    )
 
     dial_buttons: list[list[Any]] | None = None
     if is_direct_peer and core.relay_ready:
@@ -917,8 +928,18 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
         btn_label = "📹 回拨视频" if media == "video" else "📞 回拨语音"
         dial_buttons = [[Button.inline(btn_label, cb)]]
 
+    if is_direct_peer:
+        base_card_html = core.calls.render_call_record_card(
+            peer,
+            call_info,
+            is_outgoing=ctx.is_sender,
+            create_time=create_time,
+        )
+    else:
+        base_card_html = ""
+
     if ctx.is_sender and is_direct_peer and core._can_send_as_user(need_file=False):
-        card_html = core.calls.render_outgoing_call_record_card(peer, call_info)
+        card_html = base_card_html
         if ctx.quote and not ctx.quote_mapped:
             card_html = f"{format_quote_blockquote(ctx.quote)}{card_html}"
         silent = bool(ctx.send_kw.get("silent", False))
@@ -959,6 +980,24 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
                 snippet_text=str(call_info.get("text") or "[通话]"),
             )
             return
+
+    if is_direct_peer:
+        hdr = format_sender_header(
+            ctx.sender_name,
+            is_group=False,
+            is_sender=ctx.is_sender,
+            mentioned_me=ctx.mentioned_me,
+        )
+        quote_prefix = format_quote_blockquote(ctx.quote) if (ctx.quote and not ctx.quote_mapped) else ""
+        rendered = f"{hdr}{quote_prefix}{base_card_html}"
+    else:
+        rendered = format_call_record(
+            call_info,
+            sender_name=ctx.sender_name,
+            is_group=ctx.is_group,
+            is_sender=ctx.is_sender,
+            mentioned_me=ctx.mentioned_me,
+        )
 
     if dial_buttons:
         ctx.send_kw["buttons"] = dial_buttons
