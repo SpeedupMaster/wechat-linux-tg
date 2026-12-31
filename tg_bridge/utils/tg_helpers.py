@@ -205,6 +205,41 @@ async def send_html_chunked(
     return first_sent
 
 
+def is_photo_rejected_error(exc: BaseException) -> bool:
+    """Return True when Telegram rejects an uploaded file as an inline Photo (dimensions/size/format)."""
+    cls_name = type(exc).__name__
+    if cls_name in {
+        "PhotoInvalidDimensionsError",
+        "PhotoSaveFileInvalidError",
+        "PhotoExtInvalidError",
+        "PhotoCropSizeSmallError",
+        "ImageProcessFailedError",
+    }:
+        return True
+    msg = str(getattr(exc, "message", "") or str(exc) or "").upper()
+    return any(
+        tok in msg
+        for tok in (
+            "PHOTO_INVALID_DIMENSIONS",
+            "PHOTO_SAVE_FILE_INVALID",
+            "PHOTO_EXT_INVALID",
+            "PHOTO_CROP_SIZE_SMALL",
+            "IMAGE_PROCESS_FAILED",
+        )
+    )
+
+
+def _rewind_file_arg(file_arg: Any) -> None:
+    items = file_arg if isinstance(file_arg, list) else (file_arg,)
+    for item in items:
+        seek_fn = getattr(item, "seek", None)
+        if callable(seek_fn):
+            try:
+                seek_fn(0)
+            except Exception:
+                pass
+
+
 async def send_media_with_safe_caption(
     bot: Any,
     chat_id: int,
@@ -220,15 +255,27 @@ async def send_media_with_safe_caption(
 
     When `caption` exceeds `max_caption_units`, sends the media with `short_header` (or no caption)
     and delivers the full HTML body as silent follow-up reply message(s) via `send_html_chunked`.
+    Automatically falls back to `force_document=True` if Telegram rejects an inline Photo upload.
     """
+
+    async def _send_with_photo_fallback(cap_val: str | None) -> Any:
+        try:
+            return await bot.send_file(chat_id, file_arg, caption=cap_val, **send_kw)
+        except Exception as exc:
+            if send_kw.get("force_document", False) or not is_photo_rejected_error(exc):
+                raise
+            _rewind_file_arg(file_arg)
+            fallback_kw = {**send_kw, "force_document": True}
+            return await bot.send_file(chat_id, file_arg, caption=cap_val, **fallback_kw)
+
     if not caption or utf16_len_of_html(caption) <= max_caption_units:
-        return await bot.send_file(chat_id, file_arg, caption=caption, **send_kw)
+        return await _send_with_photo_fallback(caption)
 
     safe_hdr = (short_header or "").strip() or None
     if safe_hdr and utf16_len_of_html(safe_hdr) > max_caption_units:
         safe_hdr = chunk_html_utf16(safe_hdr, max_units=max_caption_units)[0]
 
-    sent = await bot.send_file(chat_id, file_arg, caption=safe_hdr, **send_kw)
+    sent = await _send_with_photo_fallback(safe_hdr)
     primary = sent[0] if isinstance(sent, list) and sent else sent
     reply_id = getattr(primary, "id", None) or send_kw.get("reply_to")
 

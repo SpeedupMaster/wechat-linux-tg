@@ -11,7 +11,7 @@ from typing import Any
 
 from ..client import WeChatdError
 from ..formatting import format_sender_header
-from ..media import normalize_image_bytes_and_filename
+from ..media import normalize_image_bytes_and_filename, should_send_image_as_document
 from ..utils.tg_helpers import (
     is_topic_deleted_error,
     is_transient_error,
@@ -174,7 +174,7 @@ class InboundAlbumMixin:
                     tg_chat=tg_chat,
                     send_kw=send_kw,
                     fallback_label=fallback_label,
-                    force_document=(mtype in {"file", "image"}),
+                    force_document=(mtype == "file"),
                     quote_mapped=False,
                     mentioned_me=mentioned_me,
                 )
@@ -274,20 +274,22 @@ class InboundAlbumMixin:
                     send_kw["silent"] = True
 
                 target_chat = buf.tg_chat
-                doc_pairs = [
-                    (it, bio)
-                    for it, bio in landed
-                    if str(it.get("msg_type") or "").lower() in {"image", "file"}
-                ]
-                vid_pairs = [
-                    (it, bio)
-                    for it, bio in landed
-                    if str(it.get("msg_type") or "").lower() not in {"image", "file"}
-                ]
+                doc_pairs: list[tuple[dict[str, Any], io.BytesIO]] = []
+                media_pairs: list[tuple[dict[str, Any], io.BytesIO]] = []
+                for it, bio in landed:
+                    mtype_l = str(it.get("msg_type") or "").lower()
+                    if mtype_l == "file" or (
+                        mtype_l == "image"
+                        and await asyncio.to_thread(should_send_image_as_document, bio.getvalue())
+                    ):
+                        doc_pairs.append((it, bio))
+                    else:
+                        media_pairs.append((it, bio))
+
                 sub_batches: list[tuple[list[dict[str, Any]], list[io.BytesIO], bool]] = []
-                if doc_pairs and vid_pairs:
+                if media_pairs and doc_pairs:
+                    sub_batches.append(([it for it, _ in media_pairs], [b for _, b in media_pairs], False))
                     sub_batches.append(([it for it, _ in doc_pairs], [b for _, b in doc_pairs], True))
-                    sub_batches.append(([it for it, _ in vid_pairs], [b for _, b in vid_pairs], False))
                 elif doc_pairs:
                     sub_batches.append((valid_items, files, True))
                 else:

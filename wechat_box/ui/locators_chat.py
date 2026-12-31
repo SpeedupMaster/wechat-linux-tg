@@ -676,23 +676,97 @@ def is_media_preview_window_open(root: AtspiNode | None) -> bool:
 
 _PREVIEW_ORIGINAL_PRIMARY_HINTS: tuple[str, ...] = (
     "查看原图",
+    "查看原圖",
+    "檢視原圖",
     "view full image",
     "full image",
+    "view original image",
+    "view original",
     "original image",
+    "hd image",
     "原图",
+    "原圖",
 )
 _PREVIEW_ORIGINAL_SECONDARY_HINTS: tuple[str, ...] = (
     "下载",
+    "下載",
     "download",
+)
+_PREVIEW_ORIGINAL_STANDALONE_RE = re.compile(r"^(?:original|hd)(?:\s*[\(（][^\)）]*[\)）])?$", re.IGNORECASE)
+_PREVIEW_TOOLBAR_EXCLUDE_LABELS: frozenset[str] = frozenset(
+    {
+        "original image size",
+        "actual size",
+        "actual image size",
+        "1:1",
+        "实际大小",
+        "實際大小",
+        "原始大小",
+        "原始尺寸",
+        "原图大小",
+        "原圖大小",
+        "原图尺寸",
+        "原圖尺寸",
+        "pin",
+        "previous",
+        "next",
+        "preview",
+        "shrink",
+        "zoom",
+        "zoom in",
+        "zoom out",
+        "rotate",
+        "edit",
+        "translate",
+        "extract text",
+        "save",
+        "save as",
+        "另存为",
+        "另存為",
+        "保存",
+        "放大",
+        "缩小",
+        "旋转",
+        "编辑",
+        "翻译",
+        "提取文字",
+        "上一张",
+        "下一张",
+        "预览",
+        "缩略图",
+    }
 )
 _PREVIEW_BUTTON_PREFERRED_ROLES: frozenset[str] = frozenset(
     {"push button", "button", "toggle button", "tool button", "menu item", "icon", "link"}
 )
-_PREVIEW_BUTTON_FALLBACK_ROLES: frozenset[str] = frozenset({"label", "list item", "panel", "filler"})
+_PREVIEW_BUTTON_FALLBACK_ROLES: frozenset[str] = frozenset(
+    {"label", "static", "text", "list item", "panel", "filler"}
+)
+
+
+def _extract_preview_control_label(node: AtspiNode) -> str:
+    """Return a preview control's direct text/name, falling back to compact QML child static/label text."""
+    direct = (node.display_text or node.name).strip()
+    if direct:
+        return direct
+    if node.role not in (_PREVIEW_BUTTON_PREFERRED_ROLES | {"panel"}):
+        return ""
+    if node.has_bounds and (node.width > 360 or node.height > 80):
+        return ""
+    parts: list[str] = []
+    for child in node.iter_descendants(include_self=False):
+        if not child.is_visible or child.role not in {"label", "static", "text"}:
+            continue
+        ct = (child.display_text or child.name).strip()
+        if ct and len(ct) <= 40 and ct not in parts:
+            parts.append(ct)
+            if len(parts) >= 2:
+                break
+    return " ".join(parts)
 
 
 def find_media_preview_original_button(root: AtspiNode | None) -> AtspiNode | None:
-    """Locate the '查看原图' (e.g. '查看原图 (1.1M)') or '下载' control strictly inside the open preview window."""
+    """Locate the '查看原图' (e.g. '查看原图 (1.1M)' / 'Full image (158K)') or '下载' control inside the preview window."""
     preview_win = find_media_preview_window(root)
     if preview_win is None:
         return None
@@ -704,20 +778,44 @@ def find_media_preview_original_button(root: AtspiNode | None) -> AtspiNode | No
         if node.role not in _PREVIEW_BUTTON_PREFERRED_ROLES and node.role not in _PREVIEW_BUTTON_FALLBACK_ROLES:
             continue
         if node.role in {"panel", "filler"}:
-            if not node.has_bounds or node.width > 320 or node.height > 72:
+            if not node.has_bounds or node.width > 360 or node.height > 80:
                 continue
-        txt_l = node.display_text.strip().lower()
+        if node.has_bounds:
+            # Never match top X11 window-control exclusion zone (y < 36) or compact top-toolbar icon strip
+            if node.center[1] < 36:
+                continue
+            if (
+                preview_win.has_bounds
+                and preview_win.height >= 240
+                and (node.center[1] - preview_win.y) < 38
+                and node.width <= 44
+                and node.height <= 36
+            ):
+                continue
+
+        eff_label = _extract_preview_control_label(node)
+        txt_l = eff_label.strip().lower()
         name_l = node.name.strip().lower()
-        combined = f"{name_l} {txt_l}".strip()
+        combined = txt_l if (not name_l or name_l == txt_l) else f"{name_l} {txt_l}".strip()
         if not combined:
             continue
-        first_line = combined.splitlines()[0].strip()
-        if first_line in _WINDOW_CONTROL_LABELS or "另存为" in combined or "save as" in combined:
+        first_line = (txt_l or combined).splitlines()[0].strip()
+        if (
+            first_line in _WINDOW_CONTROL_LABELS
+            or first_line in _PREVIEW_TOOLBAR_EXCLUDE_LABELS
+            or "original image size" in combined
+            or "actual image size" in combined
+            or "另存为" in combined
+            or "另存為" in combined
+            or "save as" in combined
+        ):
             continue
 
         tier_score = 0
         if any(txt_l == h or name_l == h for h in _PREVIEW_ORIGINAL_PRIMARY_HINTS):
             tier_score = 300
+        elif _PREVIEW_ORIGINAL_STANDALONE_RE.match(first_line):
+            tier_score = 260
         elif any(h in combined for h in _PREVIEW_ORIGINAL_PRIMARY_HINTS):
             tier_score = 240
         elif any(txt_l == h or name_l == h for h in _PREVIEW_ORIGINAL_SECONDARY_HINTS):
@@ -745,16 +843,16 @@ def inspect_media_preview_controls(root: AtspiNode | None) -> list[str]:
     if preview_win is None:
         return []
     labels: list[str] = []
+    allowed_roles = _PREVIEW_BUTTON_PREFERRED_ROLES | {"label", "static", "text"}
     for node in preview_win.iter_descendants(include_self=False):
-        if not node.is_visible:
+        if not node.is_visible or node.role not in allowed_roles:
             continue
-        if node.role not in {"push button", "button", "toggle button", "tool button", "menu item", "icon"}:
-            continue
-        lbl = node.display_text.splitlines()[0].strip() if node.display_text else ""
-        if not lbl or len(lbl) > 24 or lbl in labels:
+        raw_lbl = _extract_preview_control_label(node)
+        lbl = raw_lbl.splitlines()[0].strip() if raw_lbl else ""
+        if not lbl or len(lbl) > 32 or lbl in labels:
             continue
         labels.append(lbl)
-        if len(labels) >= 12:
+        if len(labels) >= 28:
             break
     return labels
 
@@ -1889,7 +1987,7 @@ def find_context_menu_item(root: AtspiNode | None, labels: Sequence[str]) -> Ats
             for node in sr.iter_descendants():
                 if not node.is_visible:
                     continue
-                if node.role not in {"menu item", "push button", "button", "label", "list item"}:
+                if node.role not in {"menu item", "push button", "button", "label", "static", "text", "list item"}:
                     continue
                 txt = node.display_text.strip().lower()
                 name_l = node.name.strip().lower()

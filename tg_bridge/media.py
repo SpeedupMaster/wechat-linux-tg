@@ -1253,6 +1253,10 @@ def transcode_wxgf_to_png_or_gif(
         return f1.read_bytes(), "image/png"
 
 
+TELEGRAM_PHOTO_MAX_BYTES = 10_000_000
+TELEGRAM_PHOTO_MAX_ASPECT_RATIO = 20.0
+
+
 def normalize_image_bytes_and_filename(
     raw: bytes,
     mime: str,
@@ -1260,7 +1264,7 @@ def normalize_image_bytes_and_filename(
     *,
     ffmpeg_bin: str = "ffmpeg",
 ) -> tuple[bytes, str, str]:
-    """Decode proprietary WXGF if needed and align filename extension with raw image magic bytes."""
+    """Decode proprietary WXGF (and static WebP/BMP) so Telegram displays chat images inline as Photos."""
     mime_l = (mime or "").strip().lower()
     if (
         (len(raw) >= 4 and raw[:4] == b"wxgf")
@@ -1271,6 +1275,21 @@ def normalize_image_bytes_and_filename(
         conv = transcode_wxgf_to_png_or_gif(wxgf_payload, ffmpeg_bin=ffmpeg_bin)
         if conv is not None:
             raw, mime = conv
+
+    # Telethon `utils.is_image()` only treats `.png`/`.jpg`/`.jpeg` as inline Photos (`InputMediaUploadedPhoto`);
+    # convert static WebP/BMP chat images to PNG (and animated WebP to GIF) so they render inline instead of
+    # appearing as borderless stickers or `DOWNLOAD` file boxes.
+    if (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or raw.startswith(b"BM"):
+        with contextlib.suppress(Exception):
+            with Image.open(io.BytesIO(raw)) as img:
+                if getattr(img, "is_animated", False) and int(getattr(img, "n_frames", 1) or 1) > 1:
+                    raw = _animated_webp_to_gif_bytes(raw)
+                    mime = "image/gif"
+                else:
+                    out = io.BytesIO()
+                    img.save(out, format="PNG")
+                    raw = out.getvalue()
+                    mime = "image/png"
 
     detected_mime = mime or "image/jpeg"
     valid_exts: tuple[str, ...] = ()
@@ -1314,6 +1333,32 @@ def probe_image_dimensions(source: bytes | Path | None) -> tuple[int, int] | Non
             if w > 0 and h > 0:
                 return int(w), int(h)
     return None
+
+
+def should_send_image_as_document(
+    source: bytes | Path | None,
+    *,
+    byte_size: int = 0,
+) -> bool:
+    """Return True only when an image exceeds Telegram's inline Photo limits (`>10 MB` or `>20:1` aspect ratio)."""
+    sz = int(byte_size or 0)
+    if sz <= 0 and source is not None:
+        if isinstance(source, bytes):
+            sz = len(source)
+        else:
+            with contextlib.suppress(OSError):
+                sz = Path(source).stat().st_size
+    if sz > TELEGRAM_PHOTO_MAX_BYTES:
+        return True
+
+    dims = probe_image_dimensions(source)
+    if dims is not None:
+        w, h = dims
+        short_side = min(w, h)
+        long_side = max(w, h)
+        if short_side <= 0 or (long_side / float(short_side)) > TELEGRAM_PHOTO_MAX_ASPECT_RATIO:
+            return True
+    return False
 
 
 def format_human_bytes(num_bytes: int) -> str:

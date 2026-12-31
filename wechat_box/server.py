@@ -604,13 +604,13 @@ class WeChatdServer:
         already_ready = bool(trig.get("already_ready", False))
         ui_triggered = bool(trig.get("triggered", False))
         baseline_size = int(trig.get("baseline_size") or 0)
+        immediate_after_size = int(trig.get("immediate_after_size") or baseline_size)
         trigger_method = str(
             trig.get("trigger_method")
             or ("already_ready" if already_ready else ("context_menu_button" if ui_triggered else "none"))
         )
         button_clicked = bool(trig["button_clicked"]) if "button_clicked" in trig else ui_triggered
         immediate_changed = bool(trig.get("immediate_file_changed", False))
-        confirmed_download_start = button_clicked or immediate_changed
 
         accepts_require_original = False
         accepts_min_better = False
@@ -634,27 +634,40 @@ class WeChatdServer:
                 kw["min_better_than_size"] = baseline_size
             return kw
 
-        download_started = confirmed_download_start
+        download_started = button_clicked or immediate_changed
         untriggered_reason = ""
 
         if already_ready:
+            download_started = False
             info = await wait_fn(thread_id, **_make_wait_kw(0.0, req_orig=False))
-        elif confirmed_download_start:
+        elif button_clicked:
             info = await wait_fn(thread_id, **_make_wait_kw(wait_timeout, req_orig=True))
         else:
-            # No explicit download/"查看原图" button was matched: probe briefly (<=2.0s) for disk activity
-            # before committing to a long 45-120s wait so untriggered clicks never hang for two minutes!
+            # No explicit download/"查看原图" button was clicked: probe in short <=2.0s windows and keep
+            # waiting ONLY while bytes are actively growing on disk so a finished 0->attach preview fetch
+            # returns in ~2s instead of hanging for 45-120s!
+            prev_size = max(baseline_size, immediate_after_size)
             probe_timeout = min(wait_timeout, 2.0)
             info = await wait_fn(thread_id, **_make_wait_kw(probe_timeout, req_orig=True))
             landed_size = int((info or {}).get("size") or 0)
             landed_orig = bool((info or {}).get("is_original", False))
-            file_grew = landed_size > baseline_size
-            if landed_orig or file_grew:
-                download_started = True
-                if not landed_orig and wait_timeout > probe_timeout:
-                    rem_timeout = max(0.5, wait_timeout - (time.monotonic() - t_start))
-                    info = await wait_fn(thread_id, **_make_wait_kw(rem_timeout, req_orig=True))
-            else:
+
+            while (
+                not landed_orig
+                and landed_size > prev_size
+                and (time.monotonic() - t_start) < wait_timeout
+            ):
+                prev_size = landed_size
+                rem_budget = max(0.0, wait_timeout - (time.monotonic() - t_start))
+                if rem_budget <= 0:
+                    break
+                info = await wait_fn(thread_id, **_make_wait_kw(min(2.0, rem_budget), req_orig=True))
+                landed_size = int((info or {}).get("size") or 0)
+                landed_orig = bool((info or {}).get("is_original", False))
+
+            file_grew = landed_size > baseline_size or immediate_changed
+            download_started = landed_orig or file_grew
+            if not landed_orig:
                 untriggered_reason = (
                     "original_button_not_found"
                     if bool(trig.get("preview_opened", False))

@@ -73,6 +73,7 @@ from ..media import (
     probe_image_dimensions,
     probe_sticker_image,
     probe_webm_video_meta,
+    should_send_image_as_document,
     sniff_sticker_format,
 )
 from ..social import (
@@ -169,7 +170,7 @@ async def _handle_image(core: BridgeCore, ctx: InboundMessageContext) -> None:
         tg_chat=ctx.tg_chat,
         send_kw=ctx.send_kw,
         fallback_label="[图片]",
-        force_document=True,
+        force_document=False,
         quote_mapped=ctx.quote_mapped,
         mentioned_me=ctx.mentioned_me,
     )
@@ -1887,7 +1888,7 @@ class InboundHandlersMixin:
         orig_fname = str(media.get("filename") or f"{msg_uid or 'media'}.bin")
         fname = orig_fname
         msg_type = str(data.get("msg_type") or "file").lower()
-        if msg_type in {"file", "image"}:
+        if msg_type == "file":
             force_document = True
         base_caption = "\n".join(p for p in caption_parts if p)
 
@@ -1984,6 +1985,12 @@ class InboundHandlersMixin:
                     dl_mime,
                     fname,
                     ffmpeg_bin=self.ffmpeg_bin,
+                )
+
+            if msg_type == "image" and not used_thumb_fallback and (raw is not None or streamed_path is not None):
+                force_document = await asyncio.to_thread(
+                    should_send_image_as_document,
+                    streamed_path or raw,
                 )
 
             if raw is None and streamed_path is None and msg_uid and has_thumb:

@@ -3452,6 +3452,7 @@ class UIQueue:
 
             preview_root: AtspiNode | None = None
             orig_btn: AtspiNode | None = None
+            hovered_preview = False
             while True:
                 preview_root = await self._get_root()
                 self._guard_no_exit_confirm(preview_root)
@@ -3461,6 +3462,14 @@ class UIQueue:
                     orig_btn = find_media_preview_original_button(preview_root)
                     if orig_btn is not None:
                         break
+                    if not hovered_preview and preview_win.has_bounds:
+                        hovered_preview = True
+                        move_fn = getattr(self._x11, "move_mouse", None)
+                        if callable(move_fn):
+                            hx = preview_win.x + (preview_win.width // 2)
+                            hy = preview_win.y + int(preview_win.height * 0.82)
+                            with contextlib.suppress(Exception):
+                                await move_fn(hx, hy)
                 rem = deadline - time.monotonic()
                 if rem <= 0 or poll_step <= 0:
                     break
@@ -3473,10 +3482,14 @@ class UIQueue:
                 if orig_btn is not None and await self._click_node_or_coords(orig_btn):
                     button_clicked = True
                     trigger_method = "preview_original_button"
+                    raw_matched = (orig_btn.display_text or orig_btn.name).strip()
+                    if not raw_matched:
+                        for desc in orig_btn.iter_descendants(include_self=False):
+                            if desc.is_visible and (desc.display_text or desc.name).strip():
+                                raw_matched = (desc.display_text or desc.name).strip()
+                                break
                     matched_control = (
-                        orig_btn.display_text.splitlines()[0].strip()
-                        if orig_btn.display_text
-                        else orig_btn.role
+                        raw_matched.splitlines()[0].strip() if raw_matched else orig_btn.role
                     )[:32]
                     await self._settle(
                         min(max(self._switch_settle_sec, 0.30), 0.45) if self._switch_settle_sec > 0 else 0.0
@@ -3524,9 +3537,22 @@ class UIQueue:
             if msg_type == "image":
                 # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
                 await _open_preview_and_click_original()
-                if not preview_opened and not button_clicked:
+                if not button_clicked:
+                    if preview_opened and self._switch_settle_sec > 0:
+                        await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
                     await _try_context_menu_download(
-                        ("查看原图", "下载", "view full image", "original image", "download"),
+                        (
+                            "查看原图",
+                            "查看原圖",
+                            "原图",
+                            "下载",
+                            "view full image",
+                            "full image",
+                            "view original image",
+                            "view original",
+                            "original image",
+                            "download",
+                        ),
                         settle_after_dismiss=False,
                     )
             else:
@@ -3571,6 +3597,7 @@ class UIQueue:
             "trigger_method": trigger_method,
             "matched_control": matched_control,
             "immediate_file_changed": immediate_file_changed,
+            "immediate_after_size": after_size,
             "click_coords": list(coords),
             "locator": locator_kind,
             "msg_uid": str(meta.get("msg_uid") or clean_uid),

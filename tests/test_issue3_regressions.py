@@ -1569,7 +1569,7 @@ async def test_media_locator_prefers_attach_and_hd_over_cache_b_dat_regardless_o
 async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direct_file_to_wechat(
     tmp_path: Any,
 ) -> None:
-    """Bidirectional original images: WeChat->TG auto-fetches original & uses force_document=True; TG->WeChat pastes raw file."""
+    """Bidirectional original images: WeChat->TG auto-fetches original & displays inline Photo; TG->WeChat pastes raw file."""
     import io
 
     import httpx
@@ -1681,7 +1681,7 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
     wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_handler))
     core = BridgeCore(cfg, store, wechat, _BotStub(), None)
     try:
-        # 1. WeChat -> TG: Incoming image with only preview on disk auto-fetches original & sends with force_document=True!
+        # 1. WeChat -> TG: Incoming image with only preview on disk auto-fetches original & displays inline Photo!
         await core.handle_event(
             {
                 "id": 1,
@@ -1709,11 +1709,11 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
         )
         assert state["fetch_calls"] == 1
         assert len(sent_files) == 1
-        assert sent_files[0]["force_document"] is True
+        assert sent_files[0]["force_document"] is False
         assert sent_files[0]["raw"] == orig_jpg
         assert not sent_files[0].get("buttons")
 
-        # 2. Manual callback when WeChat still only has 229x500 preview: sends as force_document=True,
+        # 2. Manual callback when WeChat still only has 229x500 preview: sends inline Photo (force_document=False),
         #    reports "当前可用版本" + "229×500", and KEEPS retry button!
         core._remember_unlanded_media(
             -100777888,
@@ -1730,13 +1730,13 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
             msg_id=55,
         )
         assert cb_res["status"] == "delivered"
-        assert sent_files[-1]["force_document"] is True
+        assert sent_files[-1]["force_document"] is False
         assert sent_files[-1]["raw"] == preview_jpg
         assert "当前可用版本" in edited_msgs[-1]["text"]
         assert "229×500" in edited_msgs[-1]["text"]
         assert edited_msgs[-1].get("buttons") is not None
 
-        # 2b. WeChat -> TG multi-image album also auto-fetches & delivers uncompressed Document Album (force_document=True)
+        # 2b. WeChat -> TG multi-image album also auto-fetches & delivers inline Photo Album (force_document=False)
         core.config.album_window_sec = 5.0
         sent_files.clear()
         for idx, uid in enumerate(("wxid_alice:201", "wxid_alice:202"), start=10):
@@ -1765,7 +1765,7 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
         await core.flush_album("wxid_alice")
         assert len(sent_files) == 1
         assert sent_files[0]["count"] == 2
-        assert sent_files[0]["force_document"] is True
+        assert sent_files[0]["force_document"] is False
         assert sent_files[0]["raws"] == [orig_jpg, orig_jpg]
     finally:
         await core.stop()
@@ -2539,9 +2539,9 @@ async def test_untriggered_original_fetch_fails_fast_without_120s_hang_and_surfa
                     }
                 )
                 assert len(sent_files) == 1
-                # Delivered the 586,448 B 1280x1274 attach file as uncompressed document (NOT the 150x149 thumb!)
+                # Delivered the 586,448 B 1280x1274 attach file as inline Photo (NOT the 150x149 thumb!)
                 assert len(sent_files[0]["raw"]) == 586_448
-                assert sent_files[0]["force_document"] is True
+                assert sent_files[0]["force_document"] is False
                 assert sent_files[0].get("buttons") is not None
             finally:
                 await core_422.stop()

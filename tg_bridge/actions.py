@@ -28,12 +28,14 @@ from .media import (
     format_human_bytes,
     normalize_image_bytes_and_filename,
     probe_image_dimensions,
+    should_send_image_as_document,
 )
 from .sticker_packs import StickerPackError, parse_addsticker_args
 from .tgtransfer import upload_file_fast
 from .utils.tg_helpers import (
     chunk_text_utf16,
     extract_topic_and_reply,
+    is_photo_rejected_error,
     utf16_len_of_html,
 )
 
@@ -1082,10 +1084,21 @@ class ActionsMixin:
                     file_arg = io.BytesIO(raw_bytes)
                     file_arg.name = fname
 
+            if msg_type == "file":
+                force_doc = True
+            elif msg_type == "image":
+                force_doc = await asyncio.to_thread(
+                    should_send_image_as_document,
+                    streamed_path or raw_bytes,
+                    byte_size=actual_size,
+                )
+            else:
+                force_doc = False
+
             send_kw: dict[str, Any] = {
                 "reply_to": int(msg_id),
                 "parse_mode": "html",
-                "force_document": (msg_type in {"file", "image"}),
+                "force_document": force_doc,
             }
             if msg_type == "video":
                 send_kw["supports_streaming"] = True
@@ -1106,12 +1119,25 @@ class ActionsMixin:
                 cap_suffix = f"（当前可用版本：{detail_s}）" if detail_s else "（当前可用版本）"
                 file_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
 
-            sent = await self.bot.send_file(
-                int(chat_id),
-                file_arg,
-                caption=file_caption,
-                **send_kw,
-            )
+            try:
+                sent = await self.bot.send_file(
+                    int(chat_id),
+                    file_arg,
+                    caption=file_caption,
+                    **send_kw,
+                )
+            except Exception as exc:
+                if force_doc or not is_photo_rejected_error(exc):
+                    raise
+                if hasattr(file_arg, "seek"):
+                    with contextlib.suppress(Exception):
+                        file_arg.seek(0)
+                sent = await self.bot.send_file(
+                    int(chat_id),
+                    file_arg,
+                    caption=file_caption,
+                    **{**send_kw, "force_document": True},
+                )
             self._record_tg_msg(
                 sent,
                 tg_chat=int(chat_id),
