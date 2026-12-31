@@ -588,6 +588,15 @@ class UIQueue:
         self._guard_no_exit_confirm(effective_root)
         win_type = classify_ui_window_context(effective_root)
         if win_type in allowed_contexts:
+            if win_type == "media_preview_window":
+                x11_wins = await self._list_visible_x11_windows()
+                if x11_wins and len(x11_wins) <= 1:
+                    logger.info(
+                        "UI key skipped: key=Escape reason=%s window_type=%s (sole_x11_window)",
+                        reason,
+                        win_type,
+                    )
+                    return False
             logger.info("UI key action: key=Escape reason=%s window_type=%s", reason, win_type)
             await self._x11.key_press("Escape")
             return True
@@ -3168,6 +3177,8 @@ class UIQueue:
                     if pt is not None:
                         await self._x11.click(pt[0], pt[1])
         elif norm_action in {"answer", "reject", "hangup"}:
+            if norm_action in {"hangup", "reject"} and snap.state == "idle" and eff_bounds is None:
+                return {"ok": True, "action": norm_action, "via": "already_idle"}
             pt = await _locate_pillow_action_pt()
             if pt is not None:
                 await self._x11.click(pt[0], pt[1])
@@ -4169,9 +4180,40 @@ class UIQueue:
                             title,
                             closed,
                         )
-            if closed_any and self._switch_settle_sec > 0:
-                await self._settle(min(0.18, self._switch_settle_sec))
-            if x11_wins_checked:
+            if closed_any and x11_wins_checked:
+                poll_step = min(0.15, self._switch_settle_sec) if self._switch_settle_sec > 0 else 0.0
+                retried_wids: set[str] = set()
+                for poll_idx in range(8):
+                    if poll_step > 0:
+                        await self._settle(poll_step)
+                    rem_wins = await self._list_visible_x11_windows()
+                    remaining_targets = [
+                        (wid, str(meta[0] if isinstance(meta, tuple) and meta else "").strip())
+                        for wid, meta in rem_wins.items()
+                        if _is_target_viewer(
+                            wid,
+                            str(meta[0] if isinstance(meta, tuple) and meta else "").strip().lower(),
+                        )
+                    ]
+                    if not remaining_targets:
+                        extra_still_open = False
+                        break
+                    extra_still_open = True
+                    if poll_idx == 3:
+                        for wid, title in remaining_targets:
+                            if wid in retried_wids:
+                                continue
+                            retried_wids.add(wid)
+                            with contextlib.suppress(Exception):
+                                closed = await close_fn(wid)
+                                logger.info(
+                                    "Retried closing %s X11 window: wid=%s title=%r closed=%s",
+                                    log_label,
+                                    wid,
+                                    title,
+                                    closed,
+                                )
+            elif x11_wins_checked:
                 rem_wins = await self._list_visible_x11_windows()
                 for wid, meta in rem_wins.items():
                     title_low = str(meta[0] if isinstance(meta, tuple) and meta else "").strip().lower()
@@ -4179,9 +4221,9 @@ class UIQueue:
                         extra_still_open = True
                         break
 
-        # Never send Escape once X11 confirms no extra viewer window remains mapped: a stale AT-SPI
-        # closing window entry would deliver Escape straight to main WeChat and trigger "Log out?".
-        if not x11_wins_checked or extra_still_open:
+        # Never send untargeted global Escape once X11 windowclose was delivered or no extra viewer remains mapped:
+        # a slow-unmapping WeChatAppEx window or stale AT-SPI node delivers Escape straight to main Weixin ("Log out?").
+        if not x11_wins_checked or (extra_still_open and not closed_any):
             with contextlib.suppress(Exception):
                 await self._dismiss_overlay_escape(
                     reason=escape_reason,

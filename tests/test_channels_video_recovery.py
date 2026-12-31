@@ -1948,6 +1948,46 @@ async def test_close_channels_viewer_skips_escape_when_x11_already_closed_popup_
         await ui._close_chat_history_viewer_windows(before_wins)
         assert "6291557" in x11.closed_wids
         assert "Escape" not in x11.keys
+
+        # Slow-unmapping WeChatAppEx viewer (still visible on first list_visible_windows check after windowclose):
+        # must poll/wait rather than leaking Escape into main Weixin and popping up "Log out?".
+        x11.keys.clear()
+        x11.closed_wids.clear()
+        slow_checks = {"remaining": 2}
+        orig_list = x11.list_visible_windows
+        orig_close = x11.close_window
+
+        async def _slow_close(wid: str) -> bool:
+            x11.closed_wids.append(wid)
+            # Simulate WeChatAppEx taking >180ms to unmap after WM_DELETE_WINDOW
+            return True
+
+        async def _slow_list() -> dict[str, tuple[str, tuple[int, int, int, int]]]:
+            if "8388627" in x11.visible_windows and "8388627" in x11.closed_wids:
+                if slow_checks["remaining"] > 0:
+                    slow_checks["remaining"] -= 1
+                else:
+                    x11.visible_windows.pop("8388627", None)
+            return await orig_list()
+
+        x11.visible_windows = {"6291470": "Weixin", "8388627": "WeChat"}
+        x11.close_window = _slow_close  # type: ignore[method-assign]
+        x11.list_visible_windows = _slow_list  # type: ignore[method-assign]
+        await ui._close_channels_viewer_windows(before_wins)
+        assert "8388627" in x11.closed_wids
+        assert "Escape" not in x11.keys, "Slow-closing WeChatAppEx window must NEVER leak Escape to main Weixin!"
+
+        # Direct _dismiss_overlay_escape with media_preview_window when X11 has only the sole main window: must skip Escape!
+        x11.list_visible_windows = orig_list  # type: ignore[method-assign]
+        x11.close_window = orig_close  # type: ignore[method-assign]
+        x11.visible_windows = {"6291470": "Weixin"}
+        dismissed = await ui._dismiss_overlay_escape(
+            reason="close_media_preview_window",
+            allowed_contexts=frozenset({"media_preview_window"}),
+            refresh_root=True,
+        )
+        assert dismissed is False
+        assert "Escape" not in x11.keys
     finally:
         await watcher.stop()
         pool.close()
