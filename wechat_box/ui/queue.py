@@ -67,6 +67,7 @@ from wechat_box.ui.locators_chat import (
     find_search_candidates,
     find_search_input,
     find_send_button,
+    find_visible_chat_row_for_targets,
     find_visible_session_item,
     find_voice_button,
     find_voice_message_bubble,
@@ -5635,13 +5636,32 @@ class UIQueue:
 
         sent_ok = False
         try:
-            # 1. Locate newest target message bubble as anchor (closest to bottom of viewport)
+            # 1. Locate an anchor message bubble in the source chat.
+            # Prefer directly matching any currently visible target row (works reliably for text,
+            # stickers, and media regardless of bottom-anchored `total_offset`). For `mode='combine'`,
+            # if all targets are scrolled above the current viewport, bootstrap multi-select mode from
+            # the bottom-most visible message row and immediately uncheck it after entering multi-select.
             anchor = targets[-1]
             anchor_hint = str(anchor.get("text") or anchor.get("channels_title") or anchor.get("filename") or "").strip()
             coords: tuple[int, int] | None = None
+            anchor_row: AtspiNode | None = None
+            anchor_is_outbound = bool(anchor.get("is_outbound"))
+            bootstrap_non_target_anchor = False
             viewport = detect_messages_viewport_bounds(root)
 
-            for scroll_try in range(5):
+            visible_rows = list_chat_message_rows(root)
+            direct_hit = find_visible_chat_row_for_targets(visible_rows, targets, self_nickname=self_nick)
+            if direct_hit is not None:
+                anchor_row, matched_tgt = direct_hit
+                anchor_is_outbound = bool(matched_tgt.get("is_outbound"))
+                coords = compute_row_bubble_anchor(
+                    anchor_row.bounds,
+                    is_outbound=anchor_is_outbound,
+                    is_group=src_is_group,
+                    pane_bounds=viewport,
+                )
+
+            if coords is None:
                 _bubble, coords, _kind, viewport = await self._locate_chat_bubble_with_diag(
                     root,
                     is_outbound=bool(anchor.get("is_outbound")),
@@ -5651,15 +5671,46 @@ class UIQueue:
                     msg_type=str(anchor.get("msg_type") or ""),
                     is_group=src_is_group,
                 )
-                if coords is not None:
-                    break
-                if scroll_try >= 4:
-                    break
-                vp_cx = (viewport[0] + viewport[2]) // 2
-                vp_cy = (viewport[1] + viewport[3]) // 2
-                await self._x11.click(vp_cx, vp_cy, button=4, clicks=5)
-                await self._settle(min(self._switch_settle_sec, 0.15))
-                root = await self._require_root()
+
+            if coords is None and mode == "combine" and visible_rows:
+                anchor_row = visible_rows[-1]
+                bootstrap_non_target_anchor = True
+                row_lbl_l = (anchor_row.display_text or anchor_row.name).strip().lower()
+                anchor_is_outbound = bool(self_nick and row_lbl_l.startswith(self_nick.lower()))
+                coords = compute_row_bubble_anchor(
+                    anchor_row.bounds,
+                    is_outbound=anchor_is_outbound,
+                    is_group=src_is_group,
+                    pane_bounds=viewport,
+                )
+
+            if coords is None:
+                for scroll_try in range(6):
+                    vp_cx = (viewport[0] + viewport[2]) // 2
+                    vp_cy = (viewport[1] + viewport[3]) // 2
+                    await self._x11.click(vp_cx, vp_cy, button=4, clicks=5)
+                    await self._settle(min(self._switch_settle_sec, 0.15))
+                    root = await self._require_root()
+                    viewport = detect_messages_viewport_bounds(root)
+                    scrolled_rows = list_chat_message_rows(root)
+                    hit = find_visible_chat_row_for_targets(
+                        scrolled_rows,
+                        targets,
+                        self_nickname=self_nick,
+                        at_bottom=False,
+                    )
+                    if hit is not None:
+                        anchor_row, matched_tgt = hit
+                        anchor_is_outbound = bool(matched_tgt.get("is_outbound"))
+                        coords = compute_row_bubble_anchor(
+                            anchor_row.bounds,
+                            is_outbound=anchor_is_outbound,
+                            is_group=src_is_group,
+                            pane_bounds=viewport,
+                        )
+                        break
+                    if scroll_try >= 5:
+                        break
 
             if coords is None:
                 raise UIQueueError("forward_out_of_view", f"Could not locate anchor message in {src_thread_id}")
@@ -5668,23 +5719,45 @@ class UIQueue:
             if voip_bounds is not None and is_point_occluded(coords, voip_bounds):
                 raise UIQueueError("forward_ui_failed", "Anchor message bubble is occluded by active VoIP window")
 
-            # 2. Right-click anchor -> open context menu
-            await self._x11.click(coords[0], coords[1], button=3)
-            await self._settle(max(self._switch_settle_sec, 0.08) if self._switch_settle_sec > 0 else 0.0)
-            menu_root = await self._require_root()
+            # 2. Right-click anchor -> open context menu (for row-based anchors, retry opposite horizontal side once)
+            click_candidates: list[tuple[int, int]] = [coords]
+            if anchor_row is not None and anchor_row.has_bounds:
+                alt_pt = compute_row_bubble_anchor(
+                    anchor_row.bounds,
+                    is_outbound=not anchor_is_outbound,
+                    is_group=src_is_group,
+                    pane_bounds=viewport,
+                )
+                if alt_pt != coords and (voip_bounds is None or not is_point_occluded(alt_pt, voip_bounds)):
+                    click_candidates.append(alt_pt)
+
+            want_labels = self._NATIVE_FWD_MENU_SINGLE_LABELS if mode == "single" else self._NATIVE_FWD_MENU_SELECT_LABELS
+            menu_item: AtspiNode | None = None
+            for cand_idx, cand_pt in enumerate(click_candidates):
+                await self._x11.click(cand_pt[0], cand_pt[1], button=3)
+                await self._settle(max(self._switch_settle_sec, 0.08) if self._switch_settle_sec > 0 else 0.0)
+                menu_root = await self._require_root()
+                menu_item = find_context_menu_item(menu_root, want_labels)
+                if menu_item is not None:
+                    break
+                if cand_idx + 1 < len(click_candidates) and is_context_menu_open(menu_root):
+                    await self._dismiss_overlay_escape(
+                        reason="retry_forward_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                    await self._settle(min(self._switch_settle_sec, 0.08))
 
             if mode == "single":
-                fwd_item = find_context_menu_item(menu_root, self._NATIVE_FWD_MENU_SINGLE_LABELS)
-                if fwd_item is None:
+                if menu_item is None:
                     raise UIQueueError("forward_ui_failed", "Context menu does not contain 'Forward...' / '转发'")
-                if not await self._click_node_or_coords(fwd_item):
+                if not await self._click_node_or_coords(menu_item):
                     raise UIQueueError("forward_ui_failed", "Failed clicking context menu 'Forward...'")
                 await self._settle(min(self._switch_settle_sec, 0.15))
             else:
-                sel_item = find_context_menu_item(menu_root, self._NATIVE_FWD_MENU_SELECT_LABELS)
-                if sel_item is None:
+                if menu_item is None:
                     raise UIQueueError("forward_ui_failed", "Context menu does not contain 'Select...' / '多选'")
-                if not await self._click_node_or_coords(sel_item):
+                if not await self._click_node_or_coords(menu_item):
                     raise UIQueueError("forward_ui_failed", "Failed clicking context menu 'Select...'")
                 await self._settle(min(self._switch_settle_sec, 0.15))
 
@@ -5693,19 +5766,58 @@ class UIQueue:
                 if not toolbar["active"] or toolbar["combine"] is None:
                     raise UIQueueError("forward_ui_failed", "Multi-select toolbar did not activate")
 
+                # If we entered multi-select by right-clicking a non-target bottom bootstrap row,
+                # uncheck that pre-selected row immediately before scanning for the real targets.
+                if bootstrap_non_target_anchor:
+                    pre_rows = list_multiselect_message_checkboxes(ms_root)
+                    for pre_node in pre_rows:
+                        if not is_node_checked(pre_node):
+                            continue
+                        un_pt = (min(pre_node.right - 10, pre_node.x + 24), pre_node.center[1])
+                        if voip_bounds is not None and is_point_occluded(un_pt, voip_bounds):
+                            alt_un = pick_unoccluded_click_point(pre_node.bounds, voip_bounds)
+                            if alt_un is not None:
+                                un_pt = alt_un
+                        await self._x11.click(un_pt[0], un_pt[1], button=1)
+                        await self._settle(min(self._switch_settle_sec, 0.08))
+
                 # 3. Check all requested target messages (scrolling upward if older rows are above viewport)
                 target_lids = {int(t["local_id"]) for t in targets}
+                text_target_lids = {
+                    int(t["local_id"])
+                    for t in targets
+                    if any(
+                        str(t.get(k) or "").strip() not in {"", "[图片]", "[动画表情]", "[视频]", "[文件]", "[语音]", "[链接]", "[聊天记录]"}
+                        for k in ("text", "channels_title", "filename")
+                    )
+                }
+                min_target_offset = min(int(t.get("total_offset") or 0) for t in targets)
                 checked_lids: set[int] = set()
                 last_sig: tuple[str, str, int] | None = None
                 stagnant_scrolls = 0
 
-                for _pass in range(14):
+                for pass_idx in range(14):
                     ms_root = await self._require_root()
                     rows = list_multiselect_message_checkboxes(ms_root)
                     if not rows:
                         raise UIQueueError("forward_ui_failed", "No multi-select message checkboxes visible")
 
-                    matched = match_multiselect_checkboxes(rows, targets, self_nickname=self_nick)
+                    matched = match_multiselect_checkboxes(
+                        rows,
+                        targets,
+                        self_nickname=self_nick,
+                        checked_lids=checked_lids,
+                    )
+                    # On the initial bottom viewport (pass 0), if every target is scrolled strictly above
+                    # the visible bottom rows (`min_target_offset >= len(rows)`) and no distinctive text
+                    # target is visible here, skip generic media-only matches so newer stickers/images
+                    # at the bottom are not mistaken for older scrolled-out targets.
+                    if (
+                        pass_idx == 0
+                        and min_target_offset >= len(rows)
+                        and not (set(matched.keys()) & text_target_lids)
+                    ):
+                        matched = {}
                     for lid, row_node in matched.items():
                         if is_node_checked(row_node):
                             checked_lids.add(lid)
@@ -5734,6 +5846,7 @@ class UIQueue:
                                 verify_rows,
                                 targets,
                                 self_nickname=self_nick,
+                                checked_lids=checked_lids | {lid},
                             )
                             v_node = verify_matched.get(lid)
                             if v_node is not None and is_node_checked(v_node):

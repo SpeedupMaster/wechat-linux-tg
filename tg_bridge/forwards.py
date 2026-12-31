@@ -1111,24 +1111,50 @@ class ForwardAggregator:
         raw_msg_ids_to_delete: list[int],
         wx_uid: str,
         wx_svr: str,
+        native_ch_payload: dict[str, Any] | None = None,
     ) -> Any | None:
         """Replace raw TG forwarded messages with one right-aligned WeChat-style merged chat-history card."""
         if not self.core.config.render_image_cards or not self.core._can_send_as_user(need_file=True):
             return None
 
-        clean_title = convert_wechat_emojis(title.lstrip("📋 ").strip() or "聊天记录")
-        items: list[dict[str, Any]] = []
-        preview_lines: list[str] = []
-        for entry in merged_entries:
-            who = str(entry.get("sender") or "转发").strip() or "转发"
-            ts = int(entry.get("ts") or 0)
-            t_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts > 0 else ""
-            body = convert_wechat_emojis(str(entry.get("body") or "[消息]").strip() or "[消息]")
-            items.append({"sender": who, "time": t_str, "content": body})
-            if len(preview_lines) < 6:
-                preview_lines.append(f"{who}: {body}" if who else body)
+        use_native = (
+            isinstance(native_ch_payload, dict)
+            and isinstance(native_ch_payload.get("items"), list)
+            and bool(native_ch_payload.get("items"))
+        )
+        if use_native and native_ch_payload is not None:
+            clean_title = convert_wechat_emojis(str(native_ch_payload.get("title") or title or "聊天记录").strip())
+            items = list(native_ch_payload["items"])
+            preview_lines = []
+            for it in items[:6]:
+                if isinstance(it, dict):
+                    who = str(it.get("sender") or "").strip()
+                    body = convert_wechat_emojis(str(it.get("content") or "").strip())
+                    line = f"{who}: {body}" if (who and body) else (body or who)
+                    if line:
+                        preview_lines.append(line)
+            ch_payload = dict(native_ch_payload)
+        else:
+            clean_title = convert_wechat_emojis(title.lstrip("📋 ").strip() or "聊天记录")
+            items = []
+            preview_lines = []
+            for entry in merged_entries:
+                who = str(entry.get("sender") or "转发").strip() or "转发"
+                ts = int(entry.get("ts") or 0)
+                t_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts > 0 else ""
+                body = convert_wechat_emojis(str(entry.get("body") or "[消息]").strip() or "[消息]")
+                item_obj: dict[str, Any] = {"sender": who, "time": t_str, "content": body}
+                if ts > 0:
+                    item_obj["timestamp"] = ts
+                for extra_k in ("sender_id", "avatar_url", "type", "md5", "from_svr_id"):
+                    extra_v = str(entry.get(extra_k) or "").strip()
+                    if extra_v:
+                        item_obj[extra_k] = extra_v
+                items.append(item_obj)
+                if len(preview_lines) < 6:
+                    preview_lines.append(f"{who}: {body}" if who else body)
 
-        ch_payload = {"title": clean_title, "items": items}
+            ch_payload = {"title": clean_title, "items": items}
         hist_key = wx_uid or (f"{dest_tid}:{wx_svr}" if wx_svr else f"{dest_tid}:fwd:{int(time.time() * 1000)}")
         hid = self.core.store.history_id(
             hist_key,
@@ -1277,13 +1303,32 @@ class ForwardAggregator:
         img_idx = 0
         vid_idx = 0
 
+        self_wxid = str(getattr(getattr(self.core, "moments", None), "self_wxid", "") or "").strip()
+        contacts_map = getattr(self.core, "_contacts", None)
+        if not isinstance(contacts_map, dict):
+            contacts_map = {}
+
         for r in resolved_list:
             entry_obj: ForwardEntry = r["entry"]
+            w_item = r.get("wcdb_item") if isinstance(r.get("wcdb_item"), dict) else None
+            r_src_tid = str(r.get("src_thread") or "").strip()
+            r_sender_id = str((w_item or {}).get("sender_id") or "").strip()
+            if not r_sender_id:
+                if (w_item is not None and bool(w_item.get("is_sender"))) or str(r.get("sender") or "") == "我":
+                    r_sender_id = self_wxid
+                elif r_src_tid and not r_src_tid.endswith(("@chatroom", "@im.chatroom")):
+                    r_sender_id = r_src_tid
+            r_avatar_url = str((contacts_map.get(r_sender_id) or {}).get("avatar_url") or "").strip() if r_sender_id else ""
+            r_from_svr_id = str((w_item or {}).get("svr_id") or "").strip()
+            r_item_type = ""
+            r_md5 = ""
+
             if r["kind"] == "media" and r.get("media") is not None:
                 m = r["media"]
                 batch_media_items.append(m)
                 media_entry_refs.append(entry_obj)
                 mkind = m["kind"]
+                r_item_type = mkind
                 if mkind == "image":
                     img_idx += 1
                     anchor = f"[图片 {img_idx}]"
@@ -1292,6 +1337,10 @@ class ForwardAggregator:
                     anchor = f"[视频 {vid_idx}]"
                 elif mkind == "sticker":
                     anchor = "[动画表情]"
+                    r_md5 = (
+                        str(((w_item or {}).get("media") or {}).get("md5") or "").strip().lower()
+                        or hashlib.md5(m["data"]).hexdigest()
+                    )
                 else:
                     anchor = f"[文件: {m['filename']}]"
                 extra_txt = self.core._normalize_outgoing_text(str(r.get("text") or "").strip())
@@ -1301,6 +1350,10 @@ class ForwardAggregator:
                 else:
                     body_txt = anchor
             else:
+                if w_item is not None:
+                    r_item_type = str(w_item.get("msg_type") or "").strip().lower()
+                    if r_item_type == "sticker":
+                        r_md5 = str((w_item.get("media") or {}).get("md5") or "").strip().lower()
                 raw_t = self.core._normalize_outgoing_text(str(r.get("text") or "").strip())
                 if raw_t:
                     has_non_media_text = True
@@ -1309,8 +1362,13 @@ class ForwardAggregator:
             merged_entries.append(
                 {
                     "sender": r["sender"],
+                    "sender_id": r_sender_id,
+                    "avatar_url": r_avatar_url,
                     "ts": r["ts"],
                     "body": body_txt,
+                    "type": r_item_type,
+                    "md5": r_md5,
+                    "from_svr_id": r_from_svr_id,
                 }
             )
 
@@ -1366,6 +1424,17 @@ class ForwardAggregator:
                                 svr_id=n_svr,
                                 text=str(r.get("text") or ""),
                             )
+                        live_native_ch: dict[str, Any] | None = None
+                        if (n_uid or n_svr) and callable(getattr(self.core.wechat, "get_message_item", None)):
+                            with contextlib.suppress(Exception):
+                                live_msg = await self.core.wechat.get_message_item(
+                                    dest_tid,
+                                    msg_uid=n_uid,
+                                    svr_id=n_svr,
+                                )
+                                if isinstance(live_msg, dict) and isinstance(live_msg.get("chat_history"), dict):
+                                    if live_msg["chat_history"].get("items"):
+                                        live_native_ch = live_msg["chat_history"]
                         await self._repost_merged_forward_card_as_user(
                             dest_tid=dest_tid,
                             tg_chat=tg_chat,
@@ -1375,6 +1444,7 @@ class ForwardAggregator:
                             raw_msg_ids_to_delete=[r["entry"].tg_msg_id for r in resolved_list],
                             wx_uid=n_uid,
                             wx_svr=n_svr,
+                            native_ch_payload=live_native_ch,
                         )
                         return n_res
                 except TargetMismatchError:

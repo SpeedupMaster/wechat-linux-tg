@@ -1619,3 +1619,383 @@ async def test_forwards_caches_sticker_by_wcdb_md5_during_resolution(tmp_path) -
     assert res["kind"] == "media"
     assert core.sticker_cache.get_by_wechat_md5(md5) is not None
 
+
+@pytest.mark.asyncio
+async def test_native_combine_forward_bootstraps_from_visible_row_when_targets_scrolled_above_viewport() -> None:
+    """When all targets are scrolled above the current bottom viewport (e.g. newer messages arrived),
+    `forward_native(mode='combine')` must enter multi-select via a visible bottom row, UNCHECK that
+    non-target bootstrap row, scroll upward, check ONLY the real targets (including duplicate stickers),
+    and complete native `Combine and Forward` instead of failing with `Could not locate anchor message`.
+    """
+    from wechat_box.ui.queue import UIQueue
+
+    class _ScrolledForwardSM(_FakeForwardStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scroll_pages = 0
+            # Page 0 (bottom of chat): 3 newer non-target messages (NONE of our targets are here!)
+            self.bottom_rows = [
+                (201, "宝子 晚安", (301, 400, 978, 54)),
+                (202, "宝子 Animated Stickers", (301, 454, 978, 137)),
+                (203, "淡淡定定有钱剩 好滴", (301, 591, 978, 54)),
+            ]
+            # Page 1 (after scrolling up): our 4 real targets (including 2 Animated Stickers!)
+            self.older_rows = [
+                (101, "淡淡定定有钱剩 这么晚还打啥", (301, 200, 978, 54)),
+                (102, "宝子 Animated Stickers", (301, 254, 978, 137)),
+                (103, "淡淡定定有钱剩 睡觉觉", (301, 391, 978, 54)),
+                (104, "宝子 Animated Stickers", (301, 445, 978, 137)),
+            ]
+            self.rows_spec = list(self.bottom_rows)
+            self._prechecked_on_right_click: int | None = None
+            self.sent_checked_snapshot: set[int] = set()
+
+        def _apply_click(self, x: int, y: int, *, button: int = 1) -> None:
+            self.clicks.append((x, y, button))
+            if button == 4:
+                self.scroll_pages += 1
+                self.rows_spec = list(self.older_rows)
+                return
+            if button == 3 and self.stage == "chat":
+                self._prechecked_on_right_click = None
+                for lid, _lbl, (rx, ry, rw, rh) in self.rows_spec:
+                    if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                        self._prechecked_on_right_click = lid
+                        break
+                self.stage = "context_menu"
+                return
+            if button == 1 and self.stage == "context_menu":
+                if 345 <= y <= 395:
+                    self.stage = "multiselect"
+                    if self._prechecked_on_right_click is not None:
+                        self.checked_rows.add(self._prechecked_on_right_click)
+                    return
+            if button == 1 and self.stage == "multiselect":
+                for lid, _lbl, (rx, ry, rw, rh) in self.rows_spec:
+                    if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                        if lid in self.checked_rows:
+                            self.checked_rows.remove(lid)
+                        else:
+                            self.checked_rows.add(lid)
+                        return
+                if 620 <= x <= 715 and 1205 <= y <= 1290:
+                    self.sent_checked_snapshot = set(self.checked_rows)
+                    self.stage = "picker"
+                    return
+            super()._apply_click(x, y, button=button)
+
+        def click_node(self, node: AtspiNode) -> bool:
+            lbl = node.display_text.strip()
+            if lbl in ("Select...", "多选..."):
+                self.stage = "multiselect"
+                if self._prechecked_on_right_click is not None:
+                    self.checked_rows.add(self._prechecked_on_right_click)
+                return True
+            if lbl in ("Combine and Forward", "合并转发"):
+                self.sent_checked_snapshot = set(self.checked_rows)
+                self.stage = "picker"
+                return True
+            return super().click_node(node)
+
+    sm = _ScrolledForwardSM()
+    x11 = _FakeX11ForForward(sm)
+    watcher = _FakeWatcherForForward(
+        metas={
+            "wxid_baozi:101": {
+                "local_id": 101,
+                "svr_id": "1001",
+                "msg_uid": "wxid_baozi:101",
+                "msg_type": "text",
+                "is_outbound": True,
+                "sender_name": "淡淡定定有钱剩",
+                "text": "这么晚还打啥",
+                "side_offset": 6,
+                "total_offset": 13,
+            },
+            "wxid_baozi:102": {
+                "local_id": 102,
+                "svr_id": "1002",
+                "msg_uid": "wxid_baozi:102",
+                "msg_type": "sticker",
+                "is_outbound": False,
+                "sender_name": "宝子",
+                "text": "",
+                "side_offset": 5,
+                "total_offset": 12,
+            },
+            "wxid_baozi:103": {
+                "local_id": 103,
+                "svr_id": "1003",
+                "msg_uid": "wxid_baozi:103",
+                "msg_type": "text",
+                "is_outbound": True,
+                "sender_name": "淡淡定定有钱剩",
+                "text": "睡觉觉",
+                "side_offset": 4,
+                "total_offset": 11,
+            },
+            "wxid_baozi:104": {
+                "local_id": 104,
+                "svr_id": "1004",
+                "msg_uid": "wxid_baozi:104",
+                "msg_type": "sticker",
+                "is_outbound": False,
+                "sender_name": "宝子",
+                "text": "",
+                "side_offset": 3,
+                "total_offset": 10,
+            },
+        }
+    )
+    q = UIQueue(watcher=watcher, atspi=sm, x11=x11, switch_settle_sec=0.0, db_confirm_timeout=0.5)
+    res = await q.forward_native(
+        "wxid_baozi",
+        "filehelper",
+        [
+            {"msg_uid": "wxid_baozi:101", "svr_id": "1001"},
+            {"msg_uid": "wxid_baozi:102", "svr_id": "1002"},
+            {"msg_uid": "wxid_baozi:103", "svr_id": "1003"},
+            {"msg_uid": "wxid_baozi:104", "svr_id": "1004"},
+        ],
+        mode="combine",
+    )
+    assert res["ok"] is True
+    assert res["native"] is True
+    # Bootstrap bottom row (203) MUST have been unchecked, newer sticker (202) NOT falsely checked,
+    # and ONLY the 4 real targets checked when Combine and Forward was clicked!
+    assert sm.sent_checked_snapshot == {101, 102, 103, 104}
+    assert sm.send_clicked is True
+
+
+@pytest.mark.asyncio
+async def test_forwards_option_b_preserves_sender_id_and_sticker_metadata_for_history_web(tmp_path) -> None:
+    """When native forward falls back to Option B, synthetic `source_json` must still carry
+    `sender_id`, `type`, `md5`, `from_svr_id`, `timestamp` so `/history/<hid>` resolves BOTH
+    avatars (even when two contacts share the name '宝子'!) AND renders stickers.
+    """
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import make_mocked_request
+
+    from tg_bridge.client import WeChatdError
+    from tg_bridge.forwards import ForwardAggregator, ForwardEntry
+    from tg_bridge.history_web import HistoryWebController
+    from tg_bridge.stickers import StickerDiskCache
+    from tg_bridge.webapp.auth import make_stable_handoff_ticket
+
+    md5 = "295e248ddaf1912fdfe0ebacf56c8789"
+    gif_stk = _make_gif_bytes()
+    avatar_png = _make_webp_bytes()
+
+    class _FakeWeChat:
+        def __init__(self) -> None:
+            self.sent_texts: list[str] = []
+
+        async def status(self) -> dict[str, object]:
+            return {"self_wxid": "wxid_self_me", "self_nickname": "淡淡定定有钱剩"}
+
+        async def avatar(self, wxid: str) -> bytes:
+            assert wxid in ("wxid_self_me", "wxid_baozi_1")
+            return avatar_png
+
+        async def get_message_item(self, tid: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, object]:
+            if tid == "filehelper":
+                return {"msg_uid": msg_uid, "svr_id": svr_id, "msg_type": "text", "text": "merged"}
+            if msg_uid == "wxid_baozi_1:10":
+                return {
+                    "msg_uid": "wxid_baozi_1:10",
+                    "svr_id": "9001",
+                    "msg_type": "text",
+                    "sender_id": "wxid_baozi_1",
+                    "sender_name": "宝子",
+                    "is_sender": False,
+                    "create_time": 1798730500,
+                    "text": "心情不好就打啊",
+                }
+            return {
+                "msg_uid": "wxid_baozi_1:11",
+                "svr_id": "9002",
+                "msg_type": "sticker",
+                "sender_id": "wxid_self_me",
+                "sender_name": "淡淡定定有钱剩",
+                "is_sender": True,
+                "create_time": 1798730520,
+                "media": {"md5": md5},
+            }
+
+        async def download_media(self, msg_uid: str, *, tier: str = "full") -> tuple[bytes, str]:
+            return b"\x22\x9f\x27\x21" * 16, "application/octet-stream"
+
+        async def forward_native(self, *args, **kwargs) -> dict[str, object]:
+            raise WeChatdError("simulated fallback", status_code=422, code="forward_out_of_view")
+
+        async def send_text(self, tid: str, text: str) -> dict[str, object]:
+            self.sent_texts.append(text)
+            return {"ok": True, "msg_uid": f"{tid}:80", "svr_id": "8800"}
+
+        async def send_media_batch(self, tid: str, items: list[dict[str, object]]) -> dict[str, object]:
+            return {"ok": True, "items": [{"msg_uid": f"{tid}:81", "svr_id": "8801"} for _ in items]}
+
+    wx = _FakeWeChat()
+    core = _FakeBridgeCoreForForwards(tmp_path, wechat=wx)
+    # Two contacts share the name '宝子' (mirrors real ECS state!)
+    core._contacts = {
+        "wxid_baozi_1": {"wxid": "wxid_baozi_1", "remark": "宝子", "nickname": "Bowie"},
+        "wxid_baozi_2": {"wxid": "wxid_baozi_2", "remark": "宝子", "nickname": "Bowie2"},
+    }
+    core.moments = SimpleNamespace(self_wxid="wxid_self_me", self_nickname="淡淡定定有钱剩")
+    core.sticker_cache = StickerDiskCache(tmp_path / "stk_opt_b")
+    core.config.render_image_cards = True
+    core.config.tg_bot_token = "tok-opt-b"
+    core._can_send_as_user = lambda need_file=False: True
+    core.reader = SimpleNamespace(enabled=False)
+
+    async def _noop_send_file(*args, **kwargs):
+        return SimpleNamespace(id=5555, date=None, media=None, message="")
+
+    core.user = SimpleNamespace(send_file=_noop_send_file)
+    core._send_as_user_guarded = lambda chat_id, fn, **kw: fn()
+    core._record_user_card_msg = lambda *a, **kw: None
+
+    agg = ForwardAggregator(core)  # type: ignore[arg-type]
+
+    async def _dl() -> bytes:
+        return gif_stk
+
+    e1 = ForwardEntry(
+        tg_msg_id=10,
+        side="bot",
+        msg=object(),
+        fwd_info={"date": 1798730500, "from_chat_id": -1001, "direct_msg_id": 10},
+        raw_text="心情不好就打啊",
+    )
+    e2 = ForwardEntry(
+        tg_msg_id=11,
+        side="user",
+        msg=object(),
+        fwd_info={"date": 1798730520, "from_chat_id": -1001, "direct_msg_id": 11},
+        raw_text="",
+        tg_media_kind="sticker",
+        tg_media_mime="image/gif",
+        download_fn=_dl,
+    )
+    core.store.map_message(-1001, "bot", 10, "wxid_baozi_1", "wxid_baozi_1:10", "9001")
+    core.store.map_message(-1001, "user", 11, "wxid_baozi_1", "wxid_baozi_1:11", "9002")
+
+    from tg_bridge.forwards import _ForwardBuffer
+
+    buf = _ForwardBuffer(tg_chat=-1009, tg_topic=0, thread_id="filehelper", started_at=0.0, items=[e1, e2])
+    await agg._flush_buffer(buf)
+
+    # Verify history record saved by `_repost_merged_forward_card_as_user` has rich sender_id & sticker metadata
+    hid = core.store.history_id("filehelper:80", "filehelper", "8800")
+    rec = core.store.get_history_record(hid)
+    assert rec is not None
+
+    ctrl = HistoryWebController(core)  # type: ignore[arg-type]
+    ticket = make_stable_handoff_ticket(f"h:{hid}", "tok-opt-b")
+    payload = await ctrl._build_payload(rec, ticket)
+    items = payload["items"]
+    assert len(items) == 2
+    # Both avatars MUST resolve (even with duplicate '宝子' in contacts!)
+    assert items[0]["avatarUrl"] != ""
+    assert items[1]["avatarUrl"] != ""
+    # Sticker item MUST have mediaUrl and serve the cached GIF!
+    assert items[1]["kind"] == "sticker"
+    assert items[1]["mediaUrl"] != ""
+    req = make_mocked_request(
+        "GET",
+        f"/history/{hid}/item/1/media?ticket={ticket}&variant=full",
+        match_info={"hid": hid, "item_id": "1"},
+    )
+    resp = await ctrl.handle_item_media(req)
+    assert resp.status == 200
+    assert bytes(resp.body or b"").startswith(b"GIF8")
+
+
+@pytest.mark.asyncio
+async def test_send_user_inline_card_survives_duplicate_query_and_retries_empty_result(tmp_path) -> None:
+    """`on_bot_inline_query` must not prematurely `.pop(tok)` (so duplicate/retried Telegram inline
+    queries still receive the card), and `_send_user_inline_card` must retry once on empty results.
+    """
+    from types import SimpleNamespace
+
+    from telethon import Button
+
+    from tg_bridge.store import Store
+    from tg_bridge.user_cards import UserCardsMixin
+
+    class _FakeInlineResult:
+        def __init__(self, tok: str) -> None:
+            self.tok = tok
+            self.clicked = False
+
+        async def click(self, chat_id: int, *, reply_to=None, silent=True):
+            self.clicked = True
+            return SimpleNamespace(id=7777)
+
+    class _FakeEvent:
+        def __init__(self, sender_id: int, text: str) -> None:
+            self.sender_id = sender_id
+            self.text = text
+            self.answered: list[list[object]] = []
+            self.builder = SimpleNamespace(photo=self._build_photo, article=self._build_article)
+
+        async def _build_photo(self, photo, **kw):
+            return ("photo_res", kw.get("id"))
+
+        async def _build_article(self, **kw):
+            return ("article_res", kw.get("id"))
+
+        async def answer(self, results, **kw):
+            self.answered.append(list(results))
+
+    class _Harness(UserCardsMixin):
+        def __init__(self) -> None:
+            self.store = Store(tmp_path / "ic.db")
+            self.store.owner = 12345
+            self._inline_cards: dict[str, dict[str, object]] = {}
+            self._inline_disabled_logged = False
+            self.user_ready = True
+            self.query_calls = 0
+            self.events: list[_FakeEvent] = []
+            self.user = SimpleNamespace(inline_query=self._inline_query)
+
+        async def _get_bot_username(self) -> str:
+            return "ZWeChat_bot"
+
+        async def _upload_bot_inline_photo(self, card_png: bytes, chat_id: int, *, file_name: str = "card.png"):
+            return "FAKE_INPUT_PHOTO"
+
+        async def _send_as_user_guarded(self, chat_id, fn, **kw):
+            return await fn()
+
+        async def _inline_query(self, bot_peer: str, tok: str, *, entity=None):
+            self.query_calls += 1
+            ev = _FakeEvent(12345, tok)
+            self.events.append(ev)
+            await self.on_bot_inline_query(ev)
+            # First query simulates Telegram dropping/returning empty even after bot answered!
+            if self.query_calls == 1:
+                return []
+            # Second query must STILL get the non-empty bot answer (token was NOT popped on query #1)!
+            return [_FakeInlineResult(tok)] if ev.answered and ev.answered[-1] else []
+
+    h = _Harness()
+    ok, msg = await h._send_user_inline_card(
+        -100999,
+        card_png=_make_webp_bytes(),
+        caption_html="",
+        buttons=[[Button.url("📜 查看聊天记录", "https://t.me/ZWeChat_bot/app?startapp=h_abc")]],
+        title="宝子的聊天记录",
+        reply_to=None,
+        silent=True,
+    )
+    assert ok is True
+    assert msg is not None and msg.id == 7777
+    assert h.query_calls == 2
+    assert len(h.events[1].answered[-1]) == 1
+    assert h._inline_cards == {}
+    h.store.close()
+
+

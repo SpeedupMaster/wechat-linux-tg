@@ -3418,13 +3418,24 @@ def _score_multiselect_row(
     mtype = str(target.get("msg_type") or "text").strip().lower()
     is_out = bool(target.get("is_outbound"))
     raw_sender = str(target.get("sender_name") or "").strip()
-    expected_sender = self_nickname_l if is_out else (_norm_ws_lower(raw_sender) if raw_sender not in ("我", "me") else self_nickname_l)
+    sender_candidates: list[str] = []
+    if is_out and self_nickname_l:
+        sender_candidates.append(self_nickname_l)
+    elif raw_sender:
+        ns = self_nickname_l if raw_sender in ("我", "me") else _norm_ws_lower(raw_sender)
+        if ns:
+            sender_candidates.append(ns)
+    raw_aliases = target.get("sender_aliases")
+    if isinstance(raw_aliases, (list, tuple, set)):
+        for a in raw_aliases:
+            na = _norm_ws_lower(str(a or ""))
+            if na and na not in sender_candidates:
+                sender_candidates.append(na)
 
-    sender_hit = False
-    if expected_sender:
-        sender_hit = row_text_l.startswith(expected_sender + " ") or row_text_l == expected_sender or (
-            len(expected_sender) >= 2 and expected_sender in row_text_l
-        )
+    sender_hit = any(
+        row_text_l.startswith(es + " ") or row_text_l == es or (len(es) >= 2 and es in row_text_l)
+        for es in sender_candidates
+    )
 
     text_hints: list[str] = []
     for key in ("text", "channels_title", "filename"):
@@ -3447,7 +3458,7 @@ def _score_multiselect_row(
         tokens = _MSG_CHECKBOX_MEDIA_TOKENS.get(mtype, ())
         for tok in tokens:
             if tok in row_text_l:
-                if expected_sender and not sender_hit:
+                if sender_candidates and not sender_hit:
                     # Reject another participant's sticker/image row when sender is known
                     return 0
                 best_score = 25 if sender_hit else 12
@@ -3456,11 +3467,53 @@ def _score_multiselect_row(
     return best_score
 
 
+def _target_has_distinctive_text(target: dict[str, Any]) -> bool:
+    for key in ("text", "channels_title", "filename"):
+        val = _norm_ws_lower(str(target.get(key) or ""))
+        if val and val not in {"[图片]", "[动画表情]", "[视频]", "[文件]", "[语音]", "[链接]", "[聊天记录]"}:
+            return True
+    return False
+
+
+def find_visible_chat_row_for_targets(
+    rows: Sequence[AtspiNode],
+    targets: Sequence[dict[str, Any]],
+    *,
+    self_nickname: str = "",
+    at_bottom: bool = True,
+) -> tuple[AtspiNode, dict[str, Any]] | None:
+    """Find the best visible `list item` message row matching any target (preferring text matches & newest rows).
+
+    When `at_bottom=True`, generic media-only targets (such as `Animated Stickers` with no text hint)
+    whose `total_offset >= len(rows)` are skipped so newer media rows at the bottom of the chat are
+    never misidentified as older scrolled-out targets.
+    """
+    if not rows or not targets:
+        return None
+    self_l = _norm_ws_lower(self_nickname)
+    row_texts = [_norm_ws_lower(" ".join(_collect_visible_texts(r)) or r.display_text or r.name) for r in rows]
+    num_rows = len(rows)
+    best: tuple[int, int, int, int, AtspiNode, dict[str, Any]] | None = None
+    for ti, tgt in enumerate(targets):
+        has_text = _target_has_distinctive_text(tgt)
+        if at_bottom and not has_text and int(tgt.get("total_offset") or 0) >= num_rows:
+            continue
+        for ri, row in enumerate(rows):
+            sc = _score_multiselect_row(row_texts[ri], tgt, self_nickname_l=self_l)
+            if sc <= 0:
+                continue
+            rank = (1 if has_text else 0, sc, ri, ti)
+            if best is None or rank > (best[0], best[1], best[2], best[3]):
+                best = (rank[0], rank[1], rank[2], rank[3], row, tgt)
+    return (best[4], best[5]) if best is not None else None
+
+
 def match_multiselect_checkboxes(
     rows: Sequence[AtspiNode],
     targets: Sequence[dict[str, Any]],
     *,
     self_nickname: str = "",
+    checked_lids: set[int] | frozenset[int] | None = None,
 ) -> dict[int, AtspiNode]:
     """Monotonically match chronological WCDB `targets` to top-to-bottom visible `[check box]` rows.
 
@@ -3471,13 +3524,23 @@ def match_multiselect_checkboxes(
 
     self_l = _norm_ws_lower(self_nickname)
     row_texts = [_norm_ws_lower(r.display_text or r.name) for r in rows]
+    row_checked = [is_node_checked(r) for r in rows]
+    known_checked = checked_lids or frozenset()
     num_t = len(targets)
     num_r = len(rows)
 
-    scores: list[list[int]] = [
-        [_score_multiselect_row(row_texts[ri], targets[ti], self_nickname_l=self_l) for ri in range(num_r)]
-        for ti in range(num_t)
-    ]
+    scores: list[list[int]] = []
+    for ti in range(num_t):
+        t_lid = int(targets[ti]["local_id"])
+        t_is_chk = t_lid in known_checked
+        row_scores: list[int] = []
+        for ri in range(num_r):
+            base_sc = _score_multiselect_row(row_texts[ri], targets[ti], self_nickname_l=self_l)
+            if base_sc > 0 and known_checked:
+                if t_is_chk == row_checked[ri]:
+                    base_sc += 40
+            row_scores.append(base_sc)
+        scores.append(row_scores)
 
     # DP over (target_index, row_index) -> (matched_count, total_score)
     # Choice at (ti, ri): skip target ti, skip row ri, or pair (ti, ri) when scores[ti][ri] > 0.
@@ -3666,6 +3729,7 @@ __all__ = [
     "find_search_candidates",
     "find_search_input",
     "find_send_button",
+    "find_visible_chat_row_for_targets",
     "find_visible_session_item",
     "find_voice_button",
     "find_voice_message_bubble",

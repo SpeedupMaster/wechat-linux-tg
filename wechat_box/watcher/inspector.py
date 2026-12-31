@@ -1308,14 +1308,31 @@ class MessageInspector:
 
         media = data.get("media") if isinstance(data.get("media"), dict) else {}
         ch = data.get("channels") if isinstance(data.get("channels"), dict) else {}
+        sender_id_str = str(data.get("sender_id") or "")
+        sender_name_str = str(data.get("sender_name") or "")
+        sender_aliases: list[str] = []
+        for cand_name in (sender_name_str, self._w.self_nickname if is_outbound else ""):
+            cn = str(cand_name or "").strip()
+            if cn and cn not in sender_aliases:
+                sender_aliases.append(cn)
+        contacts_repo = getattr(self._w, "_contacts", None)
+        contacts_cache = getattr(contacts_repo, "contacts_cache", None) if contacts_repo is not None else None
+        if sender_id_str and isinstance(contacts_cache, dict):
+            c_info = contacts_cache.get(sender_id_str)
+            if isinstance(c_info, dict):
+                for ck in ("remark", "nickname", "alias"):
+                    cv = str(c_info.get(ck) or "").strip()
+                    if cv and cv not in sender_aliases:
+                        sender_aliases.append(cv)
         out_meta: dict[str, Any] = {
             "local_id": local_id,
             "svr_id": resolved_svr,
             "msg_uid": f"{clean_tid}:{local_id}",
             "msg_type": msg_type,
             "is_outbound": is_outbound,
-            "sender_id": str(data.get("sender_id") or ""),
-            "sender_name": str(data.get("sender_name") or ""),
+            "sender_id": sender_id_str,
+            "sender_name": sender_name_str,
+            "sender_aliases": sender_aliases,
             "text": str(data.get("text") or ""),
             "filename": str(media.get("filename") or ""),
             "side_offset": side_offset,

@@ -6,6 +6,7 @@ right side as the owner's own Telegram messages without echoing back into WeChat
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import secrets
@@ -315,13 +316,21 @@ class UserCardsMixin:
         owner = self.store.owner
         sender_id = getattr(event, "sender_id", None)
         if not owner or sender_id is None or int(sender_id) != int(owner):
+            log.info(
+                "Ignored inline card query due to owner mismatch: owner=%s sender_id=%s",
+                owner,
+                sender_id,
+            )
             with contextlib.suppress(Exception):
                 await event.answer([], cache_time=0, private=True)
             return
 
         tok = str(getattr(event, "text", None) or "").strip()
-        payload = self._inline_cards.pop(tok, None) if tok else None
+        # Keep token in `_inline_cards` until `_send_user_inline_card`'s `finally:` cleans it up so
+        # duplicate or retried Telegram inline queries still receive the card instead of empty `[]`.
+        payload = self._inline_cards.get(tok) if tok else None
         if not payload:
+            log.info("Inline card query token not found: tok=%r pending=%d", tok[:24], len(self._inline_cards))
             with contextlib.suppress(Exception):
                 await event.answer([], cache_time=0, private=True)
             return
@@ -346,6 +355,7 @@ class UserCardsMixin:
                     buttons=payload.get("buttons"),
                 )
             await event.answer([res], cache_time=0, private=True)
+            payload["_answered"] = True
         except Exception as exc:
             log.warning("Could not answer inline card query: %s", exc)
 
@@ -435,9 +445,19 @@ class UserCardsMixin:
             "expires": time.monotonic() + 60.0,
         }
         try:
-            results = await user_client.inline_query(bot_peer, tok, entity=chat_id)
+            results = None
+            for _attempt in range(2):
+                results = await user_client.inline_query(bot_peer, tok, entity=chat_id)
+                if results:
+                    break
+                if _attempt == 0:
+                    await asyncio.sleep(0.25)
             if not results:
-                log.info("Inline card query returned no results; falling back to direct user send")
+                answered = bool((self._inline_cards.get(tok) or {}).get("_answered"))
+                log.info(
+                    "Inline card query returned no results (bot_answered=%s); falling back to direct user send",
+                    answered,
+                )
                 return False, None
             sent = await self._send_as_user_guarded(
                 chat_id,
