@@ -63,6 +63,7 @@ from wechat_box.ui.pillow_fallback import (
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
     find_voice_bubble_pillow,
+    find_voice_button_pillow,
     find_voip_action_buttons_pillow,
     match_template_pillow,
 )
@@ -122,6 +123,7 @@ __all__ = [
     "find_send_button",
     "find_voice_bubble_pillow",
     "find_voice_button",
+    "find_voice_button_pillow",
     "find_voice_message_bubble",
     "find_voip_action_buttons_pillow",
     "find_voip_dial_button",

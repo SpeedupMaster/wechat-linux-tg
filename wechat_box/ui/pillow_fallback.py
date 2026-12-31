@@ -822,6 +822,283 @@ def find_login_window_pillow(screen_png: bytes) -> tuple[int, int, int, int] | N
     return (bx, by, bw, bh)
 
 
+def _estimate_box_bg_rgb(
+    raw: bytes,
+    w: int,
+    h: int,
+    box: tuple[int, int, int, int],
+) -> tuple[int, int, int]:
+    x0 = max(0, min(w - 1, box[0]))
+    y0 = max(0, min(h - 1, box[1]))
+    x1 = max(x0 + 1, min(w, box[2]))
+    y1 = max(y0 + 1, min(h, box[3]))
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    step_x = max(1, (x1 - x0) // 24)
+    step_y = max(1, (y1 - y0) // 16)
+    for y in range(y0, y1, step_y):
+        row_off = y * w * 3
+        for x in range(x0, x1, step_x):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            key = (r >> 2, g >> 2, b >> 2)
+            acc = buckets.get(key)
+            if acc is None:
+                buckets[key] = [1, r, g, b]
+            else:
+                acc[0] += 1
+                acc[1] += r
+                acc[2] += g
+                acc[3] += b
+    if not buckets:
+        return (255, 255, 255)
+    best = max(buckets.values(), key=lambda item: item[0])
+    cnt = max(1, best[0])
+    return (best[1] // cnt, best[2] // cnt, best[3] // cnt)
+
+
+def _scan_horizontal_fg_clusters(
+    raw: bytes,
+    w: int,
+    h: int,
+    box: tuple[int, int, int, int],
+    bg: tuple[int, int, int],
+    *,
+    diff_thresh: int = 12,
+    min_col_hits: int = 2,
+    max_col_gap: int = 8,
+) -> list[tuple[int, int, int, int, int]]:
+    """Return `(x0, y0, x1_incl, y1_incl, fg_count)` foreground clusters inside `box`."""
+    x0 = max(0, min(w - 1, box[0]))
+    y0 = max(0, min(h - 1, box[1]))
+    x1 = max(x0 + 1, min(w, box[2]))
+    y1 = max(y0 + 1, min(h, box[3]))
+    bg_r, bg_g, bg_b = bg
+
+    active_cols: list[tuple[int, int, int, int]] = []  # (x, min_y, max_y, count)
+    for x in range(x0, x1):
+        col_min_y = y1
+        col_max_y = y0 - 1
+        hits = 0
+        for y in range(y0, y1):
+            idx = (y * w + x) * 3
+            if (
+                abs(raw[idx] - bg_r) >= diff_thresh
+                or abs(raw[idx + 1] - bg_g) >= diff_thresh
+                or abs(raw[idx + 2] - bg_b) >= diff_thresh
+            ):
+                hits += 1
+                if y < col_min_y:
+                    col_min_y = y
+                if y > col_max_y:
+                    col_max_y = y
+        if hits >= min_col_hits:
+            active_cols.append((x, col_min_y, col_max_y, hits))
+
+    if not active_cols:
+        return []
+
+    groups: list[list[tuple[int, int, int, int]]] = [[active_cols[0]]]
+    for col in active_cols[1:]:
+        if col[0] - groups[-1][-1][0] <= max_col_gap:
+            groups[-1].append(col)
+        else:
+            groups.append([col])
+
+    clusters: list[tuple[int, int, int, int, int]] = []
+    for grp in groups:
+        cx0 = grp[0][0]
+        cx1 = grp[-1][0]
+        cy0 = min(c[1] for c in grp)
+        cy1 = max(c[2] for c in grp)
+        fg_total = sum(c[3] for c in grp)
+        clusters.append((cx0, cy0, cx1, cy1, fg_total))
+    return clusters
+
+
+def find_voice_button_pillow(
+    screen_png: bytes,
+    *,
+    send_bounds: tuple[int, int, int, int] | None = None,
+    input_bounds: tuple[int, int, int, int] | None = None,
+    window_bounds: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int] | None:
+    """Pure-Pillow locator for WeChat 4.1.13+ composer `[🎙️]` button immediately left of `[Send(S)]`.
+
+    Returns `None` on dummy test screenshots (`<640x480`) and on WeChat `<4.1.13` where only `[Send(S)]`
+    is rendered in the bottom-right composer action bar.
+    """
+    if not screen_png:
+        return None
+    try:
+        with Image.open(io.BytesIO(screen_png)) as opened:
+            img = opened.convert("RGB")
+    except Exception:
+        return None
+
+    w, h = img.size
+    if w < 640 or h < 480:
+        return None
+    raw = img.tobytes()
+
+    if (
+        window_bounds is not None
+        and window_bounds[2] >= 640
+        and window_bounds[3] >= 480
+    ):
+        win_x, win_y, win_w, win_h = window_bounds
+    else:
+        win_x, win_y, win_w, win_h = 0, 0, w, h
+    win_right = min(w, win_x + win_w)
+    win_bottom = min(h, win_y + win_h)
+
+    # Branch A: Send(S) bounds known -> look immediately to the left of Send(S)
+    if (
+        send_bounds is not None
+        and send_bounds[2] >= 24
+        and send_bounds[3] >= 14
+        and send_bounds[0] >= win_x + 340
+        and send_bounds[0] < w
+        and send_bounds[1] < h
+    ):
+        sx, sy, sw, sh = send_bounds
+        scan_x0 = max(win_x + 310, sx - 130)
+        scan_x1 = max(scan_x0 + 1, min(w, sx - 4))
+        scan_y0 = max(0, sy - 4)
+        scan_y1 = min(h, sy + sh + 4)
+        if scan_x1 - scan_x0 >= 14 and scan_y1 - scan_y0 >= 14:
+            bg_x0 = max(win_x + 310, scan_x0 - 140)
+            bg_box = (
+                (bg_x0, scan_y0, scan_x0, scan_y1)
+                if (scan_x0 - bg_x0) >= 24
+                else (scan_x0, scan_y0, scan_x1, min(scan_y1, scan_y0 + 4))
+            )
+            bg = _estimate_box_bg_rgb(raw, w, h, bg_box)
+            clusters = _scan_horizontal_fg_clusters(
+                raw,
+                w,
+                h,
+                (scan_x0, scan_y0, scan_x1, scan_y1),
+                bg,
+            )
+            send_cy = sy + sh // 2
+            valid_left = [
+                c
+                for c in clusters
+                if 12 <= (c[2] - c[0] + 1) <= 96
+                and 10 <= (c[3] - c[1] + 1) <= 48
+                and c[4] >= 18
+                and abs(((c[1] + c[3]) // 2) - send_cy) <= 14
+            ]
+            if valid_left:
+                chosen = valid_left[-1]
+                return ((chosen[0] + chosen[2]) // 2, (chosen[1] + chosen[3]) // 2)
+
+    # Branch B: Send(S) not in AT-SPI2 -> locate paired `[🎙️]` + `[Send(S)]` clusters in bottom-right bar
+    if (
+        input_bounds is not None
+        and input_bounds[2] >= 200
+        and input_bounds[3] >= 24
+        and input_bounds[0] < w
+        and input_bounds[1] < h
+    ):
+        ix, iy, iw, ih = input_bounds
+        below_space = win_bottom - (iy + ih)
+        if below_space >= 28:
+            bar_y0 = max(0, iy + ih - 4)
+            bar_y1 = min(h, min(win_bottom - 4, iy + ih + 68))
+        else:
+            bar_y0 = max(0, max(iy + ih // 2, win_bottom - 60))
+            bar_y1 = min(h, win_bottom - 4)
+        bg_x0 = max(0, ix + 16)
+        bg_x1 = max(bg_x0 + 40, min(w, ix + max(80, iw // 3)))
+    else:
+        bar_y0 = max(0, win_bottom - 64)
+        bar_y1 = min(h, win_bottom - 6)
+        bg_x0 = max(0, win_x + 340)
+        bg_x1 = max(bg_x0 + 40, min(w, win_x + 560))
+
+    scan_x0 = max(bg_x1, win_right - 280)
+    scan_x1 = min(w, win_right - 8)
+    if scan_x1 - scan_x0 < 80 or bar_y1 - bar_y0 < 16:
+        return None
+
+    bg = _estimate_box_bg_rgb(raw, w, h, (bg_x0, bar_y0, bg_x1, bar_y1))
+    clusters = _scan_horizontal_fg_clusters(
+        raw,
+        w,
+        h,
+        (scan_x0, bar_y0, scan_x1, bar_y1),
+        bg,
+        min_col_hits=3,
+    )
+    valid_btns = [
+        c
+        for c in clusters
+        if 12 <= (c[2] - c[0] + 1) <= 140
+        and 12 <= (c[3] - c[1] + 1) <= 52
+        and c[4] >= 20
+    ]
+    if len(valid_btns) < 2:
+        return None
+
+    send_cand = valid_btns[-1]
+    mic_cand = valid_btns[-2]
+    send_w = send_cand[2] - send_cand[0] + 1
+    mic_w = mic_cand[2] - mic_cand[0] + 1
+    gap = send_cand[0] - mic_cand[2] - 1
+    send_cy = (send_cand[1] + send_cand[3]) // 2
+    mic_cy = (mic_cand[1] + mic_cand[3]) // 2
+    if (
+        40 <= send_w <= 140
+        and 12 <= mic_w <= 96
+        and 5 <= gap <= 48
+        and abs(mic_cy - send_cy) <= 12
+    ):
+        return ((mic_cand[0] + mic_cand[2]) // 2, mic_cy)
+    return None
+
+
+def has_composer_recording_bar_changed_pillow(
+    pre_png: bytes | None,
+    post_png: bytes | None,
+    anchor_point: tuple[int, int],
+) -> bool:
+    """Return True if the composer action bar visually morphed into an active click-to-record bar."""
+    if not pre_png or not post_png or pre_png == post_png:
+        return False
+    try:
+        with Image.open(io.BytesIO(pre_png)) as i1, Image.open(io.BytesIO(post_png)) as i2:
+            if i1.size != i2.size or i1.size[0] < 640 or i1.size[1] < 480:
+                return False
+            w, h = i1.size
+            ax, ay = anchor_point
+            box = (
+                max(0, ax - 110),
+                max(0, ay - 24),
+                min(w, ax + 110),
+                min(h, ay + 24),
+            )
+            if box[2] - box[0] < 40 or box[3] - box[1] < 16:
+                return False
+            c1 = i1.convert("RGB").crop(box).tobytes()
+            c2 = i2.convert("RGB").crop(box).tobytes()
+    except Exception:
+        return False
+
+    total_px = len(c1) // 3
+    if total_px <= 0:
+        return False
+    changed = 0
+    for off in range(0, len(c1), 3):
+        if (
+            abs(c1[off] - c2[off]) >= 20
+            or abs(c1[off + 1] - c2[off + 1]) >= 20
+            or abs(c1[off + 2] - c2[off + 2]) >= 20
+        ):
+            changed += 1
+    return (changed / total_px) >= 0.18
+
+
 __all__ = [
     "find_chat_bubble_pillow",
     "find_login_window_pillow",
@@ -830,7 +1107,9 @@ __all__ = [
     "find_outgoing_bubble_pillow",
     "find_payment_modal_button_pillow",
     "find_voice_bubble_pillow",
+    "find_voice_button_pillow",
     "find_voip_action_buttons_pillow",
+    "has_composer_recording_bar_changed_pillow",
     "is_valid_login_card_crop",
     "match_template_pillow",
     "refine_bubble_point_in_rows_pillow",

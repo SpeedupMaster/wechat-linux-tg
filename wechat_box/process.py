@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import socket
+import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -220,6 +221,8 @@ def sanitize_wechat_env(
     dbus_address: str | None = None,
     pulse_source: str | None = None,
     pulse_sink: str | None = None,
+    pulse_server: str | None = None,
+    xdg_runtime_dir: str | None = None,
 ) -> dict[str, str]:
     """Return a clean environment dict for spawning unmodified /opt/wechat/wechat.
 
@@ -245,6 +248,10 @@ def sanitize_wechat_env(
 
     if dbus_address:
         cleaned["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+    if xdg_runtime_dir:
+        cleaned["XDG_RUNTIME_DIR"] = xdg_runtime_dir
+    if pulse_server:
+        cleaned["PULSE_SERVER"] = pulse_server
     if pulse_source:
         cleaned["PULSE_SOURCE"] = pulse_source
     if pulse_sink:
@@ -731,6 +738,8 @@ class ProcessSupervisor:
         self._spawn_lock = asyncio.Lock()
         self._restart_epoch: int = 0
         self._pulse_env: dict[str, str] | None = None
+        self._xdg_runtime_dir: str | None = None
+        self._pulse_server: str | None = None
 
     def is_healthy(self) -> tuple[bool, list[str]]:
         """Report whether all active supervised daemons are running cleanly."""
@@ -797,6 +806,15 @@ class ProcessSupervisor:
     def dbus_address(self) -> str | None:
         return self._dbus_address
 
+    @property
+    def pulse_client_env(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        if self._xdg_runtime_dir:
+            out["XDG_RUNTIME_DIR"] = self._xdg_runtime_dir
+        if self._pulse_server:
+            out["PULSE_SERVER"] = self._pulse_server
+        return out
+
     def build_wechat_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Build and verify the sanitized environment for /opt/wechat/wechat."""
         effective_out_sink = (self.config.pulse_output_sink_name or "").strip() or self.config.pulse_sink_name
@@ -807,6 +825,8 @@ class ProcessSupervisor:
             dbus_address=self._dbus_address,
             pulse_source=self.config.pulse_source_name if self._virtual_mic_ready else None,
             pulse_sink=effective_out_sink if self._virtual_mic_ready else None,
+            pulse_server=self._pulse_server if self._virtual_mic_ready else None,
+            xdg_runtime_dir=self._xdg_runtime_dir if self._virtual_mic_ready else None,
         )
 
     async def _start_pulseaudio_virtual_mic(self, env: dict[str, str]) -> None:
@@ -816,26 +836,58 @@ class ProcessSupervisor:
             logger.debug("pulseaudio/pactl not installed; skipping virtual microphone setup")
             return
 
-        self._pulse_env = dict(env)
+        raw_xdg = (env.get("XDG_RUNTIME_DIR") or "").strip()
+        runtime_dir = (
+            Path(raw_xdg)
+            if raw_xdg
+            else (Path(tempfile.gettempdir()) / f"wxbox-pulse-{os.getpid()}")
+        )
+        pulse_runtime_dir = runtime_dir / "pulse"
+        with contextlib.suppress(OSError):
+            pulse_runtime_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(runtime_dir, 0o700)
+            os.chmod(pulse_runtime_dir, 0o700)
+            (pulse_runtime_dir / "pid").unlink(missing_ok=True)
+            (pulse_runtime_dir / "native").unlink(missing_ok=True)
+
+        # Clean stale persistent bind-mount `~/.config/pulse/*-runtime` symlinks/PIDs across container restarts
+        legacy_pulse_cfg = Path(self.config.wechat_home) / ".config" / "pulse"
+        if legacy_pulse_cfg.is_dir():
+            with contextlib.suppress(OSError):
+                for entry in legacy_pulse_cfg.iterdir():
+                    if entry.name.endswith("-runtime") or entry.name == "pid":
+                        if entry.is_symlink() or entry.is_file():
+                            entry.unlink(missing_ok=True)
+
+        socket_path = (pulse_runtime_dir / "native").as_posix()
+        pulse_server = f"unix:{socket_path}"
+        pa_env = dict(env)
+        pa_env["XDG_RUNTIME_DIR"] = runtime_dir.as_posix()
+        pa_env["PULSE_SERVER"] = pulse_server
+
+        self._pulse_env = dict(pa_env)
         self._virtual_mic_ready = False
         await self._spawn_support(
             "pulseaudio",
             [
                 "pulseaudio",
+                "-n",
                 "--daemonize=no",
                 "--exit-idle-time=-1",
                 "--disallow-exit",
                 "--no-cpu-limit",
+                f"--load=module-native-protocol-unix auth-anonymous=1 socket={socket_path}",
+                "--load=module-always-sink",
             ],
-            env=env,
+            env=pa_env,
         )
 
         ready = False
-        for _ in range(15):
+        for _ in range(20):
             proc = await asyncio.create_subprocess_exec(
                 "pactl",
                 "info",
-                env=env,
+                env=pa_env,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -855,7 +907,7 @@ class ProcessSupervisor:
         ):
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                env=env,
+                env=pa_env,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -869,9 +921,15 @@ class ProcessSupervisor:
                 )
                 return
 
+        self._xdg_runtime_dir = runtime_dir.as_posix()
+        self._pulse_server = pulse_server
         self._virtual_mic_ready = True
+        if "pulseaudio" in self._support_procs:
+            os.environ["XDG_RUNTIME_DIR"] = self._xdg_runtime_dir
+            os.environ["PULSE_SERVER"] = self._pulse_server
         logger.info(
-            "PulseAudio virtual audio ready (mic_feed=%s -> source=%s, out_sink=%s)",
+            "PulseAudio virtual audio ready (server=%s, mic_feed=%s -> source=%s, out_sink=%s)",
+            pulse_server,
             self.config.pulse_sink_name,
             self.config.pulse_source_name,
             self.config.pulse_output_sink_name,

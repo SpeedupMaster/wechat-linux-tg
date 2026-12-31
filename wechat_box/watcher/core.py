@@ -10,8 +10,10 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -23,7 +25,7 @@ from wechat_box.channels_key_scanner import scan_proc_for_channels_key
 from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime
 from wechat_box.parser import parse_friend_request_xml, parse_wcdb_message
 from wechat_box.sns import SnsError, SnsManager, tid_to_u64, u64_to_signed64
-from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
+from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_bytes, decompress_wcdb_field
 from wechat_box.watcher.contacts_repo import ContactsRepository
 from wechat_box.watcher.event_store import EventStore
 from wechat_box.watcher.inspector import MessageInspector
@@ -140,6 +142,7 @@ class DBWatcher:
         dat_xor_key: int | None = None,
         dat_aes_key: bytes | None = None,
         ensure_dat_aes_key_fn: Callable[[], bytes | None] | None = None,
+        ensure_db_keys_fn: Callable[[], dict[str, str]] | None = None,
         self_wxid: str = "",
         self_nickname: str = "",
         started_at_unix: int | None = None,
@@ -167,7 +170,11 @@ class DBWatcher:
         self.dat_xor_key = dat_xor_key
         self.dat_aes_key = dat_aes_key
         self.ensure_dat_aes_key_fn = ensure_dat_aes_key_fn
+        self.ensure_db_keys_fn = ensure_db_keys_fn
         self._last_dat_aes_probe_at: float = 0.0
+        self._last_db_keys_probe_at: float = 0.0
+        self._voice_cache_dir: Path = self.event_db_path.parent / "voice_cache"
+        self._media_chat_id_cache: dict[tuple[str, str], int] = {}
         self._proc_root = Path(proc_root)
         self._wechat_pid_fn = wechat_pid_fn
         self._channels_ui_key_recover_fn = channels_ui_key_recover_fn
@@ -286,6 +293,8 @@ class DBWatcher:
                 self._initial_watermark_done = bool(self.bootstrap_from_zero)
                 self._fmsg_initial_watermark_done = bool(self.bootstrap_from_zero)
                 self._channels_decode_keys.clear()
+                self._media_chat_id_cache.clear()
+                shutil.rmtree(self._voice_cache_dir, ignore_errors=True)
                 self._inspector.clear_caches()
                 self._event_store.reset_account_state()
 
@@ -467,7 +476,18 @@ class DBWatcher:
         return [
             db
             for db in dbs
-            if "message" in db.lower() and not db.lower().endswith("fts.db") and "resource" not in db.lower()
+            if "message" in db.lower()
+            and not db.lower().endswith("fts.db")
+            and "resource" not in db.lower()
+            and not Path(db).name.lower().startswith("media")
+        ]
+
+    def _list_media_dbs(self) -> list[str]:
+        dbs = self.pool.list_databases()
+        return [
+            db
+            for db in dbs
+            if Path(db).name.lower().startswith("media") and not db.lower().endswith("fts.db")
         ]
 
     def _get_name2id_map(self, db_rel: str) -> dict[str, str]:
@@ -1250,7 +1270,276 @@ class DBWatcher:
                 force_refresh=force_refresh,
             )
 
+        if full_path is None and str(data.get("msg_type") or "").strip().lower() == "voice":
+            full_path = self._locate_or_extract_voice_media(data)
+
         return full_path, thumb_path
+
+    def _maybe_ensure_db_keys(self) -> bool:
+        if self.ensure_db_keys_fn is None:
+            return False
+        now = time.monotonic()
+        if (now - self._last_db_keys_probe_at) < 1.5:
+            return False
+        self._last_db_keys_probe_at = now
+        try:
+            recovered = self.ensure_db_keys_fn()
+        except Exception as exc:
+            logger.debug("On-demand SQLCipher key extraction failed: %s", exc)
+            return False
+        return bool(recovered)
+
+    def _query_media_db(
+        self,
+        db_rel: str,
+        sql: str,
+        params: tuple[Any, ...] = (),
+    ) -> list[dict[str, Any]]:
+        try:
+            return self.pool.query(db_rel, sql, params)
+        except KeyError:
+            if self._maybe_ensure_db_keys():
+                return self.pool.query(db_rel, sql, params)
+            raise
+
+    def _resolve_media_db_chat_id(self, db_rel: str, thread_id: str) -> int | None:
+        if not thread_id:
+            return None
+        cache_key = (db_rel, thread_id)
+        cached = self._media_chat_id_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        for col in ("user_name", "UsrName"):
+            try:
+                rows = self._query_media_db(
+                    db_rel,
+                    f'SELECT rowid FROM Name2Id WHERE "{col}" = ? LIMIT 1',
+                    (thread_id,),
+                )
+            except Exception:
+                continue
+            if rows and rows[0].get("rowid") is not None:
+                cid = int(rows[0]["rowid"])
+                self._media_chat_id_cache[cache_key] = cid
+                return cid
+        return None
+
+    @staticmethod
+    def _build_svr_id_sql_candidates(svr_id: str) -> list[int | str]:
+        clean = (svr_id or "").strip()
+        if not clean or clean == "0":
+            return []
+        cands: list[int | str] = []
+
+        def _add(v: int | str) -> None:
+            if v not in cands:
+                cands.append(v)
+
+        is_int = (clean[0] == "-" and len(clean) > 1 and clean[1:].isdigit()) or clean.isdigit()
+        if is_int:
+            val = int(clean, 10)
+            if val >= (1 << 63):
+                _add(u64_to_signed64(val))
+            elif -(1 << 63) <= val < (1 << 63):
+                _add(val)
+            if val < 0:
+                _add(str(tid_to_u64(val)))
+        _add(clean)
+        return cands
+
+    @staticmethod
+    def _reassemble_voice_rows(rows: list[dict[str, Any]], blob_col: str) -> bytes | None:
+        if not rows:
+            return None
+        has_index = any("data_index" in r and r.get("data_index") is not None for r in rows)
+        if not has_index or len(rows) == 1:
+            best: bytes | None = None
+            for row in rows:
+                dec = decompress_wcdb_bytes(row.get(blob_col))
+                if dec and (best is None or len(dec) > len(best)):
+                    best = dec
+            return best
+
+        by_idx: OrderedDict[str, bytes] = OrderedDict()
+        for pos, row in enumerate(rows):
+            dec = decompress_wcdb_bytes(row.get(blob_col))
+            if not dec:
+                continue
+            idx_key = str(row.get("data_index") if row.get("data_index") is not None else pos).strip()
+            existing = by_idx.get(idx_key)
+            if existing is None or len(dec) > len(existing):
+                by_idx[idx_key] = dec
+
+        if not by_idx:
+            return None
+        chunks = list(by_idx.values())
+        if len(chunks) == 1:
+            return chunks[0]
+        # Concatenate multi-frame continuation chunks unless every row carries its own SILK header
+        if all(c.startswith((b"#!SILK_V3", b"\x02#!SILK_V3")) for c in chunks[1:]):
+            return max(chunks, key=len)
+        return b"".join(chunks)
+
+    def _extract_voice_bytes_from_media_dbs(
+        self,
+        thread_id: str,
+        local_id: int,
+        svr_id: str,
+    ) -> bytes | None:
+        media_dbs = self._list_media_dbs()
+        if not media_dbs:
+            return None
+        svr_cands = self._build_svr_id_sql_candidates(svr_id)
+
+        for db_rel in media_dbs:
+            try:
+                tables = {
+                    str(r["name"])
+                    for r in self._query_media_db(
+                        db_rel,
+                        "SELECT name FROM sqlite_master WHERE type='table'",
+                    )
+                    if r.get("name")
+                }
+            except Exception as exc:
+                logger.debug("Skipping unreadable media DB %s: %s", db_rel, exc)
+                continue
+
+            if "VoiceInfo" in tables:
+                try:
+                    cols = {
+                        str(r["name"])
+                        for r in self._query_media_db(db_rel, 'PRAGMA table_info("VoiceInfo")')
+                        if r.get("name")
+                    }
+                except Exception:
+                    cols = set()
+                if "voice_data" in cols:
+                    has_data_idx = "data_index" in cols
+                    sel_cols = "voice_data, data_index" if has_data_idx else "voice_data"
+                    order_sql = (
+                        "ORDER BY CAST(COALESCE(data_index, '0') AS INTEGER) ASC, rowid ASC"
+                        if has_data_idx
+                        else "ORDER BY rowid ASC"
+                    )
+                    chat_id = (
+                        self._resolve_media_db_chat_id(db_rel, thread_id)
+                        if ("Name2Id" in tables and "chat_name_id" in cols)
+                        else None
+                    )
+
+                    queries: list[tuple[str, tuple[Any, ...]]] = []
+                    if svr_cands and "svr_id" in cols:
+                        ph = ", ".join("?" for _ in svr_cands)
+                        if chat_id is not None:
+                            queries.append(
+                                (
+                                    f"SELECT {sel_cols} FROM VoiceInfo WHERE chat_name_id = ? AND svr_id IN ({ph}) {order_sql}",
+                                    (chat_id, *svr_cands),
+                                )
+                            )
+                        queries.append(
+                            (
+                                f"SELECT {sel_cols} FROM VoiceInfo WHERE svr_id IN ({ph}) {order_sql}",
+                                tuple(svr_cands),
+                            )
+                        )
+                    if chat_id is not None and local_id > 0 and "local_id" in cols:
+                        queries.append(
+                            (
+                                f"SELECT {sel_cols} FROM VoiceInfo WHERE chat_name_id = ? AND local_id = ? {order_sql}",
+                                (chat_id, int(local_id)),
+                            )
+                        )
+
+                    for sql, q_params in queries:
+                        try:
+                            rows = self._query_media_db(db_rel, sql, q_params)
+                        except Exception:
+                            continue
+                        assembled = self._reassemble_voice_rows(rows, "voice_data")
+                        if assembled:
+                            return assembled
+
+            if "Media" in tables and svr_cands:
+                ph = ", ".join("?" for _ in svr_cands)
+                try:
+                    rows = self._query_media_db(
+                        db_rel,
+                        f"SELECT Buf FROM Media WHERE Reserved0 IN ({ph}) ORDER BY rowid DESC LIMIT 1",
+                        tuple(svr_cands),
+                    )
+                except Exception:
+                    rows = []
+                assembled = self._reassemble_voice_rows(rows, "Buf")
+                if assembled:
+                    return assembled
+
+        return None
+
+    def _prune_voice_cache(self, *, max_files: int = 512, keep_files: int = 384) -> None:
+        try:
+            entries = [
+                (p.stat().st_mtime_ns, p)
+                for p in self._voice_cache_dir.glob("voice_*.silk")
+                if p.is_file()
+            ]
+        except OSError:
+            return
+        if len(entries) <= max_files:
+            return
+        entries.sort(key=lambda item: item[0])
+        for _, old_p in entries[: max(0, len(entries) - keep_files)]:
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _locate_or_extract_voice_media(self, data: dict[str, Any]) -> Path | None:
+        thread_id = str(data.get("thread_id") or "").strip()
+        svr_id = str(data.get("svr_id") or "").strip()
+        raw_lid = data.get("local_id")
+        local_id = int(raw_lid) if isinstance(raw_lid, (int, float)) else 0
+        if not thread_id and not svr_id and local_id <= 0:
+            return None
+
+        tid_hash = hashlib.md5(thread_id.encode("utf-8")).hexdigest()[:12] if thread_id else "unknown"
+        tok = (
+            re.sub(r"[^0-9A-Za-z_-]", "_", svr_id)
+            if (svr_id and svr_id != "0")
+            else f"lid_{local_id}"
+        )
+        cache_path = self._voice_cache_dir / f"voice_{tid_hash}_{tok}.silk"
+        try:
+            if cache_path.is_file() and cache_path.stat().st_size > 0:
+                return cache_path
+        except OSError:
+            pass
+
+        voice_bytes = self._extract_voice_bytes_from_media_dbs(thread_id, local_id, svr_id)
+        if not voice_bytes:
+            return None
+
+        try:
+            self._voice_cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".voice_",
+                suffix=".tmp",
+                dir=str(self._voice_cache_dir),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(voice_bytes)
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            self._prune_voice_cache()
+            return cache_path
+        except OSError as exc:
+            logger.warning("Failed to materialize voice SILK cache %s: %s", cache_path, exc)
+            return None
 
     def _is_dat_file(self, path: Path) -> bool:
         if path.suffix.lower() == ".dat":
@@ -1392,7 +1681,12 @@ class DBWatcher:
     ) -> None:
         msg_type = str(data.get("msg_type") or "").strip().lower()
         use_original_grace = msg_type == "image" and self.media_original_grace_s > 0
-        base_deadline = time.monotonic() + self.media_wait_timeout
+        eff_wait_timeout = (
+            max(self.media_wait_timeout, 5.0)
+            if (msg_type == "voice" and self.media_wait_timeout >= 1.0)
+            else self.media_wait_timeout
+        )
+        base_deadline = time.monotonic() + eff_wait_timeout
         first_attach_at: float | None = None
         last_confirmed_sig: tuple[Path, int] | None = None
         delay = 0.05

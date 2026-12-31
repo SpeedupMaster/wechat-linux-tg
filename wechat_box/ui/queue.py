@@ -38,6 +38,7 @@ from wechat_box.ui.atspi_driver import (
 )
 from wechat_box.ui.locators_chat import (
     _WINDOW_CONTROL_LABELS,
+    _resolve_main_workspace_frame,
     classify_ui_window_context,
     compute_row_bubble_anchor,
     detect_exit_confirm_dialog,
@@ -100,7 +101,9 @@ from wechat_box.ui.pillow_fallback import (
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
     find_voice_bubble_pillow,
+    find_voice_button_pillow,
     find_voip_action_buttons_pillow,
+    has_composer_recording_bar_changed_pillow,
     is_valid_login_card_crop,
     match_template_pillow,
     refine_bubble_point_in_rows_pillow,
@@ -2410,6 +2413,7 @@ class UIQueue:
 
         use_alt_key = mode == "alt_key"
         btn_coords: tuple[int, int] | None = None
+        pre_screen: bytes | None = None
         if not use_alt_key:
             voice_btn = find_voice_button(root)
             if voice_btn is None:
@@ -2425,8 +2429,25 @@ class UIQueue:
             if voice_btn is not None and voice_btn.has_bounds:
                 btn_coords = await self._resolve_safe_bounds_click(voice_btn.bounds)
             elif template_png is not None:
-                screen = await self._x11.capture_screen_png()
-                btn_coords = await asyncio.to_thread(match_template_pillow, screen, template_png)
+                pre_screen = await self._x11.capture_screen_png()
+                btn_coords = await asyncio.to_thread(match_template_pillow, pre_screen, template_png)
+            else:
+                capture_fn = getattr(self._x11, "capture_screen_png", None)
+                if callable(capture_fn):
+                    pre_screen = await capture_fn()
+                    if pre_screen:
+                        main_win = _resolve_main_workspace_frame(root)
+                        send_btn = find_send_button(main_win)
+                        input_box = find_chat_input_box(main_win)
+                        raw_pt = await asyncio.to_thread(
+                            find_voice_button_pillow,
+                            pre_screen,
+                            send_bounds=send_btn.bounds if (send_btn and send_btn.has_bounds) else None,
+                            input_bounds=input_box.bounds if (input_box and input_box.has_bounds) else None,
+                            window_bounds=main_win.bounds if main_win.has_bounds else None,
+                        )
+                        if raw_pt is not None:
+                            btn_coords = await self._resolve_safe_node_or_point_coords(None, raw_pt)
 
             if btn_coords is None:
                 raise UIQueueError(
@@ -2475,10 +2496,35 @@ class UIQueue:
             rec_root = await self._get_workspace_root(
                 include_messages=False,
                 include_chats_list=False,
+                max_depth=48,
             )
             finish_btn = find_voice_recording_finish_button(rec_root)
             if finish_btn is not None:
+                # WeChat QML click-to-record (`onClicked`) started recording upon `mouse_up`;
+                # play the WAV while the recording bar is actively open before clicking Finish/Send.
+                if self._voice_pre_roll_sec > 0:
+                    await asyncio.sleep(self._voice_pre_roll_sec)
+                await self._audio_player.play_wav(path)
+                if self._voice_post_roll_sec > 0:
+                    await asyncio.sleep(self._voice_post_roll_sec)
                 clicked_finish = await self._click_node_or_coords(finish_btn)
+            elif pre_screen is not None and btn_coords is not None:
+                capture_fn = getattr(self._x11, "capture_screen_png", None)
+                post_screen = await capture_fn() if callable(capture_fn) else None
+                bar_changed = await asyncio.to_thread(
+                    has_composer_recording_bar_changed_pillow,
+                    pre_screen,
+                    post_screen,
+                    btn_coords,
+                )
+                if bar_changed:
+                    if self._voice_pre_roll_sec > 0:
+                        await asyncio.sleep(self._voice_pre_roll_sec)
+                    await self._audio_player.play_wav(path)
+                    if self._voice_post_roll_sec > 0:
+                        await asyncio.sleep(self._voice_post_roll_sec)
+                    await self._x11.click(btn_coords[0], btn_coords[1])
+                    clicked_finish = True
 
         remaining_wait = confirm_wait - first_wait
         if confirmed is None and (clicked_finish or remaining_wait > 0):

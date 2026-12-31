@@ -13,7 +13,7 @@ import shutil
 import threading
 import time
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1144,13 +1144,21 @@ class PulseAudioPlayer:
         sink_name: str = "wx_spk",
         paplay_bin: str = "paplay",
         cmd_timeout: float | None = None,
+        ready_fn: Callable[[], bool] | None = None,
+        env_fn: Callable[[], Mapping[str, str] | None] | None = None,
     ) -> None:
         self.sink_name = sink_name
         self.paplay_bin = paplay_bin
         self.cmd_timeout = cmd_timeout
+        self._ready_fn = ready_fn
+        self._env_fn = env_fn
 
     def is_available(self) -> bool:
-        return shutil.which(self.paplay_bin) is not None
+        if shutil.which(self.paplay_bin) is None:
+            return False
+        if self._ready_fn is not None and not self._ready_fn():
+            return False
+        return True
 
     async def play_wav(self, wav_path: Path, *, timeout: float | None = None) -> None:
         exe = shutil.which(self.paplay_bin)
@@ -1164,10 +1172,17 @@ class PulseAudioPlayer:
             duration = await asyncio.to_thread(_wav_duration_seconds, Path(wav_path))
             effective_timeout = max(15.0, duration + 10.0)
 
+        run_env: dict[str, str] | None = None
+        if self._env_fn is not None:
+            extra_env = self._env_fn()
+            if extra_env:
+                run_env = {**os.environ, **extra_env}
+
         proc = await asyncio.create_subprocess_exec(
             exe,
             f"--device={self.sink_name}",
             str(wav_path),
+            env=run_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,

@@ -558,9 +558,18 @@ class LinuxAtspiBackend:
 
         is_visible = _is_state_set_visible(states)
         if is_visible:
-            if not name and (
-                role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button", "tool button", "icon"}
-            ):
+            if not name and role not in {
+                "application",
+                "frame",
+                "window",
+                "scroll pane",
+                "viewport",
+                "list",
+                "table",
+                "tree",
+                "split pane",
+                "layered pane",
+            }:
                 try:
                     desc_fn = getattr(acc, "get_description", None)
                     if callable(desc_fn):

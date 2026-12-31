@@ -57,6 +57,29 @@ class SQLCipherDecryptionError(ValueError):
     """Raised when SQLCipher 4 HMAC verification or AES decryption fails."""
 
 
+def decompress_wcdb_bytes(blob: bytes | bytearray | memoryview | str | None) -> bytes | None:
+    """Decompress a WCDB binary column if it begins with Zstd magic `0xFD2FB528`, always returning `bytes`."""
+    if blob is None:
+        return None
+    if isinstance(blob, str):
+        return blob.encode("utf-8")
+    raw = bytes(blob)
+    if not raw.startswith(ZSTD_MAGIC):
+        return raw
+
+    try:
+        return _ZSTD_DECOMPRESSOR.decompress(raw, max_output_size=32 * 1024 * 1024)
+    except zstandard.ZstdError:
+        chunks: list[bytes] = []
+        with _ZSTD_DECOMPRESSOR.stream_reader(raw) as reader:
+            while True:
+                part = reader.read(65536)
+                if not part:
+                    break
+                chunks.append(part)
+        return b"".join(chunks)
+
+
 def decompress_wcdb_field(blob: bytes | bytearray | memoryview | str | None) -> bytes | str | None:
     """Decompress a WCDB column value if it begins with Zstd magic `0xFD2FB528`.
 
@@ -389,9 +412,10 @@ class SQLCipherPool:
             return []
         try:
             root_mtime = storage_dir.stat().st_mtime_ns
-            msg_dir = storage_dir / "message"
-            if msg_dir.is_dir():
-                root_mtime ^= msg_dir.stat().st_mtime_ns
+            for sub_name in ("message", "media"):
+                sub_dir = storage_dir / sub_name
+                if sub_dir.is_dir():
+                    root_mtime ^= sub_dir.stat().st_mtime_ns
         except OSError:
             root_mtime = 0
         now = time.monotonic()

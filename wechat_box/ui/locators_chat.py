@@ -331,15 +331,23 @@ _VOICE_SEND_KEYWORDS: tuple[str, ...] = (
     "发送语音",
     "语音消息",
     "发语音",
+    "发语音消息",
+    "语音条",
     "录制语音",
+    "录制语音消息",
     "录语音",
+    "点击说话",
+    "单击说话",
     "hold to talk",
     "send voice",
     "voice message",
+    "voice note",
     "send audio",
     "audio message",
     "record voice",
+    "record audio",
     "push to talk",
+    "click to talk",
 )
 
 _VOICE_STANDALONE_BUTTON_LABELS: frozenset[str] = frozenset(
@@ -1750,7 +1758,21 @@ def _extract_compact_button_label(node: AtspiNode) -> str:
     direct = (node.display_text or node.name).strip()
     if direct:
         return direct
-    if node.role not in {"push button", "button", "toggle button", "tool button", "icon", "panel"}:
+    if node.role not in {
+        "push button",
+        "button",
+        "toggle button",
+        "tool button",
+        "icon",
+        "image",
+        "graphic",
+        "canvas",
+        "panel",
+        "filler",
+        "static",
+        "label",
+        "text",
+    }:
         return ""
     if node.has_bounds and (node.width > 260 or node.height > 80):
         return ""
@@ -1778,26 +1800,55 @@ def _collect_messages_container_ids(root: AtspiNode) -> set[int]:
 
 
 def find_send_button(root: AtspiNode) -> AtspiNode | None:
-    """Locate the '发送' / 'Send' push button in the right chat pane."""
-    send_labels = {"发送", "发送(s)", "发送（s）", "send", "send(s)", "send (s)"}
+    """Locate the '发送' / 'Send' push button (including Qt6 QML static/panel controls) in the right chat pane."""
+    send_labels = {
+        "发送",
+        "发送(s)",
+        "发送（s）",
+        "发送 s",
+        "send",
+        "send(s)",
+        "send (s)",
+        "send s",
+    }
+    preferred_roles = {"push button", "button", "tool button", "toggle button"}
+    fallback_roles = {"static", "label", "text", "panel", "filler"}
     main_win = _resolve_main_workspace_frame(root)
+    win_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    win_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    win_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    win_h = main_win.height if main_win.has_bounds else (root.height if root.has_bounds else 800)
+    min_composer_y = win_y + min(450, int(win_h * 0.50))
+    min_fallback_x = win_x + int(win_w * 0.55)
+
     best: AtspiNode | None = None
+    best_score: tuple[int, int, int] = (-1, -1, -1)
     voip_ids = _collect_voip_excluded_ids(root)
     msg_ids = _collect_messages_container_ids(main_win)
     for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids or id(node) in msg_ids:
             continue
-        if node.role not in {"push button", "button", "tool button"}:
+        if "editable" in node.states:
             continue
+        is_pref = node.role in preferred_roles
+        if not is_pref:
+            if node.role not in fallback_roles:
+                continue
+            if not (18 <= node.width <= 200 and 14 <= node.height <= 64):
+                continue
+            if node.x < min_fallback_x or node.y < min_composer_y:
+                continue
         lbl = _extract_compact_button_label(node).strip().lower()
         if lbl in send_labels:
-            if best is None or node.y > best.y:
+            score = (1 if is_pref else 0, node.y, node.x)
+            if best is None or score > best_score:
                 best = node
+                best_score = score
     return best
 
 
 def find_voice_button(root: AtspiNode) -> AtspiNode | None:
-    """Locate WeChat 4.1.13+ hold-to-talk voice message button in the composer pane."""
+    """Locate WeChat 4.1.13+ hold-to-talk / click-to-record voice message button in the composer pane."""
     main_win = _resolve_main_workspace_frame(root)
     win_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
     win_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
@@ -1808,21 +1859,31 @@ def find_voice_button(root: AtspiNode) -> AtspiNode | None:
     msg_ids = _collect_messages_container_ids(main_win)
     input_box = find_chat_input_box(main_win)
     btn_roles = {"push button", "button", "toggle button", "tool button", "icon"}
+    qml_box_roles = {"image", "graphic", "canvas", "panel", "filler"}
+    text_roles = {"label", "static"}
+    all_roles = btn_roles | qml_box_roles | text_roles
 
     best: AtspiNode | None = None
     best_rank = -1
     for node in main_win.iter_descendants():
         if not node.is_visible or id(node) in voip_ids or id(node) in msg_ids:
             continue
-        if node.role not in (btn_roles | {"label"}):
+        if "editable" in node.states or node.role not in all_roles:
             continue
         if node.has_bounds and (node.x < win_x + 300 or node.y < min_composer_y):
             continue
-        if node.role == "label" and input_box is not None and input_box.has_bounds:
+        if node.role in qml_box_roles:
+            if not node.has_bounds or not (12 <= node.width <= 180 and 12 <= node.height <= 64):
+                continue
+        if node.role in text_roles and input_box is not None and input_box.has_bounds:
             if node.has_bounds and node.y < input_box.y - 8:
                 continue
 
-        eff_lbl = _extract_compact_button_label(node) if node.role in btn_roles else node.display_text
+        eff_lbl = (
+            _extract_compact_button_label(node)
+            if node.role in (btn_roles | qml_box_roles)
+            else node.display_text
+        )
         raw_combined = f"{node.name} {node.text} {eff_lbl}".strip().lower()
         if not raw_combined:
             continue
@@ -1831,9 +1892,9 @@ def find_voice_button(root: AtspiNode) -> AtspiNode | None:
 
         rank = -1
         if any(kw in raw_combined for kw in _VOICE_SEND_KEYWORDS):
-            rank = 2 if node.role in btn_roles else 1
-        elif node.role in btn_roles and eff_lbl.strip().lower() in _VOICE_STANDALONE_BUTTON_LABELS:
-            rank = 2
+            rank = 3 if node.role in btn_roles else (2 if node.role in qml_box_roles else 1)
+        elif node.role in (btn_roles | qml_box_roles) and eff_lbl.strip().lower() in _VOICE_STANDALONE_BUTTON_LABELS:
+            rank = 3 if node.role in btn_roles else 2
 
         if rank < 0:
             continue
@@ -1853,28 +1914,32 @@ def find_voice_button(root: AtspiNode) -> AtspiNode | None:
             else (win_y + int(win_h * 0.65))
         )
         if send_btn.y >= min_action_bar_y:
-            unnamed_siblings: list[tuple[int, AtspiNode]] = []
+            send_tree_ids = {id(d) for d in send_btn.iter_descendants(include_self=True)}
+            sibling_roles = btn_roles | qml_box_roles
+            unnamed_siblings: list[tuple[int, int, AtspiNode]] = []
             for node in main_win.iter_descendants():
                 if (
-                    node is send_btn
+                    id(node) in send_tree_ids
                     or not node.is_visible
                     or not node.has_bounds
+                    or "editable" in node.states
                     or id(node) in voip_ids
                     or id(node) in msg_ids
                 ):
                     continue
-                if node.role not in {"push button", "button", "toggle button", "tool button"}:
+                if node.role not in sibling_roles:
                     continue
                 if _extract_compact_button_label(node):
                     continue
-                if not (16 <= node.width <= 110 and 16 <= node.height <= 56):
+                if not (14 <= node.width <= 120 and 14 <= node.height <= 56):
                     continue
-                if abs(node.center[1] - send_btn.center[1]) <= 20 and (send_btn.x - 140) <= node.x < send_btn.x:
+                if abs(node.center[1] - send_btn.center[1]) <= 24 and (send_btn.x - 160) <= node.x < send_btn.x:
                     if node.right <= send_btn.x + 8:
-                        unnamed_siblings.append((send_btn.x - node.x, node))
+                        role_prio = 0 if node.role in btn_roles else 1
+                        unnamed_siblings.append((send_btn.x - node.x, role_prio, node))
             if unnamed_siblings:
-                unnamed_siblings.sort(key=lambda pair: pair[0])
-                return unnamed_siblings[0][1]
+                unnamed_siblings.sort(key=lambda item: (item[0], item[1]))
+                return unnamed_siblings[0][2]
 
     return None
 
@@ -1888,14 +1953,19 @@ def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | No
     voip_ids = _collect_voip_excluded_ids(root)
     msg_ids = _collect_messages_container_ids(main_win)
     btn_roles = {"push button", "button", "toggle button", "tool button"}
+    qml_roles = {"panel", "filler", "static", "label"}
 
     cancel_btn: AtspiNode | None = None
-    finish_candidates: list[tuple[int, AtspiNode]] = []
+    finish_candidates: list[tuple[int, int, AtspiNode]] = []
     for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids or id(node) in msg_ids:
             continue
-        if node.role not in btn_roles:
+        if "editable" in node.states:
             continue
+        is_pref = node.role in btn_roles
+        if not is_pref:
+            if node.role not in qml_roles or not (16 <= node.width <= 180 and 14 <= node.height <= 60):
+                continue
         if node.x < pane_left - 12 or node.y < pane_bottom - 16:
             continue
         lbl = _extract_compact_button_label(node).strip().lower()
@@ -1905,12 +1975,12 @@ def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | No
             cancel_btn = node
         elif lbl in _VOICE_RECORDING_FINISH_LABELS:
             prio = 2 if lbl in {"完成", "发送语音", "done", "send voice"} else 1
-            finish_candidates.append((prio, node))
+            finish_candidates.append((prio, 1 if is_pref else 0, node))
 
     if cancel_btn is None or not finish_candidates:
         return None
-    finish_candidates.sort(key=lambda item: (item[0], item[1].x), reverse=True)
-    return finish_candidates[0][1]
+    finish_candidates.sort(key=lambda item: (item[0], item[1], item[2].x), reverse=True)
+    return finish_candidates[0][2]
 
 
 def _resolve_main_workspace_frame(root: AtspiNode) -> AtspiNode:

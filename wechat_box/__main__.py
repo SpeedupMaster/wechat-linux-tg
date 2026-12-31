@@ -72,7 +72,11 @@ class WeChatBoxDaemon:
             jitter=self.jitter,
             viewport=parse_geometry_viewport(eff_geometry),
         )
-        self.audio_player = PulseAudioPlayer(sink_name=self.supervisor.config.pulse_sink_name)
+        self.audio_player = PulseAudioPlayer(
+            sink_name=self.supervisor.config.pulse_sink_name,
+            ready_fn=lambda: self.supervisor.virtual_mic_ready,
+            env_fn=lambda: self.supervisor.pulse_client_env,
+        )
 
         self._pool: Any = None
         self._watcher: Any = None
@@ -80,6 +84,7 @@ class WeChatBoxDaemon:
         self._keys_cache_path = config.db_keys_path or (config.wechat_home / ".wxbridge" / "db_keys.json")
         self._event_db_path = config.wechat_home / ".wxbridge" / "events.db"
         self._dat_key_lock = threading.Lock()
+        self._db_key_lock = threading.Lock()
 
         self._init_watcher_placeholder()
 
@@ -158,6 +163,7 @@ class WeChatBoxDaemon:
             "dat_xor_key": initial_dat_xor_key,
             "dat_aes_key": initial_dat_aes_key,
             "ensure_dat_aes_key_fn": self._ensure_dat_aes_key,
+            "ensure_db_keys_fn": self._ensure_db_keys,
         }
         sig_params = inspect.signature(DBWatcher).parameters
         if "start_from_high_watermark" in sig_params:
@@ -195,6 +201,24 @@ class WeChatBoxDaemon:
                 if xor_key is not None and self._watcher.dat_xor_key is None:
                     self._watcher.dat_xor_key = xor_key
             return key
+
+    def _ensure_db_keys(self) -> dict[str, str]:
+        """On-demand read-only SQLCipher 4 key extraction for cold shards (e.g. `media_0.db`)."""
+        with self._db_key_lock:
+            from wechat_box.key_extractor import KeyExtractor
+
+            db_dir = discover_db_storage_dir(self.config.wechat_home)
+            if db_dir is None:
+                return {}
+            extractor = KeyExtractor(db_storage_dir=db_dir, keys_cache_path=self._keys_cache_path)
+            pid = self.supervisor.wechat_pid
+            if pid is None:
+                keys = extractor.load_cached_keys()
+            else:
+                keys = extractor.extract_for_pid(pid, ignore_backoff=True)
+            if keys:
+                self._apply_keys(keys)
+            return keys
 
     @staticmethod
     def _discover_db_files(db_dir: Path | None) -> frozenset[str]:
@@ -234,6 +258,7 @@ class WeChatBoxDaemon:
         poll_interval = base_interval
         last_pid: int | None = None
         last_db_files: frozenset[str] = frozenset()
+        last_unkeyed_sigs: dict[str, tuple[int, int]] = {}
 
         while not self._stop_event.is_set():
             if self.voip.has_active_call:
@@ -246,12 +271,25 @@ class WeChatBoxDaemon:
                 db_dir = await asyncio.to_thread(discover_db_storage_dir, self.config.wechat_home)
                 db_files = await asyncio.to_thread(self._discover_db_files, db_dir)
 
+                unkeyed_sigs: dict[str, tuple[int, int]] = {}
+                if db_dir is not None:
+                    for rel_db in db_files:
+                        if rel_db in known_keys:
+                            continue
+                        db_p = db_dir / rel_db
+                        wal_p = Path(f"{db_p}-wal")
+                        with contextlib.suppress(OSError):
+                            db_mt = db_p.stat().st_mtime_ns
+                            wal_mt = wal_p.stat().st_mtime_ns if wal_p.exists() else 0
+                            unkeyed_sigs[rel_db] = (db_mt, wal_mt)
+
                 pid_changed = pid != last_pid
-                db_files_changed = db_files != last_db_files
+                db_files_changed = db_files != last_db_files or unkeyed_sigs != last_unkeyed_sigs
                 if pid_changed or db_files_changed:
                     poll_interval = base_interval
                 last_pid = pid
                 last_db_files = db_files
+                last_unkeyed_sigs = unkeyed_sigs
 
                 if db_dir is not None and db_dir != active_db_dir:
                     active_db_dir = db_dir
