@@ -346,9 +346,13 @@ class _XTestDriver:
             try:
                 if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
                     return False
+                libx11.XFlush(dpy)
+                time.sleep(0.008)
                 for idx in range(reps):
                     if not libxtst.XTestFakeButtonEvent(dpy, btn, 1, 0):
                         return False
+                    libx11.XFlush(dpy)
+                    time.sleep(0.012)
                     if not libxtst.XTestFakeButtonEvent(dpy, btn, 0, 0):
                         return False
                     if idx + 1 < reps:
@@ -386,6 +390,8 @@ class _XTestDriver:
             try:
                 if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
                     return False
+                libx11.XFlush(dpy)
+                time.sleep(0.008)
                 if not libxtst.XTestFakeButtonEvent(dpy, max(1, int(button)), 1, 0):
                     return False
                 libx11.XSync(dpy, 0)

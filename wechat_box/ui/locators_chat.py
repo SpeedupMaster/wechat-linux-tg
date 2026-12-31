@@ -211,15 +211,104 @@ _SEARCH_SECTION_HEADERS: frozenset[str] = frozenset(
         "群聊",
         "聊天记录",
         "公众号",
+        "服务号",
+        "订阅号",
         "功能",
+        "小程序",
+        "小游戏",
         "更多",
         "最近使用",
+        "最常使用",
+        "网络查找",
+        "搜一搜",
         "contacts",
         "group chats",
+        "groups",
         "chat history",
         "official accounts",
+        "service accounts",
+        "subscription accounts",
+        "features",
+        "mini programs",
         "more",
+        "recently used",
+        "top hits",
+        "most used",
+        "web search",
+        "search web",
+        "search network",
     }
+)
+
+_CONTACT_SEARCH_SECTIONS: frozenset[str] = frozenset(
+    {
+        "联系人",
+        "群聊",
+        "公众号",
+        "服务号",
+        "订阅号",
+        "功能",
+        "最近使用",
+        "最常使用",
+        "contacts",
+        "group chats",
+        "groups",
+        "official accounts",
+        "service accounts",
+        "subscription accounts",
+        "features",
+        "recently used",
+        "top hits",
+        "most used",
+    }
+)
+
+_NON_CONTACT_SEARCH_SECTIONS: frozenset[str] = frozenset(
+    {
+        "聊天记录",
+        "网络查找",
+        "搜一搜",
+        "小程序",
+        "小游戏",
+        "chat history",
+        "web search",
+        "search web",
+        "search network",
+        "mini programs",
+    }
+)
+
+_NON_CONTACT_SEARCH_ITEM_PREFIXES: tuple[str, ...] = (
+    "搜一搜",
+    "网络查找",
+    "查找微信号",
+    "查找手机",
+    "更多联系人",
+    "更多群聊",
+    "更多聊天记录",
+    "更多公众号",
+    "search web",
+    "search network",
+    "search for ",
+    'search "',
+    "search '",
+    "search “",
+    "web search",
+    "more contacts",
+    "more group chats",
+    "more chat history",
+)
+
+_NON_CONTACT_SEARCH_SUBTITLE_HINTS: tuple[str, ...] = (
+    "相关聊天记录",
+    "相关的聊天记录",
+    "条聊天记录",
+    "related chat history",
+    "related messages",
+    "搜一搜",
+    "网络查找",
+    "search web",
+    "web search",
 )
 
 _VOICE_SEND_KEYWORDS: tuple[str, ...] = (
@@ -227,9 +316,28 @@ _VOICE_SEND_KEYWORDS: tuple[str, ...] = (
     "发送语音",
     "语音消息",
     "发语音",
+    "录制语音",
+    "录语音",
     "hold to talk",
     "send voice",
     "voice message",
+    "send audio",
+    "audio message",
+    "record voice",
+    "push to talk",
+)
+
+_VOICE_STANDALONE_BUTTON_LABELS: frozenset[str] = frozenset(
+    {
+        "语音",
+        "说话",
+        "麦克风",
+        "话筒",
+        "voice",
+        "microphone",
+        "mic",
+        "talk",
+    }
 )
 
 _VOICE_EXCLUDE_KEYWORDS: tuple[str, ...] = (
@@ -239,11 +347,38 @@ _VOICE_EXCLUDE_KEYWORDS: tuple[str, ...] = (
     "视频通话",
     "语音输入",
     "语音转文字",
+    "转文字",
+    "收起文字",
     "voice call",
+    "audio call",
     "video call",
     "voice input",
+    "voice to text",
     "speech to text",
     "dictation",
+)
+
+_VOICE_RECORDING_CANCEL_LABELS: frozenset[str] = frozenset(
+    {
+        "取消",
+        "取消发送",
+        "cancel",
+    }
+)
+
+_VOICE_RECORDING_FINISH_LABELS: frozenset[str] = frozenset(
+    {
+        "完成",
+        "发送",
+        "发送(s)",
+        "发送（s）",
+        "发送语音",
+        "done",
+        "send",
+        "send(s)",
+        "send (s)",
+        "send voice",
+    }
 )
 
 _PAYMENT_UNSUPPORTED_KEYWORDS: tuple[str, ...] = (
@@ -1108,17 +1243,73 @@ def find_search_input(root: AtspiNode) -> AtspiNode | None:
     return fallback
 
 
+def is_non_contact_search_item(label: str, search_term: str = "") -> bool:
+    """Return True if a search dropdown item is a Web Search (`搜一搜`) or Chat History (`聊天记录`) row."""
+    raw = (label or "").strip()
+    if not raw:
+        return True
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    first_l = lines[0].lower()
+    if first_l in _SEARCH_SECTION_HEADERS or first_l in _WINDOW_CONTROL_LABELS:
+        return True
+    if any(first_l.startswith(pfx) for pfx in _NON_CONTACT_SEARCH_ITEM_PREFIXES):
+        return True
+    term_l = (search_term or "").strip().lower()
+    if term_l and first_l in {
+        f"search {term_l}",
+        f"search: {term_l}",
+        f'search "{term_l}"',
+        f"search “{term_l}”",
+    }:
+        return True
+    if len(lines) > 1:
+        rest_l = "\n".join(lines[1:]).lower()
+        if any(h in rest_l for h in _NON_CONTACT_SEARCH_SUBTITLE_HINTS):
+            return True
+    return False
+
+
+def detect_wechat_ui_english(root: AtspiNode | None) -> bool:
+    """Return True when live WeChat workspace controls expose English UI labels (`Chats`/`Messages`/`Search`)."""
+    if root is None:
+        return False
+    main_win = _resolve_main_workspace_frame(root)
+    en_hits = 0
+    zh_hits = 0
+    for node in main_win.iter_descendants():
+        if not node.is_visible:
+            continue
+        name_l = node.name.strip().lower()
+        if not name_l:
+            continue
+        if node.role in {"list", "table", "scroll pane", "panel"}:
+            if name_l in {"chats", "chat list", "messages", "chat messages"}:
+                en_hits += 1
+            elif name_l in {"会话", "会话列表", "聊天", "消息", "消息列表"}:
+                zh_hits += 1
+        elif node.role in _INPUT_ROLES or "editable" in node.states:
+            if name_l in {"search", "input"}:
+                en_hits += 1
+            elif name_l in {"搜索", "输入", "输入消息"}:
+                zh_hits += 1
+    return en_hits > 0 and zh_hits == 0
+
+
 def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
     """Return selectable contact/group candidate rows from the active search dropdown.
 
     Strictly excludes the occluded background `'会话'` / `'Chats'` and `'消息'` / `'Messages'` lists,
-    and restricts candidate coordinates to the left search pane below the window control strip.
+    excludes `'聊天记录'` (`Chat History`) and `'搜一搜'` (`Web Search`) sections/rows, and restricts
+    candidate coordinates to the left search pane below the window control strip.
     """
-    search_box = find_search_input(root)
-    root_x = root.x if root.has_bounds else 0
-    root_y = root.y if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    root_bottom = root.bottom if root.has_bounds else 800
+    main_win = _resolve_main_workspace_frame(root)
+    search_box = find_search_input(main_win)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    root_bottom = main_win.bottom if main_win.has_bounds else (root.bottom if root.has_bounds else 800)
     max_left_x = max((search_box.right + 160) if (search_box and search_box.has_bounds) else 420, 420)
     min_safe_y = root_y + 36
 
@@ -1143,10 +1334,7 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
         if cy < min_safe_y or cy >= root_bottom:
             return
         label = node.display_text
-        if not label:
-            return
-        first_line = label.splitlines()[0].strip().lower()
-        if not first_line or first_line in _SEARCH_SECTION_HEADERS or first_line in _WINDOW_CONTROL_LABELS:
+        if not label or is_non_contact_search_item(label):
             return
         seen_ids.add(id(node))
         candidates.append(node)
@@ -1160,8 +1348,20 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
         if container.role in {"list", "menu", "popup menu", "table", "tree", "panel"} and any(
             k in cname for k in ("search", "搜索", "result", "结果", "candidate", "候选")
         ):
+            in_excluded_section = False
             for child in container.iter_descendants(include_self=False):
-                if child.role in _CLICKABLE_ITEM_ROLES:
+                if not child.is_visible:
+                    continue
+                raw_lbl = child.display_text.strip()
+                if raw_lbl and "\n" not in raw_lbl:
+                    hdr_l = raw_lbl.lower()
+                    if hdr_l in _NON_CONTACT_SEARCH_SECTIONS:
+                        in_excluded_section = True
+                        continue
+                    if hdr_l in _CONTACT_SEARCH_SECTIONS:
+                        in_excluded_section = False
+                        continue
+                if not in_excluded_section and child.role in _CLICKABLE_ITEM_ROLES:
                     _add_if_candidate(child, in_search_container=True)
 
     if candidates:
@@ -1169,15 +1369,24 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
 
     if search_box is not None and search_box.has_bounds:
         min_y = max(min_safe_y, search_box.bottom - 4)
+        in_excluded_section = False
         for node in root.iter_descendants():
             if node is search_box or not node.is_visible or not node.has_bounds:
                 continue
             if id(node) in excluded_bg_ids:
                 continue
-            if node.role not in {"list item", "menu item", "table cell", "tree item"}:
-                continue
             if node.y >= min_y and node.x <= max_left_x:
-                _add_if_candidate(node, in_search_container=False)
+                raw_lbl = node.display_text.strip()
+                if raw_lbl and "\n" not in raw_lbl:
+                    hdr_l = raw_lbl.lower()
+                    if hdr_l in _NON_CONTACT_SEARCH_SECTIONS:
+                        in_excluded_section = True
+                        continue
+                    if hdr_l in _CONTACT_SEARCH_SECTIONS:
+                        in_excluded_section = False
+                        continue
+                if not in_excluded_section and node.role in {"list item", "menu item", "table cell", "tree item"}:
+                    _add_if_candidate(node, in_search_container=False)
 
     return candidates
 
@@ -1193,15 +1402,16 @@ def find_visible_session_item(
     if not clean:
         return None
     norm_target = normalize_chat_title(clean) if allow_normalized else ""
-    root_x = root.x if root.has_bounds else 0
-    root_y = root.y if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    root_bottom = root.bottom if root.has_bounds else 800
-    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    root_bottom = main_win.bottom if main_win.has_bounds else (root.bottom if root.has_bounds else 800)
+    min_right_x = _detect_chat_pane_min_x(main_win, root_x, root_w)
 
     matches: list[AtspiNode] = []
     seen_ids: set[int] = set()
-    for container in root.iter_descendants():
+    for container in main_win.iter_descendants():
         if not container.is_visible:
             continue
         if container.role not in {"list", "table", "scroll pane", "panel"}:
@@ -1272,15 +1482,16 @@ def _detect_messages_top_y(root: AtspiNode, root_x: int, root_y: int) -> int | N
 
 def read_active_chat_title(root: AtspiNode) -> str | None:
     """Read the right-hand main chat pane top-bar header title (raw, preserving group count)."""
-    root_x = root.x if root.has_bounds else 0
-    root_y = root.y if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
-    messages_y = _detect_messages_top_y(root, root_x, root_y)
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    min_right_x = _detect_chat_pane_min_x(main_win, root_x, root_w)
+    messages_y = _detect_messages_top_y(main_win, root_x, root_y)
     max_header_y = (messages_y - 1) if messages_y is not None else (root_y + 80)
     voip_ids = _collect_voip_excluded_ids(root)
 
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or id(node) in voip_ids:
             continue
         name_l = node.name.lower()
@@ -1316,7 +1527,7 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
     min_button_y = root_y + 36
 
     scored: list[tuple[int, int, str]] = []
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if node.role not in {"label", "heading", "static", "text", "push button"}:
@@ -1341,16 +1552,17 @@ def read_active_chat_title(root: AtspiNode) -> str | None:
 
 def read_sibling_header_member_count(root: AtspiNode) -> int | None:
     """Read a standalone `(N)` / `（N）` member count badge in the right-hand chat header bar, if separate."""
-    root_x = root.x if root.has_bounds else 0
-    root_y = root.y if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
-    messages_y = _detect_messages_top_y(root, root_x, root_y)
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    min_right_x = _detect_chat_pane_min_x(main_win, root_x, root_w)
+    messages_y = _detect_messages_top_y(main_win, root_x, root_y)
     max_header_y = (messages_y - 1) if messages_y is not None else (root_y + 80)
     voip_ids = _collect_voip_excluded_ids(root)
 
     min_button_y = root_y + 36
-    for node in root.iter_descendants():
+    for node in main_win.iter_descendants():
         if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
             continue
         if node.role not in {"label", "heading", "static", "text", "push button"} or "editable" in node.states:
@@ -1376,15 +1588,16 @@ def read_active_chat_member_count(root: AtspiNode, active_title: str | None = No
 
 def read_selected_session_title(root: AtspiNode) -> str | None:
     """Read the first-line title of the currently selected row in the left `'会话'` / `'Chats'` list, if exposed."""
-    root_x = root.x if root.has_bounds else 0
-    root_y = root.y if root.has_bounds else 0
-    root_w = root.width if root.has_bounds else 1280
-    root_bottom = root.bottom if root.has_bounds else 800
-    min_right_x = _detect_chat_pane_min_x(root, root_x, root_w)
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    root_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
+    root_bottom = main_win.bottom if main_win.has_bounds else (root.bottom if root.has_bounds else 800)
+    min_right_x = _detect_chat_pane_min_x(main_win, root_x, root_w)
 
     selected_titles: list[str] = []
     seen_ids: set[int] = set()
-    for container in root.iter_descendants():
+    for container in main_win.iter_descendants():
         if not container.is_visible:
             continue
         if container.role not in {"list", "table", "scroll pane", "panel"}:
@@ -1483,17 +1696,52 @@ def find_chat_input_box(root: AtspiNode) -> AtspiNode | None:
     return candidates[0][1]
 
 
+def _extract_compact_button_label(node: AtspiNode) -> str:
+    """Return a composer button's direct text/name, falling back to compact QML child static/label text."""
+    direct = (node.display_text or node.name).strip()
+    if direct:
+        return direct
+    if node.role not in {"push button", "button", "toggle button", "tool button", "icon", "panel"}:
+        return ""
+    if node.has_bounds and (node.width > 260 or node.height > 80):
+        return ""
+    parts: list[str] = []
+    for child in node.iter_descendants(include_self=False):
+        if not child.is_visible or child.role not in {"label", "static", "text"}:
+            continue
+        ct = (child.display_text or child.name).strip()
+        if ct and len(ct) <= 32 and ct not in parts:
+            parts.append(ct)
+            if len(parts) >= 2:
+                break
+    return " ".join(parts)
+
+
+def _collect_messages_container_ids(root: AtspiNode) -> set[int]:
+    """Collect Python object IDs of all nodes inside the right-hand `Messages` / `消息` history container."""
+    msg_ids: set[int] = set()
+    for container in root.iter_descendants():
+        if container.role in {"list", "table", "scroll pane", "panel"}:
+            if container.name.strip().lower() in {"messages", "消息", "消息列表", "chat messages"}:
+                for desc in container.iter_descendants(include_self=True):
+                    msg_ids.add(id(desc))
+    return msg_ids
+
+
 def find_send_button(root: AtspiNode) -> AtspiNode | None:
     """Locate the '发送' / 'Send' push button in the right chat pane."""
-    send_labels = {"发送", "发送(s)", "send", "send(s)"}
+    send_labels = {"发送", "发送(s)", "发送（s）", "send", "send(s)", "send (s)"}
+    main_win = _resolve_main_workspace_frame(root)
     best: AtspiNode | None = None
     voip_ids = _collect_voip_excluded_ids(root)
-    for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+    msg_ids = _collect_messages_container_ids(main_win)
+    for node in main_win.iter_descendants():
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids or id(node) in msg_ids:
             continue
-        if node.role not in {"push button", "button"}:
+        if node.role not in {"push button", "button", "tool button"}:
             continue
-        if node.display_text.lower() in send_labels:
+        lbl = _extract_compact_button_label(node).strip().lower()
+        if lbl in send_labels:
             if best is None or node.y > best.y:
                 best = node
     return best
@@ -1501,24 +1749,119 @@ def find_send_button(root: AtspiNode) -> AtspiNode | None:
 
 def find_voice_button(root: AtspiNode) -> AtspiNode | None:
     """Locate WeChat 4.1.13+ hold-to-talk voice message button in the composer pane."""
-    best: AtspiNode | None = None
+    main_win = _resolve_main_workspace_frame(root)
+    win_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
+    win_y = main_win.y if main_win.has_bounds else (root.y if root.has_bounds else 0)
+    win_h = main_win.height if main_win.has_bounds else (root.height if root.has_bounds else 800)
+    min_composer_y = win_y + min(450, int(win_h * 0.50))
+
     voip_ids = _collect_voip_excluded_ids(root)
-    for node in root.iter_descendants():
-        if not node.is_visible or id(node) in voip_ids:
+    msg_ids = _collect_messages_container_ids(main_win)
+    input_box = find_chat_input_box(main_win)
+    btn_roles = {"push button", "button", "toggle button", "tool button", "icon"}
+
+    best: AtspiNode | None = None
+    best_rank = -1
+    for node in main_win.iter_descendants():
+        if not node.is_visible or id(node) in voip_ids or id(node) in msg_ids:
             continue
-        if node.role not in {"push button", "button", "toggle button", "icon", "label"}:
+        if node.role not in (btn_roles | {"label"}):
             continue
-        if node.has_bounds and (node.x < 300 or node.y < 450):
+        if node.has_bounds and (node.x < win_x + 300 or node.y < min_composer_y):
             continue
-        combined = f"{node.name} {node.text}".strip().lower()
-        if not combined:
+        if node.role == "label" and input_box is not None and input_box.has_bounds:
+            if node.has_bounds and node.y < input_box.y - 8:
+                continue
+
+        eff_lbl = _extract_compact_button_label(node) if node.role in btn_roles else node.display_text
+        raw_combined = f"{node.name} {node.text} {eff_lbl}".strip().lower()
+        if not raw_combined:
             continue
-        if any(excl in combined for excl in _VOICE_EXCLUDE_KEYWORDS):
+        if any(excl in raw_combined for excl in _VOICE_EXCLUDE_KEYWORDS):
             continue
-        if any(kw in combined for kw in _VOICE_SEND_KEYWORDS):
-            if best is None or (node.has_bounds and node.y >= best.y):
-                best = node
-    return best
+
+        rank = -1
+        if any(kw in raw_combined for kw in _VOICE_SEND_KEYWORDS):
+            rank = 2 if node.role in btn_roles else 1
+        elif node.role in btn_roles and eff_lbl.strip().lower() in _VOICE_STANDALONE_BUTTON_LABELS:
+            rank = 2
+
+        if rank < 0:
+            continue
+        if best is None or rank > best_rank or (rank == best_rank and node.has_bounds and node.y >= best.y):
+            best = node
+            best_rank = rank
+
+    if best is not None:
+        return best
+
+    # Qt6 QML fallback: unnamed microphone icon button sitting immediately left of Send(S) in the bottom composer bar
+    send_btn = find_send_button(main_win)
+    if send_btn is not None and send_btn.has_bounds:
+        min_action_bar_y = (
+            (input_box.y + input_box.height // 2)
+            if (input_box is not None and input_box.has_bounds)
+            else (win_y + int(win_h * 0.65))
+        )
+        if send_btn.y >= min_action_bar_y:
+            unnamed_siblings: list[tuple[int, AtspiNode]] = []
+            for node in main_win.iter_descendants():
+                if (
+                    node is send_btn
+                    or not node.is_visible
+                    or not node.has_bounds
+                    or id(node) in voip_ids
+                    or id(node) in msg_ids
+                ):
+                    continue
+                if node.role not in {"push button", "button", "toggle button", "tool button"}:
+                    continue
+                if _extract_compact_button_label(node):
+                    continue
+                if not (16 <= node.width <= 110 and 16 <= node.height <= 56):
+                    continue
+                if abs(node.center[1] - send_btn.center[1]) <= 20 and (send_btn.x - 140) <= node.x < send_btn.x:
+                    if node.right <= send_btn.x + 8:
+                        unnamed_siblings.append((send_btn.x - node.x, node))
+            if unnamed_siblings:
+                unnamed_siblings.sort(key=lambda pair: pair[0])
+                return unnamed_siblings[0][1]
+
+    return None
+
+
+def find_voice_recording_finish_button(root: AtspiNode | None) -> AtspiNode | None:
+    """Return the composer finish/send button if WeChat 4.1.13 is actively showing a click-to-record bar."""
+    if root is None:
+        return None
+    main_win = _resolve_main_workspace_frame(root)
+    pane_left, _pane_top, _pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
+    voip_ids = _collect_voip_excluded_ids(root)
+    msg_ids = _collect_messages_container_ids(main_win)
+    btn_roles = {"push button", "button", "toggle button", "tool button"}
+
+    cancel_btn: AtspiNode | None = None
+    finish_candidates: list[tuple[int, AtspiNode]] = []
+    for node in main_win.iter_descendants():
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids or id(node) in msg_ids:
+            continue
+        if node.role not in btn_roles:
+            continue
+        if node.x < pane_left - 12 or node.y < pane_bottom - 16:
+            continue
+        lbl = _extract_compact_button_label(node).strip().lower()
+        if not lbl:
+            continue
+        if lbl in _VOICE_RECORDING_CANCEL_LABELS:
+            cancel_btn = node
+        elif lbl in _VOICE_RECORDING_FINISH_LABELS:
+            prio = 2 if lbl in {"完成", "发送语音", "done", "send voice"} else 1
+            finish_candidates.append((prio, node))
+
+    if cancel_btn is None or not finish_candidates:
+        return None
+    finish_candidates.sort(key=lambda item: (item[0], item[1].x), reverse=True)
+    return finish_candidates[0][1]
 
 
 def _resolve_main_workspace_frame(root: AtspiNode) -> AtspiNode:
@@ -2318,6 +2661,7 @@ __all__ = [
     "detect_login_state",
     "detect_logout_reason",
     "detect_messages_viewport_bounds",
+    "detect_wechat_ui_english",
     "find_chat_input_box",
     "find_chat_message_bubble",
     "find_contacts_nav_button",
@@ -2339,12 +2683,14 @@ __all__ = [
     "find_visible_session_item",
     "find_voice_button",
     "find_voice_message_bubble",
+    "find_voice_recording_finish_button",
     "inspect_friend_accept_dialog",
     "inspect_media_preview_controls",
     "inspect_payment_modal",
     "inspect_voice_context_menu",
     "is_context_menu_open",
     "is_media_preview_window_open",
+    "is_non_contact_search_item",
     "is_search_overlay_active",
     "list_chat_message_rows",
     "read_active_chat_member_count",

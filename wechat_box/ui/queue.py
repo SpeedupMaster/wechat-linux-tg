@@ -45,6 +45,7 @@ from wechat_box.ui.locators_chat import (
     detect_login_state,
     detect_logout_reason,
     detect_messages_viewport_bounds,
+    detect_wechat_ui_english,
     find_chat_input_box,
     find_chat_message_bubble,
     find_contacts_nav_button,
@@ -66,11 +67,14 @@ from wechat_box.ui.locators_chat import (
     find_visible_session_item,
     find_voice_button,
     find_voice_message_bubble,
+    find_voice_recording_finish_button,
     inspect_friend_accept_dialog,
     inspect_media_preview_controls,
     inspect_payment_modal,
     inspect_voice_context_menu,
     is_context_menu_open,
+    is_non_contact_search_item,
+    is_search_overlay_active,
     list_chat_message_rows,
     read_active_chat_title,
     read_selected_session_title,
@@ -759,6 +763,14 @@ class UIQueue:
         if not candidates:
             return None
 
+        filtered = [
+            cand
+            for cand in candidates
+            if cand.display_text and not is_non_contact_search_item(cand.display_text, search_term)
+        ]
+        if not filtered:
+            return None
+
         def _cand_title(node: AtspiNode) -> str:
             raw = node.display_text
             return raw.splitlines()[0].strip() if raw else ""
@@ -766,18 +778,26 @@ class UIQueue:
         if exact_unique_only:
             exact_hits = [
                 cand
-                for cand in candidates
+                for cand in filtered
                 if (t := _cand_title(cand))
                 and any(t == exp.strip() for exp in expected_titles if exp and exp.strip())
             ]
             return exact_hits[0] if len(exact_hits) == 1 else None
 
-        for cand in candidates:
+        for cand in filtered:
             title = _cand_title(cand)
             if title and titles_match(title, expected_titles):
                 return cand
+        for cand in filtered:
+            title = _cand_title(cand)
+            if title.endswith(("...", "…")):
+                prefix = title.rstrip(".…").strip().lower()
+                if len(prefix) >= 2 and any(
+                    exp.strip().lower().startswith(prefix) for exp in expected_titles if exp.strip()
+                ):
+                    return cand
         term_l = search_term.strip().lower()
-        for cand in candidates:
+        for cand in filtered:
             title_l = _cand_title(cand).lower()
             if not title_l:
                 continue
@@ -971,51 +991,65 @@ class UIQueue:
         retries = self._title_verify_retries if self._strict_title_verify else 1
         interval_sec = self._title_verify_interval_ms / 1000.0
         switched_via_session = False
-        unique_title = str(target.get("unique_display_title") or "").strip()
-        if unique_title:
-            sess_item = find_visible_session_item(root, unique_title, allow_normalized=not is_temp)
-            if sess_item is not None and await self._click_node_or_coords(sess_item):
-                root, actual_after_click, matched = await self._poll_header_match(
-                    expected_titles,
-                    max_wait_sec=self._switch_settle_sec,
-                    target=target,
-                )
-                if matched:
-                    switched_via_session = True
-                else:
-                    # Wait & deepen re-read if header is temporarily None; only fall back to Ctrl+F
-                    # when header explicitly shows ANOTHER session's non-empty title!
-                    for _attempt in range(retries):
-                        if actual_after_click is not None:
-                            break
-                        if interval_sec > 0:
-                            await asyncio.sleep(interval_sec)
-                        root, actual_after_click = await self._read_workspace_with_deep_title_fallback(
-                            include_messages=include_messages,
-                            include_chats_list=is_temp,
-                        )
-                        if self._target_matches_workspace(root, actual_after_click, expected_titles, target=target):
-                            switched_via_session = True
-                            break
+        ui_is_english = detect_wechat_ui_english(root)
 
-                    if not switched_via_session and actual_after_click is None:
-                        if not self._strict_title_verify:
-                            logger.warning(
-                                "strict_title_verify=False: header remained None after clicking session; proceeding"
-                            )
-                            return (
-                                await self._require_workspace_root(
-                                    include_messages=include_messages,
-                                    include_chats_list=False,
-                                )
-                                if include_messages
-                                else root
-                            )
-                        raise UIQueueError(
-                            "target_mismatch",
-                            f"Active chat title {actual_after_click!r} unreadable after session click for {expected_titles!r}",
-                            details={"actual_title": actual_after_click, "expected_titles": expected_titles},
+        raw_unique = target.get("unique_display_titles")
+        if isinstance(raw_unique, (list, tuple)) and raw_unique:
+            unique_titles = [str(t).strip() for t in raw_unique if str(t).strip()]
+        else:
+            single_unique = str(target.get("unique_display_title") or "").strip()
+            unique_titles = [single_unique] if single_unique else []
+        if ui_is_english and len(unique_titles) > 1 and not is_temp:
+            unique_titles = sorted(unique_titles, key=lambda s: (0 if s.isascii() else 1))
+
+        sess_item: AtspiNode | None = None
+        for ut in unique_titles:
+            sess_item = find_visible_session_item(root, ut, allow_normalized=not is_temp)
+            if sess_item is not None:
+                break
+
+        if sess_item is not None and await self._click_node_or_coords(sess_item):
+            root, actual_after_click, matched = await self._poll_header_match(
+                expected_titles,
+                max_wait_sec=self._switch_settle_sec,
+                target=target,
+            )
+            if matched:
+                switched_via_session = True
+            else:
+                # Wait & deepen re-read if header is temporarily None; only fall back to Ctrl+F
+                # when header explicitly shows ANOTHER session's non-empty title!
+                for _attempt in range(retries):
+                    if actual_after_click is not None:
+                        break
+                    if interval_sec > 0:
+                        await asyncio.sleep(interval_sec)
+                    root, actual_after_click = await self._read_workspace_with_deep_title_fallback(
+                        include_messages=include_messages,
+                        include_chats_list=is_temp,
+                    )
+                    if self._target_matches_workspace(root, actual_after_click, expected_titles, target=target):
+                        switched_via_session = True
+                        break
+
+                if not switched_via_session and actual_after_click is None:
+                    if not self._strict_title_verify:
+                        logger.warning(
+                            "strict_title_verify=False: header remained None after clicking session; proceeding"
                         )
+                        return (
+                            await self._require_workspace_root(
+                                include_messages=include_messages,
+                                include_chats_list=False,
+                            )
+                            if include_messages
+                            else root
+                        )
+                    raise UIQueueError(
+                        "target_mismatch",
+                        f"Active chat title {actual_after_click!r} unreadable after session click for {expected_titles!r}",
+                        details={"actual_title": actual_after_click, "expected_titles": expected_titles},
+                    )
 
         if not switched_via_session:
             voip_bounds = await self._get_active_voip_bounds()
@@ -1031,73 +1065,137 @@ class UIQueue:
                     fx, fy = await self._resolve_safe_bounds_click(pre_focus_node.bounds)
                     await self._x11.click(fx, fy)
 
-            await self._hotkey_audited("ctrl", "f", reason="search_contact_fallback", root=root)
-
-            root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
-            search_box = find_search_input(root)
-            if search_box is not None and search_box.has_bounds:
-                sx, sy = await self._resolve_safe_bounds_click(search_box.bounds)
-                await self._x11.click(sx, sy)
-
-            await self._x11.set_clipboard_text(search_term)
-            await self._x11.hotkey("ctrl", "a")
-            await self._x11.hotkey("ctrl", "v")
-
-            cand_deadline = time.monotonic() + max(0.0, self._switch_settle_sec)
-            candidates: list[AtspiNode] = []
-            while True:
-                root = await self._require_workspace_root(include_messages=False, include_chats_list=True)
-                candidates = find_search_candidates(root)
-                if candidates:
-                    break
-                rem = cand_deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                await asyncio.sleep(min(0.035, rem))
-
-            chosen = self._pick_search_candidate(
-                candidates,
-                expected_titles,
-                search_term,
-                exact_unique_only=is_temp,
-            )
-            if chosen is not None:
-                clicked = await self._click_node_or_coords(chosen)
-                if not clicked:
-                    if is_temp:
-                        with contextlib.suppress(UIQueueError):
-                            await self._dismiss_overlay_escape(
-                                reason="abort_unverified_search_overlay",
-                                allowed_contexts=frozenset({"search_overlay", "context_menu"}),
-                                root=root,
-                            )
-                        raise UIQueueError(
-                            "target_mismatch",
-                            f"Failed to click exact search candidate for unnamed group {expected_titles!r}",
-                            details={"expected_titles": expected_titles},
-                        )
-                    await self._press_key_audited("Return", reason="confirm_search_candidate", root=root)
-            elif is_temp:
-                with contextlib.suppress(UIQueueError):
-                    await self._dismiss_overlay_escape(
-                        reason="abort_unverified_search_overlay",
-                        allowed_contexts=frozenset({"search_overlay", "context_menu"}),
-                        root=root,
-                    )
-                raise UIQueueError(
-                    "target_mismatch",
-                    f"No unique exact search candidate matched unnamed group {expected_titles!r}",
-                    details={"expected_titles": expected_titles},
-                )
+            raw_terms = target.get("search_terms")
+            if not is_temp and isinstance(raw_terms, (list, tuple)) and raw_terms:
+                search_terms = [str(t).strip() for t in raw_terms if str(t).strip()]
             else:
-                await self._press_key_audited("Return", reason="confirm_search_query", root=root)
-
-            if self._switch_settle_sec > 0:
-                await self._poll_header_match(
-                    expected_titles,
-                    max_wait_sec=self._switch_settle_sec,
-                    target=target,
+                search_terms = [search_term] if search_term else []
+            if not search_terms and expected_titles:
+                search_terms = [expected_titles[0]]
+            if ui_is_english and len(search_terms) > 1 and not is_temp:
+                tid_clean = str(target.get("thread_id") or "").strip().lower()
+                search_terms = sorted(
+                    search_terms,
+                    key=lambda s: (
+                        0 if (s.isascii() and s.lower() != tid_clean) else (1 if s.isascii() else 2)
+                    ),
                 )
+
+            cand_wait_sec = max(0.45, self._switch_settle_sec) if self._switch_settle_sec > 0 else 0.0
+            for term_idx, cur_term in enumerate(search_terms):
+                await self._hotkey_audited("ctrl", "f", reason="search_contact_fallback", root=root)
+
+                root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
+                search_box = find_search_input(root)
+                if search_box is not None and search_box.has_bounds:
+                    sx, sy = await self._resolve_safe_bounds_click(search_box.bounds)
+                    await self._x11.click(sx, sy)
+
+                await self._x11.set_clipboard_text(cur_term)
+                await self._x11.hotkey("ctrl", "a")
+                await self._x11.hotkey("ctrl", "v")
+
+                cand_deadline = time.monotonic() + cand_wait_sec
+                candidates: list[AtspiNode] = []
+                chosen: AtspiNode | None = None
+                while True:
+                    root = await self._require_workspace_root(include_messages=False, include_chats_list=True)
+                    candidates = find_search_candidates(root)
+                    chosen = self._pick_search_candidate(
+                        candidates,
+                        expected_titles,
+                        cur_term,
+                        exact_unique_only=is_temp,
+                    )
+                    if chosen is not None:
+                        break
+                    rem = cand_deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    await asyncio.sleep(min(0.035, rem))
+
+                if chosen is not None:
+                    clicked = await self._click_node_or_coords(chosen)
+                    if not clicked:
+                        if is_temp:
+                            with contextlib.suppress(UIQueueError):
+                                await self._dismiss_overlay_escape(
+                                    reason="abort_unverified_search_overlay",
+                                    allowed_contexts=frozenset({"search_overlay", "context_menu"}),
+                                    root=root,
+                                )
+                            raise UIQueueError(
+                                "target_mismatch",
+                                f"Failed to click exact search candidate for unnamed group {expected_titles!r}",
+                                details={"expected_titles": expected_titles},
+                            )
+                        await self._press_key_audited("Return", reason="confirm_search_candidate", root=root)
+                elif is_temp:
+                    with contextlib.suppress(UIQueueError):
+                        await self._dismiss_overlay_escape(
+                            reason="abort_unverified_search_overlay",
+                            allowed_contexts=frozenset({"search_overlay", "context_menu"}),
+                            root=root,
+                        )
+                    raise UIQueueError(
+                        "target_mismatch",
+                        f"No unique exact search candidate matched unnamed group {expected_titles!r}",
+                        details={"expected_titles": expected_titles},
+                    )
+                elif term_idx + 1 < len(search_terms):
+                    continue
+                else:
+                    await self._press_key_audited("Return", reason="confirm_search_query", root=root)
+
+                matched_search = False
+                if self._switch_settle_sec > 0:
+                    root, _, matched_search = await self._poll_header_match(
+                        expected_titles,
+                        max_wait_sec=self._switch_settle_sec,
+                        target=target,
+                    )
+                else:
+                    root = await self._require_workspace_root(
+                        include_messages=False,
+                        include_chats_list=is_temp,
+                    )
+                    matched_search = self._target_matches_workspace(
+                        root,
+                        read_active_chat_title(root),
+                        expected_titles,
+                        target=target,
+                    )
+
+                if not matched_search and chosen is not None and clicked and not is_temp and is_search_overlay_active(root):
+                    still_cand = self._pick_search_candidate(
+                        find_search_candidates(root),
+                        expected_titles,
+                        cur_term,
+                        exact_unique_only=False,
+                    )
+                    if still_cand is not None and still_cand.has_bounds:
+                        cx2, cy2 = await self._resolve_safe_bounds_click(still_cand.bounds)
+                        await self._x11.click(cx2, cy2, clicks=2)
+                        if self._switch_settle_sec > 0:
+                            root, _, matched_search = await self._poll_header_match(
+                                expected_titles,
+                                max_wait_sec=self._switch_settle_sec,
+                                target=target,
+                            )
+                        else:
+                            root = await self._require_workspace_root(
+                                include_messages=False,
+                                include_chats_list=False,
+                            )
+                            matched_search = self._target_matches_workspace(
+                                root,
+                                read_active_chat_title(root),
+                                expected_titles,
+                                target=target,
+                            )
+
+                if matched_search:
+                    break
 
         # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK with retry loop for Qt header repaint lag:
         actual_title: str | None = None
@@ -2162,8 +2260,18 @@ class UIQueue:
         btn_coords: tuple[int, int] | None = None
         if not use_alt_key:
             voice_btn = find_voice_button(root)
+            if voice_btn is None:
+                deeper_root = await self._get_workspace_root(
+                    include_messages=False,
+                    include_chats_list=False,
+                    max_depth=48,
+                )
+                if deeper_root is not None:
+                    self._guard_no_exit_confirm(deeper_root)
+                    root = deeper_root
+                    voice_btn = find_voice_button(deeper_root)
             if voice_btn is not None and voice_btn.has_bounds:
-                btn_coords = voice_btn.center
+                btn_coords = await self._resolve_safe_bounds_click(voice_btn.bounds)
             elif template_png is not None:
                 screen = await self._x11.capture_screen_png()
                 btn_coords = await asyncio.to_thread(match_template_pillow, screen, template_png)
@@ -2199,12 +2307,34 @@ class UIQueue:
                     else:
                         await self._x11.mouse_up(button=1)
 
-        confirm_wait = max(self._db_confirm_timeout, 5.0)
+        confirm_wait = (
+            self._db_confirm_timeout
+            if self._db_confirm_timeout < 1.0
+            else max(self._db_confirm_timeout, 5.0)
+        )
+        first_wait = min(confirm_wait, 0.85)
         confirmed = await self._watcher.wait_for_outbound_message(
             thread_id,
             before_local_id,
-            timeout=confirm_wait,
+            timeout=first_wait,
         )
+        clicked_finish = False
+        if confirmed is None and not use_alt_key:
+            rec_root = await self._get_workspace_root(
+                include_messages=False,
+                include_chats_list=False,
+            )
+            finish_btn = find_voice_recording_finish_button(rec_root)
+            if finish_btn is not None:
+                clicked_finish = await self._click_node_or_coords(finish_btn)
+
+        remaining_wait = confirm_wait - first_wait
+        if confirmed is None and (clicked_finish or remaining_wait > 0):
+            confirmed = await self._watcher.wait_for_outbound_message(
+                thread_id,
+                before_local_id,
+                timeout=max(0.5 if clicked_finish else 0.05, remaining_wait),
+            )
         if confirmed is None:
             raise UIQueueError(
                 "db_confirm_timeout",

@@ -14,6 +14,10 @@ from wechat_box.parser import extract_protobuf_strings
 from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
 
 _TRAILING_NUM_PARENS_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
+_BUILTIN_LOCALIZED_TITLES: dict[str, tuple[str, ...]] = {
+    "filehelper": ("文件传输助手", "File Transfer", "檔案傳輸助手"),
+    "weixin": ("微信团队", "WeChat Team", "微信團隊"),
+}
 
 logger = logging.getLogger(__name__)
 
@@ -944,29 +948,56 @@ class ContactsRepository:
         for title in (remark, nickname, alias):
             if title and title not in expected_titles:
                 expected_titles.append(title)
+        builtin_titles = _BUILTIN_LOCALIZED_TITLES.get(thread_id, ())
+        for title in builtin_titles:
+            if title and title not in expected_titles:
+                expected_titles.append(title)
         if not expected_titles:
             expected_titles.append(thread_id)
 
         primary_display = remark or nickname
-        unique_display_title = ""
-        if primary_display:
-            total_hits = sum(
+        unique_display_titles: list[str] = []
+        candidate_unique_titles = (
+            (primary_display, *builtin_titles) if builtin_titles else (primary_display,)
+        )
+        for cand_title in candidate_unique_titles:
+            if not cand_title or cand_title in unique_display_titles:
+                continue
+            other_hits = sum(
                 1
                 for c in all_contacts
-                if (c["remark"] or c["nickname"]) == primary_display
-                or c["remark"] == primary_display
-                or c["nickname"] == primary_display
+                if c["wxid"] != thread_id
+                and (
+                    (c["remark"] or c["nickname"]) == cand_title
+                    or c["remark"] == cand_title
+                    or c["nickname"] == cand_title
+                )
             )
-            if total_hits == 1:
-                unique_display_title = primary_display
+            if other_hits == 0:
+                unique_display_titles.append(cand_title)
+        unique_display_title = unique_display_titles[0] if unique_display_titles else ""
 
-        return {
+        search_terms: list[str] = []
+        for st in (
+            (search_term, *builtin_titles, thread_id)
+            if builtin_titles
+            else (search_term,)
+        ):
+            if st and st not in search_terms:
+                search_terms.append(st)
+
+        res_target: dict[str, Any] = {
             "thread_id": thread_id,
             "search_term": search_term,
             "expected_titles": expected_titles,
             "is_group": is_group,
             "unique_display_title": unique_display_title,
         }
+        if len(unique_display_titles) > 1:
+            res_target["unique_display_titles"] = unique_display_titles
+        if len(search_terms) > 1:
+            res_target["search_terms"] = search_terms
+        return res_target
 
     def get_group_members(self, room_id: str) -> dict[str, Any] | None:
         self.refresh_contacts_if_needed(force=False)

@@ -558,7 +558,9 @@ class LinuxAtspiBackend:
 
         is_visible = _is_state_set_visible(states)
         if is_visible:
-            if not name and (role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button", "icon"}):
+            if not name and (
+                role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button", "tool button", "icon"}
+            ):
                 try:
                     desc_fn = getattr(acc, "get_description", None)
                     if callable(desc_fn):
@@ -581,7 +583,7 @@ class LinuxAtspiBackend:
                 except Exception:
                     text = ""
 
-            need_actions = role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button"}
+            need_actions = role in _CLICKABLE_ITEM_ROLES or role in {"button", "toggle button", "tool button"}
             if need_actions:
                 try:
                     act = acc.get_action_iface()
