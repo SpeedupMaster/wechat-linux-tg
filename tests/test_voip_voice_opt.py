@@ -5,7 +5,7 @@ Covers all 6 optimization areas:
 2. Media WebSocket auto-reconnect + `404` orphan call teardown + downlink `pacat --record` self-healing respawn.
 3. Zero first-word clipping on answer/dial + instant ringing for unbound callers + contact import RPC deduplication.
 4. Native 48 kHz mono PulseAudio virtual devices + 20 ms (1920 B) downlink framing + jitter backlog trimming + pure-voice `MediaStream`.
-5. VoIP window boilerplate peer-name filtering + shallow AT-SPI `click_voip_control` + Qt6 `get_description()` fallback + `transcribe_voice` lock release before DB wait.
+5. VoIP window boilerplate peer-name filtering + shallow AT-SPI `click_voip_control` + Qt6 `get_description()` fallback.
 6. Outbound `pending_*` mute persistence + busy second-call notification + `Type 50` missed-call 1-tap callback button.
 """
 
@@ -510,11 +510,11 @@ async def test_pulseaudio_48khz_mono_20ms_audio_framing_drift_drop_and_voice_onl
 
 
 # ---------------------------------------------------------------------------
-# 5. VoIP Window Peer-Name Filtering, Shallow Control Click, Description & STT Lock
+# 5. VoIP Window Peer-Name Filtering, Shallow Control Click & Description
 # ---------------------------------------------------------------------------
 
 
-async def test_voip_peer_name_noise_filter_shallow_control_click_atspi_description_and_stt_lock_release() -> None:
+async def test_voip_peer_name_noise_filter_shallow_control_click_and_atspi_description() -> None:
     # Part A: Container title "微信语音通话" & status labels "语音通话中"/"已静音"/"对方网络不佳" MUST NOT hijack peer_name
     noisy_voip_win = AtspiNode(
         role="window",
@@ -596,65 +596,6 @@ async def test_voip_peer_name_noise_filter_shallow_control_click_atspi_descripti
     fake_atspi_mod = SimpleNamespace(CoordType=SimpleNamespace(SCREEN=0), state_get_name=lambda s: s)
     node = atspi_be._snapshot(_DescOnlyAcc(), fake_atspi_mod, depth=0, budget=[10])
     assert node.name == "语音聊天"
-
-    # Part D: `transcribe_voice` releases `UIQueue._lock` right after clicking context menu, BEFORE waiting 25s on DB!
-    stt_db_entered = asyncio.Event()
-    stt_db_release = asyncio.Event()
-
-    class _SlowSttWatcher(FakeWatcher):
-        def inspect_voice_message(self, thread_id: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, Any]:
-            _ = (msg_uid, svr_id)
-            return {
-                "thread_id": thread_id,
-                "local_id": 10,
-                "svr_id": "90010",
-                "is_voice": True,
-                "is_outbound": False,
-                "side_offset": 0,
-                "total_offset": 0,
-                "duration_sec": 5,
-                "transcript": None,
-            }
-
-        async def wait_for_voice_transcript(
-            self,
-            _thread_id: str,
-            _local_id: int,
-            *,
-            timeout: float = 25.0,
-        ) -> dict[str, Any]:
-            _ = timeout
-            stt_db_entered.set()
-            await stt_db_release.wait()
-            return {"status": "done", "text": "你好世界"}
-
-    voice_bubble = AtspiNode(role="list item", name="语音 5秒", bounds=(400, 500, 120, 40))
-    stt_popup = AtspiNode(
-        role="popup menu",
-        name="context",
-        bounds=(425, 515, 90, 36),
-        children=[AtspiNode(role="menu item", name="转文字", bounds=(430, 520, 80, 28), actions=["click"])],
-    )
-    stt_tree = _make_main_and_voip_tree("张三", voip_window=ring_win, extra_chat_bubbles=[voice_bubble, stt_popup])
-    stt_atspi = FakeAtspi(stt_tree)
-    stt_ui = UIQueue(
-        atspi=stt_atspi,
-        x11=FakeX11(),
-        watcher=_SlowSttWatcher(),
-        jitter=JitterConfig(enabled=False),
-        switch_settle_sec=0.0,
-    )
-
-    stt_task = asyncio.create_task(stt_ui.transcribe_voice("wxid_bob", msg_uid="wxid_bob:10"))
-    await asyncio.wait_for(stt_db_entered.wait(), timeout=1.0)
-
-    # While `transcribe_voice` is waiting on WCDB, answering a VoIP call MUST NOT block!
-    ans_during_stt = await asyncio.wait_for(stt_ui.click_voip_control("answer"), timeout=0.5)
-    assert ans_during_stt["ok"] is True
-
-    stt_db_release.set()
-    stt_out = await stt_task
-    assert stt_out["text"] == "你好世界"
 
 
 # ---------------------------------------------------------------------------

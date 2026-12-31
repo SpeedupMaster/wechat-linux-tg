@@ -16,7 +16,8 @@ skip_threads = ["weixin"]
 # 体验与功能偏好
 # 使用 Pillow 渲染 800px 微信风格高清分享卡片（链接/小程序/合并转发/名片/转账红包）
 render_image_cards = true
-# 收到微信语音时自动触发官方原生转文字："off" / "direct" / "non_muted"（默认）/ "all"
+# 收到微信语音时自动使用 Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo) 转文字：
+# "off" / "direct" / "non_muted"（默认）/ "all"（需在 .env 配置 CF_ACCOUNT_ID 与 CF_API_TOKEN，未配置时自动停用）
 voice_stt_auto = "non_muted"
 # 将 TG 发出的常见 Unicode Emoji 反向转为微信小黄脸代码（如 🙂 -> [微笑]）
 emoji_to_wechat = false

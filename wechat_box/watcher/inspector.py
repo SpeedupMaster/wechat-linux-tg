@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from wechat_box.dat_decrypt import detect_media_mime
-from wechat_box.parser import extract_voice_transcript, parse_wcdb_message
+from wechat_box.parser import parse_wcdb_message
 from wechat_box.watcher.media_locator import evaluate_landed_media_quality
 
 if TYPE_CHECKING:
@@ -573,117 +573,6 @@ class MessageInspector:
 
         return None
 
-    def inspect_voice_message(
-        self,
-        thread_id: str,
-        *,
-        msg_uid: str = "",
-        svr_id: str = "",
-    ) -> dict[str, Any] | None:
-        found = self.find_thread_table(thread_id)
-        if found is None:
-            return None
-        db_rel, table_name = found
-
-        target_local_id = 0
-        clean_uid = (msg_uid or "").strip()
-        if clean_uid:
-            tail = clean_uid.rsplit(":", 1)[-1].strip()
-            if tail.isdigit():
-                target_local_id = int(tail)
-        clean_svr = (svr_id or "").strip()
-
-        try:
-            cols = self._w._table_columns(db_rel, table_name)
-            target_row = self._query_row_by_uid_or_svr(
-                db_rel,
-                table_name,
-                cols,
-                target_local_id=target_local_id,
-                clean_svr=clean_svr,
-            )
-        except Exception:
-            return None
-
-        if target_row is None:
-            return None
-
-        type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
-        raw_type = int(target_row.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
-
-        name_map = self._w._get_name2id_map(db_rel)
-        parsed = parse_wcdb_message(
-            dict(target_row),
-            thread_id,
-            self_wxid=self._w.self_wxid,
-            sender_name_resolver=self._w._resolve_sender_name,
-        )
-        event_type = str(parsed.get("event_type") or "")
-        data = parsed.get("data") or {}
-        local_id = int(target_row["local_id"])
-        resolved_svr = str(data.get("svr_id") or clean_svr or "")
-        msg_type = str(data.get("msg_type") or "unknown")
-
-        if raw_type != 34 or msg_type != "voice" or event_type != "message.created":
-            return {
-                "is_voice": False,
-                "local_id": local_id,
-                "svr_id": resolved_svr,
-                "msg_type": msg_type,
-            }
-
-        is_outbound = self.is_row_outbound(target_row, cols, name_map) or bool(data.get("is_sender"))
-        side_offset, total_offset = self._compute_viewport_offsets(
-            db_rel,
-            table_name,
-            cols,
-            name_map,
-            local_id,
-            match_outbound=is_outbound,
-        )
-
-        media = data.get("media") if isinstance(data.get("media"), dict) else {}
-        dur_raw = float(media.get("duration_sec") or 0.0)
-        duration_sec = max(1, int(round(dur_raw))) if dur_raw > 0 else 0
-
-        packed_raw = target_row.get("packed_info_data", target_row.get("bytes_extra", target_row.get("BytesExtra")))
-        tr = extract_voice_transcript(packed_raw)
-        final_tr = tr if (tr and tr.get("status") in ("done", "failed")) else None
-
-        return {
-            "is_voice": True,
-            "local_id": local_id,
-            "svr_id": resolved_svr,
-            "msg_type": "voice",
-            "is_outbound": is_outbound,
-            "side_offset": side_offset,
-            "total_offset": total_offset,
-            "duration_sec": duration_sec,
-            "transcript": final_tr,
-        }
-
-    def query_voice_transcript(self, thread_id: str, local_id: int) -> dict[str, str] | None:
-        found = self.find_thread_table(thread_id)
-        if found is None:
-            return None
-        db_rel, table_name = found
-        try:
-            rows = self._w.pool.query(
-                db_rel,
-                f'SELECT * FROM "{table_name}" WHERE local_id = ? LIMIT 1',
-                (int(local_id),),
-            )
-        except Exception:
-            return None
-        if not rows:
-            return None
-        row = dict(rows[0])
-        packed_raw = row.get("packed_info_data", row.get("bytes_extra", row.get("BytesExtra")))
-        tr = extract_voice_transcript(packed_raw)
-        if tr and tr.get("status") in ("done", "failed"):
-            return tr
-        return None
-
     def get_message_item(
         self,
         thread_id: str,
@@ -1166,18 +1055,6 @@ class MessageInspector:
     ) -> dict[str, Any] | None:
         return await self.poll_until(
             lambda: self._w.sns.find_new_self_moment_after(after_tid_u64, self._w.self_wxid),
-            timeout=timeout,
-        )
-
-    async def wait_for_voice_transcript(
-        self,
-        thread_id: str,
-        local_id: int,
-        *,
-        timeout: float = 25.0,
-    ) -> dict[str, str] | None:
-        return await self.poll_until(
-            lambda: self.query_voice_transcript(thread_id, local_id),
             timeout=timeout,
         )
 

@@ -474,35 +474,6 @@ _COMPOSER_TOOLBAR_BUTTON_LABELS: frozenset[str] = frozenset(
         "send(s)",
     }
 )
-_VOICE_TRANSCRIBE_MENU_LABELS: tuple[str, ...] = (
-    "转文字",
-    "语音转文字",
-    "重新转文字",
-    "转换文字",
-    "轉文字",
-    "語音轉文字",
-    "重新轉文字",
-    "轉換文字",
-    "audio to text",
-    "voice to text",
-    "speech to text",
-    "convert to text",
-    "re-convert to text",
-    "transcribe",
-)
-_VOICE_COLLAPSE_MENU_LABELS: tuple[str, ...] = (
-    "收起文字",
-    "隐藏文字",
-    "关闭转文字",
-    "收起",
-    "隱藏文字",
-    "關閉轉文字",
-    "hide text",
-    "collapse text",
-    "hide audio to text",
-    "close audio to text",
-    "cancel audio to text",
-)
 
 _CONTACTS_NAV_LABELS: frozenset[str] = frozenset({"通讯录", "联系人", "contacts"})
 _NEW_FRIENDS_LABELS: frozenset[str] = frozenset({"新的朋友", "新朋友", "new friends"})
@@ -2447,51 +2418,6 @@ def find_voice_message_bubble(
     return None
 
 
-def inspect_voice_context_menu(root: AtspiNode | None) -> dict[str, Any]:
-    """Inspect an open message context menu for WeChat native '转文字' / 'Audio to Text' action (excluding '翻译')."""
-    if root is None:
-        return {"state": "missing", "item": None}
-
-    menus = [
-        n
-        for n in root.iter_descendants(include_self=False)
-        if n.is_visible and n.role in {"popup menu", "menu", "window", "dialog"} and n is not root
-    ]
-    search_roots = menus if menus else [root]
-    item_roles = {
-        "menu item",
-        "check menu item",
-        "radio menu item",
-        "push button",
-        "button",
-        "label",
-        "static",
-        "text",
-        "list item",
-        "panel",
-    }
-
-    collapse_item: AtspiNode | None = None
-    for sr in search_roots:
-        for node in sr.iter_descendants():
-            if not node.is_visible or node.role not in item_roles:
-                continue
-            candidates = {
-                node.display_text.strip().lower(),
-                _extract_compact_button_label(node).strip().lower(),
-            }
-            candidates.discard("")
-            for label in candidates:
-                if label in _VOICE_TRANSCRIBE_MENU_LABELS:
-                    return {"state": "transcribe", "item": node}
-                if collapse_item is None and label in _VOICE_COLLAPSE_MENU_LABELS:
-                    collapse_item = node
-
-    if collapse_item is not None:
-        return {"state": "already_expanded", "item": collapse_item}
-    return {"state": "missing", "item": None}
-
-
 def find_context_menu_item(root: AtspiNode | None, labels: Sequence[str]) -> AtspiNode | None:
     """Locate a context menu item matching any label in `labels` (exact match first)."""
     if root is None:
@@ -2867,7 +2793,6 @@ __all__ = [
     "inspect_friend_accept_dialog",
     "inspect_media_preview_controls",
     "inspect_payment_modal",
-    "inspect_voice_context_menu",
     "is_context_menu_open",
     "is_media_preview_window_open",
     "is_non_contact_search_item",

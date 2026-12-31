@@ -433,7 +433,6 @@ def _base_payload(
     call: dict[str, Any] | None = None,
     channels: dict[str, Any] | None = None,
     note: dict[str, Any] | None = None,
-    transcript: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "msg_uid": f"{thread_id}:{local_id}",
@@ -463,6 +462,4 @@ def _base_payload(
         out["channels"] = channels
     if note is not None:
         out["note"] = note
-    if transcript is not None:
-        out["transcript"] = transcript
     return out

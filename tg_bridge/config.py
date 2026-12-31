@@ -93,6 +93,10 @@ class BridgeConfig:
     native_voice_max_sec: float = 120.0
     voice_stt_button: bool = True
     voice_stt_auto: str = "off"
+    voice_stt_language: str = ""
+    voice_stt_prompt: str = ""
+    cf_account_id: str = ""
+    cf_api_token: str = ""
     auto_revoke_on_delete: bool = True
     recall_notice_ttl_sec: float = 5.0
     moment_notice_ttl_sec: float = 3600.0
@@ -188,6 +192,7 @@ def load_config(
     media_sec = toml_data.get("media", {}) if isinstance(toml_data.get("media"), dict) else {}
     ob_sec = toml_data.get("outbox", {}) if isinstance(toml_data.get("outbox"), dict) else {}
     transfer_sec = toml_data.get("transfer", {}) if isinstance(toml_data.get("transfer"), dict) else {}
+    cf_sec = toml_data.get("cloudflare", {}) if isinstance(toml_data.get("cloudflare"), dict) else {}
     log_sec = toml_data.get("logging", {}) if isinstance(toml_data.get("logging"), dict) else {}
 
     def _first_val(*vals: Any) -> Any:
@@ -331,6 +336,26 @@ def load_config(
         ).lower()
         in ("1", "true", "yes", "on"),
         voice_stt_auto=voice_stt_auto,
+        voice_stt_language=_get(
+            "VOICE_STT_LANGUAGE",
+            _first_val(br_sec.get("voice_stt_language"), media_sec.get("voice_stt_language")),
+            "",
+        ).strip(),
+        voice_stt_prompt=_get(
+            "VOICE_STT_PROMPT",
+            _first_val(br_sec.get("voice_stt_prompt"), media_sec.get("voice_stt_prompt")),
+            "",
+        ).strip(),
+        cf_account_id=_get(
+            "CF_ACCOUNT_ID",
+            _first_val(cf_sec.get("account_id"), br_sec.get("cf_account_id")),
+            "",
+        ).strip(),
+        cf_api_token=_get(
+            "CF_API_TOKEN",
+            _first_val(cf_sec.get("api_token"), br_sec.get("cf_api_token")),
+            "",
+        ).strip(),
         auto_fetch_self_images=_get(
             "MEDIA_AUTO_FETCH_SELF_IMAGES",
             _first_val(

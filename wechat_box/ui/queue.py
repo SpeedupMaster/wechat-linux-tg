@@ -73,7 +73,6 @@ from wechat_box.ui.locators_chat import (
     inspect_friend_accept_dialog,
     inspect_media_preview_controls,
     inspect_payment_modal,
-    inspect_voice_context_menu,
     is_context_menu_open,
     is_non_contact_search_item,
     is_search_overlay_active,
@@ -96,7 +95,6 @@ from wechat_box.ui.locators_voip import find_voip_dial_button, inspect_voip_wind
 from wechat_box.ui.models import AtspiNode, titles_match
 from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
-    find_context_menu_first_item_pillow,
     find_login_window_pillow,
     find_media_bubble_pillow,
     find_orange_payment_bubble_pillow,
@@ -122,7 +120,6 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "recall_window_expired": 400,
     "not_eligible": 400,
     "replace_not_text": 400,
-    "voice_message_required": 400,
     "unauthorized": 401,
     "not_found": 404,
     "call_not_found": 404,
@@ -135,8 +132,6 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "call_busy": 409,
     "needs_review": 409,
     "revoke_ui_failed": 422,
-    "voice_out_of_view": 422,
-    "voice_transcribe_ui_failed": 422,
     "media_out_of_view": 422,
     "media_download_ui_failed": 422,
     "pat_out_of_view": 422,
@@ -146,13 +141,11 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "moments_privacy_unsupported": 422,
     "voice_unavailable": 501,
     "moments_unsupported": 501,
-    "voice_transcription_failed": 502,
     "wechat_offline": 503,
     "db_not_ready": 503,
     "moments_ui_unavailable": 503,
     "ui_timeout": 504,
     "db_confirm_timeout": 504,
-    "voice_transcription_timeout": 504,
     "media_download_timeout": 504,
     "internal_error": 500,
 }
@@ -207,6 +200,18 @@ def _probe_static_png_bytes(raw: bytes) -> bool | None:
             return saw_ihdr
         offset = chunk_end
     return None
+
+
+def _is_gif_file(file_path: Path) -> bool:
+    """Return True if file_path is a GIF file (by extension or GIF87a/GIF89a header)."""
+    if file_path.suffix.lower() == ".gif":
+        return True
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(6)
+        return head in (b"GIF87a", b"GIF89a")
+    except OSError:
+        return False
 
 
 def _is_static_image_to_png(file_path: Path) -> bytes | None:
@@ -2340,7 +2345,7 @@ class UIQueue:
         await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
 
         png_bytes: bytes | None = None
-        if norm_kind == "sticker":
+        if norm_kind == "sticker" and not await asyncio.to_thread(_is_gif_file, path):
             png_bytes = await asyncio.to_thread(_is_static_image_to_png, path)
 
         if png_bytes is not None:
@@ -2929,207 +2934,6 @@ class UIQueue:
             "local_id": target_local_id,
             "svr_id": resolved_svr,
         }
-
-    async def transcribe_voice(
-        self,
-        thread_id: str,
-        *,
-        msg_uid: str = "",
-        svr_id: str = "",
-        timeout: float | None = None,
-        suppress_read_sync: bool = False,
-    ) -> dict[str, Any]:
-        """Trigger official WeChat 4.x native voice-to-text ('转文字') or return cached WCDB Field 5 text."""
-        clean_tid = (thread_id or "").strip()
-        clean_uid = (msg_uid or "").strip()
-        clean_svr = (svr_id or "").strip()
-        if not clean_tid:
-            raise UIQueueError("bad_request", "thread_id is required")
-        if not clean_uid and not clean_svr:
-            raise UIQueueError("bad_request", "msg_uid or svr_id is required")
-
-        inspect_fn = getattr(self._watcher, "inspect_voice_message", None)
-        if not callable(inspect_fn):
-            raise UIQueueError("db_not_ready", "DBWatcher does not support voice message inspection")
-
-        def _validate_or_cached() -> tuple[dict[str, Any], dict[str, Any] | None]:
-            meta_now = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
-            if meta_now is None:
-                raise UIQueueError("not_found", f"Voice message not found in WCDB: {clean_uid or clean_svr}")
-            if not meta_now.get("is_voice"):
-                raise UIQueueError("voice_message_required", "Target message is not a WeChat voice message")
-            tr_now = meta_now.get("transcript")
-            if isinstance(tr_now, dict) and tr_now.get("status") == "done" and tr_now.get("text"):
-                return meta_now, {
-                    "ok": True,
-                    "thread_id": clean_tid,
-                    "local_id": int(meta_now.get("local_id") or 0),
-                    "svr_id": str(meta_now.get("svr_id") or clean_svr),
-                    "status": "done",
-                    "text": str(tr_now["text"]),
-                    "cached": True,
-                }
-            return meta_now, None
-
-        _pre_meta, cached_hit = _validate_or_cached()
-        if cached_hit is not None:
-            return cached_hit
-
-        wait_fn = getattr(self._watcher, "wait_for_voice_transcript", None)
-        if not callable(wait_fn):
-            raise UIQueueError("db_not_ready", "DBWatcher does not support voice transcript waiting")
-
-        target_local_id, resolved_svr, lock_cached = await self._trigger_voice_transcribe_ui_locked(
-            clean_tid,
-            clean_svr=clean_svr,
-            validate_fn=_validate_or_cached,
-            suppress_read_sync=suppress_read_sync,
-        )
-        if lock_cached is not None:
-            return lock_cached
-
-        wait_timeout = (
-            float(timeout)
-            if (timeout is not None and timeout > 0)
-            else max(self._db_confirm_timeout * 2.0, 25.0)
-        )
-        tr_res = await wait_fn(clean_tid, target_local_id, timeout=wait_timeout)
-        if tr_res is None:
-            raise UIQueueError("voice_transcription_timeout", "微信语音转文字等待超时，请稍后重试")
-
-        return {
-            "ok": True,
-            "thread_id": clean_tid,
-            "local_id": target_local_id,
-            "svr_id": resolved_svr,
-            "status": str(tr_res.get("status") or "failed"),
-            "text": str(tr_res.get("text") or ""),
-            "cached": False,
-        }
-
-    @serialized_ui_op
-    async def _trigger_voice_transcribe_ui_locked(
-        self,
-        clean_tid: str,
-        *,
-        clean_svr: str,
-        validate_fn: Callable[[], tuple[dict[str, Any], dict[str, Any] | None]],
-        suppress_read_sync: bool = False,
-    ) -> tuple[int, str, dict[str, Any] | None]:
-        meta, cached_hit = validate_fn()
-        if cached_hit is not None:
-            return 0, "", cached_hit
-
-        target = self._watcher.resolve_contact_target(clean_tid)
-        if target is None:
-            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
-
-        target_local_id = int(meta.get("local_id") or 0)
-        resolved_svr = str(meta.get("svr_id") or clean_svr)
-        is_outbound = bool(meta.get("is_outbound"))
-        side_offset = int(meta.get("side_offset") or 0)
-        total_offset = int(meta.get("total_offset") or 0)
-
-        if total_offset > 15 or side_offset > 12:
-            raise UIQueueError(
-                "voice_out_of_view",
-                "该语音消息已被过多新消息滚出当前聊天可视区，请在手机微信查看",
-            )
-
-        suppress_fn = getattr(self._watcher, "suppress_session_read", None) if suppress_read_sync else None
-        if callable(suppress_fn):
-            suppress_fn(clean_tid, duration_sec=10.0)
-        try:
-            is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
-            root = await self._ensure_active_chat(target, include_messages=True)
-
-            bubble_node, coords, _loc_kind, viewport = await self._locate_chat_bubble_with_diag(
-                root,
-                is_outbound=is_outbound,
-                side_offset=side_offset,
-                total_offset=total_offset,
-                msg_type="voice",
-                is_group=is_group,
-            )
-            if coords is None:
-                raise UIQueueError(
-                    "voice_transcribe_ui_failed",
-                    "未能在当前聊天可视区定位到目标语音气泡，请在手机微信查看",
-                )
-
-            pane_w = max(200, viewport[2] - viewport[0])
-            narrow_bubble = (
-                bubble_node
-                if (bubble_node is not None and bubble_node.has_bounds and bubble_node.width < int(pane_w * 0.72))
-                else None
-            )
-            coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
-            assert coords is not None
-            pre_menu_screen = self._last_locate_screen
-            capture_fn = getattr(self._x11, "capture_screen_png", None)
-            if pre_menu_screen is None and callable(capture_fn):
-                pre_menu_screen = await capture_fn()
-
-            await self._x11.click(coords[0], coords[1], button=3)
-            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
-
-            menu_root = await self._get_root()
-            menu_info = inspect_voice_context_menu(menu_root)
-            if menu_info["state"] == "transcribe":
-                transcribe_item = menu_info["item"]
-                assert isinstance(transcribe_item, AtspiNode)
-                clicked = await self._click_node_or_coords(transcribe_item)
-                if not clicked:
-                    with contextlib.suppress(Exception):
-                        await self._dismiss_overlay_escape(
-                            reason="close_voice_context_menu",
-                            allowed_contexts=frozenset({"context_menu"}),
-                            root=menu_root,
-                        )
-                    raise UIQueueError("voice_transcribe_ui_failed", "未能点击右键菜单「转文字」项")
-                await self._settle(self._switch_settle_sec)
-            elif menu_info["state"] == "already_expanded":
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_voice_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
-            else:
-                clicked_pillow_menu = False
-                if (
-                    not is_context_menu_open(menu_root)
-                    and pre_menu_screen is not None
-                    and callable(capture_fn)
-                ):
-                    post_menu_screen = await capture_fn()
-                    first_item_pt = await asyncio.to_thread(
-                        find_context_menu_first_item_pillow,
-                        pre_menu_screen,
-                        post_menu_screen,
-                        coords,
-                    )
-                    if first_item_pt is not None:
-                        safe_item_pt = await self._resolve_safe_node_or_point_coords(None, first_item_pt)
-                        if safe_item_pt is not None:
-                            await self._x11.click(safe_item_pt[0], safe_item_pt[1], button=1)
-                            clicked_pillow_menu = True
-                            await self._settle(self._switch_settle_sec)
-
-                if not clicked_pillow_menu:
-                    with contextlib.suppress(Exception):
-                        await self._dismiss_overlay_escape(
-                            reason="close_voice_context_menu",
-                            allowed_contexts=frozenset({"context_menu"}),
-                            root=menu_root,
-                        )
-                    raise UIQueueError("voice_transcribe_ui_failed", "右键菜单未找到「转文字」选项")
-
-            return target_local_id, resolved_svr, None
-        finally:
-            if callable(suppress_fn):
-                suppress_fn(clean_tid, duration_sec=5.0)
-            await self._park_cursor_if_voip_active()
 
     def set_voip_active_fn(self, fn: Callable[[], bool]) -> None:
         """Bind VoipManager active-call predicate so hold-to-talk avoids mic contention."""

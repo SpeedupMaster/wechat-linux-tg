@@ -107,6 +107,8 @@ services:
       TG_API_HASH: ${TG_API_HASH:?TG_API_HASH is required}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
       TG_PROXY: ${TG_PROXY:-}
+      CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
+      CF_API_TOKEN: ${CF_API_TOKEN:-}
       NOVNC_PORT: ${NOVNC_PORT:-6080}
       TZ: ${TZ:-Asia/Shanghai}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"

@@ -2471,24 +2471,6 @@ class DBWatcher:
     ) -> dict[str, Any] | None:
         return await self._inspector.wait_for_outbound_moment(after_tid_u64, timeout=timeout)
 
-    def inspect_voice_message(
-        self,
-        thread_id: str,
-        *,
-        msg_uid: str = "",
-        svr_id: str = "",
-    ) -> dict[str, Any] | None:
-        return self._inspector.inspect_voice_message(thread_id, msg_uid=msg_uid, svr_id=svr_id)
-
-    async def wait_for_voice_transcript(
-        self,
-        thread_id: str,
-        local_id: int,
-        *,
-        timeout: float = 25.0,
-    ) -> dict[str, str] | None:
-        return await self._inspector.wait_for_voice_transcript(thread_id, local_id, timeout=timeout)
-
     def suppress_session_read(self, thread_id: str, *, duration_sec: float = 8.0) -> None:
         self._contacts.suppress_session_read(thread_id, duration_sec=duration_sec)
 

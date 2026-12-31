@@ -1,4 +1,4 @@
-"""Zero-codegen Wire Protobuf decoder and WCDB `packed_info_data` / voice-transcript extractors."""
+"""Zero-codegen Wire Protobuf decoder and WCDB `packed_info_data` media hint extractor."""
 
 from __future__ import annotations
 
@@ -157,49 +157,3 @@ def extract_media_hints_from_packed_info(packed_info: bytes | str | None) -> dic
             if st not in hints["paths"]:
                 hints["paths"].append(st)
     return hints
-
-
-def extract_voice_transcript(packed_info: bytes | str | None) -> dict[str, str] | None:
-    """Decode official WeChat 4.x voice-to-text state from WCDB `packed_info_data` Field 5.
-
-    Wire layout in `Msg_<md5>.packed_info_data`:
-    - Outer Field 5 (wire_type=2, embedded message; repeated chunks are concatenated):
-      - Subfield 1 (varint): status (`1` = pending/in-progress, `2` = done, `3` = failed)
-      - Subfield 2 (bytes): UTF-8 transcribed text
-    """
-    if not packed_info:
-        return None
-    data = decompress_wcdb_field(packed_info)
-    if isinstance(data, str):
-        raw_bytes = data.encode("utf-8")
-    elif isinstance(data, bytes):
-        raw_bytes = data
-    else:
-        return None
-    if not raw_bytes:
-        return None
-    try:
-        outer = parse_protobuf_fields(raw_bytes)
-    except ValueError:
-        return None
-
-    chunks = [v for v in outer.get(5, ()) if isinstance(v, bytes)]
-    if not chunks:
-        return None
-    try:
-        inner = parse_protobuf_fields(b"".join(chunks))
-    except ValueError:
-        return None
-
-    status_vals = [v for v in inner.get(1, ()) if isinstance(v, int)]
-    status_code = status_vals[-1] if status_vals else 0
-    text_vals = [v for v in inner.get(2, ()) if isinstance(v, bytes)]
-    text = text_vals[-1].decode("utf-8", errors="replace").strip() if text_vals else ""
-
-    if text:
-        return {"status": "done", "text": text}
-    if status_code in (2, 3):
-        return {"status": "failed", "text": ""}
-    if status_code == 1:
-        return {"status": "pending", "text": ""}
-    return None

@@ -77,7 +77,7 @@
 | **文本、Emoji、`@` 与免打扰/已读同步** | 全量微信 8.0+ 小黄脸（简/繁/英/旧版斜杠/SoftBank PUA）转 Unicode Emoji；**同步 `contact.db` / `session.db` 微信免打扰群静默投递**（收到 `@自己` / `@所有人` 自动破除静默并高亮 **`🔔@我`** 响铃）；**手机微信阅读消息后自动消除对应 TG 群/话题未读红点**；手机自发消息带 `📱 我` 标识静默同步 |
 | **引用与局部选段引用** | 已映射消息自动转为 Telegram 原生回复；历史未映射消息、递归富消息引用及微信 4.x `<partialtext>` 局部选段引用自动渲染为 HTML 引用块 |
 | **图片、视频、相册与按需回传** | 实时流式解密 V3 / V4 `.dat` 加密媒体；连续多图/视频自动在防抖窗口内聚合为 Telegram 相册；超出自动下载阈值未落盘的超大文件/原视频回退缩略图并附 **`[📥 让微信下载并回传]` 按钮**（点击触发微信原生下载后立即释放 UI 锁，落盘完成自动经 MTProto 多连接直传回 TG） |
-| **语音消息与原生转文字** | 微信 `SILK v3` 实时转码为 `32 kbps` Opus 原生可倍速语音条；**默认开启 `voice_stt_auto = "non_muted"`（私聊与未免打扰群收到语音即趁气泡在可视区底部后台自动触发官方微信原生右键「转文字」，并抑制桌面切窗对 TG 未读红点的被动消除）**，免打扰群或失败回退保留 `[📝 转文字]` 按钮（零第三方 API / 零额外模型内存），亚秒级读取 WCDB `packed_info_data` Field 5 回填为 `<blockquote>📝 ...</blockquote>`（手机端已转好则直接内联展示，超 `1024` UTF-16 自动降级静默回复） |
+| **语音消息与云端转文字** | 微信 `SILK v3` 实时转码为 `32 kbps` Opus 原生可倍速语音条；在 `.env` 配置 `CF_ACCOUNT_ID` 与 `CF_API_TOKEN` 后，**默认开启 `voice_stt_auto = "non_muted"`（私聊与未免打扰群收到语音即直接通过 Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo` 异步转文字，零桌面切窗、不受滚出可视区限制）**，免打扰群或失败回退保留 `[📝 转文字]` 按钮，结果原地回填为 `<blockquote>📝 ...</blockquote>`（超 `1024` UTF-16 自动降级静默回复；未配置 CF 凭据时自动静默停用） |
 | **动态表情与 `WXGF` 贴纸** | 支持 GIF 及微信专属 **`WXGF`（HEVC + Alpha 透明双流）** 动态表情自动解密合成透明 `VP9 .webm` 原生贴纸（含 `emoticon.db` CDN 兜底），可自动或手动归集至专属 Telegram Sticker Pack |
 | **分享链接、公众号与小程序** | 默认使用 **Pillow 渲染 800px 微信风格横版卡片**（带矢量品牌角标与圆角缩略图）；公众号推送支持原始高清封面图直出及 `2..N` 多图文副篇列表；小程序卡片附带可折叠 `AppID` 与页面路径元数据 |
 | **社交口令净化与内容预取** | 自动识别抖音、小红书、哔哩哔哩、快手纯文本分享口令，剥离乱码与追踪参数升级为清爽链接卡片；趁 `xsec_token` 有效自动预取小红书 `window.__INITIAL_STATE__` 正文、无水印原图与 H.264 视频流，并解析 `b23.tv` / `v.douyin.com` 短链 |
@@ -285,6 +285,8 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `TZ` | `Asia/Shanghai` | 双容器系统时区 |
 | `WECHAT_DEB_URL` | *空（按架构自动选择）* | 本地源码构建（`compose.build.yaml`）时可选自定义的官方微信 `.deb` 地址；留空则按架构自动下载 `WeChatLinux_x86_64.deb` 或 `WeChatLinux_arm64.deb` |
 | `WECHAT_DEB_SHA256` | *空* | 本地源码构建时可选的微信 `.deb` 包 `SHA-256` 完整性校验值 |
+| `CF_ACCOUNT_ID` | *空（关闭转文字）* | 可选：Cloudflare 账号 ID，与 `CF_API_TOKEN` 一起启用 Workers AI `@cf/openai/whisper-large-v3-turbo` 语音转文字 |
+| `CF_API_TOKEN` | *空（关闭转文字）* | 可选：具有 Cloudflare Workers AI Run 权限的 API Token |
 | `CLOUDFLARE_TUNNEL_TOKEN` | *空（可选不启用）* | 可选：配合 `compose.yaml` 中 `cloudflared` 模块（`profiles: [cloudflare]`）将内置阅读器 / 朋友圈 Mini App 免开放端口暴露为 HTTPS |
 
 ### 2. `config.toml` 功能与运行参数
@@ -297,7 +299,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `bridge.title_direct` / `title_group` | `"{name}"` / `"👥 {name}"` | 私聊与群聊对应的 Telegram 群名/话题名模板 |
 | `bridge.skip_threads` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
 | `bridge.render_image_cards` | `true` | 使用 Pillow 渲染 800px 微信风格分享链接、合并转发、名片、转账与红包高清图片卡 |
-| `bridge.voice_stt_auto` | `"non_muted"` | 收到语音趁气泡在可视区底部后台自动触发原生转文字：`"off"` / `"direct"` / `"non_muted"`（私聊+未免打扰群）/ `"all"`（自动抑制桌面切窗导致的 TG 被动消红点） |
+| `bridge.voice_stt_auto` | `"non_muted"` | 收到微信语音后自动调用 Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo` 转文字：`"off"` / `"direct"` / `"non_muted"`（私聊+未免打扰群）/ `"all"`（需在 `.env` 配置 `CF_ACCOUNT_ID` 与 `CF_API_TOKEN`，未配置时自动停用） |
 | `bridge.emoji_to_wechat` | `false` | 将 TG 发出的常见 Unicode Emoji（如 `🙂`）反向转换为微信小黄脸代码（`[微笑]`） |
 | `bridge.sticker_pack_auto` | `"off"` | 收到微信表情自动归集至 TG 贴纸包策略：`"off"`（仅手动 `/addsticker`）、`"direct"`（仅私聊）、`"all"`（全部） |
 | `bridge.auto_relogin` | `false` | 微信掉线后拟人随机延迟（`45~180s`）自动点击「进入微信」重登一次（需手机开启「自动登录该设备」；防顶号跳过、失败不循环、内置 `3600s` 持久化冷却） |

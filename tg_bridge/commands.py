@@ -560,6 +560,11 @@ class CommandRouter:
         packs_n = len(store.list_sticker_packs())
         tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
         relay_summary = await self.core.calls.get_relay_summary()
+        stt_status = (
+            self.core.config.voice_stt_auto
+            if (self.core.config.cf_account_id.strip() and self.core.config.cf_api_token.strip())
+            else "未配置"
+        )
         text = (
             "📊 <b>wechat-linux-tg 状态</b>\n"
             f"{wx_block}\n"
@@ -569,7 +574,7 @@ class CommandRouter:
             f"• Forum 群：<code>{store.forum_chat or '-'}</code> | OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
             f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
-            f"• 语音自动转文字：<code>{self.core.config.voice_stt_auto}</code>\n"
+            f"• 语音转文字 (CF Whisper)：<code>{stt_status}</code>\n"
             f"• Outbox 待重试：<code>{outbox_n}</code> | Cursor：<code>{store.get_wechatd_cursor()}</code>"
             f"{drop_line}"
         )

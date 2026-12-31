@@ -287,7 +287,6 @@ class WeChatdServer:
         app.router.add_post("/v1/pat", self._handle_pat)
         app.router.add_post("/v1/replace_text", self._handle_replace_text)
         app.router.add_post("/v1/revoke", self._handle_revoke)
-        app.router.add_post("/v1/voice/transcribe", self._handle_voice_transcribe)
         app.router.add_get("/v1/calls/current", self._handle_calls_current)
         app.router.add_post("/v1/calls/dial", self._handle_calls_dial)
         app.router.add_post("/v1/calls/answer", self._handle_calls_answer)
@@ -1353,31 +1352,6 @@ class WeChatdServer:
             msg_uid=msg_uid,
             svr_id=svr_id,
         )
-        return web.json_response(result)
-
-    async def _handle_voice_transcribe(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except Exception:
-            return _error_response("bad_request", "Request body must be valid JSON", 400)
-        if not isinstance(body, dict):
-            return _error_response("bad_request", "JSON body must be an object", 400)
-
-        thread_id = str(body.get("thread_id") or "").strip()
-        msg_uid = str(body.get("msg_uid") or "").strip()
-        svr_id = str(body.get("svr_id") or "").strip()
-        raw_timeout = body.get("timeout")
-        timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else None
-        suppress_read_sync = bool(body.get("suppress_read_sync", False))
-        call_kw: dict[str, Any] = {
-            "thread_id": thread_id,
-            "msg_uid": msg_uid,
-            "svr_id": svr_id,
-            "timeout": timeout,
-        }
-        if suppress_read_sync:
-            call_kw["suppress_read_sync"] = True
-        result = await self._ui_queue.transcribe_voice(**call_kw)
         return web.json_response(result)
 
     async def _read_optional_json_dict(self, request: web.Request) -> dict[str, Any]:

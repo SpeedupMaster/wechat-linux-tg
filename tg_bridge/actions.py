@@ -39,6 +39,7 @@ from .utils.tg_helpers import (
     is_photo_rejected_error,
     utf16_len_of_html,
 )
+from .whisper import CloudflareWhisperClient, WhisperError, prepare_audio_for_whisper
 
 log = logging.getLogger(__name__)
 
@@ -220,6 +221,62 @@ class ActionsMixin:
 
         self._voice_headers.pop(msg_key, None)
 
+    def _is_voice_stt_configured(self) -> bool:
+        return bool(
+            str(getattr(self.config, "cf_account_id", "") or "").strip()
+            and str(getattr(self.config, "cf_api_token", "") or "").strip()
+        )
+
+    def _build_whisper_client(self) -> CloudflareWhisperClient:
+        return CloudflareWhisperClient(
+            account_id=str(getattr(self.config, "cf_account_id", "") or "").strip(),
+            api_token=str(getattr(self.config, "cf_api_token", "") or "").strip(),
+            language=str(getattr(self.config, "voice_stt_language", "") or "").strip(),
+            initial_prompt=str(getattr(self.config, "voice_stt_prompt", "") or "").strip(),
+        )
+
+    async def _transcribe_voice_via_cloudflare(
+        self,
+        *,
+        thread_id: str,
+        msg_uid: str,
+        svr_id: str,
+        audio_bytes: bytes | None = None,
+    ) -> str:
+        cache_key = (msg_uid or "").strip() or (f"{thread_id}:{svr_id}" if svr_id else "")
+        if cache_key:
+            cached = self._voice_transcripts.get(cache_key)
+            if cached:
+                return cached
+
+        client = self._build_whisper_client()
+        if not client.is_configured:
+            raise WhisperError(
+                "not_configured",
+                "未配置 Cloudflare Workers AI（请设置 CF_ACCOUNT_ID 和 CF_API_TOKEN）",
+            )
+
+        raw = audio_bytes
+        if not raw:
+            if not msg_uid:
+                raise WhisperError("audio_unavailable", "找不到该语音对应的音频文件标识")
+            try:
+                raw, _ = await self.wechat.download_media(msg_uid, tier="full")
+            except WeChatdError as exc:
+                raise WhisperError("audio_unavailable", f"获取语音音频失败：{exc.message}") from exc
+            if not raw:
+                raise WhisperError("audio_unavailable", "语音音频尚未落盘，请稍后重试")
+
+        prepared = await prepare_audio_for_whisper(
+            raw,
+            pilk_module=self.pilk_module,
+            ffmpeg_bin=self.ffmpeg_bin,
+        )
+        tr_text = await client.transcribe_audio(prepared, http_client=self._get_http_client())
+        if tr_text and cache_key:
+            self._voice_transcripts[cache_key] = tr_text
+        return tr_text
+
     def _should_auto_transcribe_voice(
         self,
         *,
@@ -227,13 +284,12 @@ class ActionsMixin:
         data: dict[str, Any],
         is_group: bool,
         is_sender: bool,
-        presaved_text: str,
     ) -> bool:
-        if presaved_text or is_sender or not thread_id or thread_id.startswith("gh_"):
+        if is_sender or not thread_id or thread_id.startswith("gh_"):
+            return False
+        if not self._is_voice_stt_configured():
             return False
         if not (str(data.get("msg_uid") or "").strip() or str(data.get("svr_id") or "").strip()):
-            return False
-        if not callable(getattr(self.wechat, "transcribe_voice", None)):
             return False
         mode = str(getattr(self.config, "voice_stt_auto", "off") or "off").strip().lower()
         if mode == "all":
@@ -253,59 +309,41 @@ class ActionsMixin:
         msg_uid: str,
         svr_id: str,
         header_html: str,
+        audio_bytes: bytes | None = None,
     ) -> None:
-        """Automatically trigger official WeChat native voice-to-text right after delivering a voice note."""
+        """Automatically transcribe an incoming WeChat voice note via Cloudflare Workers AI Whisper."""
         import tg_bridge.core as _core_mod
 
         msg_key = (int(tg_chat), int(tg_msg_id))
         fallback_buttons = (
             [[Button.inline("📝 转文字", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}run")]]
-            if self.config.voice_stt_button
+            if (self.config.voice_stt_button and self._is_voice_stt_configured())
             else None
         )
         edit_fn = getattr(self.bot, "edit_message", None)
         try:
-            # Politely yield while an incoming 1-on-1 VoIP call is actively ringing so answering never waits
-            ring_check = getattr(self.calls, "is_inbound_ringing", None)
-            if callable(ring_check) and ring_check():
-                ring_deadline = time.monotonic() + 5.0
-                while ring_check() and time.monotonic() < ring_deadline and not self._stop_event.is_set():
-                    await asyncio.sleep(0.05)
-
             if self._stop_event.is_set():
                 return
 
+            tr_text = ""
             async with self._auto_stt_sem:
                 if self._stop_event.is_set():
                     return
-                self._auto_stt_active_threads[thread_id] = self._auto_stt_active_threads.get(thread_id, 0) + 1
                 try:
-                    try:
-                        res = await self.wechat.transcribe_voice(
-                            thread_id,
-                            msg_uid=msg_uid,
-                            svr_id=svr_id,
-                            suppress_read_sync=True,
-                        )
-                    except TypeError:
-                        res = await self.wechat.transcribe_voice(thread_id, msg_uid=msg_uid, svr_id=svr_id)
-                except WeChatdError as exc:
+                    tr_text = await self._transcribe_voice_via_cloudflare(
+                        thread_id=thread_id,
+                        msg_uid=msg_uid,
+                        svr_id=svr_id,
+                        audio_bytes=audio_bytes,
+                    )
+                except WhisperError as exc:
                     log.info("Auto voice STT skipped/failed for %s (%s): %s", msg_uid or svr_id, exc.code, exc.message)
-                    res = None
+                    tr_text = ""
                 except Exception as exc:
                     log.warning("Auto voice STT error for %s: %s", msg_uid or svr_id, exc)
-                    res = None
-                finally:
-                    rem = self._auto_stt_active_threads.get(thread_id, 1) - 1
-                    if rem <= 0:
-                        self._auto_stt_active_threads.pop(thread_id, None)
-                        self._auto_stt_read_suppressed[thread_id] = time.monotonic() + 1.5
-                    else:
-                        self._auto_stt_active_threads[thread_id] = rem
+                    tr_text = ""
 
-            tr_text = str(res.get("text") or "").strip() if isinstance(res, dict) else ""
-            status = str(res.get("status") or "") if isinstance(res, dict) else ""
-            if status == "done" and tr_text:
+            if tr_text:
                 await self._apply_voice_transcript_result(
                     chat_id=tg_chat,
                     msg_id=tg_msg_id,
@@ -344,7 +382,14 @@ class ActionsMixin:
         action = raw[len(_core_mod.VOICE_STT_CALLBACK_PREFIX) :].strip()
         msg_key = (int(chat_id), int(msg_id))
         if action == "busy" or msg_key in self._stt_inflight:
-            return {"status": "busy", "toast": "⏳ 正在微信中转写该语音，请稍候…"}
+            return {"status": "busy", "toast": "⏳ 正在转写该语音，请稍候…"}
+
+        if not self._is_voice_stt_configured():
+            return {
+                "status": "not_configured",
+                "toast": "⚠️ 未配置 Cloudflare Workers AI（CF_ACCOUNT_ID / CF_API_TOKEN）",
+                "alert": True,
+            }
 
         entry = self.store.wx_entry_for_tg(int(chat_id), int(msg_id), side="bot") or self.store.wx_entry_for_tg(
             int(chat_id), int(msg_id), side="user"
@@ -373,8 +418,12 @@ class ActionsMixin:
                     await edit_fn(chat_id, msg_id, header_html, buttons=busy_buttons, parse_mode="html")
 
             try:
-                res = await self.wechat.transcribe_voice(thread_id, msg_uid=msg_uid, svr_id=svr_id)
-            except WeChatdError as exc:
+                tr_text = await self._transcribe_voice_via_cloudflare(
+                    thread_id=thread_id,
+                    msg_uid=msg_uid,
+                    svr_id=svr_id,
+                )
+            except WhisperError as exc:
                 if callable(edit_fn):
                     with contextlib.suppress(Exception):
                         await edit_fn(chat_id, msg_id, header_html, buttons=run_buttons, parse_mode="html")
@@ -394,9 +443,7 @@ class ActionsMixin:
                     "alert": True,
                 }
 
-            status = str(res.get("status") or "")
-            tr_text = str(res.get("text") or "").strip()
-            if status != "done" or not tr_text:
+            if not tr_text:
                 if callable(edit_fn):
                     with contextlib.suppress(Exception):
                         await edit_fn(chat_id, msg_id, header_html, buttons=run_buttons, parse_mode="html")
@@ -890,11 +937,6 @@ class ActionsMixin:
             return
         thread_id = str(data.get("thread_id") or "").strip()
         if not thread_id or self.is_skipped_thread(thread_id):
-            return
-        if self._auto_stt_active_threads.get(thread_id, 0) > 0:
-            return
-        suppressed_until = self._auto_stt_read_suppressed.pop(thread_id, 0.0)
-        if suppressed_until > time.monotonic():
             return
 
         is_oa = thread_id.startswith("gh_")

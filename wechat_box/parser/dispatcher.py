@@ -10,7 +10,6 @@ from wechat_box.parser.appmsg import parse_appmsg_message
 from wechat_box.parser.protobuf import (
     extract_media_hints_from_packed_info,
     extract_protobuf_strings,
-    extract_voice_transcript,
 )
 from wechat_box.parser.xml_utils import (
     _base_payload,
@@ -178,8 +177,6 @@ def parse_wcdb_message(
             "height": 0,
             "md5": media_hints["md5"],
         }
-        tr = extract_voice_transcript(packed_raw)
-        final_tr = tr if (tr and tr.get("status") in ("done", "failed")) else None
         payload = _base_payload(
             thread_id=thread_id,
             local_id=local_id,
@@ -191,7 +188,6 @@ def parse_wcdb_message(
             msg_type="voice",
             mentions=mentions,
             media=media,
-            transcript=final_tr,
         )
         return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 

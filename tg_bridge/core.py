@@ -277,13 +277,12 @@ class BridgeCore(
         # In-flight manual payment/red-packet callback tokens preventing double-tap races
         self._pay_inflight: set[str] = set()
 
-        # Native WeChat voice-to-text (`📝 转文字`) state & bounded sender header cache
+        # Cloudflare Workers AI Whisper voice-to-text (`📝 转文字`) state & bounded caches
         self._voice_headers: BoundedLRUCache[tuple[int, int], str] = BoundedLRUCache(max_items=500)
         self._voice_headers_cap = 500
+        self._voice_transcripts: BoundedLRUCache[str, str] = BoundedLRUCache(max_items=500)
         self._stt_inflight: set[tuple[int, int]] = set()
         self._auto_stt_sem = asyncio.Semaphore(4)
-        self._auto_stt_active_threads: dict[str, int] = {}
-        self._auto_stt_read_suppressed: dict[str, float] = {}
 
         # Remote recall / pat / edit / media-fetch / friend-request state
         self._tg_recalls: set[tuple[str, str]] = set()

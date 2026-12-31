@@ -92,7 +92,6 @@ from ..utils.tg_helpers import (
     is_transient_error,
     send_html_chunked,
     send_media_with_safe_caption,
-    utf16_len_of_html,
 )
 
 if TYPE_CHECKING:
@@ -2890,12 +2889,6 @@ class InboundHandlersMixin:
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
         media = data.get("media") if isinstance(data.get("media"), dict) else {}
-        transcript_info = data.get("transcript") if isinstance(data.get("transcript"), dict) else None
-        presaved_text = (
-            str(transcript_info.get("text") or "").strip()
-            if (transcript_info and transcript_info.get("status") == "done")
-            else ""
-        )
 
         header_html = format_sender_header(
             sender_name,
@@ -2904,42 +2897,31 @@ class InboundHandlersMixin:
             mentioned_me=mentioned_me,
         ).rstrip("\n")
 
-        auto_stt = self._should_auto_transcribe_voice(
+        raw: bytes | None = None
+        if msg_uid:
+            with contextlib.suppress(WeChatdError):
+                raw, _ = await self.wechat.download_media(msg_uid, tier="full")
+
+        stt_configured = self._is_voice_stt_configured()
+        auto_stt = bool(raw) and self._should_auto_transcribe_voice(
             thread_id=thread_id,
             data=data,
             is_group=is_group,
             is_sender=is_sender,
-            presaved_text=presaved_text,
         )
         if auto_stt:
             voice_buttons: list[list[Any]] | None = [
                 [Button.inline("⏳ 转写中…", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}busy")]
             ]
-        elif not presaved_text and self.config.voice_stt_button:
+        elif stt_configured and self.config.voice_stt_button:
             voice_buttons = [[Button.inline("📝 转文字", f"{_core_mod.VOICE_STT_CALLBACK_PREFIX}run")]]
         else:
             voice_buttons = None
 
-        overflow_text = ""
-        if presaved_text:
-            bq = f"<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
-            combined = f"{header_html}\n{bq}" if header_html else bq
-            if utf16_len_of_html(combined) <= 1024:
-                caption: str | None = combined
-            else:
-                caption = header_html or None
-                overflow_text = presaved_text
-        else:
-            caption = header_html or None
-
+        caption: str | None = header_html or None
         voice_send_kw = dict(send_kw)
         if voice_buttons is not None:
             voice_send_kw["buttons"] = voice_buttons
-
-        raw: bytes | None = None
-        if msg_uid:
-            with contextlib.suppress(WeChatdError):
-                raw, _ = await self.wechat.download_media(msg_uid, tier="full")
 
         if is_sender:
             user_reply_to, _ = self._resolve_user_reply_target(
@@ -2951,22 +2933,10 @@ class InboundHandlersMixin:
                 bot_quote_mapped=False,
             )
             silent = bool(send_kw.get("silent", False))
-            u_overflow = ""
-            if presaved_text:
-                u_bq = f"<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
-                if utf16_len_of_html(u_bq) <= 1024:
-                    u_caption: str | None = u_bq
-                else:
-                    u_caption = None
-                    u_overflow = presaved_text
-            else:
-                u_caption = None
 
             if not raw and self._can_send_as_user(need_file=False):
                 dur = media.get("duration_sec") or 0
                 u_line = f"🎙️ [语音 {dur}s]（音频未落盘）"
-                if presaved_text and not u_overflow:
-                    u_line = f"{u_line}\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
                 try:
                     sent_u = await self._send_user_html_chunked(
                         tg_chat,
@@ -2981,16 +2951,8 @@ class InboundHandlersMixin:
                         msg_uid=msg_uid,
                         svr_id=svr_id,
                         sender_name="我",
-                        snippet_text=presaved_text or "[语音]",
+                        snippet_text="[语音]",
                     )
-                    sent_u_id = getattr(sent_u, "id", None)
-                    if sent_u_id is not None and u_overflow:
-                        await self._send_user_html_chunked(
-                            tg_chat,
-                            f"<blockquote>📝 {escape_html(u_overflow)}</blockquote>",
-                            reply_to=int(sent_u_id),
-                            silent=True,
-                        )
                     return
                 except Exception as exc:
                     if is_topic_deleted_error(exc) or is_transient_error(exc):
@@ -3000,8 +2962,6 @@ class InboundHandlersMixin:
         if not raw:
             dur = media.get("duration_sec") or 0
             base_line = f"{header_html + chr(10) if header_html else ''}🎙️ [语音 {dur}s]（音频未落盘）"
-            if presaved_text and not overflow_text:
-                base_line = f"{base_line}\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
             sent = await send_html_chunked(self.bot, tg_chat, base_line, **voice_send_kw)
             self._record_tg_msg(
                 sent,
@@ -3010,27 +2970,11 @@ class InboundHandlersMixin:
                 msg_uid=msg_uid,
                 svr_id=svr_id,
                 sender_name=sender_name,
-                snippet_text=presaved_text or "[语音]",
+                snippet_text="[语音]",
             )
             sent_id = getattr(sent, "id", None)
-            if sent_id is not None:
-                if voice_buttons is not None:
-                    self._remember_voice_header(tg_chat, int(sent_id), base_line)
-                if auto_stt:
-                    self._stt_inflight.add((int(tg_chat), int(sent_id)))
-                    self._spawn_bg_task(
-                        self._auto_transcribe_voice(
-                            tg_chat=int(tg_chat),
-                            tg_msg_id=int(sent_id),
-                            thread_id=thread_id,
-                            msg_uid=msg_uid,
-                            svr_id=svr_id,
-                            header_html=base_line,
-                        ),
-                        name="auto-voice-stt",
-                    )
-                if overflow_text:
-                    await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
+            if sent_id is not None and voice_buttons is not None:
+                self._remember_voice_header(tg_chat, int(sent_id), base_line)
             return
 
         ogg_bytes: bytes | None = None
@@ -3059,22 +3003,17 @@ class InboundHandlersMixin:
                         u_vkw["reply_to"] = user_reply_to
                     sent_u = await self._send_as_user_guarded(
                         tg_chat,
-                        lambda: self.user.send_file(tg_chat, u_buf, caption=u_caption, **u_vkw),
+                        lambda: self.user.send_file(tg_chat, u_buf, caption=None, **u_vkw),
                         has_media=True,
-                        html_text=u_caption or "",
+                        html_text="",
                     )
                 else:
                     u_buf = io.BytesIO(raw)
                     u_buf.name = str(media.get("filename") or "voice.silk")
-                    u_fb_cap = (
-                        f"🎙️ [语音原始文件]\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
-                        if (presaved_text and not u_overflow)
-                        else "🎙️ [语音原始文件]"
-                    )
                     sent_u = await self._send_user_media_with_safe_caption(
                         tg_chat,
                         u_buf,
-                        caption=u_fb_cap,
+                        caption="🎙️ [语音原始文件]",
                         force_document=True,
                         reply_to=user_reply_to,
                         silent=silent,
@@ -3086,16 +3025,8 @@ class InboundHandlersMixin:
                     msg_uid=msg_uid,
                     svr_id=svr_id,
                     sender_name="我",
-                    snippet_text=presaved_text or "[语音]",
+                    snippet_text="[语音]",
                 )
-                sent_u_id = getattr(sent_u, "id", None)
-                if sent_u_id is not None and u_overflow:
-                    await self._send_user_html_chunked(
-                        tg_chat,
-                        f"<blockquote>📝 {escape_html(u_overflow)}</blockquote>",
-                        reply_to=int(sent_u_id),
-                        silent=True,
-                    )
                 return
             except Exception as exc:
                 if is_topic_deleted_error(exc) or is_transient_error(exc):
@@ -3118,16 +3049,11 @@ class InboundHandlersMixin:
             buf = io.BytesIO(raw)
             buf.name = str(media.get("filename") or "voice.silk")
             fb_hdr = f"{header_html + chr(10) if header_html else ''}🎙️ [语音原始文件]"
-            fb_cap = (
-                f"{fb_hdr}\n<blockquote>📝 {escape_html(presaved_text)}</blockquote>"
-                if (presaved_text and not overflow_text)
-                else fb_hdr
-            )
             sent = await send_media_with_safe_caption(
                 self.bot,
                 tg_chat,
                 buf,
-                caption=fb_cap,
+                caption=fb_hdr,
                 short_header=fb_hdr,
                 force_document=True,
                 **voice_send_kw,
@@ -3141,7 +3067,7 @@ class InboundHandlersMixin:
             msg_uid=msg_uid,
             svr_id=svr_id,
             sender_name=sender_name,
-            snippet_text=presaved_text or "[语音]",
+            snippet_text="[语音]",
         )
         sent_id = getattr(sent, "id", None)
         if sent_id is not None:
@@ -3157,11 +3083,10 @@ class InboundHandlersMixin:
                         msg_uid=msg_uid,
                         svr_id=svr_id,
                         header_html=remembered_hdr,
+                        audio_bytes=ogg_bytes or raw,
                     ),
                     name="auto-voice-stt",
                 )
-            if overflow_text:
-                await self._send_voice_transcript_replies(tg_chat, int(sent_id), overflow_text)
 
     async def _download_sticker_cdn(
         self,

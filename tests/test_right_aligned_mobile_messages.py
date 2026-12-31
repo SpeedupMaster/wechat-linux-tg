@@ -525,7 +525,7 @@ async def test_mobile_media_voice_album_location_card_and_echo_guard(tmp_path: P
             assert len(user.sent_files) == 3  # 1 + 2 album photos
             assert concurrent_echo_suppressed == [True, True]
 
-            # 3. Mobile voice note (even with voice_stt_button=True) -> right-aligned via user with presaved transcript
+            # 3. Mobile voice note (even with voice_stt_button=True) -> right-aligned via user cleanly
             await core.handle_event(
                 {
                     "id": 4,
@@ -537,7 +537,6 @@ async def test_mobile_media_voice_album_location_card_and_echo_guard(tmp_path: P
                         "is_sender": True,
                         "sender_name": "我",
                         "msg_type": "voice",
-                        "transcript": {"status": "done", "text": "晚上一起吃饭"},
                     },
                 }
             )
@@ -545,7 +544,7 @@ async def test_mobile_media_voice_album_location_card_and_echo_guard(tmp_path: P
             assert len(user.sent_files) == 4
             v_rec = user.sent_files[3]
             assert v_rec.get("voice_note") is True
-            assert v_rec.get("caption") == "<blockquote>📝 晚上一起吃饭</blockquote>"
+            assert v_rec.get("caption") is None
             assert "buttons" not in v_rec
 
             # 4. Mobile unlanded file needing `[📥 让微信下载并回传]` button -> stays on bot

@@ -867,9 +867,9 @@ async def test_media_silk_webm_voice_and_sticker() -> None:
         m4a_bytes, fname = await tg_voice_to_audio_file(b"OggS_voice", fmt="m4a")
         assert fname == "voice.m4a" and m4a_bytes == b"ftypM4A_fake"
 
-    # tg_sticker_to_png_or_gif (real Pillow WebP -> PNG + GIF passthrough)
-    png_out, png_name, png_kind = await tg_sticker_to_png_or_gif(_make_webp_bytes(), "image/webp")
-    assert png_name == "sticker.png" and png_kind == "image" and png_out.startswith(b"\x89PNG")
+    # tg_sticker_to_png_or_gif (real Pillow WebP -> 2-frame static GIF sticker + GIF passthrough)
+    static_out, static_name, static_kind = await tg_sticker_to_png_or_gif(_make_webp_bytes(), "image/webp")
+    assert static_name == "sticker.gif" and static_kind == "sticker" and static_out.startswith(b"GIF89a")
 
     gif_out, gif_name, gif_kind = await tg_sticker_to_png_or_gif(b"GIF89a...", "image/gif")
     assert gif_name == "sticker.gif" and gif_kind == "sticker" and gif_out == b"GIF89a..."
@@ -3755,44 +3755,51 @@ async def test_tg_outgoing_album_debounce_mapping_echo_suppression_and_partial_r
 
 
 # ---------------------------------------------------------------------------
-# Native WeChat Voice-to-Text (`📝 转文字`) Tests
+# Cloudflare Workers AI Whisper Voice-to-Text (`📝 转文字`) Tests
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_path: Path) -> None:
+async def test_voice_stt_button_edit_in_place_overflow_and_errors(tmp_path: Path) -> None:
     from tg_bridge.core import VOICE_STT_CALLBACK_PREFIX
 
-    stt_calls: list[dict[str, Any]] = []
-    stt_mock_response: tuple[int, dict[str, Any]] = (
+    cf_calls: list[dict[str, Any]] = []
+    cf_mock_response: tuple[int, dict[str, Any]] = (
         200,
-        {"ok": True, "status": "done", "text": "收到 <ok> & 马上到"},
+        {"success": True, "errors": [], "result": {"text": "收到 <ok> & 马上到"}},
     )
 
-    def handler(req: httpx.Request) -> httpx.Response:
+    def wx_handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.startswith("/v1/media/"):
-            return httpx.Response(200, content=b"fake-silk-bytes", headers={"Content-Type": "audio/silk"})
-        if req.url.path == "/v1/voice/transcribe":
-            body = json.loads(req.content.decode("utf-8"))
-            stt_calls.append(body)
-            code, payload = stt_mock_response
-            return httpx.Response(code, json=payload)
+            return httpx.Response(200, content=b"\x02#!SILK_V3fake-silk-bytes", headers={"Content-Type": "audio/silk"})
         return httpx.Response(200, json={"ok": True})
+
+    def cf_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        cf_calls.append({"url": str(req.url), "body": body})
+        code, payload = cf_mock_response
+        return httpx.Response(code, json=payload)
 
     store = Store(tmp_path / "bridge.db")
     store.owner = 424242
     store.link("123@chatroom", -1004001, "测试群")
     store.link("wxid_bob", -1004002, "Bob")
-    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(wx_handler))
+    cf_http = httpx.AsyncClient(transport=httpx.MockTransport(cf_handler))
     bot = FakeBot()
     cfg = _make_config(tmp_path)
-    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=FakeUser())
+    cfg.cf_account_id = "acc_test"
+    cfg.cf_api_token = "tok_test"
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=FakeUser(), link_http_client=cf_http)
 
     async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
         _ = raw
         return b"OggS-fake-opus", 5.0
 
     try:
-        with patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus):
-            # 1. Group voice without pre-saved transcript -> attaches `[📝 转文字]` button
+        with (
+            patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus),
+            patch("tg_bridge.whisper.silk_to_opus", side_effect=_fake_silk_to_opus),
+        ):
+            # 1. Group voice -> attaches `[📝 转文字]` button
             await core.handle_event(
                 {
                     "id": 1,
@@ -3821,9 +3828,9 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
                 msg_id=sent_v1["id"],
             )
             assert forb["status"] == "forbidden"
-            assert stt_calls == []
+            assert cf_calls == []
 
-            # Owner click -> shows busy button, calls `/v1/voice/transcribe`, edits caption preserving HTML bold sender!
+            # Owner click -> calls Cloudflare Workers AI Whisper, edits caption preserving HTML bold sender!
             ok_res = await core.handle_voice_stt_callback(
                 cb1,
                 sender_id=424242,
@@ -3831,33 +3838,14 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
                 msg_id=sent_v1["id"],
             )
             assert ok_res["status"] == "done"
-            assert len(stt_calls) == 1
-            assert stt_calls[0]["msg_uid"] == "123@chatroom:101"
+            assert len(cf_calls) == 1
+            assert cf_calls[0]["url"].endswith("/accounts/acc_test/ai/run/@cf/openai/whisper-large-v3-turbo")
             final_edit = bot.edited_messages[-1]
             assert "<b>张三 &lt;A&gt;</b>" in final_edit["text"]
             assert "<blockquote>📝 收到 &lt;ok&gt; &amp; 马上到</blockquote>" in final_edit["text"]
             assert final_edit.get("buttons") is None
 
-            # 2. Voice with pre-saved WCDB transcript -> renders blockquote directly in caption, NO button attached!
-            await core.handle_event(
-                {
-                    "id": 2,
-                    "type": "message.created",
-                    "data": {
-                        "msg_uid": "wxid_bob:102",
-                        "thread_id": "wxid_bob",
-                        "svr_id": "sv_v102",
-                        "msg_type": "voice",
-                        "media": {"available": True, "duration_sec": 3.0},
-                        "transcript": {"status": "done", "text": "手机端已转好的文字"},
-                    },
-                }
-            )
-            sent_v2 = bot.sent_files[-1]
-            assert sent_v2.get("buttons") is None
-            assert sent_v2["caption"] == "<blockquote>📝 手机端已转好的文字</blockquote>"
-
-            # 3. Long transcript exceeding 1024 UTF-16 code units -> clears button & sends silent reply
+            # 2. Long transcript exceeding 1024 UTF-16 code units -> clears button & sends silent reply
             await core.handle_event(
                 {
                     "id": 3,
@@ -3873,7 +3861,7 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
             )
             sent_v3 = bot.sent_files[-1]
             long_emoji_text = "😀" * 530  # 1060 UTF-16 code units (> 1024)
-            stt_mock_response = (200, {"ok": True, "status": "done", "text": long_emoji_text})
+            cf_mock_response = (200, {"success": True, "errors": [], "result": {"text": long_emoji_text}})
             before_msgs = len(bot.sent_messages)
             ov_res = await core.handle_voice_stt_callback(
                 f"{VOICE_STT_CALLBACK_PREFIX}run",
@@ -3889,7 +3877,7 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
             assert rep_msg.get("silent") is True
             assert long_emoji_text in rep_msg["text"]
 
-            # 4. Failed empty speech & timeout error -> restores `[📝 转文字]` button for retry
+            # 3. Failed empty speech & upstream error -> restores `[📝 转文字]` button for retry
             await core.handle_event(
                 {
                     "id": 4,
@@ -3904,7 +3892,7 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
                 }
             )
             sent_v4 = bot.sent_files[-1]
-            stt_mock_response = (200, {"ok": True, "status": "failed", "text": ""})
+            cf_mock_response = (200, {"success": True, "errors": [], "result": {"text": ""}})
             fail_res = await core.handle_voice_stt_callback(
                 f"{VOICE_STT_CALLBACK_PREFIX}run",
                 sender_id=424242,
@@ -3915,29 +3903,29 @@ async def test_voice_stt_button_presaved_edit_in_place_overflow_and_errors(tmp_p
             assert "未识别到有效语音内容" in fail_res["toast"]
             assert bot.edited_messages[-1]["buttons"] is not None
 
-            stt_mock_response = (
-                504,
-                {"ok": False, "error": "voice_transcription_timeout", "message": "微信语音转文字等待超时"},
+            cf_mock_response = (
+                401,
+                {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}]},
             )
-            to_res = await core.handle_voice_stt_callback(
+            auth_res = await core.handle_voice_stt_callback(
                 f"{VOICE_STT_CALLBACK_PREFIX}run",
                 sender_id=424242,
                 chat_id=-1004002,
                 msg_id=sent_v4["id"],
             )
-            assert to_res["status"] == "error"
-            assert to_res["alert"] is True
-            assert "超时" in to_res["toast"]
+            assert auth_res["status"] == "error"
+            assert auth_res["alert"] is True
+            assert "鉴权失败" in auth_res["toast"]
             assert bot.edited_messages[-1]["buttons"] is not None
     finally:
         await core.stop()
+        await cf_http.aclose()
         await wechat.close()
         store.close()
 
 
 @pytest.mark.asyncio
-async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_suppression(tmp_path: Path) -> None:
-    from tg_bridge.calls import BridgedCallSession
+async def test_voice_stt_auto_modes_overflow_and_fallback(tmp_path: Path) -> None:
     from tg_bridge.core import VOICE_STT_CALLBACK_PREFIX
 
     # 1. Config parsing & normalization (TOML template default + boolean/string aliases)
@@ -3966,51 +3954,45 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
         )
         assert c_norm.voice_stt_auto == expected
 
-    stt_calls: list[dict[str, Any]] = []
+    cf_calls: list[dict[str, Any]] = []
     stt_gate = asyncio.Event()
     stt_gate.set()
     stt_entered = asyncio.Event()
-    stt_mock_response: tuple[int, dict[str, Any]] = (
+    cf_mock_response: tuple[int, dict[str, Any]] = (
         200,
-        {"ok": True, "status": "done", "text": "自动转写内容 <OK>"},
+        {"success": True, "errors": [], "result": {"text": "自动转写内容 <OK>"}},
     )
 
-    class _AsyncMockTransport(httpx.AsyncBaseTransport):
+    def _wx_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/v1/media/"):
+            return httpx.Response(200, content=b"\x02#!SILK_V3fake-silk-bytes", headers={"Content-Type": "audio/silk"})
+        return httpx.Response(200, json={"ok": True})
+
+    class _AsyncCfTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
-            if req.url.path.startswith("/v1/media/"):
-                return httpx.Response(200, content=b"fake-silk-bytes", headers={"Content-Type": "audio/silk"})
-            if req.url.path == "/v1/voice/transcribe":
-                body = json.loads(req.content.decode("utf-8"))
-                stt_calls.append(body)
-                stt_entered.set()
-                await stt_gate.wait()
-                code, payload = stt_mock_response
-                return httpx.Response(code, json=payload)
-            return httpx.Response(200, json={"ok": True})
-
-    class _ReadTrackUser(FakeUser):
-        def __init__(self) -> None:
-            super().__init__()
-            self.acked_chats: list[int] = []
-
-        async def send_read_acknowledge(self, chat_id: int, **_kw: Any) -> None:
-            self.acked_chats.append(int(chat_id))
+            body = json.loads(req.content.decode("utf-8"))
+            cf_calls.append({"url": str(req.url), "body": body})
+            stt_entered.set()
+            await stt_gate.wait()
+            code, payload = cf_mock_response
+            return httpx.Response(code, json=payload)
 
     store = Store(tmp_path / "bridge.db")
     store.owner = 424242
     store.link("wxid_bob", -1004101, "Bob")
-    store.link("wxid_other", -1004102, "Other")
     store.link("unmuted@chatroom", -1004103, "工作群")
     store.link("muted@chatroom", -1004104, "免打扰水群")
     store.link("gh_news", -1004105, "新闻公众号")
 
-    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=_AsyncMockTransport())
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(_wx_handler))
+    cf_http = httpx.AsyncClient(transport=_AsyncCfTransport())
     bot = FakeBot()
-    user = _ReadTrackUser()
+    user = FakeUser()
     cfg = _make_config(tmp_path)
     cfg.voice_stt_auto = "non_muted"
-    cfg.sync_read_to_tg = True
-    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=user)
+    cfg.cf_account_id = "acc_auto"
+    cfg.cf_api_token = "tok_auto"
+    core = BridgeCore(config=cfg, store=store, wechat=wechat, bot=bot, user=user, link_http_client=cf_http)
     core._mark_user_authorized()
 
     async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
@@ -4018,9 +4000,11 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
         return b"OggS-fake-opus", 4.0
 
     try:
-        with patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus):
+        with (
+            patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus),
+            patch("tg_bridge.whisper.silk_to_opus", side_effect=_fake_silk_to_opus),
+        ):
             # 2. Direct chat incoming voice (`non_muted`) -> delivered immediately with `⏳ 转写中…`,
-            #    suppresses passive `session.read` for `wxid_bob` while preserving unrelated `wxid_other` read sync,
             #    then edits caption in-place and updates reply snippet!
             stt_gate.clear()
             stt_entered.clear()
@@ -4043,8 +4027,6 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
             assert init_cb == f"{VOICE_STT_CALLBACK_PREFIX}busy"
 
             await asyncio.wait_for(stt_entered.wait(), timeout=2.0)
-            assert stt_calls[-1]["msg_uid"] == "wxid_bob:201"
-            assert stt_calls[-1].get("suppress_read_sync") is True
 
             # Tapping while auto-STT is running returns friendly busy toast without duplicate request
             busy_tap = await core.handle_voice_stt_callback(
@@ -4054,12 +4036,7 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
                 msg_id=sent_direct["id"],
             )
             assert busy_tap["status"] == "busy"
-            assert len(stt_calls) == 1
-
-            # Passive session.read on wxid_bob is suppressed; unrelated wxid_other still clears TG unread!
-            await core.handle_event({"id": 11, "type": "session.read", "data": {"thread_id": "wxid_bob"}})
-            await core.handle_event({"id": 12, "type": "session.read", "data": {"thread_id": "wxid_other"}})
-            assert user.acked_chats == [-1004102]
+            assert len(cf_calls) == 1
 
             stt_gate.set()
             await core.wait_background_tasks(timeout=3.0)
@@ -4069,7 +4046,7 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
             assert core._msg_snippets.get((-1004101, sent_direct["id"])) == ("", "自动转写内容 <OK>")
 
             # 3. Unmuted group voice (`non_muted`) -> auto-transcribes & preserves bold sender header
-            stt_mock_response = (200, {"ok": True, "status": "done", "text": "群语音纪要"})
+            cf_mock_response = (200, {"success": True, "errors": [], "result": {"text": "群语音纪要"}})
             await core.handle_event(
                 {
                     "id": 13,
@@ -4087,7 +4064,7 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
                 }
             )
             await core.wait_background_tasks(timeout=3.0)
-            assert len(stt_calls) == 2
+            assert len(cf_calls) == 2
             assert "<b>王五 &lt;B&gt;</b>" in bot.edited_messages[-1]["text"]
             assert "<blockquote>📝 群语音纪要</blockquote>" in bot.edited_messages[-1]["text"]
 
@@ -4130,9 +4107,9 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
             ):
                 await core.handle_event({"id": eid, "type": "message.created", "data": payload})
             await core.wait_background_tasks(timeout=2.0)
-            assert len(stt_calls) == 2
+            assert len(cf_calls) == 2
             # Muted group keeps manual `[📝 转文字]` button for on-demand click
-            muted_sent = bot.sent_files[-3]
+            muted_sent = bot.sent_files[-2]
             muted_cb = (getattr(muted_sent["buttons"][0][0], "data", None) or muted_sent["buttons"][0][0].type.data).decode("utf-8")
             assert muted_cb == f"{VOICE_STT_CALLBACK_PREFIX}run"
 
@@ -4155,10 +4132,10 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
                 }
             )
             await core.wait_background_tasks(timeout=2.0)
-            assert len(stt_calls) == 2
+            assert len(cf_calls) == 2
 
             cfg.voice_stt_auto = "all"
-            stt_mock_response = (200, {"ok": True, "status": "done", "text": "水群也自动转了"})
+            cf_mock_response = (200, {"success": True, "errors": [], "result": {"text": "水群也自动转了"}})
             await core.handle_event(
                 {
                     "id": 18,
@@ -4176,13 +4153,13 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
                 }
             )
             await core.wait_background_tasks(timeout=3.0)
-            assert len(stt_calls) == 3
+            assert len(cf_calls) == 3
             assert "水群也自动转了" in bot.edited_messages[-1]["text"]
 
-            # 6. Error / `voice_out_of_view` fallback restores manual `[📝 转文字]` button, and >1024 overflow sends silent reply
-            stt_mock_response = (
-                422,
-                {"ok": False, "error": "voice_out_of_view", "message": "该语音消息已被过多新消息滚出当前聊天可视区"},
+            # 6. Error fallback restores manual `[📝 转文字]` button, and >1024 overflow sends silent reply
+            cf_mock_response = (
+                401,
+                {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}]},
             )
             await core.handle_event(
                 {
@@ -4204,7 +4181,7 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
             assert fb_cb == f"{VOICE_STT_CALLBACK_PREFIX}run"
 
             long_text = "😀" * 530
-            stt_mock_response = (200, {"ok": True, "status": "done", "text": long_text})
+            cf_mock_response = (200, {"success": True, "errors": [], "result": {"text": long_text}})
             before_replies = len(bot.sent_messages)
             await core.handle_event(
                 {
@@ -4225,43 +4202,10 @@ async def test_voice_stt_auto_modes_overflow_fallback_ringing_yield_and_read_sup
             assert bot.sent_messages[-1]["reply_to"] == bot.sent_files[-1]["id"]
             assert bot.sent_messages[-1]["silent"] is True
             assert long_text in bot.sent_messages[-1]["text"]
-
-            # 7. Inbound VoIP `ringing_in` yields politely so call-answer UI is never blocked, then runs once connected
-            core.calls._session = BridgedCallSession(
-                call_id="call_ring_1",
-                thread_id="wxid_bob",
-                peer_name="Bob",
-                media="voice",
-                direction="inbound",
-                wx_state="ringing_in",
-                tg_state="ringing",
-            )
-            stt_mock_response = (200, {"ok": True, "status": "done", "text": "接通电话后立刻补转"})
-            calls_before_ring = len(stt_calls)
-            await core.handle_event(
-                {
-                    "id": 21,
-                    "type": "message.created",
-                    "data": {
-                        "msg_uid": "wxid_bob:210",
-                        "thread_id": "wxid_bob",
-                        "svr_id": "sv_a210",
-                        "msg_type": "voice",
-                        "media": {"available": True, "duration_sec": 3.0},
-                    },
-                }
-            )
-            await asyncio.sleep(0.15)
-            assert len(stt_calls) == calls_before_ring
-            core.calls._session.wx_state = "connected"
-            core.calls._session.tg_state = "connected"
-            await core.wait_background_tasks(timeout=3.0)
-            assert len(stt_calls) == calls_before_ring + 1
-            assert "接通电话后立刻补转" in bot.edited_messages[-1]["text"]
-            core.calls._session = None
     finally:
         stt_gate.set()
         await core.stop()
+        await cf_http.aclose()
         await wechat.close()
         store.close()
 

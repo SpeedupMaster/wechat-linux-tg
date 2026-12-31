@@ -324,9 +324,7 @@ def render_wcdb_item_text(item: dict[str, Any]) -> str:
     if msg_type == "voice":
         media = item.get("media") if isinstance(item.get("media"), dict) else {}
         dur = int(round(float(media.get("duration_sec") or 0)))
-        tr = item.get("transcript") if isinstance(item.get("transcript"), dict) else {}
-        tr_txt = str(tr.get("text") or "").strip() if tr.get("status") == "done" else ""
-        return f"[语音 {dur}s] {tr_txt}".strip() if tr_txt else f"[语音 {dur}s]"
+        return f"[语音 {dur}s]"
 
     return text or f"[{msg_type}]"
 

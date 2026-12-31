@@ -11,7 +11,6 @@ from wechat_box.parser.dispatcher import parse_wcdb_message
 from wechat_box.parser.protobuf import (
     extract_media_hints_from_packed_info,
     extract_protobuf_strings,
-    extract_voice_transcript,
     parse_protobuf_fields,
 )
 from wechat_box.parser.xml_utils import (
@@ -25,7 +24,6 @@ from wechat_box.parser.xml_utils import (
 __all__ = [
     "extract_media_hints_from_packed_info",
     "extract_protobuf_strings",
-    "extract_voice_transcript",
     "parse_appmsg_message",
     "parse_friend_request_xml",
     "parse_mentions_from_msgsource",

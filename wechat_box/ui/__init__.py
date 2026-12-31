@@ -34,7 +34,6 @@ from wechat_box.ui.locators_chat import (
     find_voice_recording_finish_button,
     inspect_friend_accept_dialog,
     inspect_payment_modal,
-    inspect_voice_context_menu,
     read_active_chat_title,
 )
 from wechat_box.ui.locators_moments import (
@@ -61,7 +60,6 @@ from wechat_box.ui.models import (
 )
 from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
-    find_context_menu_first_item_pillow,
     find_orange_payment_bubble_pillow,
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
@@ -102,7 +100,6 @@ __all__ = [
     "find_chat_message_bubble",
     "find_chats_nav_button",
     "find_contacts_nav_button",
-    "find_context_menu_first_item_pillow",
     "find_context_menu_item",
     "find_context_menu_revoke_item",
     "find_friend_request_accept_button",
@@ -137,7 +134,6 @@ __all__ = [
     "find_voip_dial_button",
     "inspect_friend_accept_dialog",
     "inspect_payment_modal",
-    "inspect_voice_context_menu",
     "inspect_voip_window",
     "match_template_pillow",
     "normalize_chat_title",
