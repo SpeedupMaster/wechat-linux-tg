@@ -11,6 +11,7 @@ import shutil
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +61,16 @@ _MIME_TO_EXT: dict[str, str] = {
 }
 
 _EXT_TO_MIME: dict[str, str] = {ext: mime for mime, ext in _MIME_TO_EXT.items()}
+
+
+@dataclass(frozen=True)
+class ResolvedCdnMediaOverride:
+    """Fresh CDN `(raw_url, token, key / raw_keystream)` recovered from live WeChatAppEx memory."""
+
+    raw_url: str
+    token: str = ""
+    key: str = ""
+    raw_keystream: bytes | None = None
 
 
 class SnsManager:
@@ -885,6 +896,50 @@ class SnsManager:
             dl_tmp.unlink(missing_ok=True)
             dec_tmp.unlink(missing_ok=True)
 
+    async def fetch_cdn_range_head(
+        self,
+        *,
+        raw_url: str,
+        token: str = "",
+        is_video: bool = True,
+        num_bytes: int = 512,
+    ) -> bytes | None:
+        """Fetch only the first `num_bytes` of a WeChat CDN URL (`Range: bytes=0-<N-1>`) for ISAAC-64 seed verification."""
+        if not raw_url or num_bytes <= 0:
+            return None
+        if not is_allowed_sns_cdn_url(raw_url, allow_test_hosts=self.allow_test_hosts):
+            return None
+        req_url = build_sns_media_url(raw_url, token=token, is_video=is_video, variant="full")
+        if not req_url:
+            return None
+        target = max(16, int(num_bytes))
+        headers: dict[str, str] = {
+            "User-Agent": "MicroMessenger Client",
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+            "Range": f"bytes=0-{target - 1}",
+        }
+        client = self._get_http_client()
+        chunks: list[bytes] = []
+        collected = 0
+        try:
+            async with client.stream("GET", req_url, headers=headers) as resp:
+                if resp.status_code not in (200, 206):
+                    return None
+                async for chunk in resp.aiter_bytes(min(16384, target)):
+                    if not chunk:
+                        continue
+                    need = target - collected
+                    if len(chunk) >= need:
+                        chunks.append(chunk[:need])
+                        collected += need
+                        break
+                    chunks.append(chunk)
+                    collected += len(chunk)
+        except Exception:
+            return None
+        return b"".join(chunks) if collected >= 16 else None
+
     async def resolve_cdn_media_file(
         self,
         *,
@@ -895,7 +950,7 @@ class SnsManager:
         is_video: bool = False,
         variant: str = "full",
         encrypted_hint: bool = False,
-        key_provider: Callable[[bytes], Awaitable[str | bytes | None]] | None = None,
+        key_provider: Callable[[bytes], Awaitable[str | bytes | ResolvedCdnMediaOverride | None]] | None = None,
     ) -> tuple[Path, str]:
         """Download, ISAAC-64-decrypt, and disk-cache a WeChat CDN media file `(file_path, mime)`."""
         norm_var = "thumb" if variant == "thumb" else "full"
@@ -912,28 +967,66 @@ class SnsManager:
             async with lock:
                 if cached := self._get_cached_disk_media(cache_key):
                     return cached
-                dl_tmp, x_enc = await self._download_cdn_to_temp_file(
-                    raw_url=raw_url,
-                    token=token,
-                    is_video=is_video,
-                    variant=norm_var,
-                )
+                dl_tmp: Path | None = None
+                x_enc = ""
+                initial_dl_err: SnsError | None = None
+                try:
+                    dl_tmp, x_enc = await self._download_cdn_to_temp_file(
+                        raw_url=raw_url,
+                        token=token,
+                        is_video=is_video,
+                        variant=norm_var,
+                    )
+                except SnsError as exc:
+                    if key_provider is None:
+                        raise
+                    initial_dl_err = exc
+
                 dec_tmp = self.cache_dir / f".{cache_key}.{secrets.token_hex(4)}.tmp"
                 is_enc = encrypted_hint or (x_enc == "1")
                 try:
                     effective_key = key
                     recovered_raw_ks: bytes | None = None
-                    if parse_isaac64_seed_u64(effective_key) is None and key_provider is not None:
+                    if dl_tmp is None:
+                        assert key_provider is not None
+                        recovered = await key_provider(b"")
+                        if isinstance(recovered, ResolvedCdnMediaOverride) and recovered.raw_url:
+                            dl_tmp, x_enc = await self._download_cdn_to_temp_file(
+                                raw_url=recovered.raw_url,
+                                token=recovered.token,
+                                is_video=is_video,
+                                variant=norm_var,
+                            )
+                            effective_key = recovered.key
+                            recovered_raw_ks = recovered.raw_keystream
+                            is_enc = bool(effective_key or recovered_raw_ks) or (x_enc == "1")
+                        else:
+                            assert initial_dl_err is not None
+                            raise initial_dl_err
+                    elif parse_isaac64_seed_u64(effective_key) is None and key_provider is not None:
                         with dl_tmp.open("rb") as fh:
                             head_probe = fh.read(256)
                         if head_probe and (is_enc or detect_sns_media_mime(head_probe[:32]) is None):
                             recovered = await key_provider(head_probe)
-                            if isinstance(recovered, bytes) and recovered:
+                            if isinstance(recovered, ResolvedCdnMediaOverride) and recovered.raw_url:
+                                dl_tmp.unlink(missing_ok=True)
+                                dl_tmp = None
+                                dl_tmp, x_enc = await self._download_cdn_to_temp_file(
+                                    raw_url=recovered.raw_url,
+                                    token=recovered.token,
+                                    is_video=is_video,
+                                    variant=norm_var,
+                                )
+                                effective_key = recovered.key
+                                recovered_raw_ks = recovered.raw_keystream
+                                is_enc = bool(effective_key or recovered_raw_ks) or (x_enc == "1")
+                            elif isinstance(recovered, bytes) and recovered:
                                 recovered_raw_ks = recovered
                                 is_enc = True
                             elif isinstance(recovered, str) and recovered:
                                 effective_key = recovered
                                 is_enc = True
+                    assert dl_tmp is not None
                     mime = await asyncio.to_thread(
                         decrypt_sns_media_file,
                         dl_tmp,
@@ -946,7 +1039,8 @@ class SnsManager:
                     path = self._commit_cached_file(cache_key, dec_tmp, mime)
                     return path, mime
                 finally:
-                    dl_tmp.unlink(missing_ok=True)
+                    if dl_tmp is not None:
+                        dl_tmp.unlink(missing_ok=True)
                     dec_tmp.unlink(missing_ok=True)
         finally:
             if not lock.locked():

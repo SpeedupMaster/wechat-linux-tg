@@ -21,10 +21,19 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from wechat_box.channels_key_scanner import scan_proc_for_channels_key
+from wechat_box.channels_key_scanner import ChannelsStreamCandidate, scan_proc_for_channels_key
 from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime
 from wechat_box.parser import parse_friend_request_xml, parse_wcdb_message
-from wechat_box.sns import SnsError, SnsManager, tid_to_u64, u64_to_signed64
+from wechat_box.sns import (
+    ResolvedCdnMediaOverride,
+    SnsError,
+    SnsManager,
+    build_sns_media_url,
+    tid_to_u64,
+    u64_to_signed64,
+    verify_isaac64_seed,
+)
+from wechat_box.sns.isaac64 import verify_decrypted_mp4_header
 from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_bytes, decompress_wcdb_field
 from wechat_box.watcher.contacts_repo import ContactsRepository
 from wechat_box.watcher.event_store import EventStore
@@ -2218,6 +2227,8 @@ class DBWatcher:
         item_md5 = str(target.get("md5") or "").strip().lower()
         object_id = str(ch.get("object_id") or "").strip()
         object_nonce_id = str(ch.get("object_nonce_id") or "").strip()
+        ch_title = str(ch.get("title") or "").strip()
+        ch_author = str(ch.get("author") or "").strip()
         file_size = int(target.get("size") or 0)
         width = int(target.get("width") or 0)
         height = int(target.get("height") or 0)
@@ -2247,22 +2258,87 @@ class DBWatcher:
             while len(self._channels_decode_keys) > 256:
                 self._channels_decode_keys.popitem(last=False)
 
-        async def _provide_key(enc_head: bytes) -> str | bytes | None:
-            for ck in cache_keys:
-                cached_k = self._channels_decode_keys.get(ck)
-                if cached_k:
-                    self._channels_decode_keys.move_to_end(ck)
-                    return cached_k
+        running_loop = asyncio.get_running_loop()
+
+        async def _provide_key(enc_head: bytes) -> str | bytes | ResolvedCdnMediaOverride | None:
+            if enc_head:
+                for ck in cache_keys:
+                    cached_k = self._channels_decode_keys.get(ck)
+                    if cached_k and verify_isaac64_seed(enc_head, cached_k, is_video=is_video):
+                        self._channels_decode_keys.move_to_end(ck)
+                        return cached_k
 
             last_scan_stats: dict[str, Any] = {}
+            probed_stream_heads: dict[str, bytes | None] = {}
+            pre_click_unanchored_urls: set[str] = set()
+
+            def _make_stream_verifier(*, post_click: bool) -> Callable[[ChannelsStreamCandidate, tuple[int, ...]], ResolvedCdnMediaOverride | None]:
+                def _verify_candidate(
+                    cand: ChannelsStreamCandidate,
+                    shared_tagged_seeds: tuple[int, ...],
+                ) -> ResolvedCdnMediaOverride | None:
+                    full_cand_url = build_sns_media_url(
+                        cand.raw_url,
+                        token=cand.token,
+                        is_video=is_video,
+                        variant="full",
+                    )
+                    if not full_cand_url:
+                        return None
+                    if not cand.matched_feed_anchor:
+                        if not post_click:
+                            pre_click_unanchored_urls.add(full_cand_url)
+                            return None
+                        if full_cand_url in pre_click_unanchored_urls:
+                            return None
+
+                    if full_cand_url in probed_stream_heads:
+                        cand_head = probed_stream_heads[full_cand_url]
+                    else:
+                        try:
+                            fut = asyncio.run_coroutine_threadsafe(
+                                self.sns.fetch_cdn_range_head(
+                                    raw_url=cand.raw_url,
+                                    token=cand.token,
+                                    is_video=is_video,
+                                    num_bytes=512,
+                                ),
+                                running_loop,
+                            )
+                            cand_head = fut.result(timeout=4.0)
+                        except Exception:
+                            cand_head = None
+                        probed_stream_heads[full_cand_url] = cand_head
+
+                    if not cand_head or len(cand_head) < 16:
+                        return None
+                    if is_video and verify_decrypted_mp4_header(cand_head):
+                        return ResolvedCdnMediaOverride(raw_url=cand.raw_url, token=cand.token, key="")
+
+                    seen_try: set[int] = set()
+                    for seed_u64 in (*cand.seeds, *shared_tagged_seeds):
+                        if seed_u64 in seen_try:
+                            continue
+                        seen_try.add(seed_u64)
+                        if verify_isaac64_seed(cand_head, seed_u64, is_video=is_video):
+                            return ResolvedCdnMediaOverride(
+                                raw_url=cand.raw_url,
+                                token=cand.token,
+                                key=str(seed_u64),
+                            )
+                    return None
+
+                return _verify_candidate
 
             def _scan_once(
                 *,
                 include_primary_wechat: bool = True,
                 max_duration_sec: float | None = None,
                 should_abort: Callable[[], bool] | None = None,
-            ) -> str | bytes | None:
+                post_click: bool = False,
+            ) -> str | bytes | ResolvedCdnMediaOverride | None:
                 primary_pid = self._wechat_pid_fn() if callable(self._wechat_pid_fn) else None
+                verifier = _make_stream_verifier(post_click=post_click) if is_video else None
                 return scan_proc_for_channels_key(
                     enc_head,
                     proc_root=self._proc_root,
@@ -2272,6 +2348,8 @@ class DBWatcher:
                     md5=item_md5,
                     object_id=object_id,
                     object_nonce_id=object_nonce_id,
+                    title=ch_title,
+                    author=ch_author,
                     is_video=is_video,
                     file_size=file_size,
                     width=width,
@@ -2279,6 +2357,7 @@ class DBWatcher:
                     duration_sec=duration_sec,
                     max_duration_sec=max_duration_sec,
                     should_abort=should_abort,
+                    stream_verifier=verifier,
                     stats_out=last_scan_stats,
                 )
 
@@ -2288,6 +2367,7 @@ class DBWatcher:
                 _scan_once,
                 include_primary_wechat=not has_ui_recover,
                 max_duration_sec=2.5 if has_ui_recover else 5.0,
+                post_click=False,
             )
             if not found and has_ui_recover and callable(self._channels_ui_key_recover_fn):
                 try:
@@ -2305,6 +2385,8 @@ class DBWatcher:
                         index,
                         exc,
                     )
+            if isinstance(found, ResolvedCdnMediaOverride):
+                return found
             if isinstance(found, str) and found:
                 _remember_key(found)
                 return found

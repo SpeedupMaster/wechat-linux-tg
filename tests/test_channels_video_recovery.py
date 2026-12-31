@@ -2224,3 +2224,486 @@ def test_channels_scanner_prefilter_and_cooperative_should_abort(tmp_path: Path)
     assert stats.get("truncated_by_budget") is True
     assert float(stats.get("read_mb") or 0.0) == 0.0
 
+
+def test_discover_and_scan_channels_renderer_with_real_chromium_crashpad_handler_pid_flags(
+    tmp_path: Path,
+) -> None:
+    """Real Linux WeChatAppEx child processes carry `--crashpad-handler-pid=<N>` and must NEVER be skipped."""
+    from wechat_box.channels_key_scanner import discover_channels_pids, scan_proc_for_channels_key
+
+    seed = 2948571639
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x5a" * 4096)
+    enc_head = xor_keystream(plain_mp4[:256], isaac64_keystream(seed, 256))
+
+    proc_root = tmp_path / "proc_real_chromium"
+    # Primary WeChat process
+    _write_fake_proc_pid(
+        proc_root,
+        101,
+        cmdline=["/opt/wechat/wechat"],
+        comm="weixin",
+        mem_payload=b"\x00" * 4096,
+        base_addr=0x20000,
+    )
+    # WeChatAppEx Browser main process (PID 123: NO --crashpad-handler-pid flag, no decode_key)
+    _write_fake_proc_pid(
+        proc_root,
+        123,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox", "--lang=zh-CN"],
+        comm="WeChatAppEx.bin",
+        mem_payload=b"browser-ui-shell-without-key" * 64,
+        base_addr=0x20000,
+    )
+    # Actual crashpad handler daemon (PID 125: MUST be skipped)
+    _write_fake_proc_pid(
+        proc_root,
+        125,
+        cmdline=[
+            "/opt/wechat/RadiumWMPF/runtime/chrome_crashpad_handler",
+            "--monitor-self",
+            "--database=/var/lib/wechat/.xwechat/crashinfo",
+        ],
+        comm="chrome_crashpad",
+        mem_payload=f'{{"decode_key":"{seed}"}}'.encode(),
+        base_addr=0x20000,
+    )
+    # NetworkService utility child (PID 140: carries --crashpad-handler-pid=125)
+    _write_fake_proc_pid(
+        proc_root,
+        140,
+        cmdline=[
+            "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin",
+            "--type=utility",
+            "--utility-sub-type=network.mojom.NetworkService",
+            "--no-sandbox",
+            "--crashpad-handler-pid=125",
+        ],
+        comm="WeChatAppEx.bin",
+        mem_payload=b"network-cache-only" * 64,
+        base_addr=0x20000,
+    )
+    # Renderer child forked from zygote (PID 156: carries --crashpad-handler-pid=125 and --enable-crash-reporter)
+    renderer_json = (
+        '{"err_msg":"H5ExtTransfer:ok","resp_json":"{\\"data\\":{\\"object\\":{\\"id\\":\\"14264358459626428566\\",'
+        f'\\"object_desc\\":{{\\"media\\":[{{\\"decode_key\\":\\"{seed}\\"}}]}}}}}}"}}'
+    ).encode()
+    _write_fake_proc_pid(
+        proc_root,
+        156,
+        cmdline=[
+            "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin",
+            "--type=renderer",
+            "--no-sandbox",
+            "--enable-crash-reporter=,",
+            "--crashpad-handler-pid=125",
+        ],
+        comm="WeChatAppEx.bin",
+        mem_payload=(b"\x00" * 1024) + renderer_json + (b"\x00" * 1024),
+        base_addr=0x20000,
+    )
+
+    pids = discover_channels_pids(proc_root, primary_wechat_pid=101, include_primary_wechat=False)
+    assert 125 not in pids, "chrome_crashpad_handler daemon must be excluded"
+    assert 156 in pids, "WeChatAppEx renderer with --crashpad-handler-pid=125 must NOT be excluded!"
+    assert 140 in pids, "WeChatAppEx NetworkService utility with --crashpad-handler-pid=125 must NOT be excluded!"
+    assert pids[0] == 156, f"Renderer PID 156 must be scanned before browser PID 123, got {pids}"
+
+    stats: dict = {}
+    recovered = scan_proc_for_channels_key(
+        enc_head,
+        proc_root=proc_root,
+        primary_wechat_pid=101,
+        include_primary_wechat=False,
+        object_id="14264358459626428566",
+        stats_out=stats,
+    )
+    assert recovered == str(seed)
+
+
+@pytest.mark.asyncio
+async def test_e2e_channels_recovers_fresh_finder_web_stream_when_chat_xml_url_uses_different_key_or_expired(
+    tmp_path: Path,
+) -> None:
+    """When WeChatAppEx returns a fresh `web=1` `(url, url_token, decode_key)` distinct from the chat XML stream (or chat XML expired), recover and decrypt the fresh stream without cross-feed mixup."""
+    seed_chat_stale = 1111111111
+    seed_web_fresh = 2222222222
+    seed_other_feed = 3333333333
+
+    plain_target_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x6d" * 160_000)
+    plain_other_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x3e" * 160_000)
+
+    enc_chat_mp4 = xor_keystream(plain_target_mp4, isaac64_keystream(seed_chat_stale, 131072))
+    enc_web_fresh_mp4 = xor_keystream(plain_target_mp4, isaac64_keystream(seed_web_fresh, 131072))
+    enc_other_feed_mp4 = xor_keystream(plain_other_mp4, isaac64_keystream(seed_other_feed, 131072))
+
+    async def _serve_stodownload(req: web.Request) -> web.Response:
+        efk = req.query.get("encfilekey", "")
+        tok = req.query.get("token", "")
+        if efk == "EXPIRED_CHAT_EFK":
+            return web.Response(status=403, text="expired token")
+        if efk == "CHAT_SHARE_EFK" and tok == "chat_tok":
+            payload = enc_chat_mp4
+        elif efk == "FRESH_WEB_EFK" and tok == "fresh_web_tok":
+            payload = enc_web_fresh_mp4
+        elif efk == "OTHER_FEED_EFK" and tok == "other_tok":
+            payload = enc_other_feed_mp4
+        else:
+            return web.Response(status=403, text="bad token")
+
+        rng = req.headers.get("Range", "")
+        if rng.startswith("bytes=0-"):
+            end_s = rng.removeprefix("bytes=0-").strip()
+            end_i = int(end_s) if end_s.isdigit() else 511
+            sl = payload[: end_i + 1]
+            return web.Response(
+                status=206,
+                body=sl,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": f"bytes 0-{len(sl) - 1}/{len(payload)}",
+                    "X-encflag": "1",
+                    "X-enclen": "131072",
+                },
+            )
+        return web.Response(
+            body=payload,
+            headers={"Content-Type": "video/mp4", "X-encflag": "1", "X-enclen": "131072"},
+        )
+
+    cdn_app = web.Application()
+    cdn_app.router.add_get("/251/20302/stodownload", _serve_stodownload)
+    runner = web.AppRunner(cdn_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    proc_root = tmp_path / "proc_fresh_stream"
+    # Pre-existing WeChatAppEx renderer already holds a DIFFERENT previously watched feed (`9999999999999999999`)
+    other_feed_json = (
+        '{"resp_json":"{\\"data\\":{\\"object\\":{\\"id\\":\\"9999999999999999999\\",'
+        '\\"object_desc\\":{\\"media\\":[{\\"url\\":\\"http:\\\\/\\\\/127.0.0.1:'
+        f'{port}\\\\/251\\\\/20302\\\\/stodownload?encfilekey=OTHER_FEED_EFK\\\\u0026web=1\\",'
+        '\\"url_token\\":\\"\\\\u0026token=other_tok\\",'
+        f'\\"decode_key\\":\\"{seed_other_feed}\\"}}]}}}}"}}'
+    ).encode()
+    _write_fake_proc_pid(
+        proc_root,
+        156,
+        cmdline=[
+            "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin",
+            "--type=renderer",
+            "--no-sandbox",
+            "--crashpad-handler-pid=125",
+        ],
+        comm="WeChatAppEx.bin",
+        mem_payload=(b"\x00" * 1024) + other_feed_json + (b"\x00" * 1024),
+        base_addr=0x20000,
+    )
+
+    # Target objectId 14264358459626428566 serialized as signed int64 (-4182385614083123050) in UTF-16LE V8 string,
+    # with thumb_url + thumb_url_token placed BEFORE url + url_token to verify thumb tokens never hijack video url_token!
+    signed_target_oid = str(14264358459626428566 - (1 << 64))
+    target_feed_u16 = (
+        '{"err_msg":"H5ExtTransfer:ok","resp_json":"{\\"data\\":{\\"object\\":{'
+        f'\\"id\\":\\"{signed_target_oid}\\",\\"description\\":\\"跨年烟花视频\\",'
+        '\\"object_desc\\":{\\"media\\":[{'
+        f'\\"thumb_url\\":\\"http:\\\\/\\\\/127.0.0.1:{port}\\\\/251\\\\/20304\\\\/stodownload?encfilekey=THUMB_EFK\\",'
+        '\\"thumb_url_token\\":\\"\\\\u0026token=wrong_thumb_tok\\",'
+        '\\"url\\":\\"http:\\\\/\\\\/127.0.0.1:'
+        f'{port}\\\\/251\\\\/20302\\\\/stodownload?encfilekey=FRESH_WEB_EFK\\\\u0026a=1\\\\u0026bizid=1023\\\\u0026dotrans=0\\\\u0026m=19a08096a73f2a274bc857de3c2fbed5\\\\u0026web=1\\",'
+        '\\"url_token\\":\\"\\\\u0026token=fresh_web_tok\\",'
+        f'\\"decode_key\\":\\"{seed_web_fresh}\\"}}]}}}}"}}'
+    ).encode("utf-16le")
+
+    db_dir = tmp_path / "wxid_fresh" / "db_storage"
+    contact_db = db_dir / "contact.db"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("wxid_3hfq3noest6p22")
+    _init_plain_db(
+        contact_db,
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            type INTEGER DEFAULT 1,
+            verify_flag INTEGER DEFAULT 0
+        );
+        INSERT INTO contact VALUES ('wxid_3hfq3noest6p22', '', '宝子', '', 1, 0);
+        """,
+    )
+    # Row 87: m= is empty and chat URL uses CHAT_SHARE_EFK (encrypted with seed_chat_stale, NOT seed_web_fresh!)
+    xml_87 = f"""<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <objectNonceId>8046877030770906689_0_0_0_0_0</objectNonceId>
+        <nickname>宝子视频号</nickname>
+        <desc>跨年烟花视频</desc>
+        <mediaList><media>
+            <mediaType>4</mediaType>
+            <url><![CDATA[http://127.0.0.1:{port}/251/20302/stodownload?encfilekey=CHAT_SHARE_EFK&bizid=1023&dotrans=0&hy=SH&idx=1&m=&uzid=7a1ac&token=chat_tok&ftype=201]]></url>
+            <width>1080.0</width>
+            <height>1920.0</height>
+            <videoPlayDuration>15</videoPlayDuration>
+        </media></mediaList>
+    </finderFeed></appmsg></msg>"""
+    # Row 88: chat XML URL token has already expired (HTTP 403), must still recover via WeChatAppEx fresh stream!
+    xml_88 = f"""<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <nickname>宝子视频号</nickname>
+        <desc>跨年烟花视频</desc>
+        <mediaList><media>
+            <mediaType>4</mediaType>
+            <url><![CDATA[http://127.0.0.1:{port}/251/20302/stodownload?encfilekey=EXPIRED_CHAT_EFK&m=&token=expired]]></url>
+            <videoPlayDuration>15</videoPlayDuration>
+        </media></mediaList>
+    </finderFeed></appmsg></msg>"""
+
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_3hfq3noest6p22');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        """,
+    )
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (87, 90087, 49, 1798729800, 0, xml_87))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (88, 90088, 49, 1798729810, 0, xml_88))
+    conn.commit()
+    conn.close()
+
+    main_frame = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+            AtspiNode(role="label", name="宝子", text="宝子", bounds=(360, 24, 200, 28)),
+            AtspiNode(
+                role="list",
+                name="Messages",
+                bounds=(301, 81, 978, 1100),
+                children=[
+                    AtspiNode(
+                        role="list item",
+                        name="视频号 · 宝子视频号 跨年烟花视频",
+                        bounds=(301, 890, 978, 280),
+                    ),
+                ],
+            ),
+            AtspiNode(role="text", name="Input", bounds=(340, 1190, 900, 110), states=frozenset({"visible", "editable"})),
+        ],
+    )
+    atspi = _FakeAtspi(
+        AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_frame])
+    )
+
+    x11: _FakeX11
+
+    def _on_click(x: int, y: int, button: int) -> None:
+        if button == 1 and 340 <= x <= 680 and 890 <= y <= 1160:
+            x11.visible_windows["8388611"] = "WeChat"
+            _write_fake_proc_pid(
+                proc_root,
+                156,
+                cmdline=[
+                    "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin",
+                    "--type=renderer",
+                    "--no-sandbox",
+                    "--crashpad-handler-pid=125",
+                ],
+                comm="WeChatAppEx.bin",
+                mem_payload=(b"\x00" * 1024) + other_feed_json + (b"\x00" * 1024) + target_feed_u16 + (b"\x00" * 1024),
+                base_addr=0x20000,
+            )
+
+    x11 = _FakeX11(on_click=_on_click)
+    x11.visible_windows = {"6291470": "Weixin"}
+
+    try:
+        pool = SQLCipherPool(db_dir)
+        watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=True, proc_root=proc_root, self_wxid="wxid_self")
+        watcher.sns.allow_test_hosts = True
+        _ui = UIQueue(
+            atspi=atspi,
+            x11=x11,
+            watcher=watcher,
+            jitter=JitterConfig(enabled=False),
+            switch_settle_sec=0.02,
+        )
+        try:
+            info87 = await watcher.resolve_channels_media("wxid_3hfq3noest6p22:87", 0, tier="full")
+            assert info87 is not None
+            assert info87["mime"] == "video/mp4"
+            assert Path(info87["path"]).read_bytes() == plain_target_mp4, (
+                "Must decrypt target feed's fresh web=1 MP4 stream and NEVER return OTHER_FEED_EFK!"
+            )
+            assert "8388611" in x11.closed_wids
+
+            info88 = await watcher.resolve_channels_media("wxid_3hfq3noest6p22:88", 0, tier="full")
+            assert info88 is not None
+            assert info88["mime"] == "video/mp4"
+            assert Path(info88["path"]).read_bytes() == plain_target_mp4
+        finally:
+            await watcher.stop()
+            pool.close()
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_channels_ui_card_click_skips_short_text_row_and_waits_after_upper_retry_click(
+    tmp_path: Path,
+) -> None:
+    """Short plain-text rows mentioning '视频号' must be ignored, and upper retry click must get post-click scan time."""
+    import time
+
+    db_dir = tmp_path / "wxid_retry_wait" / "db_storage"
+    contact_db = db_dir / "contact.db"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("wxid_3hfq3noest6p22")
+    _init_plain_db(
+        contact_db,
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            type INTEGER DEFAULT 1,
+            verify_flag INTEGER DEFAULT 0
+        );
+        INSERT INTO contact VALUES ('wxid_3hfq3noest6p22', '', '宝子', '', 1, 0);
+        """,
+    )
+    xml = """<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <nickname>测试作者</nickname>
+        <mediaList><media><mediaType>4</mediaType><url>https://wxapp.tc.qq.com/251/20302/stodownload?m=dddddddddddddddddddddddddddddddd</url></media></mediaList>
+    </finderFeed></appmsg></msg>"""
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_3hfq3noest6p22');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        """,
+    )
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (86, 90086, 1, 1798729700, 0, "视频号的视频还是拉取不到"))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (87, 90087, 49, 1798729800, 0, xml))
+    conn.commit()
+    conn.close()
+
+    # Older short 52px text row contains "视频号", while bottom 260px Channels card row has unlabeled QML text
+    # OR generic label; only clicks in the upper video cover area (y <= 1025) open the WeChat viewer window!
+    main_frame = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+            AtspiNode(role="label", name="宝子", text="宝子", bounds=(360, 24, 200, 28)),
+            AtspiNode(
+                role="list",
+                name="Messages",
+                bounds=(301, 81, 978, 1100),
+                children=[
+                    AtspiNode(
+                        role="list item",
+                        name="视频号的视频还是拉取不到",
+                        bounds=(301, 840, 978, 52),
+                    ),
+                    AtspiNode(
+                        role="list item",
+                        name="",
+                        bounds=(301, 921, 978, 260),
+                    ),
+                ],
+            ),
+            AtspiNode(role="text", name="Input", bounds=(340, 1190, 900, 110), states=frozenset({"visible", "editable"})),
+        ],
+    )
+
+    class _NoActionAtspi(_FakeAtspi):
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    viewer_ready = {"ok": False}
+    x11: _FakeX11
+
+    def _on_click(x: int, y: int, button: int) -> None:
+        _ = x
+        # Clicking the 52px text row (840..892) or the lower footer of the card (> 1025) does NOT open the viewer;
+        # only clicking the video cover region (921..1025) opens the WeChat viewer window!
+        if button == 1 and 921 <= y <= 1025:
+            x11.visible_windows["8388611"] = "WeChat"
+            viewer_ready["ok"] = True
+
+    x11 = _FakeX11(on_click=_on_click)
+    x11.visible_windows = {"6291470": "Weixin"}
+
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=True, self_wxid="wxid_self")
+    ui = UIQueue(
+        atspi=_NoActionAtspi(
+            AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_frame])
+        ),
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.05,
+    )
+
+    def _slow_pre_viewer_scan(
+        *,
+        include_primary_wechat: bool = True,
+        max_duration_sec: float | None = None,
+        should_abort=None,
+    ):
+        _ = (include_primary_wechat, should_abort)
+        if viewer_ready["ok"]:
+            return "recovered_after_cover_click"
+        # Simulate scan taking up to its allowed budget (2.79s in production before viewer opened!)
+        budget = 3.1 if max_duration_sec is None else min(3.1, float(max_duration_sec))
+        time.sleep(min(budget, 2.95))
+        return None
+
+    try:
+        res = await ui.recover_channels_decode_key(
+            "wxid_3hfq3noest6p22",
+            msg_uid="wxid_3hfq3noest6p22:87",
+            svr_id="90087",
+            scan_fn=_slow_pre_viewer_scan,
+            timeout_sec=6.0,
+            poll_interval_sec=0.05,
+            skip_initial_scan=True,
+        )
+        assert res == "recovered_after_cover_click"
+        assert all(not (840 <= cy <= 892) for _cx, cy, btn in x11.clicks if btn == 1), (
+            "Must never click the 52px plain-text row mentioning '视频号'"
+        )
+        assert "8388611" in x11.closed_wids
+    finally:
+        await watcher.stop()
+        pool.close()
+
+

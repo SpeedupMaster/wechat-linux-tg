@@ -24,6 +24,7 @@ from wechat_box.sns.manager import (
     _SNS_UPLOAD_MAX_ITEMS,
     _SNS_UPLOAD_ORPHAN_MAX_AGE_SEC,
     _SNS_UPLOAD_TTL_SEC,
+    ResolvedCdnMediaOverride,
     SnsManager,
 )
 from wechat_box.sns.xml_parser import (
@@ -41,6 +42,7 @@ __all__ = [
     "ISAAC64_GOLDEN",
     "ISAAC64_TEST_VECTOR",
     "Isaac64",
+    "ResolvedCdnMediaOverride",
     "SnsError",
     "SnsManager",
     "_SNS_MEDIA_DISK_CACHE_MAX_BYTES",

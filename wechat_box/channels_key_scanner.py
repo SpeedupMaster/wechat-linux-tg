@@ -21,7 +21,8 @@ import os
 import re
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -71,9 +72,56 @@ _UTF16LE_XML_NOISE_TAGS: tuple[bytes, ...] = tuple(
     s.encode("utf-16le") for s in ("finderfeed>", "<medialist>", "</medialist>", "</media>")
 )
 _UTF16LE_KEY_HINTS: tuple[bytes, ...] = tuple(s.encode("utf-16le") for s in ("decode", "seed", "enckey"))
+_ASCII_STODOWNLOAD_NEEDLE = b"stodownload"
+_UTF16LE_STODOWNLOAD_NEEDLE = "stodownload".encode("utf-16le")
+
+_NORM_VIDEO_URL_RE = re.compile(
+    rb"https?://[A-Za-z0-9.:-]+/(?![A-Za-z0-9./_-]*20304/)[A-Za-z0-9./_-]*(?:stodownload|snsvideodownload)\?[A-Za-z0-9%_=&.+~:-]+"
+)
+_PRECEDING_THUMB_KEY_RE = re.compile(
+    rb"""(?:thumb|cover)[A-Za-z_]*(?:%[0-9a-fA-F]{2}|\s|[\\:=><"']){1,20}$""",
+    re.IGNORECASE,
+)
+_NORM_URL_TOKEN_RE = re.compile(
+    rb"""(?<![A-Za-z_])(?:full_?url_?token|url_?token)(?:%[0-9a-fA-F]{2}|\s|[\\:=><"']){1,20}(&?token=[A-Za-z0-9%_=&.+~:-]+)""",
+    re.IGNORECASE,
+)
+_NORM_BARE_AMP_TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9])(&token=[A-Za-z0-9%_=&.+~:-]{16,})")
+_NORM_OBJECT_ID_RE = re.compile(
+    rb"""(?:object_?id|"id"|'id'|\\"id\\")(?:%[0-9a-fA-F]{2}|\s|[\\:=><"']){1,20}(-?[1-9][0-9]{11,19})(?![0-9])""",
+    re.IGNORECASE,
+)
+_ESCAPED_SLASH_RE = re.compile(rb"\\+/")
+_ESCAPED_AMP_RE = re.compile(rb"\\+u0026", re.IGNORECASE)
+_ESCAPED_EQ_RE = re.compile(rb"\\+u003d", re.IGNORECASE)
+_ESCAPED_QMARK_RE = re.compile(rb"\\+u003f", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ChannelsStreamCandidate:
+    """Candidate `(raw_url, token, candidate_seeds)` extracted from WeChatAppEx / WeChat memory."""
+
+    raw_url: str
+    token: str
+    seeds: tuple[int, ...]
+    affinity: int = 0
+    matched_feed_anchor: bool = False
+
+
+def _detect_page_size() -> int:
+    sysconf = getattr(os, "sysconf", None)
+    if callable(sysconf):
+        try:
+            val = int(sysconf("SC_PAGE_SIZE"))
+            if val >= 4096 and (val & (val - 1)) == 0:
+                return val
+        except (ValueError, OSError):
+            pass
+    return 4096
+
 
 _RSS_LINE_RE = re.compile(r"^Rss:\s*(\d+)\s*kB", re.IGNORECASE)
-_PAGE_SIZE = 4096
+_PAGE_SIZE = _detect_page_size()
 _ZERO_64K = b"\x00" * 65536
 _ZERO_4M = b"\x00" * (4 * 1024 * 1024)
 _PAGEMAP_MIN_VMA_BYTES = 256 * 1024  # 256 KiB
@@ -435,7 +483,14 @@ def discover_channels_pids(
         combined = f"{comm} {cmd_text}"
         if "python" in combined or "wechat_box" in combined or "tg_bridge" in combined:
             continue
-        if "crashpad" in combined:
+        # Only skip the crashpad daemon itself — NEVER `"crashpad" in combined`, because every Linux Chromium
+        # child (`--type=renderer`, `--type=utility`, `--type=zygote`) carries `--crashpad-handler-pid=<N>`!
+        is_crashpad_daemon = (
+            comm in {"chrome_crashpad", "chrome_crashpad_handler", "crashpad_handler"}
+            or "chrome_crashpad_handler" in cmd_text
+            or "--type=crashpad-handler" in cmd_text
+        )
+        if is_crashpad_daemon:
             continue
 
         is_primary_wx = bool(
@@ -462,11 +517,18 @@ def discover_channels_pids(
             # trailing `--type=zygote` bytes in `/proc/<pid>/cmdline` when the new argv string is shorter!
             if "--type=gpu-process" in cmd_text and "--type=renderer" not in cmd_text:
                 continue
-            prio = 0 if ("--type=renderer" in cmd_text or "--type=utility" in cmd_text) else 1
+            if "--type=renderer" in cmd_text:
+                prio = 0
+            elif ("--type=utility" in cmd_text and "network" in cmd_text) or "--type=" not in cmd_text:
+                prio = 1
+            elif "--type=utility" in cmd_text:
+                prio = 2
+            else:
+                prio = 3
             prioritized.append((prio, pid))
             seen_pids.add(pid)
         elif is_primary_wx and include_primary_wechat:
-            prioritized.append((2, pid))
+            prioritized.append((4, pid))
             seen_pids.add(pid)
 
     if (
@@ -475,7 +537,7 @@ def discover_channels_pids(
         and primary_wechat_pid > 0
         and primary_wechat_pid not in seen_pids
     ):
-        prioritized.append((2, int(primary_wechat_pid)))
+        prioritized.append((4, int(primary_wechat_pid)))
 
     prioritized.sort(key=lambda item: (item[0], -item[1]))
     return [pid for _, pid in prioritized]
@@ -491,14 +553,16 @@ def build_channels_memory_anchors(
     width: int = 0,
     height: int = 0,
     duration_sec: float = 0.0,
+    title: str = "",
+    author: str = "",
 ) -> tuple[list[bytes], set[int]]:
-    """Build byte anchors (ASCII, UTF-16LE, `<Q` object_id, CDN path) and ignored metadata ints."""
+    """Build byte anchors (ASCII, UTF-16LE, `<Q` + signed/unsigned `object_id`, CDN path) and ignored metadata ints."""
     anchors: list[bytes] = []
     ignored: set[int] = {0, 131072}
 
-    def _add_str_anchor(token: str) -> None:
+    def _add_str_anchor(token: str, *, min_len: int = 8) -> None:
         clean = token.strip()
-        if len(clean) < 8:
+        if len(clean) < min_len:
             return
         for enc in (clean.encode("utf-8"), clean.encode("utf-16le")):
             if enc not in anchors:
@@ -525,6 +589,9 @@ def build_channels_memory_anchors(
         oid_u64 = parse_isaac64_seed_u64(clean_oid)
         if oid_u64 is not None:
             ignored.add(oid_u64)
+            _add_str_anchor(str(oid_u64))
+            oid_s64 = oid_u64 - (1 << 64) if oid_u64 >= (1 << 63) else oid_u64
+            _add_str_anchor(str(oid_s64))
             oid_le = struct.pack("<Q", oid_u64)
             if oid_le not in anchors:
                 anchors.append(oid_le)
@@ -536,7 +603,15 @@ def build_channels_memory_anchors(
         if nonce_u64 is not None:
             ignored.add(nonce_u64)
 
-    # Catches fresh `GetFinderObject` media objects even when CDN `encfilekey` & transcode `m=` rotated
+    clean_title = (title or "").strip()
+    if len(clean_title) >= 4:
+        _add_str_anchor(clean_title[:24], min_len=4)
+    clean_author = (author or "").strip()
+    if len(clean_author) >= 3:
+        _add_str_anchor(clean_author[:20], min_len=3)
+
+    # Catches fresh `GetFinderObject` media objects even when CDN `encfilekey` & transcode `m=` rotated or `/` is `\/`-escaped
+    _add_str_anchor("stodownload")
     _add_str_anchor("251/20302/stodownload")
 
     for num in (file_size, width, height, int(round(duration_sec))):
@@ -544,6 +619,241 @@ def build_channels_memory_anchors(
             ignored.add(num & _U64_MASK)
 
     return anchors, ignored
+
+
+def _normalize_escaped_json_window(buf: bytes) -> bytes:
+    """Normalize JSON/JS/XML URL escapes (`\\/`, `\\u0026`, `\\u003d`, `\\u003f`, `&amp;`) without touching `\x00`."""
+    out = buf
+    if b"\\" in out:
+        out = _ESCAPED_SLASH_RE.sub(b"/", out)
+        if b"u00" in out or b"U00" in out:
+            out = _ESCAPED_AMP_RE.sub(b"&", out)
+            out = _ESCAPED_EQ_RE.sub(b"=", out)
+            out = _ESCAPED_QMARK_RE.sub(b"?", out)
+    if b"&amp;" in out:
+        out = out.replace(b"&amp;", b"&")
+    return out
+
+
+def _collapse_utf16le_window_to_ascii(u16_buf: bytes) -> bytes:
+    """Collapse a 2-byte-aligned UTF-16LE slice to 1-byte ASCII, preserving `\x00\x00` delimiters as `\x00`."""
+    if len(u16_buf) < 2:
+        return b""
+    even_len = len(u16_buf) & ~1
+    lo_bytes = u16_buf[0:even_len:2]
+    hi_bytes = u16_buf[1:even_len:2]
+    return bytes(
+        lo if (hi == 0 and 0x20 <= lo <= 0x7E) else (0 if (lo == 0 and hi == 0) else 0x1F)
+        for lo, hi in zip(lo_bytes, hi_bytes, strict=False)
+    )
+
+
+def _extract_stream_candidates_from_norm_window(
+    norm_win: bytes,
+    raw_win: bytes,
+    *,
+    target_oid_u64: int | None,
+    feed_identity_tokens: Sequence[bytes],
+    ignored_u64s: set[int],
+    input_encfilekey: str,
+    out_by_key: dict[tuple[str, str], ChannelsStreamCandidate],
+) -> None:
+    """Extract `(url, url_token, candidate_seeds)` from a normalized ASCII window, rejecting conflicting `object.id`."""
+    for m_url in _NORM_VIDEO_URL_RE.finditer(norm_win):
+        prefix_tail = norm_win[max(0, m_url.start() - 40) : m_url.start()]
+        if _PRECEDING_THUMB_KEY_RE.search(prefix_tail) is not None:
+            continue
+        url_b = m_url.group(0).rstrip(b"\\")
+        if b"finderfeed>" in norm_win[max(0, m_url.start() - 512) : min(len(norm_win), m_url.end() + 512)].lower():
+            # Skip unmodified chat `<finderFeed>` XML copies that carry no fresh token/key
+            if not any(
+                k in norm_win[max(0, m_url.start() - 512) : min(len(norm_win), m_url.end() + 1024)].lower()
+                for k in (b"decode", b"seed", b"enckey")
+            ):
+                continue
+        url_str = url_b.decode("ascii", errors="ignore").strip()
+        if not url_str:
+            continue
+
+        # Isolate the contiguous null-delimited string/buffer containing this URL so adjacent V8 strings don't bleed in
+        seg_start = max(0, m_url.start() - 24576)
+        prev_nul = norm_win.rfind(b"\x00", seg_start, m_url.start())
+        if prev_nul != -1:
+            seg_start = prev_nul + 1
+        seg_end = min(len(norm_win), m_url.end() + 16384)
+        next_nul = norm_win.find(b"\x00", m_url.end(), seg_end)
+        if next_nul != -1:
+            seg_end = next_nul
+
+        seg_before = norm_win[seg_start : m_url.start()]
+        seg_full = norm_win[seg_start:seg_end]
+
+        matched_feed = False
+        affinity = 0
+        before_oids = list(_NORM_OBJECT_ID_RE.finditer(seg_before))
+        nearest_oid_match = before_oids[-1] if before_oids else None
+        if nearest_oid_match is None:
+            after_oids = list(_NORM_OBJECT_ID_RE.finditer(norm_win[m_url.end() : seg_end]))
+            nearest_oid_match = after_oids[0] if after_oids else None
+        if nearest_oid_match is not None:
+            nearest_oid_s = nearest_oid_match.group(1).decode("ascii", errors="ignore")
+            nearest_oid_u64 = parse_isaac64_seed_u64(nearest_oid_s)
+            if target_oid_u64 is not None and nearest_oid_u64 is not None:
+                if nearest_oid_u64 != target_oid_u64:
+                    # Explicitly belongs to a DIFFERENT Channels feed cached in WeChatAppEx memory!
+                    continue
+                matched_feed = True
+                affinity += 200
+
+        if not matched_feed and feed_identity_tokens:
+            if any(tok in seg_full or tok in raw_win for tok in feed_identity_tokens):
+                matched_feed = True
+                affinity += 120
+
+        # Resolve `url_token` when `token=` is not already embedded in `url_str`
+        url_parts = urlsplit(url_str)
+        q_dict = dict(parse_qsl(url_parts.query, keep_blank_values=True))
+        cand_efk = q_dict.get("encfilekey", "").strip()
+        tok_str = ""
+        if not q_dict.get("token"):
+            tok_search = norm_win[max(seg_start, m_url.start() - 512) : min(seg_end, m_url.end() + 2048)]
+            m_tok = _NORM_URL_TOKEN_RE.search(tok_search)
+            if m_tok is not None:
+                tok_str = m_tok.group(1).rstrip(b"\\").decode("ascii", errors="ignore").strip()
+            else:
+                m_bare_tok = _NORM_BARE_AMP_TOKEN_RE.search(
+                    norm_win[m_url.end() : min(len(norm_win), m_url.end() + 512)]
+                )
+                if m_bare_tok is not None:
+                    tok_str = m_bare_tok.group(1).rstrip(b"\\").decode("ascii", errors="ignore").strip()
+
+        if not q_dict.get("token") and not tok_str:
+            continue
+        if input_encfilekey and cand_efk and cand_efk == input_encfilekey:
+            affinity += 40
+
+        # Collect nearby candidate `decode_key` seeds ordered by proximity inside this media object
+        key_lo = max(seg_start, m_url.start() - 2048)
+        key_hi = min(seg_end, m_url.end() + 4096)
+        key_span = norm_win[key_lo:key_hi]
+        url_rel_lo = m_url.start() - key_lo
+        url_rel_hi = m_url.end() - key_lo
+
+        scored_seeds: list[tuple[int, int, int]] = []
+        seen_s: set[int] = set()
+        for mk in _ASCII_TAGGED_KEY_RE.finditer(key_span):
+            u = parse_isaac64_seed_u64(mk.group(1).decode("ascii", errors="ignore"))
+            if u is not None and u not in ignored_u64s and u not in seen_s:
+                seen_s.add(u)
+                dist = (
+                    url_rel_lo - mk.end()
+                    if mk.end() <= url_rel_lo
+                    else (mk.start() - url_rel_hi if mk.start() >= url_rel_hi else 0)
+                )
+                scored_seeds.append((0, max(0, dist), u))
+
+        bare_lo = max(0, m_url.start() - 512)
+        bare_hi = min(len(norm_win), m_url.end() + 1024)
+        bare_span = norm_win[bare_lo:bare_hi]
+        for mb in _ASCII_BARE_NUM_RE.finditer(bare_span):
+            if bare_lo + mb.start() >= m_url.start() and bare_lo + mb.end() <= m_url.end():
+                continue
+            u = parse_isaac64_seed_u64(mb.group(0).decode("ascii", errors="ignore"))
+            if u is not None and u not in ignored_u64s and u not in seen_s:
+                seen_s.add(u)
+                dist = abs((bare_lo + mb.start()) - m_url.end())
+                tier = 1 + _bare_number_tier(bare_span, mb.start(), mb.end())
+                scored_seeds.append((tier, dist, u))
+
+        scored_seeds.sort(key=lambda item: (item[0], item[1]))
+        cand_seeds = tuple(u for _t, _d, u in scored_seeds[:8])
+        if cand_seeds:
+            affinity += 25
+
+        dedup_key = (cand_efk or url_str, tok_str)
+        existing = out_by_key.get(dedup_key)
+        if existing is None:
+            out_by_key[dedup_key] = ChannelsStreamCandidate(
+                raw_url=url_str,
+                token=tok_str,
+                seeds=cand_seeds,
+                affinity=affinity,
+                matched_feed_anchor=matched_feed,
+            )
+        else:
+            merged_seeds = list(existing.seeds)
+            for s in cand_seeds:
+                if s not in merged_seeds and len(merged_seeds) < 10:
+                    merged_seeds.append(s)
+            out_by_key[dedup_key] = ChannelsStreamCandidate(
+                raw_url=existing.raw_url,
+                token=existing.token or tok_str,
+                seeds=tuple(merged_seeds),
+                affinity=max(existing.affinity, affinity),
+                matched_feed_anchor=existing.matched_feed_anchor or matched_feed,
+            )
+
+
+def _collect_slice_stream_candidates(
+    active: bytes,
+    *,
+    target_oid_u64: int | None,
+    feed_identity_tokens: Sequence[bytes],
+    ignored_u64s: set[int],
+    input_encfilekey: str,
+    out_by_key: dict[tuple[str, str], ChannelsStreamCandidate],
+) -> None:
+    """Fast C-level prefiltered extraction of `20302/stodownload` streams from ASCII & UTF-16LE memory slices."""
+    act_len = len(active)
+    # 1. ASCII / UTF-8 / escaped `resp_json`
+    pos = 0
+    while True:
+        idx = active.find(_ASCII_STODOWNLOAD_NEEDLE, pos)
+        if idx == -1:
+            break
+        w0 = max(0, idx - 24576)
+        w1 = min(act_len, idx + 16384)
+        pos = min(act_len, idx + 4096)
+        raw_win = active[w0:w1]
+        norm_win = _normalize_escaped_json_window(raw_win)
+        _extract_stream_candidates_from_norm_window(
+            norm_win,
+            raw_win,
+            target_oid_u64=target_oid_u64,
+            feed_identity_tokens=feed_identity_tokens,
+            ignored_u64s=ignored_u64s,
+            input_encfilekey=input_encfilekey,
+            out_by_key=out_by_key,
+        )
+
+    # 2. V8 UTF-16LE `SeqTwoByteString`
+    pos = 0
+    while True:
+        idx = active.find(_UTF16LE_STODOWNLOAD_NEEDLE, pos)
+        if idx == -1:
+            break
+        parity = idx & 1
+        w0 = max(parity, idx - 49152)
+        if (w0 & 1) != parity:
+            w0 += 1
+        w1 = min(act_len, idx + 32768)
+        if ((w1 - w0) & 1) != 0:
+            w1 -= 1
+        pos = min(act_len, idx + 8192)
+        if w1 <= w0 + 32:
+            continue
+        raw_u16 = active[w0:w1]
+        collapsed = _collapse_utf16le_window_to_ascii(raw_u16)
+        norm_win = _normalize_escaped_json_window(collapsed)
+        _extract_stream_candidates_from_norm_window(
+            norm_win,
+            raw_u16,
+            target_oid_u64=target_oid_u64,
+            feed_identity_tokens=feed_identity_tokens,
+            ignored_u64s=ignored_u64s,
+            input_encfilekey=input_encfilekey,
+            out_by_key=out_by_key,
+        )
 
 
 def _try_extract_direct_video_keystream(
@@ -650,6 +960,8 @@ def scan_proc_for_channels_key(
     md5: str = "",
     object_id: str = "",
     object_nonce_id: str = "",
+    title: str = "",
+    author: str = "",
     is_video: bool = True,
     file_size: int = 0,
     width: int = 0,
@@ -661,14 +973,16 @@ def scan_proc_for_channels_key(
     max_tagged_candidates: int = 1000,
     max_duration_sec: float | None = None,
     should_abort: Callable[[], bool] | None = None,
+    stream_verifier: Callable[[ChannelsStreamCandidate, tuple[int, ...]], Any] | None = None,
     stats_out: dict[str, Any] | None = None,
-) -> str | bytes | None:
-    """Scan read-only `/proc/<pid>/mem` of `WeChatAppEx` and `wechat` for a verified `decode_key` or 128K keystream."""
+) -> Any:
+    """Scan read-only `/proc/<pid>/mem` of `WeChatAppEx` and `wechat` for a verified `decode_key`, 128K keystream, or fresh stream."""
     t0 = time.monotonic()
     deadline = (t0 + max(0.0, float(max_duration_sec))) if max_duration_sec is not None else None
     if stats_out is not None:
         stats_out.clear()
-    if len(enc_head) < 12:
+    has_enc_head = len(enc_head) >= 12
+    if not has_enc_head and stream_verifier is None:
         return None
 
     pids = discover_channels_pids(
@@ -699,7 +1013,36 @@ def scan_proc_for_channels_key(
         width=width,
         height=height,
         duration_sec=duration_sec,
+        title=title,
+        author=author,
     )
+    target_oid_u64 = parse_isaac64_seed_u64((object_id or "").strip())
+    input_efk = ""
+    if raw_url:
+        for k, v in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):
+            if k.lower() == "encfilekey" and v.strip():
+                input_efk = v.strip()
+                break
+    feed_identity_tokens: list[bytes] = []
+    for raw_tok in (
+        str(target_oid_u64) if target_oid_u64 is not None else "",
+        str(target_oid_u64 - (1 << 64)) if (target_oid_u64 is not None and target_oid_u64 >= (1 << 63)) else "",
+        (object_nonce_id or "").strip().split("_", 1)[0].strip(),
+        (md5 or "").strip().lower(),
+        (title or "").strip()[:24] if len((title or "").strip()) >= 4 else "",
+    ):
+        if raw_tok and len(raw_tok) >= 4:
+            for enc in (raw_tok.encode("utf-8"), raw_tok.encode("utf-16le")):
+                if enc not in feed_identity_tokens:
+                    feed_identity_tokens.append(enc)
+    if target_oid_u64 is not None:
+        oid_le_b = struct.pack("<Q", target_oid_u64)
+        if oid_le_b not in feed_identity_tokens:
+            feed_identity_tokens.append(oid_le_b)
+
+    stream_candidates_by_key: dict[tuple[str, str], ChannelsStreamCandidate] = {}
+    all_tagged_seeds_seen: list[int] = []
+    seen_tagged_set: set[int] = set()
     tested: set[int] = set(ignored_u64s)
     tagged_evals = 0
     anchor_evals = 0
@@ -736,6 +1079,7 @@ def scan_proc_for_channels_key(
                     "read_mb": round(bytes_read_total / (1024.0 * 1024.0), 1),
                     "tagged_evals": tagged_evals,
                     "anchor_evals": anchor_evals,
+                    "stream_candidates": len(stream_candidates_by_key),
                     "truncated_by_budget": truncated_by_budget,
                     "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
                 }
@@ -743,7 +1087,12 @@ def scan_proc_for_channels_key(
 
     def _check_tagged_seed(cand_u64: int | None) -> str | None:
         nonlocal tagged_evals
-        if cand_u64 is None or cand_u64 in tested or tagged_evals >= max_tagged_candidates:
+        if cand_u64 is None:
+            return None
+        if cand_u64 not in ignored_u64s and cand_u64 not in seen_tagged_set and len(all_tagged_seeds_seen) < 64:
+            seen_tagged_set.add(cand_u64)
+            all_tagged_seeds_seen.append(cand_u64)
+        if not has_enc_head or cand_u64 in tested or tagged_evals >= max_tagged_candidates:
             return None
         tested.add(cand_u64)
         tagged_evals += 1
@@ -753,7 +1102,7 @@ def scan_proc_for_channels_key(
 
     def _check_anchor_seed(cand_u64: int | None) -> str | None:
         nonlocal anchor_evals, pid_anchor_evals
-        if cand_u64 is None or cand_u64 in tested or pid_anchor_evals >= max_candidates:
+        if not has_enc_head or cand_u64 is None or cand_u64 in tested or pid_anchor_evals >= max_candidates:
             return None
         tested.add(cand_u64)
         anchor_evals += 1
@@ -885,7 +1234,7 @@ def scan_proc_for_channels_key(
                                         return found
 
                             # 2. Deduplicated 8 KiB anchor-proximity windows (`md5`, `encfilekey`, `objectId`, `stodownload`)
-                            if pid_anchor_evals < max_candidates and anchors:
+                            if has_enc_head and pid_anchor_evals < max_candidates and anchors:
                                 raw_hits: list[tuple[int, int, int]] = []
                                 act_len = len(active)
                                 for anchor in anchors:
@@ -926,7 +1275,7 @@ def scan_proc_for_channels_key(
                                             return found
 
                             # 3. Direct 131,072-byte ISAAC-64 keystream buffer (`Uint8Array` or WASM `WxIsaac64`)
-                            if is_video:
+                            if is_video and has_enc_head:
                                 raw_ks = _try_extract_direct_video_keystream(
                                     mem_fd,
                                     chunk_base_addr=addr,
@@ -943,6 +1292,17 @@ def scan_proc_for_channels_key(
                                     )
                                     return raw_ks
 
+                            # 4. Collect paired `(url, url_token, decode_key)` streams when WeChatAppEx rotated `encfilekey`/`web=1`
+                            if is_video and stream_verifier is not None and len(stream_candidates_by_key) < 32:
+                                _collect_slice_stream_candidates(
+                                    active,
+                                    target_oid_u64=target_oid_u64,
+                                    feed_identity_tokens=feed_identity_tokens,
+                                    ignored_u64s=ignored_u64s,
+                                    input_encfilekey=input_efk,
+                                    out_by_key=stream_candidates_by_key,
+                                )
+
                         if addr + len(chunk) >= span_end:
                             break
                         step = max(1, len(chunk) - overlap)
@@ -955,6 +1315,27 @@ def scan_proc_for_channels_key(
                     os.close(mem_fd)
                 except OSError:
                     pass
+
+    if stream_verifier is not None and stream_candidates_by_key:
+        ordered_cands = sorted(
+            stream_candidates_by_key.values(),
+            key=lambda c: (1 if c.matched_feed_anchor else 0, c.affinity, len(c.seeds)),
+            reverse=True,
+        )
+        shared_tagged = tuple(all_tagged_seeds_seen)
+        for cand in ordered_cands[:8]:
+            if should_abort is not None and should_abort():
+                break
+            verified_override = stream_verifier(cand, shared_tagged)
+            if verified_override is not None:
+                _record_stats()
+                logger.info(
+                    "Recovered Channels paired CDN stream + decode_key from memory (matched_anchor=%s, affinity=%d, stats=%s)",
+                    cand.matched_feed_anchor,
+                    cand.affinity,
+                    stats_out,
+                )
+                return verified_override
 
     _record_stats()
     return None

@@ -4284,6 +4284,24 @@ class UIQueue:
         )
         non_channels_excludes = ("聊天记录", "chat history")
 
+        def _bias_card_cover_point(
+            pt: tuple[int, int] | None,
+            row_bounds: tuple[int, int, int, int] | None,
+        ) -> tuple[int, int] | None:
+            """Aim tall Channels card clicks into the upper-middle video cover (~38% height), above the footer bar."""
+            if pt is None or row_bounds is None:
+                return pt
+            _rx, ry, _rw, rh = row_bounds
+            if rh < 140:
+                return pt
+            vis_top = max(ry, viewport[1])
+            vis_bot = min(ry + rh, viewport[3])
+            vis_h = vis_bot - vis_top
+            if vis_h < 110:
+                return pt
+            cover_y = vis_top + max(28, int(vis_h * 0.38))
+            return (pt[0], min(pt[1], cover_y))
+
         # 1. Direct narrow AT-SPI bubble match across text hints
         for raw_h in channels_hints:
             cand_b = find_chat_message_bubble(
@@ -4297,13 +4315,28 @@ class UIQueue:
                     newer_rows = sum(1 for r in rows if r.y >= cand_b.bottom - 4)
                     if newer_rows > max(0, total_offset):
                         cand_b = None
+                if cand_b is not None and cand_b.height < 84 and raw_h in {"视频号", "Channels"}:
+                    cand_b = None
                 if cand_b is not None:
-                    return cand_b, cand_b.center, "atspi_bubble", viewport, rows
+                    return (
+                        cand_b,
+                        _bias_card_cover_point(cand_b.center, cand_b.bounds),
+                        "atspi_bubble",
+                        viewport,
+                        rows,
+                    )
 
-        # 2. Full-width QListView `list item` text match (WeChat 4.1.13 puts card labels on full-width rows)
+        # 2. Full-width QListView `list item` text match (WeChat 4.1.13 puts card labels on full-width rows).
+        # Filter out short (<88px) plain-text bubbles that merely mention "视频号" or the author's name!
         if rows and channels_hints:
+            card_height_rows = [r for r in rows if r.has_bounds and r.height >= 88]
+            near_card_rows = [
+                r
+                for r in card_height_rows
+                if sum(1 for other in rows if other.y >= r.bottom - 4) <= max(2, total_offset + 2)
+            ]
             matched_row = find_matching_message_row(
-                rows,
+                near_card_rows if near_card_rows else card_height_rows,
                 hint_texts=channels_hints,
                 exclude_hints=non_channels_excludes,
             )
@@ -4321,14 +4354,26 @@ class UIQueue:
                         pane_bounds=viewport,
                     )
                     if refined is not None:
-                        return matched_row, refined[1], "atspi_row_text_pillow", viewport, rows
+                        return (
+                            matched_row,
+                            _bias_card_cover_point(refined[1], matched_row.bounds),
+                            "atspi_row_text_pillow",
+                            viewport,
+                            rows,
+                        )
                 anchor_pt = compute_row_bubble_anchor(
                     matched_row.bounds,
                     is_outbound=is_outbound,
                     is_group=is_group,
                     pane_bounds=viewport,
                 )
-                return matched_row, anchor_pt, "atspi_row_text_anchor", viewport, rows
+                return (
+                    matched_row,
+                    _bias_card_cover_point(anchor_pt, matched_row.bounds),
+                    "atspi_row_text_anchor",
+                    viewport,
+                    rows,
+                )
 
         # 3. Fallback to row/Pillow visual offset locator
         bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
@@ -4340,7 +4385,12 @@ class UIQueue:
             msg_type="channels",
             is_group=is_group,
         )
-        return bubble, coords, locator_kind, viewport, rows
+        fb_bounds = bubble.bounds if (bubble is not None and bubble.has_bounds) else None
+        if fb_bounds is None and rows and 0 <= (len(rows) - 1 - max(0, total_offset)) < len(rows):
+            cand_r = rows[len(rows) - 1 - max(0, total_offset)]
+            if cand_r.has_bounds:
+                fb_bounds = cand_r.bounds
+        return bubble, _bias_card_cover_point(coords, fb_bounds), locator_kind, viewport, rows
 
     async def recover_channels_decode_key(
         self,
@@ -4360,25 +4410,34 @@ class UIQueue:
             *,
             max_duration_sec: float | None = None,
             abort_on_urgent: bool = False,
-        ) -> str | bytes | None:
+            post_click: bool = False,
+        ) -> Any:
             abort_fn = (lambda: self._urgent_waiters > 0) if abort_on_urgent else None
             try:
                 return scan_fn(
                     include_primary_wechat=include_primary,
                     max_duration_sec=max_duration_sec,
                     should_abort=abort_fn,
+                    post_click=post_click,
                 )
             except TypeError:
                 try:
                     return scan_fn(
                         include_primary_wechat=include_primary,
                         max_duration_sec=max_duration_sec,
+                        should_abort=abort_fn,
                     )
                 except TypeError:
                     try:
-                        return scan_fn(include_primary_wechat=include_primary)
+                        return scan_fn(
+                            include_primary_wechat=include_primary,
+                            max_duration_sec=max_duration_sec,
+                        )
                     except TypeError:
-                        return scan_fn()
+                        try:
+                            return scan_fn(include_primary_wechat=include_primary)
+                        except TypeError:
+                            return scan_fn()
 
         if not skip_initial_scan:
             found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=2.5)
@@ -4438,7 +4497,7 @@ class UIQueue:
             return found
         # Run the slower primary-wechat process scan AFTER releasing UIQueue._lock so outbound
         # user messages (`send_text`/`send_media`/`send_voice`) are never starved behind a 10s scan.
-        found = await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
+        found = await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0, post_click=True)
         if found:
             logger.info(
                 "Channels post-unlock primary scan recovered key for %s (stats=%s)",
@@ -4465,25 +4524,34 @@ class UIQueue:
             *,
             max_duration_sec: float | None = None,
             abort_on_urgent: bool = False,
-        ) -> str | bytes | None:
+            post_click: bool = False,
+        ) -> Any:
             abort_fn = (lambda: self._urgent_waiters > 0) if abort_on_urgent else None
             try:
                 return scan_fn(
                     include_primary_wechat=include_primary,
                     max_duration_sec=max_duration_sec,
                     should_abort=abort_fn,
+                    post_click=post_click,
                 )
             except TypeError:
                 try:
                     return scan_fn(
                         include_primary_wechat=include_primary,
                         max_duration_sec=max_duration_sec,
+                        should_abort=abort_fn,
                     )
                 except TypeError:
                     try:
-                        return scan_fn(include_primary_wechat=include_primary)
+                        return scan_fn(
+                            include_primary_wechat=include_primary,
+                            max_duration_sec=max_duration_sec,
+                        )
                     except TypeError:
-                        return scan_fn()
+                        try:
+                            return scan_fn(include_primary_wechat=include_primary)
+                        except TypeError:
+                            return scan_fn()
 
         # Only re-run fast helper passive scan before clicking if another UI op held the lock for >= 0.25s
         if (time.monotonic() - enqueued_at) >= 0.25:
@@ -4553,10 +4621,9 @@ class UIQueue:
                 is_group=is_group,
             )
 
-            # Offset-based row locators assume Messages is scrolled to the bottom; if no direct
-            # text-matched Channels card was found (or the bottom row is clipped past pane_bottom),
-            # scroll to the bottom once and re-locate so we don't click an older card above it.
-            bottom_row_clipped = bool(rows and rows[-1].bottom > viewport[3] + 8)
+            # Offset-based row locators assume Messages is scrolled to the bottom; also Qt6 QListView
+            # clamps bottom-clipped delegate bounds right to `viewport[3]` (`bottom >= viewport[3] - 4`).
+            bottom_row_clipped = bool(rows and rows[-1].bottom >= viewport[3] - 4)
             if (
                 self._switch_settle_sec > 0
                 and total_offset <= 6
@@ -4612,6 +4679,7 @@ class UIQueue:
                 await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
 
             tried_upper_click = False
+            upper_clicked_at: float | None = None
             tried_wrong_window_retry = False
             viewer_opened_at: float | None = None
             yielded_to_urgent = False
@@ -4695,12 +4763,15 @@ class UIQueue:
                         if timeout_sec >= 4.0:
                             deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
 
-                scan_rem = max(0.25, min(6.0, deadline - time.monotonic()))
+                rem_before_scan = deadline - time.monotonic()
+                per_scan_cap = 4.0 if viewer_opened_at is not None else 0.85
+                scan_rem = max(0.25, min(per_scan_cap, rem_before_scan))
                 found = await asyncio.to_thread(
                     _invoke_scan,
                     False,
                     max_duration_sec=scan_rem,
                     abort_on_urgent=True,
+                    post_click=True,
                 )
                 if found:
                     logger.info(
@@ -4733,7 +4804,7 @@ class UIQueue:
                     viewer_opened_at is None
                     and not tried_upper_click
                     and self._switch_settle_sec > 0
-                    and (now - click_t0) >= 1.1
+                    and (now - click_t0) >= 0.9
                     and (coords[1] - 42) >= max(40, viewport[1] + 20)
                 ):
                     tried_upper_click = True
@@ -4742,12 +4813,17 @@ class UIQueue:
                     )
                     if upper_pt is not None:
                         await self._x11.click(upper_pt[0], upper_pt[1], button=1)
+                        upper_clicked_at = time.monotonic()
+                        if self._switch_settle_sec > 0:
+                            await self._settle(min(0.25, max(0.12, self._switch_settle_sec)))
+                        continue
 
                 if (
                     viewer_opened_at is None
                     and tried_upper_click
                     and no_viewer_cutoff is not None
                     and (now - click_t0) >= no_viewer_cutoff
+                    and (upper_clicked_at is None or (now - upper_clicked_at) >= 0.75)
                 ):
                     break
 
