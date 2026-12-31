@@ -1,31 +1,18 @@
 # syntax=docker/dockerfile:1.7
-FROM python:3.12-slim
+FROM python:3.12-slim AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    MALLOC_ARENA_MAX=2 \
-    PATH="/opt/venv/bin:${PATH}"
-
-# Media transcoding toolchain (ffmpeg + gifsicle) and CJK/Emoji fonts for WeChat-style Pillow cards.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    ffmpeg \
-    fonts-noto-color-emoji \
-    fonts-wqy-zenhei \
-    gifsicle \
-    && rm -rf /var/lib/apt/lists/*
+    UV_PYTHON_DOWNLOADS=never
 
 COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
 
 WORKDIR /app
-COPY pyproject.toml ./
 
-# Install tg_bridge runtime dependencies (including Linux-only pilk for SILK v3 and cryptg).
+# Build tg_bridge runtime virtualenv (including Linux-only pilk for SILK v3 and cryptg).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    && uv venv /opt/venv \
-    && uv pip install --python /opt/venv/bin/python \
+    && uv venv --python /usr/local/bin/python3.12 /opt/venv \
+    && uv pip install --no-cache --python /opt/venv/bin/python \
        "aiohttp>=3.10" \
        "curl_cffi>=0.10" \
        "httpx[socks]>=0.27" \
@@ -38,13 +25,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        "segno>=1.6" \
        "pilk>=0.2.4" \
        "py-tgcalls>=3.0.1,<4" \
-    && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MALLOC_ARENA_MAX=2 \
+    PATH="/opt/venv/bin:${PATH}"
+
+# Static multi-arch FFmpeg binary only (tg_bridge never invokes ffprobe) + gifsicle & CJK/Emoji fonts.
+COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    fonts-noto-color-emoji \
+    fonts-wqy-zenhei \
+    gifsicle \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
 COPY tg_bridge /app/tg_bridge
 COPY config.example.toml /etc/wxbridge/config.example.toml
 
 RUN mkdir -p /app/data /run/wxbridge \
+    && ffmpeg -version >/dev/null \
+    && ffmpeg -encoders | grep -q libvpx-vp9 \
+    && ffmpeg -encoders | grep -q libopus \
+    && ffmpeg -decoders | grep -q hevc \
     && PYTHONPATH=/app /opt/venv/bin/python -c "import pilk, cryptg, curl_cffi, python_socks, telethon, pytgcalls, ntgcalls, rlottie_python, tg_bridge, tg_bridge.core, tg_bridge.stickers, tg_bridge.mem, tg_bridge.article, tg_bridge.xhs, tg_bridge.douyin, tg_bridge.bilibili; from telethon.network.connection.connection import Connection; from tg_bridge.config import parse_proxy_url; assert Connection._parse_proxy(**parse_proxy_url('socks5://127.0.0.1:1080')) is not None; from tg_bridge.cards import render_link_card; from tg_bridge.moments import load_moments_html_bytes; assert render_link_card(title='微信卡片自检', description='CJK', url='https://mp.weixin.qq.com/s/1') is not None; assert len(load_moments_html_bytes()) > 100000"
 
 CMD ["python", "-m", "tg_bridge"]

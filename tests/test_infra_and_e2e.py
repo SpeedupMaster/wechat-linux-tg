@@ -203,53 +203,158 @@ def test_compose_topology_security_and_memory_budget() -> None:
         assert shadowed not in compose_text, f"compose.yaml should not shadow config.toml via {shadowed}"
 
 
+def _split_dockerfile_stages(df_text: str) -> list[str]:
+    """Split a multi-stage Dockerfile into its `FROM ...` stage blocks (respecting `\\` continuations)."""
+    stages: list[list[str]] = []
+    in_continuation = False
+    for line in df_text.splitlines():
+        if not in_continuation and re.match(r"^\s*FROM\s+", line, re.IGNORECASE):
+            stages.append([line])
+        elif stages:
+            stages[-1].append(line)
+        stripped = line.rstrip()
+        if stripped.startswith("#"):
+            continue
+        in_continuation = stripped.endswith("\\")
+    return ["\n".join(s) for s in stages]
+
+
 def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     df_text = (REPO_ROOT / "Dockerfile.wechat").read_text(encoding="utf-8")
     df_lower = df_text.lower()
+    stages = _split_dockerfile_stages(df_text)
 
-    assert "from debian:bookworm-slim" in df_lower
+    assert len(stages) == 3, f"Expected 3-stage Dockerfile.wechat (ffmpeg-builder, venv-builder, runtime), got {len(stages)}"
+    ffmpeg_stage, venv_stage, runtime_stage = stages
+    ffmpeg_stage_lower = ffmpeg_stage.lower()
+    venv_stage_lower = venv_stage.lower()
+    runtime_stage_lower = runtime_stage.lower()
+
+    # Keep Debian 12 Bookworm ABI across all stages for official WeChat .deb compatibility
+    assert "from python:3.12-slim-bookworm as ffmpeg-builder" in ffmpeg_stage_lower
+    assert "from python:3.12-slim-bookworm as venv-builder" in venv_stage_lower
+    assert runtime_stage_lower.splitlines()[0].strip() == "from python:3.12-slim-bookworm"
     assert "--platform=linux/amd64" not in df_lower
     assert "arg targetarch" in df_lower
     assert "arg wechat_deb_url" in df_lower
     assert "arg wechat_deb_sha256" in df_lower
     assert "sha256sum -c" in df_lower
-    assert "WeChatLinux_x86_64.deb" in df_text
-    assert "WeChatLinux_arm64.deb" in df_text
-    assert "hev-socks5-tunnel-linux-x86_64" in df_text
-    assert "hev-socks5-tunnel-linux-arm64" in df_text
-    assert "sqlcipher3-wheels" in df_text
+    assert "WeChatLinux_x86_64.deb" in runtime_stage
+    assert "WeChatLinux_arm64.deb" in runtime_stage
+    assert "hev-socks5-tunnel-linux-x86_64" in runtime_stage
+    assert "hev-socks5-tunnel-linux-arm64" in runtime_stage
 
-    required_packages = (
+    # Stage 1 (ffmpeg-builder): minimal purpose-built VoIP ffmpeg + standalone noVNC web assets
+    for token in (
+        "https://ffmpeg.org/releases/ffmpeg-",
+        "--enable-static",
+        "--disable-shared",
+        "--disable-everything",
+        "--disable-doc",
+        "--disable-network",
+        "--disable-ffplay",
+        "--disable-ffprobe",
+        "--disable-swresample",
+        "--disable-postproc",
+        "--enable-small",
+        "--enable-indev=xcbgrab,v4l2",
+        "--enable-outdev=v4l2",
+        "--enable-protocol=pipe,file",
+        "--enable-demuxer=rawvideo",
+        "--enable-muxer=rawvideo",
+        "--enable-decoder=rawvideo",
+        "--enable-encoder=rawvideo",
+        "--enable-filter=buffer,buffersink,scale,crop,pad,transpose,hflip,vflip,format,null",
+        "strip --strip-unneeded",
+        "https://github.com/novnc/noVNC/archive/refs/tags/v",
+        "/out/novnc/vnc.html",
+    ):
+        assert token in ffmpeg_stage, f"Missing {token!r} in Dockerfile.wechat ffmpeg-builder stage"
+    assert "dpkg-deb" not in ffmpeg_stage_lower
+
+    # Stage 2 (venv-builder): uses image's Python 3.12 (never uv python install) with --no-cache
+    assert "uv python install" not in df_lower
+    assert "uv venv --python /usr/local/bin/python3.12 /opt/venv" in venv_stage
+    assert "uv pip install --no-cache" in venv_stage
+    for pkg in (
+        "libglib2.0-dev",
+        "PyGObject>=3.42,<3.50",
+        "websockify>=0.11",
+        "sqlcipher3-binary",
+        "sqlcipher3-wheels",
+    ):
+        assert pkg in venv_stage, f"Missing {pkg!r} in Dockerfile.wechat venv-builder stage"
+
+    # Stage 3 (runtime): copies artifacts cleanly, zero uv/build/bloat packages, official WeChat untouched
+    for token in (
+        "COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg",
+        "COPY --from=ffmpeg-builder /out/novnc /usr/share/novnc",
+        "COPY --from=venv-builder /opt/venv /opt/venv",
+    ):
+        assert token in runtime_stage, f"Missing {token!r} in Dockerfile.wechat runtime stage"
+
+    required_runtime_packages = (
         "tigervnc-standalone-server",
         "openbox",
-        "novnc",
-        "websockify",
         "dbus-x11",
         "at-spi2-core",
-        "python3-gi",
+        "libatk-adaptor",
         "gir1.2-atspi-2.0",
         "libgirepository-1.0-1",
         "libcairo2",
-        "libglib2.0-dev",
-        "PyGObject>=3.42,<3.50",
-        "sqlcipher3-binary",
+        "libffi8",
+        "libxtst6",
         "xclip",
         "xdotool",
-        "sqlcipher",
-        "libsqlcipher0",
-        "pulseaudio",
-        "pulseaudio-utils",
-        "libasound2-plugins",
-        "ffmpeg",
         "iproute2",
         "iptables",
+        "fonts-wqy-zenhei",
+        "libasound2",
+        "libasound2-plugins",
+        "pulseaudio",
+        "pulseaudio-utils",
+        "libxcb-shape0",
+        "libxcb-shm0",
+        "libxcb-xfixes0",
         "hev-socks5-tunnel",
-        "fonts-noto-cjk",
     )
-    for pkg in required_packages:
-        assert pkg in df_text, f"Missing required component {pkg!r} in Dockerfile.wechat"
+    for pkg in required_runtime_packages:
+        assert pkg in runtime_stage, f"Missing required runtime component {pkg!r} in Dockerfile.wechat"
 
-    # Strip comment lines before checking anti-goal package names
+    # Build-time self-check covers noVNC, websockify, ffmpeg devices + filtergraph smoke test, Atspi, SQLCipher 4
+    for check_token in (
+        "test -f /usr/share/novnc/vnc.html",
+        "/opt/venv/bin/websockify --help",
+        'grep -E "x11grab|xcbgrab"',
+        "grep -q v4l2",
+        "transpose=1,scale=32:32:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=32:32:(ow-iw)/2:(oh-ih)/2,crop=32:32,hflip,vflip",
+        "1536",
+        "gi.require_version('Atspi', '2.0')",
+        "PRAGMA cipher_version",
+        "isaac64_self_test()",
+    ):
+        assert check_token in runtime_stage, f"Missing runtime self-check {check_token!r} in Dockerfile.wechat"
+
+    # Anti-bloat invariants on final runtime stage (strip comment lines first)
+    runtime_non_comment = "\n".join(
+        line for line in runtime_stage_lower.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "astral-sh/uv" not in runtime_non_comment
+    assert "/usr/local/bin/uv" not in runtime_non_comment
+    assert "fonts-noto-cjk" not in runtime_non_comment
+    assert "python3-gi" not in runtime_non_comment
+    assert "libsqlcipher0" not in runtime_non_comment
+    assert "strip " not in runtime_non_comment
+    # Apt install blocks in runtime stage must not pull bloated apt ffmpeg/novnc/websockify/sqlcipher/compilers
+    runtime_apt_blocks = re.findall(r"apt-get install[^\n]*(?:\\\n[^\n]*)*", runtime_non_comment)
+    assert runtime_apt_blocks, "Expected apt-get install in Dockerfile.wechat runtime stage"
+    runtime_apt_joined = "\n".join(runtime_apt_blocks)
+    for forbidden_apt in ("ffmpeg", "novnc", "websockify", "sqlcipher", "python3-gi", "fonts-noto-cjk", "gcc"):
+        assert not re.search(rf"(?<![a-z0-9_-]){re.escape(forbidden_apt)}(?![a-z0-9_-])", runtime_apt_joined), (
+            f"Forbidden bloated apt package {forbidden_apt!r} found in Dockerfile.wechat runtime stage"
+        )
+
+    # Strip comment lines before checking global anti-goal package names
     non_comment = "\n".join(line for line in df_lower.splitlines() if not line.lstrip().startswith("#"))
     forbidden_tokens = (
         "xfce4",
@@ -288,17 +393,61 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
 
 def test_dockerfile_bridge_requirements() -> None:
     df_text = (REPO_ROOT / "Dockerfile.bridge").read_text(encoding="utf-8")
-    assert "FROM python:3.12-slim" in df_text
+    stages = _split_dockerfile_stages(df_text)
+    assert len(stages) == 2, f"Expected 2-stage Dockerfile.bridge (builder, runtime), got {len(stages)}"
+    builder_stage, runtime_stage = stages
+    builder_lower = builder_stage.lower()
+    runtime_lower = runtime_stage.lower()
+
+    assert "from python:3.12-slim as builder" in builder_lower
+    assert runtime_lower.splitlines()[0].strip() == "from python:3.12-slim"
+
+    # Builder stage: uv + build-essential + --no-cache venv build against image Python 3.12
     for token in (
-        "ffmpeg",
+        "UV_PYTHON_DOWNLOADS=never",
+        "COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv",
+        "build-essential",
+        "uv venv --python /usr/local/bin/python3.12 /opt/venv",
+        "uv pip install --no-cache --python /opt/venv/bin/python",
+        "pilk",
+        "telethon",
+        "py-tgcalls",
+        "cryptg",
+        "rlottie-python",
+        "curl_cffi",
+        "python-socks[asyncio]",
+    ):
+        assert token in builder_stage, f"Missing {token!r} in Dockerfile.bridge builder stage"
+
+    # Runtime stage: static FFmpeg binary only (no ffprobe, no apt ffmpeg, no uv, no build-essential)
+    for token in (
+        "COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg",
+        "COPY --from=builder /opt/venv /opt/venv",
+        "ca-certificates",
         "gifsicle",
         "fonts-wqy-zenhei",
         "fonts-noto-color-emoji",
-        "pilk",
-        "telethon",
+        "ffmpeg -version >/dev/null",
+        "ffmpeg -encoders | grep -q libvpx-vp9",
+        "ffmpeg -encoders | grep -q libopus",
+        "ffmpeg -decoders | grep -q hevc",
         'CMD ["python", "-m", "tg_bridge"]',
     ):
-        assert token in df_text
+        assert token in runtime_stage, f"Missing {token!r} in Dockerfile.bridge runtime stage"
+
+    runtime_non_comment = "\n".join(
+        line for line in runtime_lower.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "ffprobe" not in runtime_non_comment
+    assert "astral-sh/uv" not in runtime_non_comment
+    assert "/usr/local/bin/uv" not in runtime_non_comment
+    assert "build-essential" not in runtime_non_comment
+    assert "uv python install" not in df_text.lower()
+    runtime_apt_blocks = re.findall(r"apt-get install[^\n]*(?:\\\n[^\n]*)*", runtime_non_comment)
+    assert runtime_apt_blocks, "Expected apt-get install in Dockerfile.bridge runtime stage"
+    assert not re.search(r"(?<![a-z0-9_-])ffmpeg(?![a-z0-9_-])", "\n".join(runtime_apt_blocks)), (
+        "Dockerfile.bridge runtime stage must use static-ffmpeg instead of apt ffmpeg"
+    )
 
 
 def test_open_source_license_and_github_ghcr_workflow() -> None:

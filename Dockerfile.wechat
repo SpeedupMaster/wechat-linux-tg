@@ -1,5 +1,111 @@
 # syntax=docker/dockerfile:1.7
-FROM debian:bookworm-slim
+
+# Stage 1: Build minimal purpose-built ffmpeg for wechat_box/voip.py (x11grab + v4l2 + rawvideo)
+# and fetch standalone static noVNC web assets (avoiding Debian novnc libjs-* symlinks).
+FROM python:3.12-slim-bookworm AS ffmpeg-builder
+
+ARG TARGETARCH
+ARG FFMPEG_VERSION="7.1.1"
+ARG NOVNC_VERSION="1.5.0"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && EXTRA_PKGS="" \
+    && if [ "${ARCH}" = "amd64" ]; then EXTRA_PKGS="nasm"; fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+       ca-certificates \
+       curl \
+       gcc \
+       make \
+       pkg-config \
+       xz-utils \
+       linux-libc-dev \
+       libxcb1-dev \
+       libxcb-shm0-dev \
+       libxcb-xfixes0-dev \
+       libxcb-shape0-dev \
+       ${EXTRA_PKGS} \
+    && mkdir -p /tmp/ffmpeg-src /out/novnc \
+    && curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+         | tar -xJ --strip-components=1 -C /tmp/ffmpeg-src \
+    && cd /tmp/ffmpeg-src \
+    && ./configure \
+         --prefix=/usr/local \
+         --enable-static \
+         --disable-shared \
+         --disable-everything \
+         --disable-debug \
+         --disable-doc \
+         --disable-network \
+         --disable-ffplay \
+         --disable-ffprobe \
+         --disable-swresample \
+         --disable-postproc \
+         --enable-small \
+         --enable-ffmpeg \
+         --enable-avcodec \
+         --enable-avformat \
+         --enable-avfilter \
+         --enable-avdevice \
+         --enable-swscale \
+         --enable-libxcb \
+         --enable-libxcb-shm \
+         --enable-libxcb-xfixes \
+         --enable-libxcb-shape \
+         --enable-indev=xcbgrab,v4l2 \
+         --enable-outdev=v4l2 \
+         --enable-protocol=pipe,file \
+         --enable-demuxer=rawvideo \
+         --enable-muxer=rawvideo \
+         --enable-decoder=rawvideo \
+         --enable-encoder=rawvideo \
+         --enable-filter=buffer,buffersink,scale,crop,pad,transpose,hflip,vflip,format,null \
+    && make -j"$(nproc)" ffmpeg \
+    && strip --strip-unneeded ffmpeg \
+    && install -m 0755 ffmpeg /usr/local/bin/ffmpeg \
+    && curl -fsSL "https://github.com/novnc/noVNC/archive/refs/tags/v${NOVNC_VERSION}.tar.gz" \
+         | tar -xz --strip-components=1 -C /out/novnc \
+    && rm -rf /out/novnc/tests /out/novnc/docs \
+    && test -f /out/novnc/vnc.html \
+    && cd / && rm -rf /tmp/ffmpeg-src /var/lib/apt/lists/*
+
+# Stage 2: Build Python 3.12 virtualenv using the image's /usr/local/bin/python3.12.
+FROM python:3.12-slim-bookworm AS venv-builder
+
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    UV_PYTHON_DOWNLOADS=never
+
+COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
+
+WORKDIR /app
+
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
+         amd64) SQLCIPHER_PKG="sqlcipher3-binary>=0.5.4" ;; \
+         arm64) SQLCIPHER_PKG="sqlcipher3-wheels>=0.5.4" ;; \
+         *) echo "Unsupported architecture for sqlcipher3: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update && apt-get install -y --no-install-recommends \
+       gcc \
+       ninja-build \
+       pkg-config \
+       libffi-dev \
+       libglib2.0-dev \
+       libgirepository1.0-dev \
+       libcairo2-dev \
+    && uv venv --python /usr/local/bin/python3.12 /opt/venv \
+    && uv pip install --no-cache --python /opt/venv/bin/python \
+       aiohttp "httpx[socks]>=0.27" cryptography zstandard Pillow segno \
+       "PyGObject>=3.42,<3.50" \
+       "websockify>=0.11" \
+       "${SQLCIPHER_PKG}" \
+    && rm -rf /var/lib/apt/lists/*
+
+# Stage 3: Minimal Debian 12 Bookworm runtime (matching official WeChat 4.x .deb ABI).
+FROM python:3.12-slim-bookworm
 
 ARG TARGETARCH
 # Leave WECHAT_DEB_URL empty to auto-select the official package matching TARGETARCH
@@ -13,10 +119,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     MALLOC_ARENA_MAX=2 \
     PATH="/opt/venv/bin:/usr/local/bin:${PATH}"
 
-# Minimal desktop, accessibility, SQLCipher, X11 input, and NIC-level tunnel dependencies.
+# Minimal desktop, accessibility, X11 input, PulseAudio, and NIC-level tunnel dependencies.
 # Anti-goals strictly enforced: NO xfce4, NO selkies, NO pytorch/yolo/ocr,
 # NO frida, NO gdb, NO proxychains4, NO LD_PRELOAD.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -24,12 +131,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     tigervnc-standalone-server \
     openbox \
-    novnc \
-    websockify \
     dbus-x11 \
     at-spi2-core \
     libatk-adaptor \
-    python3-gi \
     gir1.2-atspi-2.0 \
     libgirepository-1.0-1 \
     libcairo2 \
@@ -37,18 +141,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxtst6 \
     xclip \
     xdotool \
-    sqlcipher \
-    libsqlcipher0 \
     iproute2 \
     iptables \
-    fonts-noto-cjk \
+    fonts-wqy-zenhei \
     libatomic1 \
     libnss3 \
     libasound2 \
     libasound2-plugins \
     pulseaudio \
     pulseaudio-utils \
-    ffmpeg \
     libxkbcommon-x11-0 \
     libxcb-icccm4 \
     libxcb-image0 \
@@ -56,13 +157,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxcb-randr0 \
     libxcb-render-util0 \
     libxcb-shape0 \
+    libxcb-shm0 \
     libxcb-xfixes0 \
     libxcb-xinerama0 \
     libegl1 \
     libgl1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install official Linux WeChat 4.x (.deb) unmodified for the target architecture, with optional SHA-256 lock.
+# Install official Linux WeChat 4.x (.deb) 100% unmodified for the target architecture,
+# with optional SHA-256 lock. NEVER modify, strip, or prune /opt/wechat.
 RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && DEB_URL="${WECHAT_DEB_URL}" \
     && if [ -z "${DEB_URL}" ]; then \
@@ -96,35 +199,11 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
        fi \
     && chmod 0755 /usr/local/bin/hev-socks5-tunnel
 
-# Provision Python 3.12 runtime + PyGObject (for gi.repository.Atspi) + wechat_box dependencies.
-COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
+COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=ffmpeg-builder /out/novnc /usr/share/novnc
+COPY --from=venv-builder /opt/venv /opt/venv
 
 WORKDIR /app
-COPY pyproject.toml ./
-
-RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && case "${ARCH}" in \
-         amd64) SQLCIPHER_PKG="sqlcipher3-binary>=0.5.4" ;; \
-         arm64) SQLCIPHER_PKG="sqlcipher3-wheels>=0.5.4" ;; \
-         *) echo "Unsupported architecture for sqlcipher3: ${ARCH}" >&2; exit 1 ;; \
-       esac \
-    && apt-get update && apt-get install -y --no-install-recommends \
-       gcc \
-       ninja-build \
-       pkg-config \
-       libffi-dev \
-       libglib2.0-dev \
-       libgirepository1.0-dev \
-       libcairo2-dev \
-    && uv python install 3.12 \
-    && uv venv --python 3.12 /opt/venv \
-    && uv pip install --python /opt/venv/bin/python \
-       aiohttp "httpx[socks]>=0.27" cryptography zstandard Pillow segno \
-       "PyGObject>=3.42,<3.50" \
-       "${SQLCIPHER_PKG}" \
-    && apt-get purge -y --auto-remove gcc ninja-build pkg-config libffi-dev libglib2.0-dev libgirepository1.0-dev libcairo2-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY wechat_box /app/wechat_box
 COPY scripts/inspect_atspi.py /app/scripts/inspect_atspi.py
 COPY config.example.toml /etc/wxbridge/config.example.toml
@@ -133,7 +212,11 @@ COPY docker/wechat-entrypoint.sh /usr/local/bin/wechat-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/wechat-entrypoint.sh /app/scripts/inspect_atspi.py \
     && mkdir -p /var/lib/wechat /run/wxbridge \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; import sqlcipher3, wechat_box, wechat_box.server; from wechat_box.sns import isaac64_self_test; conn = sqlcipher3.connect(':memory:'); ver = conn.execute('PRAGMA cipher_version').fetchone()[0]; assert ver.startswith('4.'), f'Expected SQLCipher 4.x, got {ver}'; conn.close(); assert isaac64_self_test()"
+    && test -f /usr/share/novnc/vnc.html \
+    && /opt/venv/bin/websockify --help >/dev/null \
+    && ffmpeg -formats | grep -E "x11grab|xcbgrab" >/dev/null \
+    && ffmpeg -formats | grep -q v4l2 \
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import subprocess, gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; import sqlcipher3, wechat_box, wechat_box.server; from wechat_box.sns import isaac64_self_test; conn = sqlcipher3.connect(':memory:'); ver = conn.execute('PRAGMA cipher_version').fetchone()[0]; assert ver.startswith('4.'), f'Expected SQLCipher 4.x, got {ver}'; conn.close(); assert isaac64_self_test(); res = subprocess.run(['ffmpeg', '-loglevel', 'error', '-threads', '1', '-filter_threads', '1', '-sws_flags', 'fast_bilinear', '-fflags', 'nobuffer', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', '64x64', '-i', 'pipe:0', '-vf', 'transpose=1,scale=32:32:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=32:32:(ow-iw)/2:(oh-ih)/2,crop=32:32,hflip,vflip', '-pix_fmt', 'yuv420p', '-flush_packets', '1', '-f', 'rawvideo', 'pipe:1'], input=bytes([128]) * (64 * 64 * 3 // 2), capture_output=True, check=True); assert len(res.stdout) == 1536, f'Expected 1536 bytes from ffmpeg smoke test, got {len(res.stdout)}'"
 
 EXPOSE 6080
 
