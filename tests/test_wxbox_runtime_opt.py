@@ -871,3 +871,171 @@ async def test_support_daemon_crash_loop_applies_exponential_backoff(
     await sup._supervise_support_daemons_once()
     assert sup._support_backoff["openbox"] == 1.0
 
+
+def test_verify_wechat_runtime_deps_detects_missing_wayland_dlopen_and_ldd_gaps(tmp_path: Path) -> None:
+    """verify_wechat_runtime_deps must fail when WeChat's Wayland/GLVND/Vulkan dlopen stubs or ELF DT_NEEDED are missing."""
+    from wechat_box.process import WECHAT_REQUIRED_DLOPEN_SONAMES, verify_wechat_runtime_deps
+
+    for must_have in (
+        "libwayland-client.so.0",
+        "libwayland-egl.so.1",
+        "libwayland-cursor.so.0",
+        "libGLdispatch.so.0",
+        "libEGL.so.1",
+        "libGL.so.1",
+        "libpulse.so.0",
+        "libXss.so.1",
+        "libvulkan.so.1",
+        "libxcb-cursor.so.0",
+        "libXcomposite.so.1",
+        "libXdamage.so.1",
+    ):
+        assert must_have in WECHAT_REQUIRED_DLOPEN_SONAMES
+
+    fake_root = tmp_path / "wechat"
+    appex_dir = fake_root / "RadiumWMPF" / "runtime"
+    appex_dir.mkdir(parents=True)
+    wechat_elf = fake_root / "wechat"
+    appex_elf = appex_dir / "WeChatAppEx"
+    wechat_elf.write_bytes(b"\x7fELF")
+    appex_elf.write_bytes(b"\x7fELF")
+
+    # 1. Simulate commit 4887d56 regression: libwayland-egl.so.1 & libwayland-cursor.so.0 missing in dlopen
+    def _missing_wayland_dlopen(soname: str) -> None:
+        if soname in {"libwayland-egl.so.1", "libwayland-cursor.so.0"}:
+            raise OSError(f"{soname}: cannot open shared object file: No such file or directory")
+
+    with pytest.raises(RuntimeError) as dl_exc:
+        verify_wechat_runtime_deps(
+            wechat_dir=fake_root,
+            dlopen_fn=_missing_wayland_dlopen,
+            ldd_runner=lambda _p: (0, "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6\n"),
+        )
+    assert "libwayland-egl.so.1" in str(dl_exc.value)
+    assert "libwayland-cursor.so.0" in str(dl_exc.value)
+
+    # 2. Simulate WeChatAppEx missing libXcomposite.so.1 in ldd output
+    def _ldd_missing_xcomposite(path: Path) -> tuple[int, str]:
+        if path.name == "WeChatAppEx":
+            return (0, "\tlibX11.so.6 => /lib/libX11.so.6\n\tlibXcomposite.so.1 => not found\n")
+        return (0, "\tlibc.so.6 => /lib/libc.so.6\n")
+
+    with pytest.raises(RuntimeError) as ldd_exc:
+        verify_wechat_runtime_deps(
+            wechat_dir=fake_root,
+            dlopen_fn=lambda _s: None,
+            ldd_runner=_ldd_missing_xcomposite,
+        )
+    assert "WeChatAppEx" in str(ldd_exc.value)
+    assert "libXcomposite.so.1" in str(ldd_exc.value)
+
+    # 3. Clean container: all dlopen stubs & ldd checks succeed
+    checked_ldd: list[str] = []
+
+    def _clean_ldd(path: Path) -> tuple[int, str]:
+        checked_ldd.append(path.name)
+        return (0, "\tlibc.so.6 => /lib/libc.so.6 (0x00007f0000000000)\n")
+
+    verify_wechat_runtime_deps(
+        wechat_dir=fake_root,
+        dlopen_fn=lambda _s: None,
+        ldd_runner=_clean_ldd,
+    )
+    assert checked_ldd == ["wechat", "WeChatAppEx"]
+
+
+async def test_wechat_crash_drains_large_stderr_and_logs_fatal_stub_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When WeChat aborts after >128 KiB stderr, ProcessSupervisor must not deadlock and must log the fatal stderr tail."""
+    marker_file = tmp_path / "attempt.txt"
+    crash_script = tmp_path / "fake_wechat_abort.py"
+    crash_script.write_text(
+        "import pathlib, sys, time\n"
+        f"marker = pathlib.Path({str(marker_file)!r})\n"
+        "count = int(marker.read_text()) + 1 if marker.exists() else 1\n"
+        "marker.write_text(str(count))\n"
+        "if count == 1:\n"
+        "    for i in range(1800):\n"
+        "        sys.stderr.write(f'qt.qpa.note {i:04d} ' + ('Z' * 80) + '\\n')\n"
+        "    sys.stderr.write('Wayland EGL stub: dlopen(libwayland-egl.so.1) failed: No such file or directory\\n')\n"
+        "    sys.stderr.write('Wayland stub: initialization failed\\n')\n"
+        "    sys.stderr.flush()\n"
+        "    sys.exit(134)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+
+    sup = ProcessSupervisor(
+        SupervisorConfig(
+            wechat_bin=sys.executable,
+            wechat_home=tmp_path,
+            restart_backoff_sec=0.05,
+        )
+    )
+    monkeypatch.setattr("wechat_box.process.build_wechat_cmd", lambda _cfg: [sys.executable, str(crash_script)])
+
+    with caplog.at_level(logging.WARNING, logger="wechat_box.process"):
+        pid1 = await sup._spawn_wechat()
+        assert pid1 is not None
+        sup._watchdog_task = asyncio.create_task(sup._wechat_watchdog())
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if marker_file.exists() and marker_file.read_text().strip() == "2":
+                    break
+                await asyncio.sleep(0.05)
+            assert marker_file.read_text().strip() == "2", "Watchdog did not respawn WeChat after stderr flood + crash"
+        finally:
+            await sup.stop()
+
+    exit_warnings = [r.message for r in caplog.records if "WeChat process exited with code" in r.message]
+    assert len(exit_warnings) >= 1
+    assert "Wayland EGL stub: dlopen(libwayland-egl.so.1) failed" in exit_warnings[0]
+    assert "Wayland stub: initialization failed" in exit_warnings[0]
+
+
+async def test_wechat_watchdog_crash_loop_applies_exponential_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rapid back-to-back WeChat startup crashes must double restart backoff up to 30s instead of spinning at 2s."""
+    sup = ProcessSupervisor(SupervisorConfig(restart_backoff_sec=2.0))
+    slept_backoffs: list[float] = []
+    spawned: list[_FakeProc] = []
+
+    async def _fake_spawn_wechat() -> int:
+        proc = _FakeProc(pid=9000 + len(spawned))
+        spawned.append(proc)
+        sup._wechat_proc = proc  # type: ignore[assignment]
+        if len(spawned) <= 3:
+            # First 3 spawns crash immediately on startup
+            proc.finish(-6)
+        return proc.pid
+
+    orig_sleep = asyncio.sleep
+
+    async def _record_sleep(delay: float) -> None:
+        if delay >= 2.0:
+            slept_backoffs.append(delay)
+            await orig_sleep(0.005)
+        else:
+            await orig_sleep(min(delay, 0.01))
+
+    sup._spawn_wechat = _fake_spawn_wechat  # type: ignore[method-assign]
+    monkeypatch.setattr("wechat_box.process.asyncio.sleep", _record_sleep)
+
+    await sup._spawn_wechat()
+    sup._watchdog_task = asyncio.create_task(sup._wechat_watchdog())
+    try:
+        for _ in range(40):
+            if len(spawned) >= 4:
+                break
+            await orig_sleep(0.01)
+        assert len(spawned) == 4
+        assert slept_backoffs[:3] == [2.0, 4.0, 8.0]
+    finally:
+        await sup.stop()
+
+

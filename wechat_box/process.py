@@ -16,12 +16,95 @@ import os
 import shutil
 import socket
 import time
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
+
+# Dynamic libraries loaded via dlopen() stubs or runtime plugins by unmodified WeChat 4.x
+# (e.g., Qt6 `wayland;xcb` Wayland client/EGL/cursor stubs, GLVND, PulseAudio, XScreenSaver,
+# Vulkan OCR/WMPF, XCB cursor, and WeChatAppEx XComposite/XDamage). Missing Wayland stub
+# libraries cause `InitializeWaylandStubs` to fail and immediately `abort()` (SIGABRT / -6).
+WECHAT_REQUIRED_DLOPEN_SONAMES: tuple[str, ...] = (
+    "libwayland-client.so.0",
+    "libwayland-egl.so.1",
+    "libwayland-cursor.so.0",
+    "libGLdispatch.so.0",
+    "libEGL.so.1",
+    "libGL.so.1",
+    "libpulse.so.0",
+    "libXss.so.1",
+    "libvulkan.so.1",
+    "libxcb-cursor.so.0",
+    "libXcomposite.so.1",
+    "libXdamage.so.1",
+)
+
+
+def verify_wechat_runtime_deps(
+    wechat_dir: str | Path = "/opt/wechat",
+    *,
+    dlopen_fn: Callable[[str], Any] | None = None,
+    ldd_runner: Callable[[Path], tuple[int, str]] | None = None,
+) -> None:
+    """Verify WeChat 4.x dynamic-linker (`DT_NEEDED`) and `dlopen`-stub shared libraries exist.
+
+    Used by `Dockerfile.wechat` build-time self-checks on amd64 and arm64 so missing runtime
+    libraries fail the image build instead of causing a runtime `SIGABRT` (-6) crash loop.
+    Never modifies any file under `wechat_dir`.
+    """
+    import ctypes
+    import subprocess
+
+    loader = ctypes.CDLL if dlopen_fn is None else dlopen_fn
+    missing_dlopen: list[str] = []
+    for soname in WECHAT_REQUIRED_DLOPEN_SONAMES:
+        try:
+            loader(soname)
+        except OSError as exc:
+            missing_dlopen.append(f"{soname} ({exc})")
+
+    root = Path(wechat_dir)
+    if ldd_runner is None:
+
+        def _run_ldd(elf_path: Path) -> tuple[int, str]:
+            res = subprocess.run(
+                ["ldd", str(elf_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            out = res.stdout or ""
+            if res.stderr:
+                out = f"{out}\n{res.stderr}" if out else res.stderr
+            return res.returncode, out
+
+        runner = _run_ldd
+    else:
+        runner = ldd_runner
+
+    missing_ldd: list[str] = []
+    for rel in ("wechat", "RadiumWMPF/runtime/WeChatAppEx"):
+        candidate = root / rel
+        if not candidate.is_file():
+            continue
+        rc, out = runner(candidate)
+        not_found = [line.strip() for line in out.splitlines() if "not found" in line.lower()]
+        if rc != 0 or not_found:
+            detail = ", ".join(not_found) if not_found else f"ldd exited with {rc}"
+            missing_ldd.append(f"{candidate.name}: {detail}")
+
+    if missing_dlopen or missing_ldd:
+        parts: list[str] = []
+        if missing_dlopen:
+            parts.append("dlopen stubs missing: " + "; ".join(missing_dlopen))
+        if missing_ldd:
+            parts.append("ELF DT_NEEDED missing: " + "; ".join(missing_ldd))
+        raise RuntimeError("WeChat runtime dependency check failed — " + " | ".join(parts))
 
 # Environment variables that MUST NEVER leak into the WeChat process.
 FORBIDDEN_ENV_EXACT: frozenset[str] = frozenset(
@@ -570,6 +653,8 @@ class ProcessSupervisor:
         self._support_backoff: dict[str, float] = {}
         self._support_next_retry: dict[str, float] = {}
         self._wechat_proc: asyncio.subprocess.Process | None = None
+        self._wechat_stderr_tail: deque[str] = deque(maxlen=12)
+        self._wechat_stderr_task: asyncio.Task[None] | None = None
         self._tun_manager: Tun2SocksManager | None = None
         self._tun_backoff: float = self.config.restart_backoff_sec
         self._tun_next_retry: float = 0.0
@@ -793,6 +878,40 @@ class ProcessSupervisor:
         logger.warning("Timed out waiting %.1fs for X11 socket %s; continuing startup", timeout, sock_path)
         return False
 
+    async def _drain_wechat_stderr(self, stream: asyncio.StreamReader, tail: deque[str]) -> None:
+        """Drain WeChat stderr in 4 KiB chunks so noisy Qt/Chromium logs never block the pipe."""
+        pending = ""
+        try:
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    rem = pending.strip()
+                    if rem:
+                        tail.append(rem[:240])
+                    break
+                text = pending + chunk.decode("utf-8", errors="replace")
+                lines = text.splitlines(keepends=True)
+                pending = ""
+                for raw_line in lines:
+                    if raw_line.endswith(("\n", "\r")):
+                        clean = raw_line.strip()
+                        if clean:
+                            tail.append(clean[:240])
+                    else:
+                        pending = raw_line[-512:]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("WeChat stderr drain stopped", exc_info=True)
+
+    async def _cancel_wechat_stderr_task(self) -> None:
+        task = self._wechat_stderr_task
+        self._wechat_stderr_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
     async def _spawn_wechat(self) -> int | None:
         cmd = build_wechat_cmd(self.config)
         env = self.build_wechat_env()
@@ -800,13 +919,20 @@ class ProcessSupervisor:
         if not os.path.exists(cmd[0]) and shutil.which(cmd[0]) is None:
             logger.warning("WeChat binary %r not found; supervisor running without WeChat process", cmd[0])
             return None
+        await self._cancel_wechat_stderr_task()
+        self._wechat_stderr_tail.clear()
         logger.info("Launching unmodified WeChat binary %s on DISPLAY=%s", cmd[0], self.config.display)
         self._wechat_proc = await asyncio.create_subprocess_exec(
             *cmd,
             env=env,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
+        if self._wechat_proc.stderr is not None:
+            self._wechat_stderr_task = asyncio.create_task(
+                self._drain_wechat_stderr(self._wechat_proc.stderr, self._wechat_stderr_tail),
+                name="wechat-stderr",
+            )
         return self._wechat_proc.pid
 
     async def _supervise_support_daemons_once(self) -> None:
@@ -862,6 +988,9 @@ class ProcessSupervisor:
     async def _wechat_watchdog(self) -> None:
         backoff = self.config.restart_backoff_sec
         check_interval = min(1.0, max(0.05, self.config.restart_backoff_sec))
+        stable_window = max(10.0, self.config.restart_backoff_sec * 5.0)
+        proc_seen_at = time.monotonic()
+        tracked_proc = self._wechat_proc
         while not self._stopping:
             await self._supervise_support_daemons_once()
             if self._stopping:
@@ -872,8 +1001,13 @@ class ProcessSupervisor:
             if proc is None:
                 await asyncio.sleep(check_interval)
                 continue
+            if proc is not tracked_proc:
+                tracked_proc = proc
+                proc_seen_at = time.monotonic()
 
             if proc.returncode is None:
+                if (time.monotonic() - proc_seen_at) >= stable_window:
+                    backoff = self.config.restart_backoff_sec
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=check_interval)
                 except TimeoutError:
@@ -883,26 +1017,52 @@ class ProcessSupervisor:
                 break
             # If restart_wechat() already replaced the process, do NOT double-spawn!
             if self._restart_epoch != epoch or self._wechat_proc is not proc:
+                backoff = self.config.restart_backoff_sec
+                tracked_proc = self._wechat_proc
+                proc_seen_at = time.monotonic()
                 continue
 
+            if (time.monotonic() - proc_seen_at) >= stable_window:
+                backoff = self.config.restart_backoff_sec
+
+            stderr_task = self._wechat_stderr_task
+            if stderr_task is not None and not stderr_task.done():
+                with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(asyncio.shield(stderr_task), timeout=0.2)
+
             rc = proc.returncode
-            logger.warning("WeChat process exited with code %s; restarting in %.1fs", rc, backoff)
-            await asyncio.sleep(backoff)
+            cur_backoff = backoff
+            stderr_lines = list(self._wechat_stderr_tail)[-4:]
+            if stderr_lines:
+                logger.warning(
+                    "WeChat process exited with code %s; restarting in %.1fs | stderr: %s",
+                    rc,
+                    cur_backoff,
+                    " | ".join(stderr_lines),
+                )
+            else:
+                logger.warning("WeChat process exited with code %s; restarting in %.1fs", rc, cur_backoff)
+            await asyncio.sleep(cur_backoff)
             if self._stopping:
                 break
             async with self._spawn_lock:
                 if self._stopping:
                     break
                 if self._restart_epoch != epoch or self._wechat_proc is not proc:
+                    backoff = self.config.restart_backoff_sec
+                    tracked_proc = self._wechat_proc
+                    proc_seen_at = time.monotonic()
                     continue
                 if self._wechat_proc is not None and self._wechat_proc.returncode is None:
                     continue
                 try:
                     await self._spawn_wechat()
-                    backoff = self.config.restart_backoff_sec
+                    tracked_proc = self._wechat_proc
+                    proc_seen_at = time.monotonic()
+                    backoff = min(cur_backoff * 2.0, 30.0)
                 except Exception:
                     logger.exception("Failed to restart WeChat process")
-                    backoff = min(backoff * 2.0, 30.0)
+                    backoff = min(cur_backoff * 2.0, 30.0)
 
     async def start(self) -> None:
         """Start desktop stack, optional NIC-level tun2socks, AT-SPI2, and WeChat."""
@@ -982,6 +1142,7 @@ class ProcessSupervisor:
                     await proc.wait()
 
         self._wechat_proc = None
+        await self._cancel_wechat_stderr_task()
         self._support_procs.clear()
 
         if self._tun_manager is not None:

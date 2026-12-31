@@ -343,13 +343,21 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "libxcb-shape0",
         "libxcb-shm0",
         "libxcb-xfixes0",
+        "libxcb-cursor0",
+        "libxcomposite1",
+        "libxdamage1",
+        "libxss1",
+        "libvulkan1",
+        "libwayland-client0",
+        "libwayland-cursor0",
+        "libwayland-egl1",
         "hev-socks5-tunnel",
     )
     for pkg in required_runtime_packages:
         assert pkg in runtime_stage, f"Missing required runtime component {pkg!r} in Dockerfile.wechat"
 
     # Build-time self-check covers noVNC, Pulse ALSA module, openbox, Xtigervnc, websockify,
-    # zstandard, ffmpeg devices + filtergraph smoke test, Atspi, SQLCipher 4
+    # zstandard, ffmpeg devices + filtergraph smoke test, Atspi, SQLCipher 4, and WeChat ELF/dlopen stubs
     for check_token in (
         "test -f /usr/share/novnc/vnc.html",
         "! ldd /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so | grep -q \"not found\"",
@@ -365,6 +373,7 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "gi.require_version('Atspi', '2.0')",
         "PRAGMA cipher_version",
         "isaac64_self_test()",
+        "verify_wechat_runtime_deps()",
     ):
         assert check_token in runtime_stage, f"Missing runtime self-check {check_token!r} in Dockerfile.wechat"
     # Single-frame rawvideo stdin smoke test must NOT set `-fflags nobuffer` (which causes
