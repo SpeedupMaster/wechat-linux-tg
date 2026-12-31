@@ -1097,6 +1097,7 @@ class HistoryWebController:
             st_svr = meta.get("from_svr_id", "")
             sticker_cache = getattr(self.core, "sticker_cache", None)
 
+            from_sticker_disk_cache = False
             if kind == "sticker" and st_md5 and sticker_cache is not None:
                 get_md5 = getattr(sticker_cache, "get_by_wechat_md5", None)
                 if callable(get_md5):
@@ -1107,6 +1108,8 @@ class HistoryWebController:
                             kind="sticker",
                             preset_mime="image/gif",
                         )
+                        if decoded is not None:
+                            from_sticker_disk_cache = True
 
             if decoded is None and wx_msg:
                 local_raw: bytes | None = None
@@ -1189,7 +1192,7 @@ class HistoryWebController:
                 )
 
             raw, mime = decoded
-            if kind == "sticker" and st_md5 and sticker_cache is not None:
+            if kind == "sticker" and st_md5 and sticker_cache is not None and not from_sticker_disk_cache:
                 put_md5 = getattr(sticker_cache, "put_by_wechat_md5", None)
                 if callable(put_md5):
                     await asyncio.to_thread(put_md5, st_md5, raw)

@@ -2613,6 +2613,21 @@ class DBWatcher:
     def inspect_latest_incoming_message(self, thread_id: str) -> dict[str, Any] | None:
         return self._inspector.inspect_latest_incoming_message(thread_id)
 
+    def list_recent_messages_window(
+        self,
+        thread_id: str,
+        *,
+        min_local_id: int,
+        context_before: int = 4,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        return self._inspector.list_recent_messages_window(
+            thread_id,
+            min_local_id=min_local_id,
+            context_before=context_before,
+            limit=limit,
+        )
+
     async def wait_for_media_landing(
         self,
         thread_id: str,

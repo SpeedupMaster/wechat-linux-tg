@@ -5639,6 +5639,18 @@ class UIQueue:
             raise
         src_is_group = bool(src_target.get("is_group")) or src_thread_id.endswith(("@chatroom", "@im.chatroom"))
         self_nick = str(getattr(self._watcher, "self_nickname", "") or "").strip()
+        window_messages: list[dict[str, Any]] | None = None
+        list_win_fn = getattr(self._watcher, "list_recent_messages_window", None)
+        if callable(list_win_fn) and targets:
+            with contextlib.suppress(Exception):
+                win_res = list_win_fn(
+                    src_thread_id,
+                    min_local_id=int(targets[0]["local_id"]),
+                    context_before=4,
+                    limit=max(80, max_offset + 25),
+                )
+                if isinstance(win_res, list) and win_res:
+                    window_messages = win_res
 
         sent_ok = False
         try:
@@ -5656,7 +5668,12 @@ class UIQueue:
             viewport = detect_messages_viewport_bounds(root)
 
             visible_rows = list_chat_message_rows(root)
-            direct_hit = find_visible_chat_row_for_targets(visible_rows, targets, self_nickname=self_nick)
+            direct_hit = find_visible_chat_row_for_targets(
+                visible_rows,
+                targets,
+                self_nickname=self_nick,
+                window_messages=window_messages,
+            )
             if direct_hit is not None:
                 anchor_row, matched_tgt = direct_hit
                 anchor_is_outbound = bool(matched_tgt.get("is_outbound"))
@@ -5704,6 +5721,7 @@ class UIQueue:
                         targets,
                         self_nickname=self_nick,
                         at_bottom=False,
+                        window_messages=window_messages,
                     )
                     if hit is not None:
                         anchor_row, matched_tgt = hit
@@ -5813,6 +5831,7 @@ class UIQueue:
                         targets,
                         self_nickname=self_nick,
                         checked_lids=checked_lids,
+                        window_messages=window_messages,
                     )
                     # On the initial bottom viewport (pass 0), if every target is scrolled strictly above
                     # the visible bottom rows (`min_target_offset >= len(rows)`) and no distinctive text
@@ -5853,6 +5872,7 @@ class UIQueue:
                                 targets,
                                 self_nickname=self_nick,
                                 checked_lids=checked_lids | {lid},
+                                window_messages=window_messages,
                             )
                             v_node = verify_matched.get(lid)
                             if v_node is not None and is_node_checked(v_node):
@@ -5878,7 +5898,7 @@ class UIQueue:
                         stagnant_scrolls = 0
 
                     vp = detect_messages_viewport_bounds(ms_root)
-                    await self._x11.click((vp[0] + vp[2]) // 2, (vp[1] + vp[3]) // 2, button=4, clicks=5)
+                    await self._x11.click((vp[0] + vp[2]) // 2, (vp[1] + vp[3]) // 2, button=4, clicks=4)
                     await self._settle(min(self._switch_settle_sec, 0.15))
 
                 if checked_lids < target_lids:

@@ -3432,10 +3432,16 @@ def _score_multiselect_row(
             if na and na not in sender_candidates:
                 sender_candidates.append(na)
 
-    sender_hit = any(
-        row_text_l.startswith(es + " ") or row_text_l == es or (len(es) >= 2 and es in row_text_l)
+    matched_sender_prefix = ""
+    for es in sender_candidates:
+        if row_text_l.startswith(es + " "):
+            if len(es) > len(matched_sender_prefix):
+                matched_sender_prefix = es
+    sender_hit = bool(matched_sender_prefix) or any(
+        row_text_l == es or (len(es) >= 2 and es in row_text_l)
         for es in sender_candidates
     )
+    row_body = row_text_l[len(matched_sender_prefix) + 1 :].strip() if matched_sender_prefix else row_text_l
 
     text_hints: list[str] = []
     for key in ("text", "channels_title", "filename"):
@@ -3444,15 +3450,28 @@ def _score_multiselect_row(
             text_hints.append(val)
 
     best_score = 0
+    is_plain_text = mtype in {"", "text", "unknown"}
     for hint in text_hints:
-        snippet = hint[:28].strip()
-        if snippet and snippet in row_text_l:
-            score = 25
-            if len(hint) <= 48 and row_text_l.endswith(hint):
-                score += 10
-            if sender_hit:
-                score += 15
+        if not hint:
+            continue
+        if row_body == hint or row_text_l == hint:
+            score = 60 if sender_hit else 45
             best_score = max(best_score, score)
+            continue
+        # Allow truncation/prefix matching for long messages (or explicitly ellipsized rows)
+        row_stripped = row_body.rstrip(".…").strip()
+        if (len(hint) > 30 or row_body.endswith(("...", "…"))) and len(row_stripped) >= 12:
+            if row_body.startswith(hint[:24].strip()) or hint.startswith(row_stripped):
+                score = 45 if sender_hit else 30
+                best_score = max(best_score, score)
+                continue
+        # For rich cards (`link`, `channels`, `file`, `chat_history`, `location`, `note`), Qt often prepends
+        # a type prefix such as `[Link] ` or `[Channel] ` before the title/filename.
+        if not is_plain_text:
+            snippet = hint[:28].strip()
+            if len(snippet) >= 4 and snippet in row_body:
+                score = 35 if sender_hit else 20
+                best_score = max(best_score, score)
 
     if best_score == 0:
         tokens = _MSG_CHECKBOX_MEDIA_TOKENS.get(mtype, ())
@@ -3481,15 +3500,35 @@ def find_visible_chat_row_for_targets(
     *,
     self_nickname: str = "",
     at_bottom: bool = True,
+    window_messages: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[AtspiNode, dict[str, Any]] | None:
     """Find the best visible `list item` message row matching any target (preferring text matches & newest rows).
 
-    When `at_bottom=True`, generic media-only targets (such as `Animated Stickers` with no text hint)
-    whose `total_offset >= len(rows)` are skipped so newer media rows at the bottom of the chat are
-    never misidentified as older scrolled-out targets.
+    When `window_messages` is supplied, uses full-window contiguous alignment so newer non-target
+    rows (such as newer `Animated Stickers`) are never mistaken for older scrolled-out targets.
     """
     if not rows or not targets:
         return None
+    if window_messages:
+        aligned = match_multiselect_checkboxes(
+            rows,
+            targets,
+            self_nickname=self_nickname,
+            window_messages=window_messages,
+        )
+        if not aligned:
+            return None
+        tgt_by_lid = {int(t["local_id"]): t for t in targets}
+        best_win: tuple[int, int, AtspiNode, dict[str, Any]] | None = None
+        for lid, rnode in aligned.items():
+            tgt = tgt_by_lid.get(lid)
+            if tgt is None:
+                continue
+            rank = (1 if _target_has_distinctive_text(tgt) else 0, lid)
+            if best_win is None or rank > (best_win[0], best_win[1]):
+                best_win = (rank[0], rank[1], rnode, tgt)
+        return (best_win[2], best_win[3]) if best_win is not None else None
+
     self_l = _norm_ws_lower(self_nickname)
     row_texts = [_norm_ws_lower(" ".join(_collect_visible_texts(r)) or r.display_text or r.name) for r in rows]
     num_rows = len(rows)
@@ -3514,18 +3553,121 @@ def match_multiselect_checkboxes(
     *,
     self_nickname: str = "",
     checked_lids: set[int] | frozenset[int] | None = None,
+    window_messages: Sequence[dict[str, Any]] | None = None,
 ) -> dict[int, AtspiNode]:
     """Monotonically match chronological WCDB `targets` to top-to-bottom visible `[check box]` rows.
 
-    Returns `{local_id: AtspiNode}` for every target matched in strictly increasing row order.
+    When `window_messages` (the complete chronological WCDB tail from oldest target to latest message)
+    is provided, performs contiguous in-span alignment across ALL messages in the window and then
+    filters to `targets`, preventing newer non-target stickers or similar messages from colliding
+    with older targets.
     """
     if not rows or not targets:
         return {}
 
     self_l = _norm_ws_lower(self_nickname)
-    row_texts = [_norm_ws_lower(r.display_text or r.name) for r in rows]
+    row_texts = [_norm_ws_lower(" ".join(_collect_visible_texts(r)) or r.display_text or r.name) for r in rows]
     row_checked = [is_node_checked(r) for r in rows]
     known_checked = checked_lids or frozenset()
+    target_lids = {int(t["local_id"]) for t in targets}
+
+    if window_messages:
+        # Merge any missing target into the chronological window by `local_id`
+        win_by_lid: dict[int, dict[str, Any]] = {int(m["local_id"]): m for m in window_messages}
+        for t in targets:
+            tlid = int(t["local_id"])
+            if tlid not in win_by_lid:
+                win_by_lid[tlid] = t
+        seq_msgs = [win_by_lid[lid] for lid in sorted(win_by_lid)]
+        num_m = len(seq_msgs)
+        num_r = len(rows)
+
+        scores_w: list[list[int]] = []
+        for mi in range(num_m):
+            m_lid = int(seq_msgs[mi]["local_id"])
+            m_is_chk = m_lid in known_checked
+            row_scores: list[int] = []
+            for ri in range(num_r):
+                base_sc = _score_multiselect_row(row_texts[ri], seq_msgs[mi], self_nickname_l=self_l)
+                if base_sc > 0 and known_checked and m_lid in target_lids:
+                    if m_is_chk == row_checked[ri]:
+                        base_sc += 40
+                row_scores.append(base_sc)
+            scores_w.append(row_scores)
+
+        # In-span contiguous DP: state `(mi, ri, started)` -> `(matched_count, net_score)`.
+        # Skipping `mi` before the first matched row (`started=0`) is free; once inside the
+        # viewport span (`started=1`), skipping an intermediate message or visible row costs `-10`
+        # so contiguous viewport slices lock onto their exact chronological position.
+        gap_pen = 10
+        dp_s0: list[list[tuple[int, int]]] = [[(0, 0)] * (num_r + 1) for _ in range(num_m + 1)]
+        dp_s1: list[list[tuple[int, int]]] = [[(0, 0)] * (num_r + 1) for _ in range(num_m + 1)]
+        ch_s0: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_m + 1)]
+        ch_s1: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_m + 1)]
+
+        for mi in range(num_m - 1, -1, -1):
+            for ri in range(num_r - 1, -1, -1):
+                sc = scores_w[mi][ri]
+
+                # started == 1 (inside active viewport span)
+                best1 = (0, 0)  # choice 3: end span cleanly here (remaining messages are below viewport)
+                best1_ch = 3
+                skip_m1 = dp_s1[mi + 1][ri]
+                if skip_m1[0] > 0:
+                    cand_m1 = (skip_m1[0], skip_m1[1] - gap_pen)
+                    if cand_m1 > best1:
+                        best1 = cand_m1
+                        best1_ch = 0
+                skip_r1 = dp_s1[mi][ri + 1]
+                if skip_r1[0] > 0:
+                    cand_r1 = (skip_r1[0], skip_r1[1] - gap_pen)
+                    if cand_r1 > best1:
+                        best1 = cand_r1
+                        best1_ch = 1
+                if sc > 0:
+                    nxt1 = dp_s1[mi + 1][ri + 1]
+                    cand_p1 = (nxt1[0] + 1, nxt1[1] + sc)
+                    if cand_p1 > best1:
+                        best1 = cand_p1
+                        best1_ch = 2
+                dp_s1[mi][ri] = best1
+                ch_s1[mi][ri] = best1_ch
+
+                # started == 0 (before first matched row)
+                best0 = dp_s0[mi + 1][ri]
+                best0_ch = 0
+                skip_r0 = dp_s0[mi][ri + 1]
+                if skip_r0 > best0:
+                    best0 = skip_r0
+                    best0_ch = 1
+                if sc > 0:
+                    nxt0 = dp_s1[mi + 1][ri + 1]
+                    cand_p0 = (nxt0[0] + 1, nxt0[1] + sc)
+                    if cand_p0 > best0:
+                        best0 = cand_p0
+                        best0_ch = 2
+                dp_s0[mi][ri] = best0
+                ch_s0[mi][ri] = best0_ch
+
+        result_w: dict[int, AtspiNode] = {}
+        mi, ri, started = 0, 0, 0
+        while mi < num_m and ri < num_r:
+            ch = ch_s1[mi][ri] if started else ch_s0[mi][ri]
+            if ch == 2:
+                lid = int(seq_msgs[mi]["local_id"])
+                if lid in target_lids:
+                    result_w[lid] = rows[ri]
+                mi += 1
+                ri += 1
+                started = 1
+            elif ch == 1:
+                ri += 1
+            elif ch == 0:
+                mi += 1
+            else:
+                break
+        return result_w
+
     num_t = len(targets)
     num_r = len(rows)
 
@@ -3533,14 +3675,14 @@ def match_multiselect_checkboxes(
     for ti in range(num_t):
         t_lid = int(targets[ti]["local_id"])
         t_is_chk = t_lid in known_checked
-        row_scores: list[int] = []
+        row_scores_t: list[int] = []
         for ri in range(num_r):
             base_sc = _score_multiselect_row(row_texts[ri], targets[ti], self_nickname_l=self_l)
             if base_sc > 0 and known_checked:
                 if t_is_chk == row_checked[ri]:
                     base_sc += 40
-            row_scores.append(base_sc)
-        scores.append(row_scores)
+            row_scores_t.append(base_sc)
+        scores.append(row_scores_t)
 
     # DP over (target_index, row_index) -> (matched_count, total_score)
     # Choice at (ti, ri): skip target ti, skip row ri, or pair (ti, ri) when scores[ti][ri] > 0.

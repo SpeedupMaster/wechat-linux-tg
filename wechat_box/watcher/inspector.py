@@ -1343,6 +1343,115 @@ class MessageInspector:
             out_meta["channels_author"] = str(ch.get("author") or ch.get("host") or "")
         return out_meta
 
+    def list_recent_messages_window(
+        self,
+        thread_id: str,
+        *,
+        min_local_id: int,
+        context_before: int = 4,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        """Return chronological visible message metadata from `min_local_id` (plus context above) to latest.
+
+        Used by native WeChat multi-select forwarding to align the visible AT-SPI viewport slice
+        contiguously against the full WCDB chat tail (eliminating duplicate-sticker and substring collisions).
+        """
+        clean_tid = (thread_id or "").strip()
+        if not clean_tid:
+            return []
+        found = self.find_thread_table(clean_tid)
+        if found is None:
+            return []
+        db_rel, table_name = found
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+            before_rows: list[dict[str, Any]] = []
+            if context_before > 0 and min_local_id > 0:
+                raw_before = self._w.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id < ? ORDER BY local_id DESC LIMIT ?',
+                    (int(min_local_id), max(1, int(context_before) * 3)),
+                )
+                for row in raw_before:
+                    raw_t = int(row.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
+                    if raw_t in (10000, 10002):
+                        continue
+                    before_rows.append(row)
+                    if len(before_rows) >= context_before:
+                        break
+                before_rows.reverse()
+
+            after_rows = self._w.pool.query(
+                db_rel,
+                f'SELECT * FROM "{table_name}" WHERE local_id >= ? ORDER BY local_id ASC LIMIT ?',
+                (int(min_local_id), max(1, int(limit))),
+            )
+        except Exception:
+            return []
+
+        name_map = self._w._get_name2id_map(db_rel)
+        contacts_repo = getattr(self._w, "_contacts", None)
+        contacts_cache = getattr(contacts_repo, "contacts_cache", None) if contacts_repo is not None else None
+        out: list[dict[str, Any]] = []
+        seen_lids: set[int] = set()
+        for row in (*before_rows, *after_rows):
+            lid = int(row.get("local_id") or 0)
+            if lid <= 0 or lid in seen_lids:
+                continue
+            raw_t = int(row.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
+            if raw_t in (10000, 10002):
+                continue
+            seen_lids.add(lid)
+            enriched = dict(row)
+            if not enriched.get("sender_id") and enriched.get("real_sender_id") is not None:
+                mapped = name_map.get(f"id:{enriched['real_sender_id']}", "")
+                if mapped:
+                    enriched["sender_id"] = mapped
+            parsed = parse_wcdb_message(
+                enriched,
+                clean_tid,
+                self_wxid=self._w.self_wxid,
+                sender_name_resolver=self._w._resolve_sender_name,
+            )
+            data = parsed.get("data") or {}
+            msg_type = str(data.get("msg_type") or "unknown")
+            if msg_type == "system":
+                continue
+            is_outbound = self.is_row_outbound(row, cols, name_map) or bool(data.get("is_sender"))
+            media = data.get("media") if isinstance(data.get("media"), dict) else {}
+            ch = data.get("channels") if isinstance(data.get("channels"), dict) else {}
+            sender_id_str = str(data.get("sender_id") or "")
+            sender_name_str = str(data.get("sender_name") or "")
+            sender_aliases: list[str] = []
+            for cand_name in (sender_name_str, self._w.self_nickname if is_outbound else ""):
+                cn = str(cand_name or "").strip()
+                if cn and cn not in sender_aliases:
+                    sender_aliases.append(cn)
+            if sender_id_str and isinstance(contacts_cache, dict):
+                c_info = contacts_cache.get(sender_id_str)
+                if isinstance(c_info, dict):
+                    for ck in ("remark", "nickname", "alias"):
+                        cv = str(c_info.get(ck) or "").strip()
+                        if cv and cv not in sender_aliases:
+                            sender_aliases.append(cv)
+            item_meta: dict[str, Any] = {
+                "local_id": lid,
+                "svr_id": str(data.get("svr_id") or ""),
+                "msg_uid": f"{clean_tid}:{lid}",
+                "msg_type": msg_type,
+                "is_outbound": is_outbound,
+                "sender_id": sender_id_str,
+                "sender_name": sender_name_str,
+                "sender_aliases": sender_aliases,
+                "text": str(data.get("text") or ""),
+                "filename": str(media.get("filename") or ""),
+            }
+            if ch:
+                item_meta["channels_title"] = str(ch.get("title") or "")
+            out.append(item_meta)
+        return out
+
     def inspect_latest_incoming_message(self, thread_id: str) -> dict[str, Any] | None:
         clean_tid = (thread_id or "").strip()
         if not clean_tid:

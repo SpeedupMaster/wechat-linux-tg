@@ -728,10 +728,14 @@ class ForwardAggregator:
                             candidates_stk.append((raw_wcdb_stk, wcdb_stk_mime))
                 for raw_stk, stk_mime in candidates_stk:
                     with contextlib.suppress(Exception):
+                        # Never fall back to `entry.sticker_thumb_fn` on WeChat cache decode failure:
+                        # WeChat 4.x local `cache/.../Emoticon/<md5>` files can be encrypted ciphertext,
+                        # and short-circuiting into a static 320px thumbnail would skip `entry.download_fn()`
+                        # (which holds the full animated TG sticker) AND poison `sticker_cache`.
                         conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(
                             raw_stk,
                             stk_mime,
-                            sticker_thumb_fn=entry.sticker_thumb_fn,
+                            sticker_thumb_fn=None,
                         )
                         _cache_resolved_sticker(conv_bytes)
                         return {
@@ -749,11 +753,11 @@ class ForwardAggregator:
                     with contextlib.suppress(Exception):
                         raw_tg_stk = await entry.download_fn()
                     if raw_tg_stk:
-                        with contextlib.suppress(Exception):
+                        try:
                             conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(
                                 raw_tg_stk,
                                 entry.tg_media_mime,
-                                sticker_thumb_fn=entry.sticker_thumb_fn,
+                                sticker_thumb_fn=None,
                             )
                             _cache_resolved_sticker(conv_bytes)
                             return {
@@ -766,6 +770,28 @@ class ForwardAggregator:
                                 "media": {"data": conv_bytes, "filename": conv_name, "kind": wx_kind},
                                 "wcdb_item": wcdb_item,
                             }
+                        except Exception:
+                            # Last resort: degraded static thumbnail for Option B send only — do NOT
+                            # poison `sticker_cache` under `wcdb_md5` with a static thumbnail.
+                            if entry.sticker_thumb_fn is not None:
+                                with contextlib.suppress(Exception):
+                                    thumb_bytes = await entry.sticker_thumb_fn()
+                                    if thumb_bytes:
+                                        conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(
+                                            thumb_bytes,
+                                            "image/webp",
+                                            sticker_thumb_fn=None,
+                                        )
+                                        return {
+                                            "entry": entry,
+                                            "src_thread": src_thread,
+                                            "sender": sender or "微信消息",
+                                            "ts": item_ts,
+                                            "kind": "media",
+                                            "text": "",
+                                            "media": {"data": conv_bytes, "filename": conv_name, "kind": wx_kind},
+                                            "wcdb_item": wcdb_item,
+                                        }
                 return {
                     "entry": entry,
                     "src_thread": src_thread,

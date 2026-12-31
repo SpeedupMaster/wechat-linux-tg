@@ -1999,3 +1999,219 @@ async def test_send_user_inline_card_survives_duplicate_query_and_retries_empty_
     h.store.close()
 
 
+@pytest.mark.asyncio
+async def test_native_combine_forward_never_matches_substring_text_or_newer_stickers_with_full_window() -> None:
+    """Exact regression test for real ECS failure:
+    User requests 9 older messages (`打游戏`, `这么晚还打啥`, `心情不好就打啊`, sticker, `都没赢过`,
+    sticker, sticker, `睡觉觉`, sticker), while newer non-target messages at the bottom contain
+    substring-overlapping text (`想打游戏`, `猪仔快去睡觉觉`) and 4 newer stickers.
+    `forward_native(mode='combine')` must check ONLY the exact 9 requested targets — never `想打游戏`,
+    never `猪仔快去睡觉觉`, and never any of the newer stickers!
+    """
+    from wechat_box.ui.queue import UIQueue
+
+    all_msgs = [
+        # --- 9 requested targets (local_id 101..109) ---
+        {"local_id": 101, "svr_id": "201", "msg_uid": "wxid_baozi:101", "msg_type": "text", "is_outbound": False, "sender_name": "宝子", "text": "打游戏", "side_offset": 8, "total_offset": 16},
+        {"local_id": 102, "svr_id": "202", "msg_uid": "wxid_baozi:102", "msg_type": "text", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "这么晚还打啥", "side_offset": 7, "total_offset": 15},
+        {"local_id": 103, "svr_id": "203", "msg_uid": "wxid_baozi:103", "msg_type": "text", "is_outbound": False, "sender_name": "宝子", "text": "心情不好就打啊", "side_offset": 7, "total_offset": 14},
+        {"local_id": 104, "svr_id": "204", "msg_uid": "wxid_baozi:104", "msg_type": "sticker", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "", "side_offset": 6, "total_offset": 13},
+        {"local_id": 105, "svr_id": "205", "msg_uid": "wxid_baozi:105", "msg_type": "text", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "都没赢过", "side_offset": 5, "total_offset": 12},
+        {"local_id": 106, "svr_id": "206", "msg_uid": "wxid_baozi:106", "msg_type": "sticker", "is_outbound": False, "sender_name": "宝子", "text": "", "side_offset": 6, "total_offset": 11},
+        {"local_id": 107, "svr_id": "207", "msg_uid": "wxid_baozi:107", "msg_type": "sticker", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "", "side_offset": 4, "total_offset": 10},
+        {"local_id": 108, "svr_id": "208", "msg_uid": "wxid_baozi:108", "msg_type": "text", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "睡觉觉", "side_offset": 3, "total_offset": 9},
+        {"local_id": 109, "svr_id": "209", "msg_uid": "wxid_baozi:109", "msg_type": "sticker", "is_outbound": False, "sender_name": "宝子", "text": "", "side_offset": 5, "total_offset": 8},
+        # --- 8 newer NON-target messages (local_id 110..117) ---
+        {"local_id": 110, "svr_id": "210", "msg_uid": "wxid_baozi:110", "msg_type": "text", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "还不睡觉觉", "side_offset": 2, "total_offset": 7},
+        {"local_id": 111, "svr_id": "211", "msg_uid": "wxid_baozi:111", "msg_type": "sticker", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "", "side_offset": 2, "total_offset": 6},
+        {"local_id": 112, "svr_id": "212", "msg_uid": "wxid_baozi:112", "msg_type": "text", "is_outbound": False, "sender_name": "宝子", "text": "想打游戏", "side_offset": 2, "total_offset": 5},
+        {"local_id": 113, "svr_id": "213", "msg_uid": "wxid_baozi:113", "msg_type": "sticker", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "", "side_offset": 1, "total_offset": 4},
+        {"local_id": 114, "svr_id": "214", "msg_uid": "wxid_baozi:114", "msg_type": "sticker", "is_outbound": False, "sender_name": "宝子", "text": "", "side_offset": 1, "total_offset": 3},
+        {"local_id": 115, "svr_id": "215", "msg_uid": "wxid_baozi:115", "msg_type": "sticker", "is_outbound": False, "sender_name": "宝子", "text": "", "side_offset": 0, "total_offset": 2},
+        {"local_id": 116, "svr_id": "216", "msg_uid": "wxid_baozi:116", "msg_type": "sticker", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "", "side_offset": 1, "total_offset": 1},
+        {"local_id": 117, "svr_id": "217", "msg_uid": "wxid_baozi:117", "msg_type": "text", "is_outbound": True, "sender_name": "淡淡定定有钱剩", "text": "猪仔快去睡觉觉", "side_offset": 0, "total_offset": 0},
+    ]
+
+    def _row_label(m: dict[str, object]) -> str:
+        sender = str(m["sender_name"])
+        if m["msg_type"] == "sticker":
+            return f"{sender} Animated Stickers"
+        return f"{sender} {m['text']}"
+
+    class _RealisticViewportSM(_FakeForwardStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            # Simulate a sliding viewport of 8 rows over the 17 messages, starting at the bottom!
+            self.view_start = len(all_msgs) - 8
+            self._prechecked: int | None = None
+            self.sent_checked_snapshot: set[int] = set()
+            self._rebuild_rows()
+
+        def _rebuild_rows(self) -> None:
+            y = 120
+            specs = []
+            for m in all_msgs[self.view_start : self.view_start + 8]:
+                h = 110 if m["msg_type"] == "sticker" else 54
+                specs.append((int(m["local_id"]), _row_label(m), (301, y, 978, h)))
+                y += h
+            self.rows_spec = specs
+
+        def _apply_click(self, x: int, y: int, *, button: int = 1) -> None:
+            self.clicks.append((x, y, button))
+            if button == 4:
+                self.view_start = max(0, self.view_start - 1)
+                self._rebuild_rows()
+                return
+            if button == 3 and self.stage == "chat":
+                self._prechecked = None
+                for lid, _lbl, (rx, ry, rw, rh) in self.rows_spec:
+                    if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                        self._prechecked = lid
+                        break
+                self.stage = "context_menu"
+                return
+            if button == 1 and self.stage == "context_menu":
+                if 345 <= y <= 395:
+                    self.stage = "multiselect"
+                    if self._prechecked is not None:
+                        self.checked_rows.add(self._prechecked)
+                    return
+            if button == 1 and self.stage == "multiselect":
+                for lid, _lbl, (rx, ry, rw, rh) in self.rows_spec:
+                    if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                        if lid in self.checked_rows:
+                            self.checked_rows.remove(lid)
+                        else:
+                            self.checked_rows.add(lid)
+                        return
+                if 620 <= x <= 715 and 1205 <= y <= 1290:
+                    self.sent_checked_snapshot = set(self.checked_rows)
+                    self.stage = "picker"
+                    return
+            super()._apply_click(x, y, button=button)
+
+        def click_node(self, node: AtspiNode) -> bool:
+            lbl = node.display_text.strip()
+            if lbl in ("Select...", "多选..."):
+                self.stage = "multiselect"
+                if self._prechecked is not None:
+                    self.checked_rows.add(self._prechecked)
+                return True
+            if lbl in ("Combine and Forward", "合并转发"):
+                self.sent_checked_snapshot = set(self.checked_rows)
+                self.stage = "picker"
+                return True
+            return super().click_node(node)
+
+    class _WindowWatcher(_FakeWatcherForForward):
+        def list_recent_messages_window(
+            self,
+            thread_id: str,
+            *,
+            min_local_id: int,
+            context_before: int = 4,
+            limit: int = 80,
+        ) -> list[dict[str, object]]:
+            _ = (thread_id, context_before, limit)
+            return [m for m in all_msgs if int(m["local_id"]) >= int(min_local_id) - context_before]
+
+    sm = _RealisticViewportSM()
+    x11 = _FakeX11ForForward(sm)
+    watcher = _WindowWatcher(metas={str(m["msg_uid"]): m for m in all_msgs})
+    q = UIQueue(watcher=watcher, atspi=sm, x11=x11, switch_settle_sec=0.0, db_confirm_timeout=0.5)
+    res = await q.forward_native(
+        "wxid_baozi",
+        "filehelper",
+        [{"msg_uid": f"wxid_baozi:{lid}", "svr_id": str(100 + lid)} for lid in range(101, 110)],
+        mode="combine",
+    )
+    assert res["ok"] is True
+    assert res["native"] is True
+    # MUST select ONLY the exact 9 requested targets (101..109) — NEVER 110..117!
+    assert sm.sent_checked_snapshot == set(range(101, 110))
+    assert sm.send_clicked is True
+
+
+@pytest.mark.asyncio
+async def test_forwards_encrypted_wcdb_sticker_uses_animated_tg_source_not_static_thumb(tmp_path) -> None:
+    """When WeChat's local sticker cache returns encrypted ciphertext, `_resolve_item` must NOT
+    short-circuit into `entry.sticker_thumb_fn` (which degrades animated stickers into 2-frame
+    static GIFs and poisons `sticker_cache`). It must fall through to `entry.download_fn()` and
+    preserve the full multi-frame animation.
+    """
+    import io
+
+    from PIL import Image
+
+    from tg_bridge.forwards import ForwardAggregator, ForwardEntry
+    from tg_bridge.media import probe_sticker_image
+    from tg_bridge.stickers import StickerDiskCache
+
+    md5 = "b4888b97395982024b9eb4d9f90f7c3d"
+
+    # Build a real 4-frame animated GIF (distinct frame colors so encoder keeps 4 frames)
+    frames = [
+        Image.new("RGBA", (64, 64), (255, 0, 0, 255)),
+        Image.new("RGBA", (64, 64), (0, 255, 0, 255)),
+        Image.new("RGBA", (64, 64), (0, 0, 255, 255)),
+        Image.new("RGBA", (64, 64), (255, 255, 0, 255)),
+    ]
+    anim_buf = io.BytesIO()
+    frames[0].save(anim_buf, format="GIF", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    anim_gif = anim_buf.getvalue()
+
+    static_thumb_webp = _make_webp_bytes()
+    thumb_called = False
+
+    class _FakeWeChat:
+        async def get_message_item(self, tid: str, *, msg_uid: str = "", svr_id: str = "") -> dict[str, object]:
+            return {
+                "msg_uid": msg_uid,
+                "svr_id": svr_id,
+                "msg_type": "sticker",
+                "sender_name": "淡淡定定有钱剩",
+                "is_sender": True,
+                "create_time": 1798733940,
+                "media": {"md5": md5},
+            }
+
+        async def download_media(self, msg_uid: str, *, tier: str = "full") -> tuple[bytes, str]:
+            return b"\x22\x9f\x27\x21" * 16, "application/octet-stream"
+
+    core = _FakeBridgeCoreForForwards(tmp_path, wechat=_FakeWeChat())
+    core.sticker_cache = StickerDiskCache(tmp_path / "stk_anim_cache")
+    agg = ForwardAggregator(core)  # type: ignore[arg-type]
+
+    async def _dl_anim() -> bytes:
+        return anim_gif
+
+    async def _dl_thumb() -> bytes:
+        nonlocal thumb_called
+        thumb_called = True
+        return static_thumb_webp
+
+    entry = ForwardEntry(
+        tg_msg_id=950,
+        side="user",
+        msg=object(),
+        fwd_info={"date": 1798733940},
+        raw_text="",
+        tg_media_kind="sticker",
+        tg_media_mime="image/gif",
+        download_fn=_dl_anim,
+        sticker_thumb_fn=_dl_thumb,
+    )
+    res = await agg._resolve_item(entry, (-1001, 1, "wxid_baozi", "wxid_baozi:113", "2280590691042875659"))
+    assert res["kind"] == "media"
+    assert thumb_called is False
+    out_bytes = res["media"]["data"]
+    info = probe_sticker_image(out_bytes)
+    assert info is not None and info[3] >= 3, f"Expected animated >=3 frames, got {info}"
+    cached = core.sticker_cache.get_by_wechat_md5(md5)
+    assert cached is not None
+    cached_info = probe_sticker_image(cached)
+    assert cached_info is not None and cached_info[3] >= 3
+
+
+
+
