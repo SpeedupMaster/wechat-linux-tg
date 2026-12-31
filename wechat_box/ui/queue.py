@@ -1747,15 +1747,18 @@ class UIQueue:
                             root = refreshed_root
                             state = detect_login_state(root, self._wechat_running_fn())
                             target = find_relogin_or_qr_target(root)
-                screen = await self._x11.capture_screen_png()
-                img_bytes, crop_valid = await asyncio.to_thread(_select_login_qr_png, screen, target)
-                if not crop_valid and self._switch_settle_sec > 0:
-                    await self._settle(max(self._switch_settle_sec, 0.35))
-                    retry_screen = await self._x11.capture_screen_png()
-                    retry_img, retry_valid = await asyncio.to_thread(_select_login_qr_png, retry_screen, target)
-                    if retry_valid:
-                        img_bytes = retry_img
                 still_relogin = state == "qr_ready" and target.get("kind") == "relogin_button"
+                img_b64 = ""
+                if state == "qr_ready" and not still_relogin:
+                    screen = await self._x11.capture_screen_png()
+                    img_bytes, crop_valid = await asyncio.to_thread(_select_login_qr_png, screen, target)
+                    if not crop_valid and self._switch_settle_sec > 0:
+                        await self._settle(max(self._switch_settle_sec, 0.35))
+                        retry_screen = await self._x11.capture_screen_png()
+                        retry_img, retry_valid = await asyncio.to_thread(_select_login_qr_png, retry_screen, target)
+                        if retry_valid:
+                            img_bytes = retry_img
+                    img_b64 = base64.b64encode(img_bytes).decode("ascii")
                 can_switch = bool(
                     target.get("switch_button") is not None or target.get("switch_account_center") is not None
                 )
@@ -1766,7 +1769,7 @@ class UIQueue:
                     "login_ui_kind": "relogin_prompt" if still_relogin else ("qr_code" if state == "qr_ready" else state),
                     "can_switch_account": can_switch,
                     "logout_reason": detect_logout_reason(root),
-                    "image_png_b64": base64.b64encode(img_bytes).decode("ascii"),
+                    "image_png_b64": img_b64,
                     "message": (
                         "Still on quick-login prompt; inspect desktop or retry Switch Account."
                         if still_relogin
@@ -1782,15 +1785,15 @@ class UIQueue:
                     is_done=lambda st, tgt: st != "qr_ready" or tgt.get("kind") != "relogin_button",
                     label=str(target.get("label") or "Log In"),
                 )
+                still_relogin = new_state == "qr_ready" and new_target.get("kind") == "relogin_button"
                 img_b64 = ""
-                if allow_qr:
+                if allow_qr and new_state == "qr_ready" and not still_relogin:
                     screen = await self._x11.capture_screen_png()
-                    if new_state in ("qr_ready", "confirm_wait") and new_root is not None:
+                    if new_root is not None:
                         img_bytes, _ = await asyncio.to_thread(_select_login_qr_png, screen, new_target)
                     else:
                         img_bytes = screen
                     img_b64 = base64.b64encode(img_bytes).decode("ascii")
-                still_relogin = new_state == "qr_ready" and new_target.get("kind") == "relogin_button"
                 can_switch = bool(
                     new_target.get("switch_button") is not None
                     or new_target.get("switch_account_center") is not None
@@ -1870,10 +1873,6 @@ class UIQueue:
                 "message": "Scan the QR code with WeChat on your phone to log in.",
             }
 
-        img_b64 = ""
-        if allow_qr:
-            screen = await self._x11.capture_screen_png()
-            img_b64 = base64.b64encode(screen).decode("ascii")
         return {
             "ok": True,
             "action": state,
@@ -1881,7 +1880,7 @@ class UIQueue:
             "login_ui_kind": state,
             "can_switch_account": state == "confirm_wait",
             "logout_reason": logout_reason,
-            "image_png_b64": img_b64,
+            "image_png_b64": "",
             "message": (
                 "Please confirm login on your phone."
                 if state == "confirm_wait"

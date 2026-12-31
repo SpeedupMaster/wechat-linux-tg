@@ -481,25 +481,30 @@ async def test_wechat_login_flow_buttons_screen_callback_and_no_initial_spam(tmp
         await flow.on_auth_changed({"login_state": "qr_ready"})
         assert bot.sent_messages == []
 
-        # 3. auth.changed(confirm_wait) updates the active QR message in-place!
+        # 3. auth.changed(confirm_wait) removes the stale QR photo and sends a clean text confirmation prompt!
         await flow.on_auth_changed({"login_state": "confirm_wait"})
-        assert len(bot.edited_messages) == 1
-        assert "确认" in bot.edited_messages[0]["text"]
+        deleted_after_confirm = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert first_msg_id in deleted_after_confirm
+        assert len(bot.sent_messages) == 1
+        confirm_msg_id = bot.sent_messages[0]["id"]
+        assert "确认" in bot.sent_messages[0]["text"]
 
         # 4. Clicking wxauth:screen sends full desktop screenshot!
         cb_res = await flow.handle_callback(
             f"{WX_AUTH_CALLBACK_PREFIX}screen",
             sender_id=42,
             chat_id=42,
-            msg_id=first_msg_id,
+            msg_id=confirm_msg_id,
         )
         assert cb_res["status"] == "screen_sent"
         assert len(bot.sent_files) == 2
+        screen_msg_id = bot.sent_files[-1]["id"]
 
-        # 5. Triggering /login again cleans up old stale QR message
+        # 5. Triggering /login again cleans up old confirmation prompt and desktop screenshot
         await flow.trigger_login(42)
         deleted_flat = [mid for _cid, mids in bot.deleted_messages for mid in mids]
-        assert first_msg_id in deleted_flat
+        assert confirm_msg_id in deleted_flat
+        assert screen_msg_id in deleted_flat
     finally:
         await flow.stop()
         await wechat.close()
@@ -753,26 +758,300 @@ async def test_tg_login_relogin_prompt_caption_and_switch_qr_callback(tmp_path: 
     flow = WeChatLoginFlow(wechat, bot, store)
 
     try:
-        # 1. Manual login while still on Log In card: caption must NOT say "请使用手机微信扫描上方二维码",
-        #    and buttons must include wxauth:switch_qr!
+        # 1. Manual login while still on Log In card (relogin_prompt): must NOT send an image,
+        #    must NOT say "请使用手机微信扫描上方二维码", and buttons must include wxauth:switch_qr!
         await flow.trigger_login(42)
-        assert len(bot.sent_files) == 1
-        first_file = bot.sent_files[0]
-        assert "扫描上方二维码" not in first_file["caption"]
-        assert f"{WX_AUTH_CALLBACK_PREFIX}switch_qr" in _extract_button_data(first_file.get("buttons"))
+        assert bot.sent_files == []
+        assert len(bot.sent_messages) == 1
+        first_msg = bot.sent_messages[0]
+        assert "扫描上方二维码" not in first_msg["text"]
+        assert f"{WX_AUTH_CALLBACK_PREFIX}switch_qr" in _extract_button_data(first_msg.get("buttons"))
 
-        # 2. Clicking wxauth:switch_qr calls /v1/auth/login with force_qr=True and renders QR caption!
+        # 2. Clicking wxauth:switch_qr deletes the text prompt, calls /v1/auth/login with force_qr=True,
+        #    and sends the QR image with QR caption!
         cb_res = await flow.handle_callback(
             f"{WX_AUTH_CALLBACK_PREFIX}switch_qr",
             sender_id=42,
             chat_id=42,
-            msg_id=first_file["id"],
+            msg_id=first_msg["id"],
         )
         assert cb_res["status"] == "switch_qr_triggered"
         assert login_requests[-1] == {"allow_qr": True, "force_qr": True}
-        assert len(bot.sent_files) == 2
-        assert "扫描上方二维码" in bot.sent_files[1]["caption"]
+        deleted_flat = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert first_msg["id"] in deleted_flat
+        assert len(bot.sent_files) == 1
+        assert "扫描上方二维码" in bot.sent_files[0]["caption"]
     finally:
         await flow.stop()
         await wechat.close()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Clean login UX: no images unless QR scan needed, text-only success, full notice cleanup
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_disconnect_relogin_confirm_wait_sends_no_image_and_cleans_up_on_online(tmp_path: Path) -> None:
+    desktop_png = _make_realistic_desktop_with_login_card(card_box=(0, 0, 280, 370))
+    img_b64 = base64.b64encode(desktop_png).decode("ascii")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/auth/login":
+            # Even if an older wechatd returns image_png_b64 for confirm_wait, tg_bridge must NOT send a photo!
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "action": "clicked_relogin",
+                    "login_state": "confirm_wait",
+                    "login_ui_kind": "confirm_wait",
+                    "can_switch_account": True,
+                    "image_png_b64": img_b64,
+                    "message": "Clicked 'Log In'; current state is confirm_wait.",
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    bot = _FakeBot()
+    store = Store(tmp_path / "clean_confirm.db")
+    store.owner = 42
+    store.set("self_wxid", "wxid_tc4mjbfe4jen22")
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    flow = WeChatLoginFlow(wechat, bot, store)
+
+    try:
+        # 1. Disconnect alert sent as text
+        await flow.on_auth_changed({"login_state": "offline"})
+        assert len(bot.sent_messages) == 1
+        disc_id = bot.sent_messages[0]["id"]
+
+        # 2. User clicks [重新登录微信] -> confirm_wait: must NOT send any image, edits disconnect text in-place
+        cb_res = await flow.handle_callback(
+            f"{WX_AUTH_CALLBACK_PREFIX}manual",
+            sender_id=42,
+            chat_id=42,
+            msg_id=disc_id,
+        )
+        assert cb_res["status"] == "manual_triggered"
+        assert bot.sent_files == []
+        assert len(bot.sent_messages) == 1
+        assert len(bot.edited_messages) == 1
+        assert bot.edited_messages[0]["msg_id"] == disc_id
+        assert "手机微信确认登录" in bot.edited_messages[0]["text"]
+
+        # 3. Login succeeds (first without profile metadata, then enriched) -> deletes disconnect/confirm notice,
+        #    sends one clean text-only success message (no photo!) and updates it in-place once nickname/wxid loads!
+        await flow.on_auth_changed({"login_state": "online"})
+        assert bot.sent_files == []
+        deleted_flat = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert disc_id in deleted_flat
+        assert len(bot.sent_messages) == 2
+        success_msg = bot.sent_messages[-1]
+        assert "微信登录成功" in success_msg["text"]
+        assert success_msg.get("buttons") is None
+
+        await flow.on_auth_changed(
+            {"login_state": "online", "wxid": "wxid_tc4mjbfe4jen22", "nickname": "淡淡定定有钱剩"}
+        )
+        assert len(bot.sent_messages) == 2
+        assert bot.edited_messages[-1]["msg_id"] == success_msg["id"]
+        assert "淡淡定定有钱剩 (wxid_tc4mjbfe4jen22)" in bot.edited_messages[-1]["text"]
+
+        # 4. Duplicate online event with same profile does not spam or edit again
+        edits_before = len(bot.edited_messages)
+        await flow.on_auth_changed(
+            {"login_state": "online", "wxid": "wxid_tc4mjbfe4jen22", "nickname": "淡淡定定有钱剩"}
+        )
+        assert len(bot.sent_messages) == 2
+        assert len(bot.edited_messages) == edits_before
+    finally:
+        await flow.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qr_login_cleans_up_disconnect_qr_and_screen_photos_with_text_only_success(tmp_path: Path) -> None:
+    desktop_png = _make_realistic_desktop_with_login_card(card_box=(0, 0, 280, 370))
+    qr_b64 = base64.b64encode(desktop_png).decode("ascii")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/auth/login":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "action": "qr_captured",
+                    "login_state": "qr_ready",
+                    "login_ui_kind": "qr_code",
+                    "can_switch_account": False,
+                    "image_png_b64": qr_b64,
+                    "message": "Scan QR",
+                },
+            )
+        if req.url.path == "/v1/auth/screen":
+            return httpx.Response(200, content=desktop_png, headers={"Content-Type": "image/png"})
+        return httpx.Response(200, json={"ok": True})
+
+    bot = _FakeBot()
+    store = Store(tmp_path / "clean_qr.db")
+    store.owner = 42
+    store.set("self_wxid", "wxid_me")
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    flow = WeChatLoginFlow(wechat, bot, store)
+
+    try:
+        await flow.on_auth_changed({"login_state": "offline"})
+        disc_id = bot.sent_messages[-1]["id"]
+
+        # User inspects desktop screenshot during disconnect
+        await flow.handle_callback(f"{WX_AUTH_CALLBACK_PREFIX}screen", sender_id=42, chat_id=42, msg_id=disc_id)
+        screen_id = bot.sent_files[-1]["id"]
+
+        # User clicks manual login -> QR is genuinely needed, so old disconnect + screen messages are deleted and QR sent
+        await flow.handle_callback(f"{WX_AUTH_CALLBACK_PREFIX}manual", sender_id=42, chat_id=42, msg_id=disc_id)
+        qr_id = bot.sent_files[-1]["id"]
+        deleted_so_far = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert disc_id in deleted_so_far
+        assert screen_id in deleted_so_far
+
+        # Login succeeds directly from QR photo -> QR photo MUST be deleted (never edited with photo left behind!),
+        # and a clean plain-text success message is sent.
+        bot.edited_messages.clear()
+        await flow.on_auth_changed({"login_state": "online", "wxid": "wxid_me", "nickname": "Alice"})
+        deleted_all = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert qr_id in deleted_all
+        assert bot.edited_messages == []
+        assert "微信登录成功" in bot.sent_messages[-1]["text"]
+        assert "Alice (wxid_me)" in bot.sent_messages[-1]["text"]
+    finally:
+        await flow.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_relogin_cleans_up_waiting_and_failure_notices_on_recovery(tmp_path: Path) -> None:
+    mode = "succeed"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/auth/login":
+            if mode == "succeed":
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "action": "already_online", "login_state": "online", "image_png_b64": ""},
+                )
+            return httpx.Response(
+                200,
+                json={"ok": True, "action": "qr_required", "login_state": "qr_ready", "image_png_b64": ""},
+            )
+        return httpx.Response(200, json={"ok": True, "login_state": "online"})
+
+    bot = _FakeBot()
+    store = Store(tmp_path / "clean_auto.db")
+    store.owner = 42
+    store.set("self_wxid", "wxid_me")
+    cfg = _make_config(tmp_path)
+    cfg.auto_relogin = True
+    cfg.auto_relogin_delay_min_sec = 0.01
+    cfg.auto_relogin_delay_max_sec = 0.02
+    cfg.auto_relogin_cooldown_sec = 0.0
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(handler))
+    flow = WeChatLoginFlow(wechat, bot, store, config=cfg)
+
+    try:
+        # Subcase A: auto-relogin succeeds -> deletes waiting notice and sends single text success
+        await flow.on_auth_changed({"login_state": "qr_ready", "logout_reason": "signed_out"})
+        wait_id = bot.sent_messages[-1]["id"]
+        assert flow._auto_task is not None
+        await asyncio.wait_for(flow._auto_task, timeout=2.0)
+        deleted_a = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert wait_id in deleted_a
+        assert "自动重新登录并恢复在线" in bot.sent_messages[-1]["text"]
+        assert bot.sent_files == []
+
+        # Subcase B: auto-relogin hits qr_required -> deletes waiting notice, posts failure notice;
+        # once user logs in later, failure notice is also deleted!
+        mode = "fail_qr"
+        await flow.on_auth_changed({"login_state": "qr_ready", "logout_reason": "signed_out"})
+        wait_id_2 = bot.sent_messages[-1]["id"]
+        assert flow._auto_task is not None
+        await asyncio.wait_for(flow._auto_task, timeout=2.0)
+        fail_id = bot.sent_messages[-1]["id"]
+        deleted_b1 = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert wait_id_2 in deleted_b1
+        assert "需要扫码登录" in bot.sent_messages[-1]["text"]
+
+        await flow.on_auth_changed({"login_state": "online", "wxid": "wxid_me", "nickname": "Owner"})
+        deleted_b2 = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert fail_id in deleted_b2
+        assert "微信登录成功" in bot.sent_messages[-1]["text"]
+        assert bot.sent_files == []
+    finally:
+        await flow.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_queue_trigger_login_action_skips_screenshot_for_confirm_wait_and_relogin_prompt() -> None:
+    desktop_png = _make_realistic_desktop_with_login_card(card_box=(0, 0, 280, 370))
+    relogin_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 280, 370),
+                children=[
+                    AtspiNode(role="label", name="淡淡定定有钱剩", bounds=(60, 140, 160, 28)),
+                    AtspiNode(role="push button", name="Log In", bounds=(40, 260, 200, 40), actions=["click"]),
+                    AtspiNode(role="label", name="Switch Account", bounds=(12, 320, 110, 24)),
+                ],
+            )
+        ],
+    )
+    confirm_tree = AtspiNode(
+        role="application",
+        name="wechat",
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 280, 370),
+                children=[
+                    AtspiNode(role="label", name="Confirm login on your mobile Weixin", bounds=(20, 180, 240, 40)),
+                    AtspiNode(role="push button", name="Cancel", bounds=(90, 290, 100, 34), actions=["click"]),
+                ],
+            )
+        ],
+    )
+
+    # Case 1: Clicking Log In moves to confirm_wait -> no screenshot captured or returned
+    atspi_1 = _FakeAtspi(relogin_tree)
+    atspi_1.on_click = lambda _n: setattr(atspi_1, "root", confirm_tree)
+    x11_1 = _FakeX11(desktop_png)
+    q1 = UIQueue(atspi=atspi_1, x11=x11_1, watcher=SimpleNamespace(), jitter=JitterConfig(enabled=False), switch_settle_sec=0.0)
+    res_1 = await q1.trigger_login_action(allow_qr=True)
+    assert res_1["login_state"] == "confirm_wait"
+    assert res_1["image_png_b64"] == ""
+    assert x11_1.capture_count == 0
+
+    # Case 2: Clicking Log In stays on relogin_prompt -> no screenshot captured or returned
+    atspi_2 = _FakeAtspi(relogin_tree)
+    x11_2 = _FakeX11(desktop_png)
+    q2 = UIQueue(atspi=atspi_2, x11=x11_2, watcher=SimpleNamespace(), jitter=JitterConfig(enabled=False), switch_settle_sec=0.0)
+    res_2 = await q2.trigger_login_action(allow_qr=True)
+    assert res_2["login_ui_kind"] == "relogin_prompt"
+    assert res_2["image_png_b64"] == ""
+    assert x11_2.capture_count == 0
+
+    # Case 3: Already on confirm_wait -> no screenshot captured or returned
+    atspi_3 = _FakeAtspi(confirm_tree)
+    x11_3 = _FakeX11(desktop_png)
+    q3 = UIQueue(atspi=atspi_3, x11=x11_3, watcher=SimpleNamespace(), jitter=JitterConfig(enabled=False), switch_settle_sec=0.0)
+    res_3 = await q3.trigger_login_action(allow_qr=True)
+    assert res_3["login_state"] == "confirm_wait"
+    assert res_3["image_png_b64"] == ""
+    assert x11_3.capture_count == 0

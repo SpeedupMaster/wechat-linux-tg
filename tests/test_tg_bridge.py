@@ -999,11 +999,13 @@ async def test_login_numpad_state_machine_and_wechat_qr(tmp_path: Path) -> None:
         assert res["login_state"] == "qr_ready"
         assert len(bot.sent_files) == 1
         assert wx_flow.active_qr_message is not None
+        qr_msg_id = bot.sent_files[0]["id"]
 
         await wx_flow.on_auth_changed({"login_state": "online", "wxid": "wxid_me", "nickname": "Alice"})
         assert wx_flow.active_qr_message is None
-        assert len(bot.edited_messages) == 1
-        assert "登录成功" in bot.edited_messages[0]["text"]
+        deleted_flat = [mid for _cid, mids in bot.deleted_messages for mid in mids]
+        assert qr_msg_id in deleted_flat
+        assert "登录成功" in bot.sent_messages[-1]["text"]
         assert store.get("self_wxid") == "wxid_me"
     finally:
         await wechat.close()
