@@ -16,6 +16,7 @@ from wechat_box.atspi_tree import (
     LinuxAtspiBackend,
     find_search_candidates,
     find_send_button,
+    find_visible_session_item,
     find_voice_button,
 )
 from wechat_box.db_watcher import DBWatcher
@@ -763,3 +764,260 @@ async def test_find_voice_button_ignores_chat_bubbles_supports_unnamed_qml_sibli
     assert res["ok"] is True
     assert res["local_id"] == 6
     assert ("click", (1135, 757)) in ops
+
+
+def test_find_visible_session_item_rejects_scrolled_out_and_search_occluded_rows() -> None:
+    """Chats rows scrolled above container/search bar (e.g. center (181, 48)) or occluded by search overlay must be skipped."""
+    search_entry = AtspiNode(
+        role="entry",
+        name="Search",
+        bounds=(61, 38, 220, 32),
+        states=frozenset({"enabled", "editable", "showing", "visible"}),
+    )
+    chats_list = AtspiNode(
+        role="list",
+        name="Chats",
+        bounds=(61, 81, 240, 718),
+        children=[
+            # Scrolled above Chats top (y=81): center is (181, 48), landing on the Search input bar!
+            AtspiNode(role="list item", name="宝子\n[语音]", bounds=(61, 16, 240, 64)),
+            # Partially clipped at top whose center (77) is still above Chats.y (81)
+            AtspiNode(role="list item", name="半截上沿", bounds=(61, 45, 240, 64)),
+            # Cleanly visible row inside Chats viewport: center (181, 113)
+            AtspiNode(role="list item", name="正常可见", bounds=(61, 81, 240, 64)),
+            # Scrolled below Chats bottom (y=799): center is (181, 802)
+            AtspiNode(role="list item", name="底部超界", bounds=(61, 770, 240, 64)),
+        ],
+    )
+    main_win = AtspiNode(
+        role="frame",
+        name="微信",
+        bounds=(0, 0, 1280, 800),
+        states=frozenset({"enabled", "active", "showing", "visible"}),
+        children=[
+            search_entry,
+            chats_list,
+            AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 578)),
+        ],
+    )
+    root = AtspiNode(role="application", name="wechat", bounds=(0, 0, 0, 0), children=[main_win])
+
+    assert find_visible_session_item(root, "宝子") is None
+    assert find_visible_session_item(root, "半截上沿") is None
+    assert find_visible_session_item(root, "底部超界") is None
+    visible_node = find_visible_session_item(root, "正常可见")
+    assert visible_node is not None
+    assert visible_node.center == (181, 113)
+
+    # Even when Chats container lacks bounds, search_box.bottom still guards against clicking (181, 48).
+    chats_no_bounds = AtspiNode(
+        role="list",
+        name="Chats",
+        bounds=(0, 0, 0, 0),
+        children=[
+            AtspiNode(role="list item", name="宝子", bounds=(61, 16, 240, 64)),
+            AtspiNode(role="list item", name="正常可见", bounds=(61, 81, 240, 64)),
+        ],
+    )
+    root_no_container_bounds = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 0, 0),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="微信",
+                bounds=(0, 0, 1280, 800),
+                states=frozenset({"enabled", "active", "showing", "visible"}),
+                children=[search_entry, chats_no_bounds],
+            )
+        ],
+    )
+    assert find_visible_session_item(root_no_container_bounds, "宝子") is None
+    assert find_visible_session_item(root_no_container_bounds, "正常可见") is not None
+
+    # When search overlay is open (Search focused / dropdown covering Chats), background Chats rows are occluded.
+    focused_search = AtspiNode(
+        role="entry",
+        name="Search",
+        text="bao",
+        bounds=(61, 38, 220, 32),
+        states=frozenset({"enabled", "editable", "focused", "showing", "visible"}),
+    )
+    search_dropdown = AtspiNode(
+        role="list",
+        name="Search Results",
+        bounds=(61, 70, 260, 220),
+        children=[
+            AtspiNode(role="label", name="Contacts", bounds=(61, 72, 260, 24)),
+            AtspiNode(role="list item", name="宝子", bounds=(61, 98, 260, 56)),
+        ],
+    )
+    occluded_root = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 0, 0),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="微信",
+                bounds=(0, 0, 1280, 800),
+                states=frozenset({"enabled", "active", "showing", "visible"}),
+                children=[focused_search, chats_list, search_dropdown],
+            )
+        ],
+    )
+    assert find_visible_session_item(occluded_root, "正常可见") is None
+
+
+async def test_scrolled_out_session_item_at_search_bar_coords_falls_back_to_ctrl_f_search() -> None:
+    """Reproduces production bug: scrolled-out '宝子' at (181, 48) with active_title=None must fall back to Ctrl+F."""
+    state: dict[str, Any] = {
+        "active_title": None,
+        "search_open": True,
+        "query": "bao",
+        "clip": "",
+        "sent": False,
+    }
+    ops: list[tuple[str, Any]] = []
+
+    def _build_root() -> AtspiNode:
+        search_states = (
+            frozenset({"enabled", "editable", "focused", "showing", "visible"})
+            if state["search_open"]
+            else frozenset({"enabled", "editable", "showing", "visible"})
+        )
+        extra_nodes: list[AtspiNode] = []
+        if state["search_open"] and state["query"]:
+            q_low = state["query"].strip().lower()
+            dropdown_children: list[AtspiNode] = []
+            if q_low in {"bao", "宝子", "bowie", "f-beeeeee"}:
+                dropdown_children.extend(
+                    [
+                        AtspiNode(role="label", name="Contacts", bounds=(61, 72, 260, 24)),
+                        AtspiNode(role="list item", name="宝子", text="宝子", bounds=(61, 98, 260, 56)),
+                    ]
+                )
+            extra_nodes.append(
+                AtspiNode(
+                    role="list",
+                    name="Search Results",
+                    bounds=(61, 70, 260, 220),
+                    children=dropdown_children,
+                )
+            )
+        if state["active_title"]:
+            extra_nodes.append(AtspiNode(role="label", name=state["active_title"], bounds=(317, 47, 160, 22)))
+
+        main_win = AtspiNode(
+            role="frame",
+            name="微信",
+            bounds=(0, 0, 1280, 800),
+            states=frozenset({"enabled", "active", "showing", "visible"}),
+            children=[
+                AtspiNode(
+                    role="entry",
+                    name="Search",
+                    text=state["query"],
+                    bounds=(61, 38, 220, 32),
+                    states=search_states,
+                ),
+                AtspiNode(
+                    role="list",
+                    name="Chats",
+                    bounds=(61, 81, 240, 718),
+                    children=[
+                        # Exact production bounds causing center=(181, 48)
+                        AtspiNode(role="list item", name="宝子", bounds=(61, 16, 240, 64)),
+                    ],
+                ),
+                AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 578)),
+                AtspiNode(
+                    role="text",
+                    name="Input",
+                    bounds=(320, 660, 920, 70),
+                    states=frozenset({"enabled", "editable", "showing", "visible"}),
+                ),
+                AtspiNode(role="push button", name="Send(S)", bounds=(1150, 740, 80, 34)),
+                *extra_nodes,
+            ],
+        )
+        return AtspiNode(role="application", name="wechat", bounds=(0, 0, 0, 0), children=[main_win])
+
+    class _FakeAtspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return _build_root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return _build_root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _SimX11:
+        async def set_clipboard_text(self, text: str) -> None:
+            state["clip"] = text
+            ops.append(("clip", text))
+
+        async def hotkey(self, *keys: str) -> None:
+            combo = "+".join(k.lower() for k in keys)
+            ops.append(("hotkey", combo))
+            if combo == "ctrl+f":
+                state["search_open"] = True
+            elif combo == "ctrl+v" and state["search_open"]:
+                state["query"] = state["clip"]
+
+        async def key_press(self, key: str) -> None:
+            ops.append(("key", key))
+            if key == "Return" and state["active_title"] == "宝子":
+                state["sent"] = True
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            _ = (button, clicks)
+            ops.append(("click", (x, y)))
+            # Clicking search candidate '宝子' at (61..321, 98..154) opens the chat and dismisses overlay
+            if state["search_open"] and 61 <= x <= 321 and 98 <= y <= 154:
+                state["active_title"] = "宝子"
+                state["search_open"] = False
+            elif 1150 <= x <= 1230 and 740 <= y <= 774 and state["active_title"] == "宝子":
+                state["sent"] = True
+
+    class _SimWatcher:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "wxid_baozi",
+                "search_term": "宝子",
+                "search_terms": ["宝子", "Bowie", "F-Beeeeee"],
+                "expected_titles": ["宝子", "Bowie", "F-Beeeeee"],
+                "unique_display_title": "宝子",
+                "unique_display_titles": ["宝子", "Bowie"],
+                "is_group": False,
+            }
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 10
+
+        async def wait_for_outbound_message(self, _tid: str, _after: int, *, timeout: float = 1.0) -> dict[str, Any] | None:
+            if state["sent"]:
+                return {"local_id": 11, "svr_id": "110011", "msg_uid": "wxid_baozi:11"}
+            await asyncio.sleep(min(0.02, timeout))
+            return None
+
+    q = UIQueue(
+        atspi=_FakeAtspi(),  # type: ignore[arg-type]
+        x11=_SimX11(),  # type: ignore[arg-type]
+        watcher=_SimWatcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.05,
+        strict_title_verify=True,
+        title_verify_retries=2,
+        title_verify_interval_ms=10.0,
+    )
+
+    res = await q.send_text("wxid_baozi", "你好")
+    assert res["ok"] is True
+    assert res["local_id"] == 11
+    # Must NEVER click the off-viewport Chats item at (181, 48)!
+    assert ("click", (181, 48)) not in ops
+    assert ("hotkey", "ctrl+f") in ops
+    assert ("click", (191, 126)) in ops

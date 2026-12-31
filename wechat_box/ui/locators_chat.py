@@ -1478,6 +1478,8 @@ def find_visible_session_item(
     clean = (unique_title or "").strip()
     if not clean:
         return None
+    if is_search_overlay_active(root):
+        return None
     norm_target = normalize_chat_title(clean) if allow_normalized else ""
     main_win = _resolve_main_workspace_frame(root)
     root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
@@ -1485,6 +1487,10 @@ def find_visible_session_item(
     root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
     root_bottom = main_win.bottom if main_win.has_bounds else (root.bottom if root.has_bounds else 800)
     min_right_x = _detect_chat_pane_min_x(main_win, root_x, root_w)
+    search_box = find_search_input(main_win)
+    min_safe_y = root_y + 40
+    if search_box is not None and search_box.has_bounds:
+        min_safe_y = max(min_safe_y, search_box.bottom + 2)
 
     matches: list[AtspiNode] = []
     seen_ids: set[int] = set()
@@ -1495,15 +1501,19 @@ def find_visible_session_item(
             continue
         if container.name.strip().lower() not in _CHATS_SESSION_LIST_NAMES:
             continue
+        c_min_x = max(root_x, container.x) if container.has_bounds else root_x
+        c_max_x = min(min_right_x, container.right) if container.has_bounds else min_right_x
+        c_min_y = max(min_safe_y, container.y) if container.has_bounds else min_safe_y
+        c_max_y = min(root_bottom, container.bottom) if container.has_bounds else root_bottom
         for item in container.iter_descendants(include_self=False):
             if id(item) in seen_ids or not item.is_visible or not item.has_bounds:
                 continue
             if item.role not in {"list item", "table cell", "tree item"}:
                 continue
             cx, cy = item.center
-            if cx < root_x or cx >= min_right_x:
+            if cx < c_min_x or cx >= c_max_x:
                 continue
-            if cy < root_y + 40 or cy >= root_bottom - 4:
+            if cy < c_min_y + 4 or cy >= c_max_y - 4:
                 continue
             raw = item.display_text
             if not raw:
