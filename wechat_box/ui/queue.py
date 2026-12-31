@@ -2595,13 +2595,23 @@ class UIQueue:
                 await asyncio.sleep(self._voice_post_roll_sec)
 
         async def _record_and_send_on_open_bar() -> bool:
-            rec_root = await self._get_workspace_root(
-                include_messages=False,
-                include_chats_list=False,
-                max_depth=48,
-            )
-            post_screen = await capture_fn() if callable(capture_fn) else None
-            finish_btn, _cancel_btn, bar_pts = await _detect_open_recording_bar(rec_root, post_screen)
+            max_detect_attempts = 3 if self._switch_settle_sec > 0 else 1
+            rec_root: AtspiNode | None = None
+            post_screen: bytes | None = None
+            finish_btn: AtspiNode | None = None
+            bar_pts: dict[str, tuple[int, int]] | None = None
+            for attempt in range(max_detect_attempts):
+                if attempt > 0:
+                    await self._settle(min(max(self._switch_settle_sec, 0.05), 0.10))
+                rec_root = await self._get_workspace_root(
+                    include_messages=False,
+                    include_chats_list=False,
+                    max_depth=48,
+                )
+                post_screen = await capture_fn() if callable(capture_fn) else None
+                finish_btn, _cancel_btn, bar_pts = await _detect_open_recording_bar(rec_root, post_screen)
+                if finish_btn is not None or bar_pts is not None:
+                    break
             if finish_btn is not None:
                 self._voice_click_to_record_learned = True
                 await _play_wav_with_rolls()
@@ -2623,6 +2633,22 @@ class UIQueue:
                 if bar_changed:
                     self._voice_click_to_record_learned = True
                     await _play_wav_with_rolls()
+                    # Re-detect the open recording bar after playback so a delayed QML render
+                    # still clicks the green `(↑)` send button instead of the pill body (`btn_coords`).
+                    end_root = await self._get_workspace_root(
+                        include_messages=False,
+                        include_chats_list=False,
+                        max_depth=48,
+                    )
+                    end_screen = await capture_fn() if callable(capture_fn) else None
+                    end_fin, _end_can, end_bar_pts = await _detect_open_recording_bar(end_root, end_screen)
+                    if end_fin is not None and await self._click_node_or_coords(end_fin):
+                        return True
+                    if end_bar_pts is not None:
+                        safe_send = await self._resolve_safe_node_or_point_coords(None, end_bar_pts["send"])
+                        if safe_send is not None:
+                            await self._x11.click(safe_send[0], safe_send[1])
+                            return True
                     await self._x11.click(btn_coords[0], btn_coords[1])
                     return True
             return False

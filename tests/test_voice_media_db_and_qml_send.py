@@ -1108,3 +1108,276 @@ async def test_qml_voice_recording_bar_icon_only_green_send_stale_cleanup_and_ti
     assert state["cancelled_count"] >= 1
 
 
+def _render_live_waveform_recording_bar_screenshot(
+    *,
+    width: int = 1280,
+    height: int = 1322,
+    dark_mode: bool = False,
+    tall_bars: bool = False,
+) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
+    """Render WeChat 4.1.13 active `[ (×)  [ .........  (↑) ] ]` recording bar with live green waveform dots/bars.
+
+    Geometry and RGB colors match the real Linux WeChat 4.1.13 active recording bar where the
+    rightmost green waveform dots sit ~124px left of the window right edge (inside `win_right - 140`).
+    """
+    bg_main = (25, 25, 25) if dark_mode else (250, 250, 250)
+    bg_composer = (30, 30, 30) if dark_mode else (250, 250, 250)
+    pill_fill = (52, 52, 54) if dark_mode else (238, 238, 240)
+    cancel_fill = (58, 58, 60) if dark_mode else (230, 230, 230)
+    glyph_dark = (210, 210, 210) if dark_mode else (70, 70, 70)
+    green_dot = (0, 195, 117)
+    green_send = (0, 195, 117)
+
+    img = Image.new("RGB", (width, height), bg_main)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 60, height - 1], fill=(46, 46, 46))
+    draw.rectangle([61, 0, 300, height - 1], fill=(38, 38, 38) if dark_mode else (235, 235, 235))
+    draw.rectangle([301, height - 142, width - 1, height - 1], fill=bg_composer)
+
+    cy = height - 42
+    # Pill `[ .........  (↑) ]`: width=250, height=42 -> x in [width-274, width-25]
+    px0, py0, px1, py1 = width - 274, cy - 21, width - 25, cy + 21
+    draw.rounded_rectangle([px0, py0, px1, py1], radius=21, fill=pill_fill)
+
+    # 8 live green waveform dots/bars inside the pill: rightmost dot at width-124 (inside win_right-140!)
+    dot_xs = [width - 178 + i * 7 + (i // 2) for i in range(8)]
+    bar_half_heights = [3, 6, 9, 5, 10, 7, 4, 8] if tall_bars else [1] * 8
+    for dx, hh in zip(dot_xs, bar_half_heights, strict=True):
+        draw.rectangle([dx, cy - hh, dx + 2, cy + hh], fill=green_dot)
+
+    # Circular green `(↑)` send button at right end of pill: 32x32 centered at (width-48, cy)
+    gx_c = width - 48
+    draw.ellipse([gx_c - 15, cy - 15, gx_c + 16, cy + 16], fill=green_send)
+    draw.line([(gx_c, cy + 7), (gx_c, cy - 7)], fill=(255, 255, 255), width=2)
+    draw.line([(gx_c - 5, cy - 2), (gx_c, cy - 7), (gx_c + 5, cy - 2)], fill=(255, 255, 255), width=2)
+
+    # Grey `(×)` Cancel circle 10px left of pill: 33x33 centered at (px0 - 26, cy)
+    cx_c = px0 - 26
+    draw.ellipse([cx_c - 16, cy - 16, cx_c + 16, cy + 16], fill=cancel_fill)
+    draw.line([(cx_c - 5, cy - 5), (cx_c + 5, cy + 5)], fill=glyph_dark, width=2)
+    draw.line([(cx_c - 5, cy + 5), (cx_c + 5, cy - 5)], fill=glyph_dark, width=2)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), (gx_c, cy), (cx_c, cy)
+
+
+def test_find_voice_recording_bar_pillow_with_live_green_waveform_dots_and_bars() -> None:
+    """`find_voice_recording_bar_pillow` must isolate circular green `(↑)` from live green waveform dots/bars
+    inside the active recording pill while still rejecting rectangular green `[Send(S)]` composer buttons.
+    """
+    from wechat_box.ui.pillow_fallback import find_voice_recording_bar_pillow
+
+    for dark_mode in (False, True):
+        for tall_bars in (False, True):
+            rec_png, expected_send, expected_cancel = _render_live_waveform_recording_bar_screenshot(
+                dark_mode=dark_mode,
+                tall_bars=tall_bars,
+            )
+            pts = find_voice_recording_bar_pillow(
+                rec_png,
+                input_bounds=(320, 1190, 920, 70),
+                window_bounds=(0, 0, 1280, 1322),
+            )
+            assert pts is not None, f"Failed for dark_mode={dark_mode}, tall_bars={tall_bars}"
+            assert abs(pts["send"][0] - expected_send[0]) <= 3
+            assert abs(pts["send"][1] - expected_send[1]) <= 3
+            assert abs(pts["cancel"][0] - expected_cancel[0]) <= 4
+            assert abs(pts["cancel"][1] - expected_cancel[1]) <= 3
+
+    # Negative check: normal composer with a rectangular green `[Send(S)]` button must NOT match
+    normal_png, _mic = _render_composer_screenshot(include_mic_button=True, dark_mode=False)
+    assert (
+        find_voice_recording_bar_pillow(
+            normal_png,
+            input_bounds=(320, 1190, 920, 70),
+            window_bounds=(0, 0, 1280, 1322),
+        )
+        is None
+    )
+
+
+async def test_qml_voice_send_with_live_green_waveform_bar_clicks_send_and_cancels_on_timeout(
+    tmp_path: Path,
+) -> None:
+    """Reproduces the live-recording bug where green waveform dots caused Pillow detection to return None,
+    making `send_voice` click `btn_coords` (pill body / dots) and fail to cancel on timeout (running to 60s).
+    """
+    wav_path = _write_wav(tmp_path / "tg_live_2s.wav", duration_sec=2.0)
+    normal_png, expected_mic_center = _render_composer_screenshot(include_mic_button=True)
+    rec_png, green_send_center, cancel_center = _render_live_waveform_recording_bar_screenshot()
+
+    # Partially transitioned frame (`[🎙️]` + `[Send(S)]` replaced by pill, `(↑)` not painted yet)
+    partial_img = Image.open(io.BytesIO(normal_png)).convert("RGB")
+    pdraw = ImageDraw.Draw(partial_img)
+    pdraw.rectangle(
+        [expected_mic_center[0] - 80, expected_mic_center[1] - 20, 1280 - 25, expected_mic_center[1] + 20],
+        fill=(238, 238, 240),
+    )
+    partial_buf = io.BytesIO()
+    partial_img.save(partial_buf, format="PNG")
+    partial_png = partial_buf.getvalue()
+
+    state: dict[str, Any] = {
+        "recording_bar": False,
+        "capture_calls_while_rec": 0,
+        "delay_first_rec_frame": False,
+        "play_calls_during_rec": 0,
+        "sent": False,
+        "simulate_db_failure": False,
+        "cancelled_count": 0,
+        "clicks": [],
+    }
+
+    def _build_root() -> AtspiNode:
+        # No AT-SPI mic/send nodes -> Pillow locates mic (`pre_screen` is set, exercising `bar_changed` path!)
+        return AtspiNode(
+            role="frame",
+            name="WeChat",
+            bounds=(0, 0, 1280, 1322),
+            states=frozenset({"enabled", "active", "showing", "visible"}),
+            children=[
+                AtspiNode(role="label", name="File Transfer", bounds=(320, 38, 180, 26)),
+                AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 1099)),
+                AtspiNode(
+                    role="text",
+                    name="Input",
+                    bounds=(320, 1190, 920, 70),
+                    states=frozenset({"enabled", "editable", "showing", "visible"}),
+                ),
+            ],
+        )
+
+    class _Atspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return _build_root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return _build_root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    down_xy: list[tuple[int, int]] = []
+
+    class _X11:
+        async def capture_screen_png(self) -> bytes:
+            if not state["recording_bar"]:
+                return normal_png
+            state["capture_calls_while_rec"] += 1
+            if state["delay_first_rec_frame"] and state["capture_calls_while_rec"] == 1:
+                return partial_png
+            return rec_png
+
+        async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+            _ = button
+            down_xy.append((x, y))
+
+        async def mouse_up(self, *, button: int = 1) -> None:
+            _ = button
+            if (
+                not state["recording_bar"]
+                and down_xy
+                and abs(down_xy[-1][0] - expected_mic_center[0]) <= 20
+                and abs(down_xy[-1][1] - expected_mic_center[1]) <= 16
+            ):
+                state["recording_bar"] = True
+
+        async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+            _ = (button, clicks)
+            state["clicks"].append((x, y))
+            if state["recording_bar"]:
+                if abs(x - cancel_center[0]) <= 15 and abs(y - cancel_center[1]) <= 15:
+                    state["recording_bar"] = False
+                    state["cancelled_count"] += 1
+                    return
+                if abs(x - green_send_center[0]) <= 15 and abs(y - green_send_center[1]) <= 15:
+                    if not state["simulate_db_failure"] and state["play_calls_during_rec"] > 0:
+                        state["recording_bar"] = False
+                        state["sent"] = True
+                    return
+
+    class _Watcher:
+        def resolve_contact_target(self, _tid: str) -> dict[str, Any]:
+            return {
+                "thread_id": "filehelper",
+                "search_term": "File Transfer",
+                "expected_titles": ["文件传输助手", "File Transfer"],
+                "is_group": False,
+            }
+
+        def get_max_local_id(self, _tid: str) -> int:
+            return 80
+
+        async def wait_for_outbound_message(self, _tid: str, _after: int, *, timeout: float = 1.0) -> dict[str, Any] | None:
+            if state["sent"]:
+                return {"local_id": 81, "svr_id": "990081", "msg_uid": "filehelper:81"}
+            await asyncio.sleep(min(0.02, timeout))
+            return None
+
+    class _Player:
+        def is_available(self) -> bool:
+            return True
+
+        async def play_wav(self, _path: Path) -> None:
+            if state["recording_bar"]:
+                state["play_calls_during_rec"] += 1
+
+    q = UIQueue(
+        atspi=_Atspi(),  # type: ignore[arg-type]
+        x11=_X11(),  # type: ignore[arg-type]
+        watcher=_Watcher(),
+        audio_player=_Player(),
+        jitter=JitterConfig(enabled=False),
+        db_confirm_timeout=0.15,
+        switch_settle_sec=0.0,
+        voice_pre_roll_sec=0.0,
+        voice_post_roll_sec=0.0,
+    )
+
+    # 1) Normal live recording bar with green waveform dots: clicks green `(↑)` send button, NOT mic/dots!
+    res = await q.send_voice("filehelper", wav_path)
+    assert res["ok"] is True
+    assert state["recording_bar"] is False
+    assert state["play_calls_during_rec"] == 1
+    assert any(abs(x - green_send_center[0]) <= 5 and abs(y - green_send_center[1]) <= 5 for x, y in state["clicks"])
+
+    # 2) Delayed recording-bar render (`bar_changed` triggered on partial frame): re-detects `(↑)` after WAV!
+    state.update(
+        {
+            "recording_bar": False,
+            "capture_calls_while_rec": 0,
+            "delay_first_rec_frame": True,
+            "play_calls_during_rec": 0,
+            "sent": False,
+            "simulate_db_failure": False,
+            "cancelled_count": 0,
+            "clicks": [],
+        }
+    )
+    res2 = await q.send_voice("filehelper", wav_path)
+    assert res2["ok"] is True
+    assert state["recording_bar"] is False
+    assert state["play_calls_during_rec"] == 1
+
+    # 3) On DB timeout while live green-waveform recording bar is open, clicks `(×)` Cancel to stop recording!
+    state.update(
+        {
+            "recording_bar": False,
+            "capture_calls_while_rec": 0,
+            "delay_first_rec_frame": False,
+            "play_calls_during_rec": 0,
+            "sent": False,
+            "simulate_db_failure": True,
+            "cancelled_count": 0,
+            "clicks": [],
+        }
+    )
+    with pytest.raises(UIQueueError) as exc_to:
+        await q.send_voice("filehelper", wav_path)
+    assert exc_to.value.code == "db_confirm_timeout"
+    assert state["recording_bar"] is False
+    assert state["cancelled_count"] >= 1
+
+
+

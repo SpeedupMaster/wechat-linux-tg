@@ -1388,8 +1388,8 @@ def find_voice_recording_bar_pillow(
         ix, iy, _iw, ih = input_bounds
         below_space = win_bottom - (iy + ih)
         if below_space >= 28:
-            bar_y0 = max(0, iy + ih - 8)
-            bar_y1 = min(h, min(win_bottom - 2, iy + ih + 72))
+            bar_y0 = max(0, min(iy + ih - 8, win_bottom - 76))
+            bar_y1 = min(h, win_bottom - 2)
         else:
             bar_y0 = max(0, max(iy + ih // 3, win_bottom - 72))
             bar_y1 = min(h, win_bottom - 2)
@@ -1404,39 +1404,65 @@ def find_voice_recording_bar_pillow(
     if green_scan_x1 - green_scan_x0 < 24 or bar_y1 - bar_y0 < 20:
         return None
 
-    gx0, gy0, gx1, gy1 = w, h, -1, -1
-    green_count = 0
-    for y in range(bar_y0, bar_y1):
-        row_off = y * w * 3
-        for x in range(green_scan_x0, green_scan_x1):
-            idx = row_off + x * 3
+    # Cluster green pixels by contiguous X-column runs (gap <= 3px) so live green waveform
+    # dots/bars (`.........`) inside the active recording pill never merge into the circular `(↑)` button.
+    green_cols: list[tuple[int, int, int, int]] = []  # (x, min_y, max_y, count)
+    for x in range(green_scan_x0, green_scan_x1):
+        col_min_y = bar_y1
+        col_max_y = bar_y0 - 1
+        col_hits = 0
+        for y in range(bar_y0, bar_y1):
+            idx = (y * w + x) * 3
             r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
             if g >= 155 and r <= 95 and b <= 145 and (g - r) >= 90 and (g - b) >= 45:
-                green_count += 1
-                if x < gx0:
-                    gx0 = x
-                if x > gx1:
-                    gx1 = x
-                if y < gy0:
-                    gy0 = y
-                if y > gy1:
-                    gy1 = y
+                col_hits += 1
+                if y < col_min_y:
+                    col_min_y = y
+                if y > col_max_y:
+                    col_max_y = y
+        if col_hits > 0:
+            green_cols.append((x, col_min_y, col_max_y, col_hits))
 
-    if green_count < 140 or gx1 < gx0 or gy1 < gy0:
+    if not green_cols:
         return None
 
-    gw = gx1 - gx0 + 1
-    gh = gy1 - gy0 + 1
+    green_clusters: list[tuple[int, int, int, int, int]] = []  # (x0, y0, x1, y1, count)
+    c_x0, c_y0, c_y1, c_cnt = green_cols[0][0], green_cols[0][1], green_cols[0][2], green_cols[0][3]
+    c_x1 = c_x0
+    for x, min_y, max_y, hits in green_cols[1:]:
+        if x - c_x1 <= 3:
+            c_x1 = x
+            if min_y < c_y0:
+                c_y0 = min_y
+            if max_y > c_y1:
+                c_y1 = max_y
+            c_cnt += hits
+        else:
+            green_clusters.append((c_x0, c_y0, c_x1, c_y1, c_cnt))
+            c_x0, c_y0, c_x1, c_y1, c_cnt = x, min_y, x, max_y, hits
+    green_clusters.append((c_x0, c_y0, c_x1, c_y1, c_cnt))
+
     # Must be a round circle (~24..44px), NOT the wide rectangular Send(S) pill (~84x34px)
-    if not (18 <= gw <= 48 and 18 <= gh <= 48 and abs(gw - gh) <= 12):
+    # and NOT the tiny animated green waveform dots/bars to the left.
+    circular_greens = [
+        cluster
+        for cluster in green_clusters
+        if cluster[4] >= 140
+        and 18 <= (cluster[2] - cluster[0] + 1) <= 48
+        and 18 <= (cluster[3] - cluster[1] + 1) <= 48
+        and abs((cluster[2] - cluster[0] + 1) - (cluster[3] - cluster[1] + 1)) <= 12
+    ]
+    if not circular_greens:
         return None
 
+    # Prefer the rightmost circular green `(↑)` send button
+    gx0, gy0, gx1, gy1, _green_count = max(circular_greens, key=lambda c: (c[2], c[4]))
     send_cx = (gx0 + gx1) // 2
     send_cy = (gy0 + gy1) // 2
 
     # Estimate flat composer background to the left of the recording bar (or just above it on narrow crops)
-    left_bg_x0 = max(min_bar_x, gx0 - 380)
-    left_bg_x1 = max(left_bg_x0 + 1, gx0 - 250)
+    left_bg_x0 = max(min_bar_x, gx0 - 420)
+    left_bg_x1 = max(left_bg_x0 + 1, gx0 - 285)
     if left_bg_x1 - left_bg_x0 >= 32:
         bg_box = (left_bg_x0, max(0, gy0 - 6), left_bg_x1, min(h, gy1 + 6))
     else:
@@ -1447,7 +1473,7 @@ def find_voice_recording_bar_pillow(
 
     band_y0 = max(0, gy0 - 6)
     band_y1 = min(h, gy1 + 7)
-    pill_scan_x0 = max(min_bar_x, gx0 - 310)
+    pill_scan_x0 = max(min_bar_x, gx0 - 340)
     pill_scan_x1 = min(w, gx1 + 10)
     active_cols: list[int] = []
     for x in range(pill_scan_x0, pill_scan_x1):
