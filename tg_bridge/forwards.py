@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from telethon import Button, types, utils
 
+from . import stickers as _stickers_mod
 from .cards import render_chat_history_card
 from .client import TargetMismatchError, WeChatdError
 from .emojis import convert_wechat_emojis
@@ -399,6 +400,7 @@ class ForwardEntry:
     tg_voice_duration: float = 0.0
     tg_location: tuple[float, float, str] | tuple[float, float, str, str] | None = None
     download_fn: Callable[[], Awaitable[bytes]] | None = None
+    sticker_thumb_fn: Callable[[], Awaitable[bytes | None]] | None = None
 
 
 @dataclass
@@ -575,11 +577,35 @@ class ForwardAggregator:
             text_hash=store.normalize_fwd_text_hash(entry.raw_text),
         )
 
-    async def _prepare_sticker_bytes(self, raw: bytes, mime: str) -> tuple[bytes, str, str]:
+    async def _prepare_sticker_bytes(
+        self,
+        raw: bytes,
+        mime: str,
+        *,
+        sticker_thumb_fn: Callable[[], Awaitable[bytes | None]] | None = None,
+    ) -> tuple[bytes, str, str]:
         if raw[:4] == b"wxgf" or "wxgf" in (mime or "").lower():
             with contextlib.suppress(MediaConversionError):
                 raw, mime = await wxgf_to_sticker(raw, ffmpeg_bin=self.core.ffmpeg_bin)
-        return await tg_sticker_to_png_or_gif(raw, mime or "image/webp", ffmpeg_bin=self.core.ffmpeg_bin)
+        sticker_cache = getattr(self.core, "sticker_cache", None)
+        try:
+            return await tg_sticker_to_png_or_gif(
+                raw,
+                mime or "image/webp",
+                ffmpeg_bin=self.core.ffmpeg_bin,
+                cache=sticker_cache,
+            )
+        except MediaConversionError:
+            if sticker_thumb_fn is not None:
+                thumb_bytes = await sticker_thumb_fn()
+                if thumb_bytes:
+                    return await tg_sticker_to_png_or_gif(
+                        thumb_bytes,
+                        "image/webp",
+                        ffmpeg_bin=self.core.ffmpeg_bin,
+                        cache=sticker_cache,
+                    )
+            raise
 
     async def _resolve_item(
         self,
@@ -733,6 +759,45 @@ class ForwardAggregator:
                 "wcdb_item": None,
             }
 
+        if entry.tg_media_kind == "gif" and entry.download_fn is not None:
+            raw_gif: bytes | None = None
+            with contextlib.suppress(Exception):
+                raw_gif = await entry.download_fn()
+            if raw_gif:
+                eff_mime = (entry.tg_media_mime or "video/mp4").split(";", 1)[0].strip().lower()
+                conv_g = await _stickers_mod.gif_to_wechat_sticker(
+                    raw_gif,
+                    eff_mime,
+                    cache=getattr(self.core, "sticker_cache", None),
+                    ffmpeg_bin=self.core.ffmpeg_bin,
+                )
+                if not isinstance(conv_g, str):
+                    _, g_bytes = conv_g
+                    g_mime, g_name = _stickers_mod.wechat_sticker_media_info(g_bytes)
+                    g_kind = "image" if g_mime == "image/png" else "sticker"
+                    return {
+                        "entry": entry,
+                        "src_thread": src_thread,
+                        "sender": sender,
+                        "ts": fwd_ts,
+                        "kind": "media",
+                        "text": clean_text.strip(),
+                        "media": {"data": g_bytes, "filename": g_name, "kind": g_kind},
+                        "wcdb_item": None,
+                    }
+                fb_kind = "file" if eff_mime == "image/gif" else "video"
+                fb_name = entry.tg_media_filename or ("animation.gif" if fb_kind == "file" else "video.mp4")
+                return {
+                    "entry": entry,
+                    "src_thread": src_thread,
+                    "sender": sender,
+                    "ts": fwd_ts,
+                    "kind": "media",
+                    "text": clean_text.strip(),
+                    "media": {"data": raw_gif, "filename": fb_name, "kind": fb_kind},
+                    "wcdb_item": None,
+                }
+
         if entry.tg_media_kind in ("photo", "video", "document") and entry.download_fn is not None:
             raw_dl: bytes | None = None
             with contextlib.suppress(Exception):
@@ -761,7 +826,11 @@ class ForwardAggregator:
                 raw_stk2 = await entry.download_fn()
             if raw_stk2:
                 with contextlib.suppress(Exception):
-                    c_bytes, c_name, c_kind = await self._prepare_sticker_bytes(raw_stk2, entry.tg_media_mime)
+                    c_bytes, c_name, c_kind = await self._prepare_sticker_bytes(
+                        raw_stk2,
+                        entry.tg_media_mime,
+                        sticker_thumb_fn=entry.sticker_thumb_fn,
+                    )
                     return {
                         "entry": entry,
                         "src_thread": src_thread,

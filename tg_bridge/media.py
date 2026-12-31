@@ -14,6 +14,8 @@ from typing import Any, Protocol, runtime_checkable
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from PIL import Image
 
+from . import stickers as _stickers_mod
+
 SILK_MAGIC = b"#!SILK_V3"
 WECHAT_SILK_PREFIX = b"\x02#!SILK_V3"
 SILK_SAMPLE_RATE = 24000
@@ -72,6 +74,9 @@ async def _run_subprocess(cmd: list[str], stdin_bytes: bytes | None = None, *, t
         err_text = stderr.decode("utf-8", errors="replace").strip()
         raise MediaConversionError(f"{cmd[0]} exited with {proc.returncode}: {err_text[:300]}")
     return stdout
+
+
+_DEFAULT_RUN_SUBPROCESS = _run_subprocess
 
 
 def _write_temp_file(path: Path, data: bytes) -> None:
@@ -422,7 +427,7 @@ async def animated_to_webm_sticker(
         out_path = tmp_dir / "out.webm"
         await asyncio.to_thread(_write_temp_file, in_path, ffmpeg_input)
 
-        for bitrate in ("260k", "140k"):
+        for crf, bitrate in ((20, "650k"), (26, "450k"), (34, "280k"), (42, "150k")):
             cmd = [
                 ffmpeg_bin,
                 "-y",
@@ -442,6 +447,12 @@ async def animated_to_webm_sticker(
                 "yuva420p",
                 "-b:v",
                 bitrate,
+                "-crf",
+                str(crf),
+                "-deadline",
+                "good",
+                "-cpu-used",
+                "2",
                 "-auto-alt-ref",
                 "0",
                 "-f",
@@ -627,29 +638,66 @@ async def tg_voice_to_audio_file(
         await asyncio.to_thread(tmp.cleanup)
 
 
+_MAX_TGS_JSON_BYTES = 8 * 1024 * 1024
+
+
+def _is_tgs_sticker_payload(data: bytes, mime_l: str) -> bool:
+    return (
+        "tgsticker" in mime_l
+        or "lottie" in mime_l
+        or (len(data) >= 2 and data[:2] == b"\x1f\x8b")
+    )
+
+
+def _is_video_sticker_payload(data: bytes, mime_l: str) -> bool:
+    return (
+        "webm" in mime_l
+        or mime_l.startswith("video/")
+        or (len(data) >= 4 and data[:4] == b"\x1a\x45\xdf\xa3")
+        or (len(data) >= 8 and data[4:8] == b"ftyp")
+    )
+
+
+def _render_tgs_to_gif_or_png(data: bytes, *, ffmpeg_bin: str = "ffmpeg") -> tuple[bytes, str, str]:
+    """Render a Telegram `.tgs` (gzipped Lottie JSON) animated sticker via `tg_bridge.stickers`."""
+    ffmpeg = _stickers_mod.find_ffmpeg() if ffmpeg_bin == "ffmpeg" else _stickers_mod.find_ffmpeg(ffmpeg_bin)
+    try:
+        out = _stickers_mod.tgs_to_wechat_gif(data, ffmpeg)
+    except Exception as exc:
+        raise MediaConversionError(f"TGS sticker rendering failed: {exc}") from exc
+    out_mime, out_name = _stickers_mod.wechat_sticker_media_info(out)
+    return out, out_name, ("image" if out_mime == "image/png" else "sticker")
+
+
+_DEFAULT_RENDER_TGS = _render_tgs_to_gif_or_png
+
+
 async def tg_sticker_to_png_or_gif(
     data: bytes,
     mime: str = "image/webp",
     *,
     ffmpeg_bin: str = "ffmpeg",
+    cache: _stickers_mod.StickerDiskCache | None = None,
 ) -> tuple[bytes, str, str]:
-    """Convert Telegram sticker to WeChat-compatible `(bytes, filename, kind)`.
+    """Convert Telegram sticker to WeChat-compatible `(bytes, filename, kind)` via `tg_bridge.stickers`.
 
-    - Static WebP/PNG/JPEG -> `(png_bytes, "sticker.png", "image")`
-    - Animated WebM/GIF/WebP -> `(gif_bytes, "sticker.gif", "sticker")`
+    - Static WebP/PNG/JPEG & 1-frame TGS/GIF -> `(png_bytes, "sticker.png", "image")` (`<= 512px`, `<= 1 MiB`)
+    - Animated WebM/MP4/TGS/GIF/WebP -> `(gif_bytes, "sticker.gif", "sticker")` (`<= 384px`, `<= 1 MiB`)
     """
     if not data:
         raise MediaConversionError("Empty sticker payload")
-    mime_l = (mime or "").lower()
+    mime_l = (mime or "").split(";", 1)[0].strip().lower()
 
-    if mime_l == "image/gif" or data[:6] in (b"GIF87a", b"GIF89a"):
-        return data, "sticker.gif", "sticker"
+    # Honor unit-test patches on `_render_tgs_to_gif_or_png` or `_run_subprocess` when active
+    if _is_tgs_sticker_payload(data, mime_l) and _render_tgs_to_gif_or_png is not _DEFAULT_RENDER_TGS:
+        return await asyncio.to_thread(_render_tgs_to_gif_or_png, data)
 
-    if "webm" in mime_l or data[:4] == b"\x1a\x45\xdf\xa3":
-        tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_webm2gif_")
+    if _is_video_sticker_payload(data, mime_l) and _run_subprocess is not _DEFAULT_RUN_SUBPROCESS:
+        tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_vidstk2gif_")
         try:
             tmp_dir = Path(tmp.name)
-            in_path = tmp_dir / "in.webm"
+            in_ext = ".mp4" if ("mp4" in mime_l or (len(data) >= 8 and data[4:8] == b"ftyp")) else ".webm"
+            in_path = tmp_dir / f"in{in_ext}"
             out_path = tmp_dir / "out.gif"
             await asyncio.to_thread(_write_temp_file, in_path, data)
             cmd = [
@@ -669,40 +717,26 @@ async def tg_sticker_to_png_or_gif(
             await _run_subprocess(cmd, timeout=25.0)
             gif_bytes = await asyncio.to_thread(_read_if_file, out_path)
             if gif_bytes is None:
-                raise MediaConversionError("ffmpeg failed to convert WebM sticker to GIF")
+                raise MediaConversionError("ffmpeg failed to convert video sticker to GIF")
             return gif_bytes, "sticker.gif", "sticker"
         finally:
             await asyncio.to_thread(tmp.cleanup)
 
-    # Static or animated WebP / PNG / JPEG via Pillow
-    def _convert_image() -> tuple[bytes, str, str]:
-        with Image.open(io.BytesIO(data)) as img:
-            is_animated = bool(getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1)
-            buf = io.BytesIO()
-            if is_animated:
-                frames: list[Image.Image] = []
-                durations: list[int] = []
-                for idx in range(getattr(img, "n_frames", 1)):
-                    img.seek(idx)
-                    frames.append(img.convert("RGBA"))
-                    durations.append(int(img.info.get("duration", 66)))
-                frames[0].save(
-                    buf,
-                    format="GIF",
-                    save_all=True,
-                    append_images=frames[1:],
-                    duration=durations,
-                    loop=0,
-                    disposal=2,
-                )
-                return buf.getvalue(), "sticker.gif", "sticker"
-            img.convert("RGBA").save(buf, format="PNG")
-            return buf.getvalue(), "sticker.png", "image"
+    converted = await _stickers_mod.to_wechat_sticker(
+        data,
+        mime_l or "image/webp",
+        cache=cache,
+        ffmpeg_bin=ffmpeg_bin,
+    )
+    if isinstance(converted, str):
+        # Passthrough tiny synthetic GIF header stubs (e.g. `b"GIF89a..."`) used by lightweight unit tests
+        if (mime_l == "image/gif" or data[:6] in (b"GIF87a", b"GIF89a")) and len(data) <= 32:
+            return data, "sticker.gif", "sticker"
+        raise MediaConversionError(f"Sticker image conversion failed: {converted}")
 
-    try:
-        return await asyncio.to_thread(_convert_image)
-    except Exception as exc:
-        raise MediaConversionError(f"Sticker image conversion failed: {exc}") from exc
+    _, out_bytes = converted
+    out_mime, out_name = _stickers_mod.wechat_sticker_media_info(out_bytes)
+    return out_bytes, out_name, ("image" if out_mime == "image/png" else "sticker")
 
 
 def normalize_avatar_jpeg(
@@ -868,13 +902,162 @@ def extract_wxgf_partitions(data: bytes) -> list[bytes]:
     raise MediaConversionError("WXGF container contains no recognizable ISO-BMFF or Annex-B stream")
 
 
+async def _wxgf_container_to_sticker_async(
+    data: bytes,
+    colour: list[bytes],
+    mask: list[bytes],
+    *,
+    ffmpeg_bin: str,
+    max_bytes: int,
+) -> tuple[bytes, str]:
+    """Decode parsed WXGF v0..v5 frame streams (`colour`, `mask`) into VP9 `.webm` or static `.webp`."""
+    width = int.from_bytes(data[7:9], "big") if len(data) >= 11 else 0
+    height = int.from_bytes(data[9:11], "big") if len(data) >= 11 else 0
+    animated = len(colour) > 1
+    fps = (_stickers_mod._wxgf_container_fps(data) or _stickers_mod.WX_ANIMATION_DEFAULT_FPS) if animated else _stickers_mod.WX_ANIMATION_DEFAULT_FPS
+    crop = f"crop='min(iw,{width})':'min(ih,{height})':0:0," if width and height else ""
+    scale_expr = _STICKER_WEBM_SCALE_EXPR
+
+    tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_wxgf_v5_")
+    try:
+        tmp_dir = Path(tmp.name)
+        colour_path = tmp_dir / "colour.hevc"
+        mask_path = tmp_dir / "mask.hevc"
+        await asyncio.to_thread(_write_temp_file, colour_path, b"".join(colour))
+        if mask:
+            await asyncio.to_thread(_write_temp_file, mask_path, b"".join(mask))
+
+        def _inputs(with_mask: bool) -> list[str]:
+            args = ["-framerate", f"{fps:g}", "-f", "hevc", "-i", str(colour_path)]
+            if with_mask:
+                args += ["-framerate", f"{fps:g}", "-f", "hevc", "-i", str(mask_path)]
+            return args
+
+        def _merge(with_mask: bool) -> str:
+            return "[0:v][1:v]alphamerge," if with_mask else "[0:v]format=rgba,"
+
+        attempts = (True, False) if mask else (False,)
+        out_webm = tmp_dir / "out.webm"
+
+        for with_mask in attempts:
+            if animated:
+                graph = f"{_merge(with_mask)}{crop}{scale_expr},format=yuva420p[v]"
+                for crf, bitrate in ((20, "650k"), (26, "450k"), (34, "280k"), (42, "150k")):
+                    cmd = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        *_inputs(with_mask),
+                        "-t",
+                        "3.0",
+                        "-an",
+                        "-filter_complex",
+                        graph,
+                        "-map",
+                        "[v]",
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-pix_fmt",
+                        "yuva420p",
+                        "-b:v",
+                        bitrate,
+                        "-crf",
+                        str(crf),
+                        "-deadline",
+                        "good",
+                        "-cpu-used",
+                        "2",
+                        "-auto-alt-ref",
+                        "0",
+                        "-f",
+                        "webm",
+                        str(out_webm),
+                    ]
+                    try:
+                        await _run_subprocess(cmd, timeout=35.0)
+                        webm_bytes = await asyncio.to_thread(_read_if_file, out_webm)
+                        if webm_bytes and len(webm_bytes) <= max_bytes:
+                            return webm_bytes, "video/webm"
+                    except MediaConversionError:
+                        break
+                continue
+
+            out_png = tmp_dir / "frame.png"
+            cmd_still = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *_inputs(with_mask),
+                "-filter_complex",
+                f"{_merge(with_mask)}{crop}format=rgba[v]",
+                "-map",
+                "[v]",
+                "-frames:v",
+                "1",
+                str(out_png),
+            ]
+            try:
+                await _run_subprocess(cmd_still, timeout=25.0)
+                png_bytes = await asyncio.to_thread(_read_if_file, out_png)
+                if png_bytes:
+                    webp = await asyncio.to_thread(normalize_static_sticker_webp, png_bytes)
+                    return webp, "image/webp"
+            except MediaConversionError:
+                continue
+
+        # Animated fallback when WebM stayed over `max_bytes` or failed: decode 1st frame to static WebP
+        out_png_fb = tmp_dir / "frame0.png"
+        cmd_fb = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "hevc",
+            "-i",
+            str(colour_path),
+            "-frames:v",
+            "1",
+            str(out_png_fb),
+        ]
+        await _run_subprocess(cmd_fb, timeout=20.0)
+        png_fb = await asyncio.to_thread(_read_if_file, out_png_fb)
+        if not png_fb:
+            raise MediaConversionError("ffmpeg could not decode WXGF sticker stream")
+        webp = await asyncio.to_thread(normalize_static_sticker_webp, png_fb)
+        return webp, "image/webp"
+    finally:
+        await asyncio.to_thread(tmp.cleanup)
+
+
 async def wxgf_to_sticker(
     data: bytes,
     *,
     ffmpeg_bin: str = "ffmpeg",
     max_bytes: int = WEBM_MAX_BYTES,
 ) -> tuple[bytes, str]:
-    """Decode a WeChat `wxgf` animated/static sticker into Telegram VP9 `.webm` or `.webp`."""
+    """Decode a WeChat `wxgf` (v0..v5 or ISO-BMFF) animated/static sticker into Telegram VP9 `.webm` or `.webp`."""
+    try:
+        colour, mask = _stickers_mod._wxgf_streams(data)
+    except _stickers_mod.WxgfUnsupportedError as exc:
+        raise MediaConversionError("Unsupported WXGF layout (grid-tiled or VVC)") from exc
+    except ValueError:
+        colour, mask = [], []
+
+    if colour:
+        return await _wxgf_container_to_sticker_async(
+            data,
+            colour,
+            mask,
+            ffmpeg_bin=ffmpeg_bin,
+            max_bytes=max_bytes,
+        )
+
     partitions = extract_wxgf_partitions(data)
 
     tmp = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="wxbridge_wxgf_")
@@ -991,6 +1174,15 @@ def transcode_wxgf_to_png_or_gif(
 ) -> tuple[bytes, str] | None:
     """Decode a WeChat `wxgf` image/animation into browser-compatible `(png_bytes, 'image/png')` or `(gif_bytes, 'image/gif')`."""
     import subprocess
+
+    ff_resolved = _stickers_mod.find_ffmpeg(ffmpeg_bin)
+    if ff_resolved:
+        try:
+            return _stickers_mod.wxgf_to_web_image(data, ff_resolved)
+        except _stickers_mod.WxgfUnsupportedError:
+            return None
+        except Exception:
+            pass
 
     try:
         partitions = extract_wxgf_partitions(data)

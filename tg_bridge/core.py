@@ -53,6 +53,7 @@ from .routing import (
 )
 from .social import SocialLinkFetcher
 from .sticker_packs import StickerPackManager
+from .stickers import StickerDiskCache, set_default_reverse_sticker_cache
 from .store import Store
 from .user_cards import UserCardsMixin
 from .utils.cache import BoundedLRUCache
@@ -187,6 +188,8 @@ class BridgeCore(
         self.commands = CommandRouter(self)
         self.moments = MomentsService(self)
         self.forwards = ForwardAggregator(self)
+        self.sticker_cache = StickerDiskCache(config.data_dir / "sticker_cache")
+        set_default_reverse_sticker_cache(self.sticker_cache)
         self.sticker_packs = sticker_pack_manager or StickerPackManager(
             store,
             bot_token=config.tg_bot_token,

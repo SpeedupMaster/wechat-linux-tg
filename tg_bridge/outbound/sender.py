@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 from telethon.tl import types
 
+from .. import stickers as _stickers_mod
 from ..client import TargetMismatchError, VoiceUnavailableError, WeChatdError
 from ..formatting import (
     build_wechat_quote_prefix,
@@ -40,6 +41,47 @@ from .albums import _TgOutAlbumEntry
 log = logging.getLogger(__name__)
 
 OUTGOING_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024  # 8 MiB
+
+
+def _select_best_sticker_raster_thumb(msg: Any) -> Any:
+    """Return the largest raster thumbnail descriptor for a Telegram sticker document,
+    skipping vector `PhotoPathSize`, `PhotoSizeEmpty`, and `VideoSize` entries.
+    """
+    doc = getattr(msg, "document", None) or getattr(msg, "sticker", None)
+    thumbs = getattr(doc, "thumbs", None) or []
+    best: tuple[int, int, Any] | None = None
+    for thumb in thumbs:
+        if isinstance(thumb, (types.PhotoPathSize, types.PhotoSizeEmpty, types.VideoSize)):
+            continue
+        if isinstance(thumb, types.PhotoSize):
+            rank = (3, int(getattr(thumb, "size", 0) or 0))
+        elif isinstance(thumb, types.PhotoSizeProgressive):
+            sizes = getattr(thumb, "sizes", None) or []
+            rank = (3, int(max(sizes) if sizes else 0))
+        elif isinstance(thumb, types.PhotoCachedSize):
+            rank = (2, len(getattr(thumb, "bytes", b"") or b""))
+        elif isinstance(thumb, types.PhotoStrippedSize):
+            rank = (1, len(getattr(thumb, "bytes", b"") or b""))
+        else:
+            continue
+        if best is None or rank > (best[0], best[1]):
+            best = (rank[0], rank[1], thumb)
+    return best[2] if best is not None else None
+
+
+async def _download_sticker_raster_thumb(downloader: Any, msg: Any) -> bytes | None:
+    """Best-effort download of a sticker's raster preview thumbnail (WebP/JPEG/PNG)."""
+    if downloader is None or not hasattr(downloader, "download_media"):
+        return None
+    chosen = _select_best_sticker_raster_thumb(msg)
+    if chosen is None:
+        return None
+    thumb_arg = chosen.type if isinstance(chosen, types.PhotoSizeProgressive) else chosen
+    try:
+        raw = await downloader.download_media(msg, thumb=thumb_arg, file=bytes)
+    except Exception:
+        return None
+    return bytes(raw) if raw else None
 
 
 class OutboundSenderMixin:
@@ -237,6 +279,7 @@ class OutboundSenderMixin:
         location: tuple[float, float, str] | tuple[float, float, str, str] | None = None,
         side: str = "user",
         grouped_id: str | int | None = None,
+        sticker_thumb_fn: Callable[[], Awaitable[bytes | None]] | None = None,
     ) -> dict[str, Any] | None:
         """Forward an outgoing Telegram message to WeChat via `wechatd` with echo dedup guard."""
         if (text or "").lstrip().startswith("//"):
@@ -316,11 +359,29 @@ class OutboundSenderMixin:
                 raw_stk = (
                     await asyncio.to_thread(media_bytes.read_bytes) if isinstance(media_bytes, Path) else media_bytes
                 )
-                conv_bytes, conv_name, wx_kind = await tg_sticker_to_png_or_gif(
-                    raw_stk,
-                    media_mime,
-                    ffmpeg_bin=self.ffmpeg_bin,
-                )
+                sticker_cache = getattr(self, "sticker_cache", None)
+                try:
+                    conv_bytes, conv_name, wx_kind = await tg_sticker_to_png_or_gif(
+                        raw_stk,
+                        media_mime,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                        cache=sticker_cache,
+                    )
+                except MediaConversionError as first_exc:
+                    thumb_bytes = await sticker_thumb_fn() if sticker_thumb_fn is not None else None
+                    if not thumb_bytes:
+                        raise
+                    log.warning(
+                        "TG sticker conversion failed (%s); falling back to raster thumbnail (%d bytes)",
+                        first_exc,
+                        len(thumb_bytes),
+                    )
+                    conv_bytes, conv_name, wx_kind = await tg_sticker_to_png_or_gif(
+                        thumb_bytes,
+                        "image/webp",
+                        ffmpeg_bin=self.ffmpeg_bin,
+                        cache=sticker_cache,
+                    )
                 self.mark_recent_tg_media_out(thread_id)
                 try:
                     res = await self.wechat.send_media(
@@ -332,6 +393,77 @@ class OutboundSenderMixin:
                     )
                 finally:
                     self.mark_recent_tg_media_out(thread_id)
+            elif (
+                media_bytes is not None
+                and (
+                    media_kind == "gif"
+                    or (
+                        media_kind == "document"
+                        and (
+                            (media_mime or "").split(";", 1)[0].strip().lower() == "image/gif"
+                            or (isinstance(media_bytes, bytes) and media_bytes[:6] in (b"GIF87a", b"GIF89a"))
+                            or str(media_filename or "").lower().endswith(".gif")
+                        )
+                    )
+                )
+            ):
+                eff_gif_mime = (media_mime or "").split(";", 1)[0].strip().lower()
+                if not eff_gif_mime or eff_gif_mime == "application/octet-stream":
+                    ext_l = Path(media_filename or "").suffix.lower()
+                    eff_gif_mime = {".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm"}.get(
+                        ext_l,
+                        "image/gif" if (isinstance(media_bytes, bytes) and media_bytes[:6] in (b"GIF87a", b"GIF89a")) else "video/mp4",
+                    )
+                sticker_cache = getattr(self, "sticker_cache", None)
+                if isinstance(media_bytes, Path):
+                    conv_gif = await _stickers_mod.gif_to_wechat_sticker(
+                        b"",
+                        eff_gif_mime,
+                        cache=sticker_cache,
+                        path=media_bytes,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                    )
+                else:
+                    conv_gif = await _stickers_mod.gif_to_wechat_sticker(
+                        media_bytes,
+                        eff_gif_mime,
+                        cache=sticker_cache,
+                        ffmpeg_bin=self.ffmpeg_bin,
+                    )
+                if not isinstance(conv_gif, str):
+                    _, out_gif_bytes = conv_gif
+                    out_gif_mime, out_gif_name = _stickers_mod.wechat_sticker_media_info(out_gif_bytes)
+                    out_wx_kind = "image" if out_gif_mime == "image/png" else "sticker"
+                    self.mark_recent_tg_media_out(thread_id)
+                    try:
+                        res = await self.wechat.send_media(
+                            thread_id,
+                            out_wx_kind,
+                            out_gif_bytes,
+                            filename=out_gif_name,
+                            caption=norm_caption,
+                        )
+                    finally:
+                        self.mark_recent_tg_media_out(thread_id)
+                else:
+                    fb_kind = "file" if eff_gif_mime == "image/gif" else "video"
+                    fb_name = media_filename or ("animation.gif" if fb_kind == "file" else "video.mp4")
+                    log.info(
+                        "Telegram GIF -> WeChat sticker failed (%s); falling back to %s",
+                        conv_gif,
+                        fb_kind,
+                    )
+                    self.mark_recent_tg_media_out(thread_id)
+                    try:
+                        res = await self.wechat.send_media(
+                            thread_id,
+                            fb_kind,
+                            media_bytes,
+                            filename=fb_name,
+                            caption=norm_caption,
+                        )
+                    finally:
+                        self.mark_recent_tg_media_out(thread_id)
             elif media_kind in ("photo", "video", "document") and media_bytes is not None:
                 wx_kind, fname = await self._classify_outgoing_wx_media_async(
                     media_kind,
@@ -408,6 +540,15 @@ class OutboundSenderMixin:
             await self.bot.send_message(
                 tg_chat,
                 "⏱️ 发送到微信超时（已自动取消排队请求），请确认微信桌面状态后按需重发。",
+                reply_to=tg_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except MediaConversionError as exc:
+            log.warning("Failed to convert outgoing TG media %s:%s -> %s: %s", tg_chat, tg_msg_id, thread_id, exc)
+            await self.bot.send_message(
+                tg_chat,
+                f"❌ 媒体转换失败，无法发送到微信：<code>{escape_html(str(exc))}</code>",
                 reply_to=tg_msg_id,
                 parse_mode="html",
             )
@@ -602,6 +743,7 @@ class OutboundSenderMixin:
             f_voice_dur = 0.0
             f_loc: tuple[float, float, str] | tuple[float, float, str, str] | None = None
             f_dl: Callable[[], Awaitable[bytes]] | None = None
+            f_stk_thumb: Callable[[], Awaitable[bytes | None]] | None = None
 
             if getattr(msg, "geo", None) is not None:
                 f_kind = "location"
@@ -627,7 +769,20 @@ class OutboundSenderMixin:
                 async def _dl_s() -> bytes:
                     return bytes(await download_file_fast(downloader, msg, **dl_kw))
 
+                async def _dl_s_thumb() -> bytes | None:
+                    return await _download_sticker_raster_thumb(downloader, msg)
+
                 f_dl = _dl_s
+                f_stk_thumb = _dl_s_thumb
+            elif getattr(msg, "gif", None) is not None:
+                f_kind = "gif"
+                f_fname = str(getattr(getattr(msg, "file", None), "name", "") or "animation.mp4")
+                f_mime = str(getattr(getattr(msg, "file", None), "mime_type", "video/mp4") or "video/mp4")
+
+                async def _dl_gif() -> bytes:
+                    return bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                f_dl = _dl_gif
             elif getattr(msg, "photo", None) is not None:
                 f_kind = "photo"
                 f_fname = "photo.jpg"
@@ -670,6 +825,7 @@ class OutboundSenderMixin:
                     tg_voice_duration=f_voice_dur,
                     tg_location=f_loc,
                     download_fn=f_dl,
+                    sticker_thumb_fn=f_stk_thumb,
                 ),
             )
 
@@ -692,6 +848,7 @@ class OutboundSenderMixin:
         media_mime = ""
         voice_duration = 0.0
         location: tuple[float, float, str] | tuple[float, float, str, str] | None = None
+        sticker_thumb_fn: Callable[[], Awaitable[bytes | None]] | None = None
 
         raw_gid = getattr(msg, "grouped_id", None)
         gid_clean = str(raw_gid).strip() if raw_gid is not None else ""
@@ -703,13 +860,14 @@ class OutboundSenderMixin:
             if getattr(msg, "photo", None) is not None:
                 alb_kind = "photo"
                 alb_fname = "photo.jpg"
-            elif getattr(msg, "video", None) is not None:
+            elif getattr(msg, "video", None) is not None and getattr(msg, "gif", None) is None:
                 alb_kind = "video"
                 alb_fname = str(getattr(msg.file, "name", "") or "video.mp4")
             elif (
                 getattr(msg, "document", None) is not None
                 and getattr(msg, "voice", None) is None
                 and getattr(msg, "sticker", None) is None
+                and getattr(msg, "gif", None) is None
             ):
                 alb_kind = "document"
                 alb_fname = str(getattr(msg.file, "name", "") or "file.bin")
@@ -768,6 +926,21 @@ class OutboundSenderMixin:
                 media_kind = "sticker"
                 media_mime = str(getattr(msg.file, "mime_type", "image/webp") or "image/webp")
                 media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
+
+                async def _dl_out_stk_thumb() -> bytes | None:
+                    return await _download_sticker_raster_thumb(downloader, msg)
+
+                sticker_thumb_fn = _dl_out_stk_thumb
+            elif getattr(msg, "gif", None) is not None:
+                media_kind = "gif"
+                media_filename = str(getattr(msg.file, "name", "") or "animation.mp4")
+                media_mime = str(getattr(msg.file, "mime_type", "video/mp4") or "video/mp4")
+                if can_stream_out:
+                    tmp_out_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="wxbridge_out_")
+                    out_file = Path(tmp_out_dir) / (Path(media_filename).name or "animation.mp4")
+                    media_data = await download_file_fast(downloader, msg, out_path=out_file, **dl_kw)
+                else:
+                    media_data = bytes(await download_file_fast(downloader, msg, **dl_kw))
             elif getattr(msg, "photo", None) is not None:
                 media_kind = "photo"
                 media_filename = "photo.jpg"
@@ -807,6 +980,7 @@ class OutboundSenderMixin:
                 voice_duration=voice_duration,
                 location=location,
                 side=side,
+                sticker_thumb_fn=sticker_thumb_fn,
             )
             if out_res and out_res.get("thread_id"):
                 tg_date = extract_tg_msg_date(msg)

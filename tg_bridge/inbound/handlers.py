@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from telethon import Button
+from telethon import Button, errors
 from telethon.tl import types
 
 from ..cards import (
@@ -80,6 +80,8 @@ from ..social import (
 from ..tgtransfer import upload_file_fast
 from ..utils.tg_helpers import (
     is_safe_public_url,
+    is_topic_deleted_error,
+    is_transient_error,
     send_html_chunked,
     send_media_with_safe_caption,
     utf16_len_of_html,
@@ -2351,15 +2353,33 @@ class InboundHandlersMixin:
                 if hdr_msg_id is not None:
                     sticker_send_kw["reply_to"] = int(hdr_msg_id)
 
-            sent = await self.bot.send_file(
-                tg_chat,
-                buf,
-                caption=None,
-                mime_type=cached_mime,
-                attributes=sticker_attrs,
-                nosound_video=(cached_mime == "video/webm"),
-                **sticker_send_kw,
-            )
+            try:
+                sent = await self.bot.send_file(
+                    tg_chat,
+                    buf,
+                    caption=None,
+                    mime_type=cached_mime,
+                    attributes=sticker_attrs,
+                    nosound_video=(cached_mime == "video/webm"),
+                    **sticker_send_kw,
+                )
+            except errors.RPCError as exc:
+                if is_topic_deleted_error(exc) or is_transient_error(exc):
+                    raise
+                log.info("Telegram refused native sticker (%s); falling back to media/animation upload", exc)
+                fb_buf = io.BytesIO(cached_bytes)
+                fb_buf.name = out_filename
+                fb_kw = dict(send_kw)
+                if "reply_to" in sticker_send_kw:
+                    fb_kw["reply_to"] = sticker_send_kw["reply_to"]
+                sent = await send_media_with_safe_caption(
+                    self.bot,
+                    tg_chat,
+                    fb_buf,
+                    caption=None,
+                    short_header=None,
+                    **fb_kw,
+                )
         else:
             # Verified decodable animated GIF fallback (`sticker.gif`)
             sent = await send_media_with_safe_caption(
