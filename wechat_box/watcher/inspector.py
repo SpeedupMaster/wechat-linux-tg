@@ -267,6 +267,7 @@ class MessageInspector:
         local_id: int,
         *,
         match_outbound: bool,
+        max_offset: int = _VIEWPORT_OFFSET_LIMIT,
     ) -> tuple[int, int]:
         """Compute bounded `(matching_side_offset, total_offset)` without fetching BLOB columns."""
         type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
@@ -280,11 +281,12 @@ class MessageInspector:
 
         side_offset = 0
         total_offset = 0
+        eff_limit = max(1, int(max_offset or _VIEWPORT_OFFSET_LIMIT))
         try:
             later_rows = self._w.pool.query(
                 db_rel,
                 f'SELECT {col_sql} FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC LIMIT ?',
-                (int(local_id), _VIEWPORT_OFFSET_LIMIT),
+                (int(local_id), eff_limit),
             )
             for lrow in later_rows:
                 raw_t = int(lrow.get(type_col, 0) or 0) & 0xFFFFFFFF if type_col else 0
@@ -1237,6 +1239,7 @@ class MessageInspector:
         *,
         msg_uid: str = "",
         svr_id: str = "",
+        max_offset: int = _VIEWPORT_OFFSET_LIMIT,
     ) -> dict[str, Any] | None:
         clean_tid = (thread_id or "").strip()
         clean_uid = (msg_uid or "").strip()
@@ -1300,6 +1303,7 @@ class MessageInspector:
             name_map,
             local_id,
             match_outbound=is_outbound,
+            max_offset=max_offset,
         )
 
         media = data.get("media") if isinstance(data.get("media"), dict) else {}

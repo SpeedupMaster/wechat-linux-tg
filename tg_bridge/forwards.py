@@ -35,7 +35,7 @@ from .client import TargetMismatchError, WeChatdError
 from .emojis import convert_wechat_emojis
 from .formatting import escape_html
 from .geocoding import format_outgoing_location_text
-from .media import MediaConversionError, tg_sticker_to_png_or_gif, wxgf_to_sticker
+from .media import MediaConversionError, normalize_image_bytes_and_filename, tg_sticker_to_png_or_gif, wxgf_to_sticker
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -44,6 +44,12 @@ log = logging.getLogger(__name__)
 
 FWD_MAX_ITEMS = 100
 FWD_MERGED_CHUNK_MAX_CHARS = 3500
+_NATIVE_FWD_MAX_COMBINE_ITEMS = 30
+_NATIVE_FWD_UNFORWARDABLE_TYPES = frozenset({"voice", "system", "pat", "transfer", "red_packet", "call"})
+_NATIVE_SINGLE_RICH_CARD_TYPES = frozenset(
+    {"chat_history", "link", "card", "channels", "channels_live", "location", "note"}
+)
+_NATIVE_FWD_FALLBACK_STATUSES = frozenset({400, 404, 422, 501})
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 _CARD_TEXT_ONLY_WX_TYPES = frozenset(
@@ -584,9 +590,14 @@ class ForwardAggregator:
         *,
         sticker_thumb_fn: Callable[[], Awaitable[bytes | None]] | None = None,
     ) -> tuple[bytes, str, str]:
-        if raw[:4] == b"wxgf" or "wxgf" in (mime or "").lower():
-            with contextlib.suppress(MediaConversionError):
-                raw, mime = await wxgf_to_sticker(raw, ffmpeg_bin=self.core.ffmpeg_bin)
+        is_wxgf = (
+            raw[:4] == b"wxgf"
+            or (len(raw) >= 8 and raw[1:5] == b"wxgf")
+            or "wxgf" in (mime or "").lower()
+        )
+        if is_wxgf:
+            wxgf_payload = raw[1:] if (len(raw) >= 8 and raw[1:5] == b"wxgf") else raw
+            raw, mime = await wxgf_to_sticker(wxgf_payload, ffmpeg_bin=self.core.ffmpeg_bin)
         sticker_cache = getattr(self.core, "sticker_cache", None)
         try:
             return await tg_sticker_to_png_or_gif(
@@ -652,14 +663,24 @@ class ForwardAggregator:
                 media_meta = wcdb_item.get("media") if isinstance(wcdb_item.get("media"), dict) else {}
                 eff_uid = str(wcdb_item.get("msg_uid") or src_uid)
                 raw_bytes: bytes | None = None
+                dl_mime = ""
                 if eff_uid:
                     with contextlib.suppress(Exception):
-                        raw_bytes, _ = await self.core.wechat.download_media(eff_uid, tier="full")
+                        raw_bytes, dl_mime = await self.core.wechat.download_media(eff_uid, tier="full")
                 if not raw_bytes and entry.download_fn is not None:
                     with contextlib.suppress(Exception):
                         raw_bytes = await entry.download_fn()
+                        dl_mime = entry.tg_media_mime
                 default_ext = ".jpg" if wtype == "image" else (".mp4" if wtype == "video" else ".bin")
                 fname = str(media_meta.get("filename") or entry.tg_media_filename or f"forward{default_ext}")
+                if raw_bytes and wtype == "image":
+                    raw_bytes, dl_mime, fname = await asyncio.to_thread(
+                        normalize_image_bytes_and_filename,
+                        raw_bytes,
+                        dl_mime,
+                        fname,
+                        ffmpeg_bin=self.core.ffmpeg_bin,
+                    )
                 if raw_bytes:
                     return {
                         "entry": entry,
@@ -684,18 +705,19 @@ class ForwardAggregator:
 
             if wtype == "sticker":
                 eff_uid = str(wcdb_item.get("msg_uid") or src_uid)
-                raw_stk: bytes | None = None
-                stk_mime = ""
+                candidates_stk: list[tuple[bytes, str]] = []
                 if eff_uid:
                     with contextlib.suppress(Exception):
-                        raw_stk, stk_mime = await self.core.wechat.download_media(eff_uid, tier="full")
-                if not raw_stk and entry.download_fn is not None:
+                        raw_wcdb_stk, wcdb_stk_mime = await self.core.wechat.download_media(eff_uid, tier="full")
+                        if raw_wcdb_stk:
+                            candidates_stk.append((raw_wcdb_stk, wcdb_stk_mime))
+                for raw_stk, stk_mime in candidates_stk:
                     with contextlib.suppress(Exception):
-                        raw_stk = await entry.download_fn()
-                        stk_mime = entry.tg_media_mime
-                if raw_stk:
-                    with contextlib.suppress(Exception):
-                        conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(raw_stk, stk_mime)
+                        conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(
+                            raw_stk,
+                            stk_mime,
+                            sticker_thumb_fn=entry.sticker_thumb_fn,
+                        )
                         return {
                             "entry": entry,
                             "src_thread": src_thread,
@@ -706,6 +728,27 @@ class ForwardAggregator:
                             "media": {"data": conv_bytes, "filename": conv_name, "kind": wx_kind},
                             "wcdb_item": wcdb_item,
                         }
+                if entry.download_fn is not None:
+                    raw_tg_stk: bytes | None = None
+                    with contextlib.suppress(Exception):
+                        raw_tg_stk = await entry.download_fn()
+                    if raw_tg_stk:
+                        with contextlib.suppress(Exception):
+                            conv_bytes, conv_name, wx_kind = await self._prepare_sticker_bytes(
+                                raw_tg_stk,
+                                entry.tg_media_mime,
+                                sticker_thumb_fn=entry.sticker_thumb_fn,
+                            )
+                            return {
+                                "entry": entry,
+                                "src_thread": src_thread,
+                                "sender": sender or "微信消息",
+                                "ts": item_ts,
+                                "kind": "media",
+                                "text": "",
+                                "media": {"data": conv_bytes, "filename": conv_name, "kind": wx_kind},
+                                "wcdb_item": wcdb_item,
+                            }
                 return {
                     "entry": entry,
                     "src_thread": src_thread,
@@ -867,32 +910,42 @@ class ForwardAggregator:
 
     async def _build_batch_title(self, resolved_items: list[dict[str, Any]]) -> str:
         total = len(resolved_items)
-        threads = {str(r.get("src_thread") or "") for r in resolved_items}
-        if len(threads) == 1:
-            only_tid = next(iter(threads))
-            if only_tid:
-                if only_tid.endswith("@chatroom"):
-                    return f"📋 群聊的聊天记录（共 {total} 条）"
-                await self.core.refresh_contacts_if_empty()
-                peer = self.core.contact_display_name(only_tid, fallback="")
-                if not peer or peer == only_tid:
-                    peer = (
-                        (self.core.store.thread_title(only_tid) or "").strip()
-                        or (self.core.store.topic_title(only_tid) or "").strip()
-                    )
-                if (not peer or peer == only_tid) and resolved_items:
-                    peer = next(
-                        (
-                            str(r.get("sender") or "").strip()
-                            for r in resolved_items
-                            if str(r.get("sender") or "").strip() not in ("", "我", "微信消息")
-                        ),
-                        "",
-                    )
-                if peer and peer != only_tid:
-                    return f"📋 {peer}的聊天记录（共 {total} 条）"
-                return f"📋 聊天记录（共 {total} 条）"
-        return f"📋 转发的聊天记录（共 {total} 条）"
+        non_empty_threads = {str(r.get("src_thread") or "") for r in resolved_items if str(r.get("src_thread") or "")}
+        if len(non_empty_threads) == 1:
+            only_tid = next(iter(non_empty_threads))
+            if only_tid.endswith("@chatroom"):
+                return f"群聊的聊天记录（共 {total} 条）"
+            await self.core.refresh_contacts_if_empty()
+            peer = self.core.contact_display_name(only_tid, fallback="")
+            if not peer or peer == only_tid:
+                peer = (
+                    (self.core.store.thread_title(only_tid) or "").strip()
+                    or (self.core.store.topic_title(only_tid) or "").strip()
+                )
+            if (not peer or peer == only_tid) and resolved_items:
+                peer = next(
+                    (
+                        str(r.get("sender") or "").strip()
+                        for r in resolved_items
+                        if str(r.get("sender") or "").strip() not in ("", "我", "微信消息")
+                    ),
+                    "",
+                )
+            if peer and peer != only_tid:
+                return f"{peer}的聊天记录（共 {total} 条）"
+            return f"聊天记录（共 {total} 条）"
+        return f"转发的聊天记录（共 {total} 条）"
+
+    @staticmethod
+    def _extract_wcdb_msg_ref(resolved: dict[str, Any]) -> dict[str, str] | None:
+        wcdb_item = resolved.get("wcdb_item")
+        if not isinstance(wcdb_item, dict):
+            return None
+        uid = str(wcdb_item.get("msg_uid") or "").strip()
+        svr = str(wcdb_item.get("svr_id") or "").strip()
+        if not uid and not svr:
+            return None
+        return {"msg_uid": uid, "svr_id": svr}
 
     async def _send_single_resolved(
         self,
@@ -905,6 +958,48 @@ class ForwardAggregator:
         inflight_ev = self.core._begin_inflight_send(dest_tid)
         try:
             res: dict[str, Any] | None = None
+            src_thread = str(resolved.get("src_thread") or "").strip()
+            wcdb_item = resolved.get("wcdb_item")
+            wtype = str(wcdb_item.get("msg_type") or "").strip().lower() if isinstance(wcdb_item, dict) else ""
+            msg_ref = self._extract_wcdb_msg_ref(resolved)
+            forward_native_fn = getattr(self.core.wechat, "forward_native", None)
+
+            if (
+                callable(forward_native_fn)
+                and src_thread
+                and msg_ref is not None
+                and wtype in _NATIVE_SINGLE_RICH_CARD_TYPES
+            ):
+                try:
+                    n_res = await forward_native_fn(
+                        src_thread,
+                        dest_tid,
+                        [msg_ref],
+                        mode="single",
+                    )
+                    if isinstance(n_res, dict) and n_res.get("ok") and n_res.get("native") is True:
+                        self.core._record_outgoing_wx_mapping(
+                            tg_chat=tg_chat,
+                            tg_msg_id=entry.tg_msg_id,
+                            side=entry.side,
+                            thread_id=dest_tid,
+                            msg_uid=str(n_res.get("msg_uid") or ""),
+                            svr_id=str(n_res.get("svr_id") or ""),
+                            text=str(resolved.get("text") or ""),
+                        )
+                        return n_res
+                except TargetMismatchError:
+                    raise
+                except WeChatdError as exc:
+                    if exc.status_code not in _NATIVE_FWD_FALLBACK_STATUSES:
+                        raise
+                    log.info(
+                        "Native single forward unavailable (%s %s), falling back to clipboard send: %s",
+                        exc.status_code,
+                        exc.code,
+                        exc.message,
+                    )
+
             kind = resolved["kind"]
             if kind == "media" and resolved.get("media") is not None:
                 m = resolved["media"]
@@ -1144,7 +1239,16 @@ class ForwardAggregator:
         if len(resolved_list) == 1:
             return await self._send_single_resolved(buf, resolved_list[0])
 
-        # Multi-message forward (`len >= 2`): build clean merged text + single media batch
+        # Chronological ordering for multi-message forwards (prevents delayed stickers/media from appearing out of order)
+        resolved_list.sort(
+            key=lambda r: (
+                0 if int(r.get("ts") or 0) > 0 else 1,
+                int(r.get("ts") or 0),
+                r["entry"].tg_msg_id,
+            )
+        )
+
+        # Multi-message forward (`len >= 2`): prefer native WeChat `Combine and Forward`, fallback to merged text + media
         dest_tid = buf.thread_id
         tg_chat = buf.tg_chat
         first_msg_id = ordered[0].tg_msg_id
@@ -1169,6 +1273,8 @@ class ForwardAggregator:
                 elif mkind == "video":
                     vid_idx += 1
                     anchor = f"[视频 {vid_idx}]"
+                elif mkind == "sticker":
+                    anchor = "[动画表情]"
                 else:
                     anchor = f"[文件: {m['filename']}]"
                 extra_txt = self.core._normalize_outgoing_text(str(r.get("text") or "").strip())
@@ -1193,12 +1299,80 @@ class ForwardAggregator:
 
         distinct_senders = {str(e["sender"]) for e in merged_entries if e.get("sender")}
         should_send_merged_text = has_non_media_text or not batch_media_items or len(distinct_senders) > 1
+        title = await self._build_batch_title(resolved_list)
+
+        # Check native WeChat `Combine and Forward` eligibility (all messages from same WeChat chat & forwardable)
+        forward_native_fn = getattr(self.core.wechat, "forward_native", None)
+        native_src_thread = ""
+        native_refs: list[dict[str, str]] = []
+        if callable(forward_native_fn) and 2 <= len(resolved_list) <= _NATIVE_FWD_MAX_COMBINE_ITEMS:
+            src_threads = {str(r.get("src_thread") or "").strip() for r in resolved_list}
+            if len(src_threads) == 1:
+                cand_src = next(iter(src_threads))
+                if cand_src:
+                    all_ok = True
+                    for r in resolved_list:
+                        w_item = r.get("wcdb_item")
+                        w_type = str(w_item.get("msg_type") or "").strip().lower() if isinstance(w_item, dict) else ""
+                        m_ref = self._extract_wcdb_msg_ref(r)
+                        if m_ref is None or w_type in _NATIVE_FWD_UNFORWARDABLE_TYPES:
+                            all_ok = False
+                            break
+                        native_refs.append(m_ref)
+                    if all_ok and len(native_refs) >= 2:
+                        native_src_thread = cand_src
 
         inflight_ev = self.core._begin_inflight_send(dest_tid)
         last_res: dict[str, Any] | None = None
         try:
+            if native_src_thread and callable(forward_native_fn):
+                try:
+                    n_res = await forward_native_fn(
+                        native_src_thread,
+                        dest_tid,
+                        native_refs,
+                        mode="combine",
+                    )
+                    if isinstance(n_res, dict) and n_res.get("ok") and n_res.get("native") is True:
+                        n_svr = str(n_res.get("svr_id") or "")
+                        n_uid = str(n_res.get("msg_uid") or "")
+                        if n_svr or n_uid:
+                            self.core.store.add_sent(dest_tid, n_svr, wx_msg=n_uid or None)
+                        for r in resolved_list:
+                            e_ref: ForwardEntry = r["entry"]
+                            self.core._record_outgoing_wx_mapping(
+                                tg_chat=tg_chat,
+                                tg_msg_id=e_ref.tg_msg_id,
+                                side=e_ref.side,
+                                thread_id=dest_tid,
+                                msg_uid=n_uid,
+                                svr_id=n_svr,
+                                text=str(r.get("text") or ""),
+                            )
+                        await self._repost_merged_forward_card_as_user(
+                            dest_tid=dest_tid,
+                            tg_chat=tg_chat,
+                            tg_topic=buf.tg_topic,
+                            title=title,
+                            merged_entries=merged_entries,
+                            raw_msg_ids_to_delete=[r["entry"].tg_msg_id for r in resolved_list],
+                            wx_uid=n_uid,
+                            wx_svr=n_svr,
+                        )
+                        return n_res
+                except TargetMismatchError:
+                    raise
+                except WeChatdError as exc:
+                    if exc.status_code not in _NATIVE_FWD_FALLBACK_STATUSES:
+                        raise
+                    log.info(
+                        "Native Combine and Forward unavailable (%s %s), falling back to merged text+media: %s",
+                        exc.status_code,
+                        exc.code,
+                        exc.message,
+                    )
+
             if should_send_merged_text:
-                title = await self._build_batch_title(resolved_list)
                 chunks = format_merged_forward_chunks(title, merged_entries)
                 first_uid = ""
                 first_svr = ""
@@ -1214,7 +1388,7 @@ class ForwardAggregator:
                         first_svr = svr
                         for r in resolved_list:
                             if r["kind"] != "media":
-                                e_ref: ForwardEntry = r["entry"]
+                                e_ref = r["entry"]
                                 self.core._record_outgoing_wx_mapping(
                                     tg_chat=tg_chat,
                                     tg_msg_id=e_ref.tg_msg_id,
@@ -1242,22 +1416,33 @@ class ForwardAggregator:
                 )
 
             if batch_media_items:
+                # Partition stickers from images/videos/files so WeChat desktop never downgrades mixed clipboard pastes
+                media_groups: list[tuple[list[dict[str, Any]], list[ForwardEntry]]] = []
+                for m_item, e_ref in zip(batch_media_items, media_entry_refs, strict=False):
+                    is_stk = str(m_item.get("kind") or "") == "sticker"
+                    if media_groups and (str(media_groups[-1][0][0].get("kind") or "") == "sticker") == is_stk:
+                        media_groups[-1][0].append(m_item)
+                        media_groups[-1][1].append(e_ref)
+                    else:
+                        media_groups.append(([m_item], [e_ref]))
+
                 self.core.mark_recent_tg_media_out(dest_tid)
                 try:
-                    m_res = await self.core.wechat.send_media_batch(dest_tid, batch_media_items)
+                    for grp_items, grp_refs in media_groups:
+                        m_res = await self.core.wechat.send_media_batch(dest_tid, grp_items)
+                        last_res = m_res
+                        confirmed = list(m_res.get("items") or [])
+                        for e_ref, hit in zip(grp_refs, confirmed, strict=False):
+                            self.core._record_outgoing_wx_mapping(
+                                tg_chat=tg_chat,
+                                tg_msg_id=e_ref.tg_msg_id,
+                                side=e_ref.side,
+                                thread_id=dest_tid,
+                                msg_uid=str(hit.get("msg_uid") or ""),
+                                svr_id=str(hit.get("svr_id") or ""),
+                            )
                 finally:
                     self.core.mark_recent_tg_media_out(dest_tid)
-                last_res = m_res
-                confirmed = list(m_res.get("items") or [])
-                for e_ref, hit in zip(media_entry_refs, confirmed, strict=False):
-                    self.core._record_outgoing_wx_mapping(
-                        tg_chat=tg_chat,
-                        tg_msg_id=e_ref.tg_msg_id,
-                        side=e_ref.side,
-                        thread_id=dest_tid,
-                        msg_uid=str(hit.get("msg_uid") or ""),
-                        svr_id=str(hit.get("svr_id") or ""),
-                    )
             return last_res
         except TargetMismatchError as exc:
             await self.core.bot.send_message(

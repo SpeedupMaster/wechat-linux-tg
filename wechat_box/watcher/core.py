@@ -2490,8 +2490,14 @@ class DBWatcher:
         *,
         msg_uid: str = "",
         svr_id: str = "",
+        max_offset: int = 25,
     ) -> dict[str, Any] | None:
-        return self._inspector.inspect_target_message(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+        return self._inspector.inspect_target_message(
+            thread_id,
+            msg_uid=msg_uid,
+            svr_id=svr_id,
+            max_offset=max_offset,
+        )
 
     def inspect_latest_incoming_message(self, thread_id: str) -> dict[str, Any] | None:
         return self._inspector.inspect_latest_incoming_message(thread_id)

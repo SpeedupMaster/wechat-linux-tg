@@ -1173,6 +1173,8 @@ def classify_ui_window_context(root: AtspiNode | None) -> str:
         return "file_chooser_dialog"
     if is_context_menu_open(root):
         return "context_menu"
+    if find_forward_picker_dialog(root) is not None:
+        return "modal_dialog"
     if is_media_preview_window_open(root):
         return "media_preview_window"
 
@@ -3205,6 +3207,373 @@ def inspect_friend_accept_dialog(root: AtspiNode | None) -> dict[str, AtspiNode 
     }
 
 
+_MULTISELECT_COMBINE_LABELS: frozenset[str] = frozenset({"combine and forward", "合并转发"})
+_MULTISELECT_ONE_BY_ONE_LABELS: frozenset[str] = frozenset({"one-by-one", "one by one", "逐条转发"})
+_MULTISELECT_CANCEL_LABELS: frozenset[str] = frozenset({"cancel", "取消"})
+_FORWARD_PICKER_TITLE_HINTS: tuple[str, ...] = ("send to", "发送给", "转发给", "选择聊天")
+_FORWARD_PICKER_SEND_LABELS: frozenset[str] = frozenset({"send", "发送", "确定", "ok"})
+_FORWARD_PICKER_CANCEL_LABELS: frozenset[str] = frozenset({"cancel", "取消"})
+_FORWARD_PICKER_SEARCH_HINTS: tuple[str, ...] = ("search", "搜索")
+_FORWARD_PICKER_CLEAR_LABELS: frozenset[str] = frozenset({"clear", "清除", "清空"})
+_FORWARD_PICKER_LIST_NAMES: frozenset[str] = frozenset(
+    {"select contacts to add", "选择要添加的联系人", "选择联系人", "最近聊天", "recent chats"}
+)
+_MSG_CHECKBOX_MEDIA_TOKENS: dict[str, tuple[str, ...]] = {
+    "image": ("image", "图片", "[图片]"),
+    "sticker": ("animated stickers", "animated sticker", "sticker", "动画表情", "[动画表情]"),
+    "video": ("video", "视频", "[视频]"),
+    "file": ("file", "文件", "[文件]"),
+    "link": ("link", "链接", "[链接]", "mini program", "小程序"),
+    "chat_history": ("chat history", "聊天记录", "[聊天记录]"),
+    "location": ("location", "位置", "[位置]"),
+    "card": ("contact card", "名片", "[名片]"),
+    "channels": ("channels", "视频号"),
+    "channels_live": ("channels", "视频号", "直播", "live"),
+    "note": ("note", "笔记", "[笔记]"),
+}
+
+
+def is_node_checked(node: AtspiNode | None) -> bool:
+    """Return True if an AT-SPI check box / toggle node currently exposes the `checked` state."""
+    return node is not None and "checked" in node.states
+
+
+def list_multiselect_message_checkboxes(root: AtspiNode) -> list[AtspiNode]:
+    """Return top-to-bottom visible `[check box]` message rows inside WeChat's `Messages`/`消息` list."""
+    main_win = _resolve_main_workspace_frame(root)
+    pane_left, pane_top, pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
+    pane_w = max(200, pane_right - pane_left)
+    voip_ids = _collect_voip_excluded_ids(root)
+
+    msg_containers = [
+        n
+        for n in main_win.iter_descendants()
+        if n.is_visible
+        and n.has_bounds
+        and id(n) not in voip_ids
+        and n.role in {"list", "table", "scroll pane", "panel"}
+        and n.name.strip().lower() in {"messages", "消息", "消息列表", "chat messages"}
+        and n.width >= 200
+    ]
+    search_scopes = msg_containers if msg_containers else [main_win]
+
+    rows: list[AtspiNode] = []
+    seen_ids: set[int] = set()
+    for scope in search_scopes:
+        for node in scope.iter_descendants(include_self=False):
+            if id(node) in seen_ids or id(node) in voip_ids or not node.is_visible or not node.has_bounds:
+                continue
+            if node.role != "check box":
+                continue
+            if node.x < pane_left - 6 or node.right > pane_right + 12:
+                continue
+            vis_top = max(node.y, pane_top)
+            vis_bottom = min(node.bottom, pane_bottom)
+            if vis_bottom - vis_top < 24:
+                continue
+            if node.width < int(pane_w * 0.72) or node.height < 30:
+                continue
+            seen_ids.add(id(node))
+            rows.append(node)
+
+    rows.sort(key=lambda r: (r.y, r.center[1]))
+    deduped: list[AtspiNode] = []
+    for row in rows:
+        if deduped and abs(row.y - deduped[-1].y) < 10 and abs(row.bottom - deduped[-1].bottom) < 10:
+            continue
+        deduped.append(row)
+    return deduped
+
+
+def inspect_multiselect_toolbar(root: AtspiNode | None) -> dict[str, Any]:
+    """Inspect WeChat's visible bottom multi-select action toolbar (`Combine and Forward` / `合并转发`)."""
+    empty: dict[str, Any] = {"active": False, "one_by_one": None, "combine": None, "cancel": None}
+    if root is None:
+        return empty
+
+    main_win = _resolve_main_workspace_frame(root)
+    voip_ids = _collect_voip_excluded_ids(root)
+    win_h = main_win.height if main_win.has_bounds else 800
+    win_y = main_win.y if main_win.has_bounds else 0
+    bottom_min_y = win_y + int(win_h * 0.55)
+
+    toolbars = [
+        n
+        for n in main_win.iter_descendants()
+        if n.is_visible
+        and n.has_bounds
+        and id(n) not in voip_ids
+        and n.role in {"tool bar", "panel", "filler"}
+        and n.y >= bottom_min_y
+        and n.width >= 300
+    ]
+
+    best: dict[str, Any] | None = None
+    for tb in toolbars:
+        one_by_one: AtspiNode | None = None
+        combine: AtspiNode | None = None
+        cancel: AtspiNode | None = None
+        for node in tb.iter_descendants(include_self=False):
+            if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+                continue
+            if node.role not in {"push button", "button", "toggle button"}:
+                continue
+            lbl = node.display_text.strip().lower()
+            if not lbl:
+                continue
+            if combine is None and lbl in _MULTISELECT_COMBINE_LABELS:
+                combine = node
+            elif one_by_one is None and lbl in _MULTISELECT_ONE_BY_ONE_LABELS:
+                one_by_one = node
+            elif cancel is None and lbl in _MULTISELECT_CANCEL_LABELS:
+                cancel = node
+        if combine is not None or one_by_one is not None:
+            best = {
+                "active": True,
+                "one_by_one": one_by_one,
+                "combine": combine,
+                "cancel": cancel,
+            }
+            if combine is not None and cancel is not None:
+                return best
+    return best if best is not None else empty
+
+
+def _norm_ws_lower(s: str) -> str:
+    return " ".join((s or "").split()).strip().lower()
+
+
+def _score_multiselect_row(
+    row_text_l: str,
+    target: dict[str, Any],
+    *,
+    self_nickname_l: str = "",
+) -> int:
+    """Score how well a visible `[check box]` row label matches a WCDB message target (`0` = no match)."""
+    if not row_text_l:
+        return 0
+
+    mtype = str(target.get("msg_type") or "text").strip().lower()
+    is_out = bool(target.get("is_outbound"))
+    raw_sender = str(target.get("sender_name") or "").strip()
+    expected_sender = self_nickname_l if is_out else (_norm_ws_lower(raw_sender) if raw_sender not in ("我", "me") else self_nickname_l)
+
+    sender_hit = False
+    if expected_sender:
+        sender_hit = row_text_l.startswith(expected_sender + " ") or row_text_l == expected_sender or (
+            len(expected_sender) >= 2 and expected_sender in row_text_l
+        )
+
+    text_hints: list[str] = []
+    for key in ("text", "channels_title", "filename"):
+        val = _norm_ws_lower(str(target.get(key) or ""))
+        if val and val not in {"[图片]", "[动画表情]", "[视频]", "[文件]", "[语音]", "[链接]", "[聊天记录]"}:
+            text_hints.append(val)
+
+    best_score = 0
+    for hint in text_hints:
+        snippet = hint[:28].strip()
+        if snippet and snippet in row_text_l:
+            score = 25
+            if len(hint) <= 48 and row_text_l.endswith(hint):
+                score += 10
+            if sender_hit:
+                score += 15
+            best_score = max(best_score, score)
+
+    if best_score == 0:
+        tokens = _MSG_CHECKBOX_MEDIA_TOKENS.get(mtype, ())
+        for tok in tokens:
+            if tok in row_text_l:
+                if expected_sender and not sender_hit:
+                    # Reject another participant's sticker/image row when sender is known
+                    return 0
+                best_score = 25 if sender_hit else 12
+                break
+
+    return best_score
+
+
+def match_multiselect_checkboxes(
+    rows: Sequence[AtspiNode],
+    targets: Sequence[dict[str, Any]],
+    *,
+    self_nickname: str = "",
+) -> dict[int, AtspiNode]:
+    """Monotonically match chronological WCDB `targets` to top-to-bottom visible `[check box]` rows.
+
+    Returns `{local_id: AtspiNode}` for every target matched in strictly increasing row order.
+    """
+    if not rows or not targets:
+        return {}
+
+    self_l = _norm_ws_lower(self_nickname)
+    row_texts = [_norm_ws_lower(r.display_text or r.name) for r in rows]
+    num_t = len(targets)
+    num_r = len(rows)
+
+    scores: list[list[int]] = [
+        [_score_multiselect_row(row_texts[ri], targets[ti], self_nickname_l=self_l) for ri in range(num_r)]
+        for ti in range(num_t)
+    ]
+
+    # DP over (target_index, row_index) -> (matched_count, total_score)
+    # Choice at (ti, ri): skip target ti, skip row ri, or pair (ti, ri) when scores[ti][ri] > 0.
+    dp: list[list[tuple[int, int]]] = [[(0, 0)] * (num_r + 1) for _ in range(num_t + 1)]
+    choice: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_t + 1)]  # 0=skip_t, 1=skip_r, 2=match
+
+    for ti in range(num_t - 1, -1, -1):
+        for ri in range(num_r - 1, -1, -1):
+            best_val = dp[ti + 1][ri]
+            best_ch = 0
+            skip_r_val = dp[ti][ri + 1]
+            if skip_r_val > best_val:
+                best_val = skip_r_val
+                best_ch = 1
+            sc = scores[ti][ri]
+            if sc > 0:
+                nxt_cnt, nxt_sc = dp[ti + 1][ri + 1]
+                cand = (nxt_cnt + 1, nxt_sc + sc)
+                if cand > best_val:
+                    best_val = cand
+                    best_ch = 2
+            dp[ti][ri] = best_val
+            choice[ti][ri] = best_ch
+
+    result: dict[int, AtspiNode] = {}
+    ti, ri = 0, 0
+    while ti < num_t and ri < num_r:
+        ch = choice[ti][ri]
+        if ch == 2:
+            lid = int(targets[ti]["local_id"])
+            result[lid] = rows[ri]
+            ti += 1
+            ri += 1
+        elif ch == 1:
+            ri += 1
+        else:
+            ti += 1
+    return result
+
+
+def find_forward_picker_dialog(root: AtspiNode | None) -> AtspiNode | None:
+    """Locate WeChat 4.x's top-level `WeixinSend To` / `发送给` forward contact picker modal."""
+    if root is None:
+        return None
+    voip_ids = _collect_voip_excluded_ids(root)
+    top_nodes = root.children if root.role == "application" else [root]
+
+    for node in top_nodes:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+            continue
+        name_l = node.name.strip().lower()
+        if node.role in {"frame", "window"} and name_l in (_MAIN_WINDOW_NAMES | _MOMENTS_WINDOW_NAMES):
+            continue
+        if any(h in name_l for h in _FORWARD_PICKER_TITLE_HINTS):
+            return node
+
+    for node in top_nodes:
+        if not node.is_visible or not node.has_bounds or id(node) in voip_ids:
+            continue
+        name_l = node.name.strip().lower()
+        if node.role in {"frame", "window"} and name_l in (_MAIN_WINDOW_NAMES | _MOMENTS_WINDOW_NAMES):
+            continue
+        if node.width < 320 or node.height < 260:
+            continue
+        has_send_to_lbl = False
+        has_send_btn = False
+        has_cancel_btn = False
+        has_search_input = False
+        for desc in node.iter_descendants(include_self=False):
+            if not desc.is_visible:
+                continue
+            dl = desc.display_text.strip().lower()
+            if desc.role in {"label", "static"} and dl in {"send to", "发送给", "转发给"}:
+                has_send_to_lbl = True
+            elif desc.role in {"push button", "button"} and dl in _FORWARD_PICKER_SEND_LABELS:
+                has_send_btn = True
+            elif desc.role in {"push button", "button"} and dl in _FORWARD_PICKER_CANCEL_LABELS:
+                has_cancel_btn = True
+            elif (desc.role in _INPUT_ROLES or "editable" in desc.states) and any(
+                k in dl for k in _FORWARD_PICKER_SEARCH_HINTS
+            ):
+                has_search_input = True
+        if has_send_btn and has_cancel_btn and (has_send_to_lbl or has_search_input):
+            return node
+    return None
+
+
+def inspect_forward_picker_dialog(root: AtspiNode | None) -> dict[str, Any]:
+    """Inspect controls inside the open `WeixinSend To` / `发送给` forward contact picker modal."""
+    dlg = find_forward_picker_dialog(root)
+    if dlg is None:
+        return {
+            "dialog": None,
+            "search_input": None,
+            "clear_button": None,
+            "candidate_list": None,
+            "candidates": [],
+            "send_button": None,
+            "send_enabled": False,
+            "cancel_button": None,
+        }
+
+    search_input: AtspiNode | None = None
+    clear_button: AtspiNode | None = None
+    send_button: AtspiNode | None = None
+    cancel_button: AtspiNode | None = None
+    named_list: AtspiNode | None = None
+    fallback_list: AtspiNode | None = None
+
+    for node in dlg.iter_descendants(include_self=False):
+        if not node.is_visible or not node.has_bounds:
+            continue
+        lbl = node.display_text.strip().lower()
+        name_l = node.name.strip().lower()
+        if search_input is None and (node.role in _INPUT_ROLES or "editable" in node.states):
+            if any(h in lbl or h in name_l for h in _FORWARD_PICKER_SEARCH_HINTS):
+                search_input = node
+        elif clear_button is None and node.role in {"push button", "button"} and lbl in _FORWARD_PICKER_CLEAR_LABELS:
+            clear_button = node
+        elif send_button is None and node.role in {"push button", "button"} and lbl in _FORWARD_PICKER_SEND_LABELS:
+            send_button = node
+        elif cancel_button is None and node.role in {"push button", "button"} and lbl in _FORWARD_PICKER_CANCEL_LABELS:
+            cancel_button = node
+        elif node.role in {"list", "table", "tree"}:
+            if name_l in _FORWARD_PICKER_LIST_NAMES:
+                named_list = node
+            elif fallback_list is None:
+                fallback_list = node
+
+    cand_list = named_list or fallback_list
+    candidates: list[AtspiNode] = []
+    if cand_list is not None:
+        for ch in cand_list.iter_descendants(include_self=False):
+            if not ch.is_visible or not ch.has_bounds:
+                continue
+            if ch.role == "check box" and ch.display_text.strip():
+                candidates.append(ch)
+        if not candidates:
+            for ch in cand_list.iter_descendants(include_self=False):
+                if not ch.is_visible or not ch.has_bounds:
+                    continue
+                if ch.role in {"list item", "table cell", "tree item"} and ch.display_text.strip():
+                    candidates.append(ch)
+        candidates.sort(key=lambda n: (n.y, n.center[1]))
+
+    send_enabled = bool(send_button is not None and "enabled" in send_button.states)
+    return {
+        "dialog": dlg,
+        "search_input": search_input,
+        "clear_button": clear_button,
+        "candidate_list": cand_list,
+        "candidates": candidates,
+        "send_button": send_button,
+        "send_enabled": send_enabled,
+        "cancel_button": cancel_button,
+    }
+
+
 __all__ = [
     "_WINDOW_CONTROL_LABELS",
     "classify_ui_window_context",
@@ -3220,6 +3589,7 @@ __all__ = [
     "find_contacts_nav_button",
     "find_context_menu_item",
     "find_context_menu_revoke_item",
+    "find_forward_picker_dialog",
     "find_friend_request_accept_button",
     "find_logout_notice_dismiss_button",
     "find_matching_message_row",
@@ -3239,14 +3609,19 @@ __all__ = [
     "find_voice_message_bubble",
     "find_voice_recording_finish_button",
     "has_non_contact_search_only",
+    "inspect_forward_picker_dialog",
     "inspect_friend_accept_dialog",
     "inspect_media_preview_controls",
+    "inspect_multiselect_toolbar",
     "inspect_payment_modal",
     "is_context_menu_open",
     "is_media_preview_window_open",
+    "is_node_checked",
     "is_non_contact_search_item",
     "is_search_overlay_active",
     "list_chat_message_rows",
+    "list_multiselect_message_checkboxes",
+    "match_multiselect_checkboxes",
     "read_active_chat_member_count",
     "read_active_chat_title",
     "read_selected_session_title",

@@ -287,6 +287,7 @@ class WeChatdServer:
         app.router.add_post("/v1/pat", self._handle_pat)
         app.router.add_post("/v1/replace_text", self._handle_replace_text)
         app.router.add_post("/v1/revoke", self._handle_revoke)
+        app.router.add_post("/v1/forward/native", self._handle_forward_native)
         app.router.add_get("/v1/calls/current", self._handle_calls_current)
         app.router.add_post("/v1/calls/dial", self._handle_calls_dial)
         app.router.add_post("/v1/calls/answer", self._handle_calls_answer)
@@ -1351,6 +1352,29 @@ class WeChatdServer:
             thread_id=thread_id,
             msg_uid=msg_uid,
             svr_id=svr_id,
+        )
+        return web.json_response(result)
+
+    async def _handle_forward_native(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be valid JSON", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+
+        src_thread_id = str(body.get("src_thread_id") or "").strip()
+        dest_thread_id = str(body.get("dest_thread_id") or "").strip()
+        mode = str(body.get("mode") or "combine").strip().lower()
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return _error_response("bad_request", "messages must be a non-empty list", 400)
+
+        result = await self._ui_queue.forward_native(
+            src_thread_id=src_thread_id,
+            dest_thread_id=dest_thread_id,
+            messages=messages,
+            mode=mode,
         )
         return web.json_response(result)
 

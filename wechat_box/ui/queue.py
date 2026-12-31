@@ -16,6 +16,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import inspect
 import io
 import logging
 import shutil
@@ -72,13 +73,18 @@ from wechat_box.ui.locators_chat import (
     find_voice_recording_cancel_button,
     find_voice_recording_finish_button,
     has_non_contact_search_only,
+    inspect_forward_picker_dialog,
     inspect_friend_accept_dialog,
     inspect_media_preview_controls,
+    inspect_multiselect_toolbar,
     inspect_payment_modal,
     is_context_menu_open,
+    is_node_checked,
     is_non_contact_search_item,
     is_search_overlay_active,
     list_chat_message_rows,
+    list_multiselect_message_checkboxes,
+    match_multiselect_checkboxes,
     read_active_chat_title,
     read_selected_session_title,
     read_sibling_header_member_count,
@@ -134,6 +140,8 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "call_busy": 409,
     "needs_review": 409,
     "revoke_ui_failed": 422,
+    "forward_out_of_view": 422,
+    "forward_ui_failed": 422,
     "media_out_of_view": 422,
     "media_download_ui_failed": 422,
     "pat_out_of_view": 422,
@@ -5153,6 +5161,480 @@ class UIQueue:
             "svr_id": new_svr,
             "msg_uid": new_uid,
             "native_quote": native_quoted,
+        }
+
+    # ------------------------------------------------------------------
+    # Native WeChat 4.x Forward (`Forward...` / `Select...` -> `Combine and Forward`)
+    # ------------------------------------------------------------------
+
+    _NATIVE_FWD_MAX_COMBINE_ITEMS = 30
+    _NATIVE_FWD_MAX_COMBINE_OFFSET = 60
+    _NATIVE_FWD_MAX_SINGLE_OFFSET = 25
+    _NATIVE_FWD_UNFORWARDABLE_TYPES = frozenset({"voice", "system", "pat", "transfer", "red_packet", "call"})
+    _NATIVE_FWD_MENU_SINGLE_LABELS = ("转发...", "转发", "forward...", "forward")
+    _NATIVE_FWD_MENU_SELECT_LABELS = ("多选...", "多选", "select...", "select", "multi-select", "multi select")
+
+    async def forward_native(
+        self,
+        src_thread_id: str,
+        dest_thread_id: str,
+        messages: Sequence[dict[str, Any]],
+        *,
+        mode: str = "combine",
+    ) -> dict[str, Any]:
+        """Execute native WeChat UI forward (`Forward...` or `Select...` -> `Combine and Forward`)."""
+        clean_src = (src_thread_id or "").strip()
+        clean_dest = (dest_thread_id or "").strip()
+        clean_mode = (mode or "combine").strip().lower()
+        if not clean_src or not clean_dest:
+            raise UIQueueError("bad_request", "src_thread_id and dest_thread_id are required")
+        if clean_mode not in {"single", "combine"}:
+            raise UIQueueError("bad_request", f"Unsupported forward mode: {mode!r}")
+
+        norm_refs: list[tuple[str, str]] = []
+        for entry in messages or ():
+            if not isinstance(entry, dict):
+                continue
+            uid = str(entry.get("msg_uid") or "").strip()
+            svr = str(entry.get("svr_id") or "").strip()
+            if uid or svr:
+                norm_refs.append((uid, svr))
+        if not norm_refs:
+            raise UIQueueError("bad_request", "messages must contain at least one msg_uid or svr_id")
+        if clean_mode == "single" and len(norm_refs) != 1:
+            raise UIQueueError("bad_request", "mode='single' requires exactly 1 message")
+        if clean_mode == "combine" and not (2 <= len(norm_refs) <= self._NATIVE_FWD_MAX_COMBINE_ITEMS):
+            raise UIQueueError(
+                "bad_request",
+                f"mode='combine' requires 2..{self._NATIVE_FWD_MAX_COMBINE_ITEMS} messages (got {len(norm_refs)})",
+            )
+
+        return await self._forward_native_locked(
+            clean_src,
+            clean_dest,
+            norm_refs,
+            mode=clean_mode,
+        )
+
+    def _inspect_forward_target_meta(
+        self,
+        src_thread_id: str,
+        msg_uid: str,
+        svr_id: str,
+        *,
+        max_offset: int,
+    ) -> dict[str, Any] | None:
+        inspect_fn = getattr(self._watcher, "inspect_target_message", None)
+        if not callable(inspect_fn):
+            return None
+        kwargs: dict[str, Any] = {"msg_uid": msg_uid, "svr_id": svr_id}
+        try:
+            sig = inspect.signature(inspect_fn)
+            if "max_offset" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["max_offset"] = max_offset
+        except (TypeError, ValueError):
+            pass
+        meta = inspect_fn(src_thread_id, **kwargs)
+        return meta if isinstance(meta, dict) else None
+
+    async def _cleanup_forward_ui_state(self) -> None:
+        """Close any open context menu, forward contact picker modal, or multi-select mode cleanly."""
+        with contextlib.suppress(Exception):
+            root = await self._get_root()
+            if root is None:
+                return
+            if is_context_menu_open(root):
+                await self._dismiss_overlay_escape(
+                    reason="cleanup_forward_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=root,
+                )
+                await self._settle(min(self._switch_settle_sec, 0.1))
+                root = await self._get_root()
+                if root is None:
+                    return
+
+            picker = inspect_forward_picker_dialog(root)
+            if picker["dialog"] is not None:
+                if picker["cancel_button"] is not None:
+                    await self._click_node_or_coords(picker["cancel_button"])
+                else:
+                    await self._dismiss_overlay_escape(
+                        reason="cleanup_forward_picker",
+                        allowed_contexts=frozenset({"modal_dialog"}),
+                        root=root,
+                    )
+                await self._settle(min(self._switch_settle_sec, 0.15))
+                root = await self._get_root()
+                if root is None:
+                    return
+
+            toolbar = inspect_multiselect_toolbar(root)
+            if toolbar["active"] and toolbar["cancel"] is not None:
+                await self._click_node_or_coords(toolbar["cancel"])
+                await self._settle(min(self._switch_settle_sec, 0.15))
+
+    async def _pick_and_confirm_forward_recipient(
+        self,
+        dest_target: dict[str, Any],
+        *,
+        dest_thread_id: str,
+    ) -> None:
+        """Search, strictly verify, select, and click `Send` inside WeChat's `WeixinSend To` modal."""
+        picker: dict[str, Any] = {"dialog": None}
+        deadline = time.monotonic() + max(1.2, self._switch_settle_sec * 4.0)
+        while True:
+            root = await self._get_root()
+            picker = inspect_forward_picker_dialog(root)
+            if picker["dialog"] is not None and picker["search_input"] is not None:
+                break
+            if time.monotonic() >= deadline:
+                raise UIQueueError(
+                    "forward_ui_failed",
+                    f"Forward contact picker modal did not appear for destination {dest_thread_id}",
+                )
+            await asyncio.sleep(0.05)
+
+        expected_titles = [str(t).strip() for t in (dest_target.get("expected_titles") or []) if str(t).strip()]
+        raw_terms = [str(t).strip() for t in (dest_target.get("search_terms") or []) if str(t).strip()]
+        search_terms: list[str] = []
+        for term in [*raw_terms, *expected_titles]:
+            if term and term not in search_terms:
+                search_terms.append(term)
+        if not search_terms:
+            raise UIQueueError("target_mismatch", f"No searchable title available for destination {dest_thread_id}")
+
+        exp_member_count = dest_target.get("expected_member_count")
+        req_member_count = bool(dest_target.get("is_unnamed_group"))
+        matched_cand: AtspiNode | None = None
+        matched_name = ""
+
+        for term in search_terms[:3]:
+            root = await self._get_root()
+            picker = inspect_forward_picker_dialog(root)
+            if picker["dialog"] is None or picker["search_input"] is None:
+                raise UIQueueError("forward_ui_failed", "Forward contact picker closed unexpectedly")
+
+            if picker["clear_button"] is not None:
+                await self._click_node_or_coords(picker["clear_button"])
+                await self._settle(min(self._switch_settle_sec, 0.08))
+            await self._click_node_or_coords(picker["search_input"])
+            await self._x11.hotkey("ctrl", "a")
+            await self._x11.key_press("BackSpace")
+            await self._x11.set_clipboard_text(term)
+            await self._x11.hotkey("ctrl", "v")
+            await self._settle(max(self._switch_settle_sec, 0.12) if self._switch_settle_sec > 0 else 0.0)
+
+            cand_deadline = time.monotonic() + (0.8 if self._switch_settle_sec > 0 else 0.05)
+            while True:
+                root = await self._get_root()
+                picker = inspect_forward_picker_dialog(root)
+                cands = [
+                    c
+                    for c in picker["candidates"]
+                    if not is_non_contact_search_item(c.display_text, term)
+                ]
+                exact_hits = [
+                    c
+                    for c in cands
+                    if titles_match(
+                        c.display_text,
+                        expected_titles,
+                        expected_member_count=exp_member_count if isinstance(exp_member_count, int) else None,
+                        require_member_count=req_member_count,
+                    )
+                ]
+                if len(exact_hits) == 1:
+                    matched_cand = exact_hits[0]
+                    matched_name = matched_cand.display_text.strip()
+                    break
+                if len(exact_hits) > 1:
+                    # Prefer strict case-insensitive equality over fuzzy group-count match
+                    strict_hits = [
+                        c
+                        for c in exact_hits
+                        if any(c.display_text.strip().lower() == exp.lower() for exp in expected_titles)
+                    ]
+                    if len(strict_hits) == 1:
+                        matched_cand = strict_hits[0]
+                        matched_name = matched_cand.display_text.strip()
+                        break
+                    raise UIQueueError(
+                        "target_mismatch",
+                        f"Ambiguous forward picker candidates ({len(exact_hits)}) for {dest_thread_id}",
+                    )
+                if time.monotonic() >= cand_deadline:
+                    break
+                await asyncio.sleep(0.05)
+            if matched_cand is not None:
+                break
+
+        if matched_cand is None:
+            raise UIQueueError(
+                "target_mismatch",
+                f"Forward picker could not safely match destination {dest_thread_id} ({expected_titles[:2]})",
+            )
+
+        # Click candidate check box and verify BOTH candidate `checked` AND `Send` button `enabled`.
+        verified = False
+        for _attempt in range(2):
+            await self._click_node_or_coords(matched_cand)
+            await self._settle(min(self._switch_settle_sec, 0.12))
+            root = await self._get_root()
+            picker = inspect_forward_picker_dialog(root)
+            if picker["dialog"] is None:
+                raise UIQueueError("forward_ui_failed", "Forward picker disappeared before Send confirmation")
+            cand_checked = any(
+                c.display_text.strip() == matched_name and is_node_checked(c)
+                for c in picker["candidates"]
+            )
+            if cand_checked and picker["send_enabled"] and picker["send_button"] is not None:
+                verified = True
+                break
+            # Rebind candidate node for retry if still unchecked
+            for c in picker["candidates"]:
+                if c.display_text.strip() == matched_name:
+                    matched_cand = c
+                    break
+
+        if not verified or picker["send_button"] is None:
+            raise UIQueueError(
+                "target_mismatch",
+                f"Forward picker failed post-selection verification for {dest_thread_id}",
+            )
+
+        await self._click_node_or_coords(picker["send_button"])
+        await self._park_cursor_if_voip_active()
+
+    @serialized_ui_op(urgent=True)
+    async def _forward_native_locked(
+        self,
+        src_thread_id: str,
+        dest_thread_id: str,
+        refs: list[tuple[str, str]],
+        *,
+        mode: str,
+    ) -> dict[str, Any]:
+        src_target = self._watcher.resolve_contact_target(src_thread_id)
+        if src_target is None:
+            raise UIQueueError("target_not_found", f"Unknown source chat: {src_thread_id}")
+        dest_target = self._watcher.resolve_contact_target(dest_thread_id)
+        if dest_target is None:
+            raise UIQueueError("target_not_found", f"Unknown destination chat: {dest_thread_id}")
+
+        max_offset = self._NATIVE_FWD_MAX_COMBINE_OFFSET if mode == "combine" else self._NATIVE_FWD_MAX_SINGLE_OFFSET
+        by_local_id: dict[int, dict[str, Any]] = {}
+        for uid, svr in refs:
+            meta = self._inspect_forward_target_meta(src_thread_id, uid, svr, max_offset=max_offset + 5)
+            if meta is None:
+                raise UIQueueError("not_found", f"Source message not found in {src_thread_id}: {uid or svr}")
+            mtype = str(meta.get("msg_type") or "").strip().lower()
+            if mtype in self._NATIVE_FWD_UNFORWARDABLE_TYPES:
+                raise UIQueueError(
+                    "not_eligible",
+                    f"Message type {mtype!r} cannot be natively forwarded via WeChat UI",
+                )
+            if int(meta.get("total_offset") or 0) > max_offset:
+                raise UIQueueError(
+                    "forward_out_of_view",
+                    f"Source message local_id={meta.get('local_id')} offset={meta.get('total_offset')} exceeds {max_offset}",
+                )
+            by_local_id[int(meta["local_id"])] = meta
+
+        targets = [by_local_id[lid] for lid in sorted(by_local_id)]
+        if mode == "combine" and len(targets) < 2:
+            raise UIQueueError("bad_request", "Combine forward requires at least 2 distinct source messages")
+
+        before_dest_local_id = int(self._watcher.get_max_local_id(dest_thread_id))
+        try:
+            root = await self._ensure_active_chat(src_target, include_messages=True)
+        except UIQueueError as exc:
+            if exc.code == "target_mismatch":
+                raise UIQueueError(
+                    "forward_out_of_view",
+                    f"Could not open source chat {src_thread_id} for native forward: {exc.message}",
+                ) from exc
+            raise
+        src_is_group = bool(src_target.get("is_group")) or src_thread_id.endswith(("@chatroom", "@im.chatroom"))
+        self_nick = str(getattr(self._watcher, "self_nickname", "") or "").strip()
+
+        sent_ok = False
+        try:
+            # 1. Locate newest target message bubble as anchor (closest to bottom of viewport)
+            anchor = targets[-1]
+            anchor_hint = str(anchor.get("text") or anchor.get("channels_title") or anchor.get("filename") or "").strip()
+            coords: tuple[int, int] | None = None
+            viewport = detect_messages_viewport_bounds(root)
+
+            for scroll_try in range(5):
+                _bubble, coords, _kind, viewport = await self._locate_chat_bubble_with_diag(
+                    root,
+                    is_outbound=bool(anchor.get("is_outbound")),
+                    side_offset=int(anchor.get("side_offset") or 0),
+                    total_offset=int(anchor.get("total_offset") or 0),
+                    hint_text=anchor_hint,
+                    msg_type=str(anchor.get("msg_type") or ""),
+                    is_group=src_is_group,
+                )
+                if coords is not None:
+                    break
+                if scroll_try >= 4:
+                    break
+                vp_cx = (viewport[0] + viewport[2]) // 2
+                vp_cy = (viewport[1] + viewport[3]) // 2
+                await self._x11.click(vp_cx, vp_cy, button=4, clicks=5)
+                await self._settle(min(self._switch_settle_sec, 0.15))
+                root = await self._require_root()
+
+            if coords is None:
+                raise UIQueueError("forward_out_of_view", f"Could not locate anchor message in {src_thread_id}")
+
+            voip_bounds = await self._get_active_voip_bounds()
+            if voip_bounds is not None and is_point_occluded(coords, voip_bounds):
+                raise UIQueueError("forward_ui_failed", "Anchor message bubble is occluded by active VoIP window")
+
+            # 2. Right-click anchor -> open context menu
+            await self._x11.click(coords[0], coords[1], button=3)
+            await self._settle(max(self._switch_settle_sec, 0.08) if self._switch_settle_sec > 0 else 0.0)
+            menu_root = await self._require_root()
+
+            if mode == "single":
+                fwd_item = find_context_menu_item(menu_root, self._NATIVE_FWD_MENU_SINGLE_LABELS)
+                if fwd_item is None:
+                    raise UIQueueError("forward_ui_failed", "Context menu does not contain 'Forward...' / '转发'")
+                if not await self._click_node_or_coords(fwd_item):
+                    raise UIQueueError("forward_ui_failed", "Failed clicking context menu 'Forward...'")
+                await self._settle(min(self._switch_settle_sec, 0.15))
+            else:
+                sel_item = find_context_menu_item(menu_root, self._NATIVE_FWD_MENU_SELECT_LABELS)
+                if sel_item is None:
+                    raise UIQueueError("forward_ui_failed", "Context menu does not contain 'Select...' / '多选'")
+                if not await self._click_node_or_coords(sel_item):
+                    raise UIQueueError("forward_ui_failed", "Failed clicking context menu 'Select...'")
+                await self._settle(min(self._switch_settle_sec, 0.15))
+
+                ms_root = await self._require_root()
+                toolbar = inspect_multiselect_toolbar(ms_root)
+                if not toolbar["active"] or toolbar["combine"] is None:
+                    raise UIQueueError("forward_ui_failed", "Multi-select toolbar did not activate")
+
+                # 3. Check all requested target messages (scrolling upward if older rows are above viewport)
+                target_lids = {int(t["local_id"]) for t in targets}
+                checked_lids: set[int] = set()
+                last_sig: tuple[str, str, int] | None = None
+                stagnant_scrolls = 0
+
+                for _pass in range(14):
+                    ms_root = await self._require_root()
+                    rows = list_multiselect_message_checkboxes(ms_root)
+                    if not rows:
+                        raise UIQueueError("forward_ui_failed", "No multi-select message checkboxes visible")
+
+                    matched = match_multiselect_checkboxes(rows, targets, self_nickname=self_nick)
+                    for lid, row_node in matched.items():
+                        if is_node_checked(row_node):
+                            checked_lids.add(lid)
+
+                    unchecked_here = [
+                        (lid, row_node)
+                        for lid, row_node in matched.items()
+                        if lid not in checked_lids
+                    ]
+                    for lid, row_node in unchecked_here:
+                        # Click left checkbox area inside row
+                        click_pt = (min(row_node.right - 10, row_node.x + 24), row_node.center[1])
+                        if voip_bounds is not None and is_point_occluded(click_pt, voip_bounds):
+                            alt_pt = pick_unoccluded_click_point(row_node.bounds, voip_bounds)
+                            if alt_pt is None:
+                                raise UIQueueError("forward_ui_failed", "Target checkbox row is occluded by VoIP")
+                            click_pt = alt_pt
+
+                        row_verified = False
+                        for _chk_try in range(2):
+                            await self._x11.click(click_pt[0], click_pt[1], button=1)
+                            await self._settle(min(self._switch_settle_sec, 0.08))
+                            verify_root = await self._require_root()
+                            verify_rows = list_multiselect_message_checkboxes(verify_root)
+                            verify_matched = match_multiselect_checkboxes(
+                                verify_rows,
+                                targets,
+                                self_nickname=self_nick,
+                            )
+                            v_node = verify_matched.get(lid)
+                            if v_node is not None and is_node_checked(v_node):
+                                checked_lids.add(lid)
+                                row_verified = True
+                                break
+                        if not row_verified:
+                            raise UIQueueError(
+                                "forward_ui_failed",
+                                f"Failed verifying checked state for message local_id={lid}",
+                            )
+
+                    if checked_lids >= target_lids:
+                        break
+
+                    sig = (rows[0].name, rows[-1].name, len(rows))
+                    if sig == last_sig:
+                        stagnant_scrolls += 1
+                        if stagnant_scrolls >= 2:
+                            break
+                    else:
+                        last_sig = sig
+                        stagnant_scrolls = 0
+
+                    vp = detect_messages_viewport_bounds(ms_root)
+                    await self._x11.click((vp[0] + vp[2]) // 2, (vp[1] + vp[3]) // 2, button=4, clicks=5)
+                    await self._settle(min(self._switch_settle_sec, 0.15))
+
+                if checked_lids < target_lids:
+                    missing = sorted(target_lids - checked_lids)
+                    raise UIQueueError(
+                        "forward_out_of_view",
+                        f"Could not select all messages for Combine and Forward (missing local_ids={missing})",
+                    )
+
+                ms_root = await self._require_root()
+                toolbar = inspect_multiselect_toolbar(ms_root)
+                if not toolbar["active"] or toolbar["combine"] is None:
+                    raise UIQueueError("forward_ui_failed", "Combine and Forward button disappeared")
+                if not await self._click_node_or_coords(toolbar["combine"]):
+                    raise UIQueueError("forward_ui_failed", "Failed clicking Combine and Forward")
+                await self._settle(min(self._switch_settle_sec, 0.15))
+
+            # 4. Select & verify destination inside `WeixinSend To` modal and click Send
+            await self._pick_and_confirm_forward_recipient(dest_target, dest_thread_id=dest_thread_id)
+            sent_ok = True
+        finally:
+            if not sent_ok:
+                await self._cleanup_forward_ui_state()
+
+        confirmed = await self._watcher.wait_for_outbound_message(
+            dest_thread_id,
+            before_dest_local_id,
+            timeout=self._db_confirm_timeout,
+        )
+        if confirmed is None:
+            raise UIQueueError(
+                "db_confirm_timeout",
+                f"Timed out waiting for native forward DB confirmation on {dest_thread_id}",
+            )
+
+        out_lid = int(confirmed["local_id"])
+        out_svr = str(confirmed["svr_id"])
+        out_uid = str(confirmed.get("msg_uid") or f"{dest_thread_id}:{out_lid}")
+        return {
+            "ok": True,
+            "native": True,
+            "mode": mode,
+            "src_thread_id": src_thread_id,
+            "thread_id": dest_thread_id,
+            "local_id": out_lid,
+            "svr_id": out_svr,
+            "msg_uid": out_uid,
+            "forwarded_count": len(targets),
         }
 
 

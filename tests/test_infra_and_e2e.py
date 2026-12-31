@@ -2395,6 +2395,8 @@ async def test_e2e_tg_native_forward_auto_index_card_restore_and_multi_merge_clo
                     (next_bob_lid, f"97{next_bob_lid}"),
                 )
         elif clip_ev and clip_ev[0] == "clip_text":
+            if str(clip_ev[1]) in {"alice_alias", "Alice", "Alice Nick"}:
+                return
             next_bob_lid += 1
             c.execute(
                 f'INSERT INTO "{t_bob}" VALUES (?, ?, 1, 1735030501, 1, ?, NULL, NULL)',
@@ -2544,21 +2546,23 @@ async def test_e2e_tg_native_forward_auto_index_card_restore_and_multi_merge_clo
         await core.handle_telethon_outgoing_event(_fwd_wrap(702, txt_tg_obj, has_photo=False))
         await core.handle_telethon_outgoing_event(_fwd_wrap(703, img_tg_obj, has_photo=True))
 
-        await asyncio.sleep(0.18)
+        await core.flush_tg_forwards(bob_tg_chat, 0)
         await watcher.poll_once()
         await asyncio.sleep(0.08)
 
-        # Verify: ONE merged text (`📋 Alice的聊天记录（共 3 条）`) + ONE batch media paste (the real image, NOT link_card.png!)
-        assert len(x11.clipboard_texts) == 1
-        pasted_text = x11.clipboard_texts[0]
-        assert "📋 Alice的聊天记录（共 3 条）" in pasted_text
+        # Verify: native forward cleanly fell back when source chat wasn't openable in fake E2E UI,
+        # sending ONE merged text (`Alice的聊天记录（共 3 条）`, no tofu emoji) + ONE normalized image paste!
+        assert len(x11.clipboard_texts) >= 1
+        pasted_text = x11.clipboard_texts[-1]
+        assert "Alice的聊天记录（共 3 条）" in pasted_text
+        assert "📋" not in pasted_text
         assert "https://mp.weixin.qq.com/s/e2e_zero" in pasted_text
         assert "配合下面这张架构图一起看" in pasted_text
         assert "[图片 1]" in pasted_text
 
         assert len(x11.clipboard_files) == 1
         assert len(x11.clipboard_files[0]) == 1
-        assert x11.clipboard_files[0][0].name == f"{img_md5}.jpg"
+        assert x11.clipboard_files[0][0].name == f"{img_md5}.png"
 
         # Verify zero self-sent echoes bounced back into Bob's Telegram chat!
         assert not any(m["chat_id"] == bob_tg_chat for m in bot.sent_messages)

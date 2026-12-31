@@ -756,6 +756,23 @@ class WeChatdClient:
         }
         return await self._request_json("POST", "/v1/revoke", json_body=body, timeout=45.0)
 
+    async def forward_native(
+        self,
+        src_thread_id: str,
+        dest_thread_id: str,
+        messages: list[dict[str, str]],
+        *,
+        mode: str = "combine",
+    ) -> dict[str, Any]:
+        """Trigger native WeChat UI forward (`Forward...` or `Select...` -> `Combine and Forward`) via `POST /v1/forward/native`."""
+        body: dict[str, Any] = {
+            "src_thread_id": src_thread_id,
+            "dest_thread_id": dest_thread_id,
+            "mode": mode,
+            "messages": messages,
+        }
+        return await self._request_json("POST", "/v1/forward/native", json_body=body, timeout=90.0)
+
     async def accept_friend(
         self,
         *,
