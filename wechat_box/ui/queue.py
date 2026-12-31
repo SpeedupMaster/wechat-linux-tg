@@ -464,6 +464,10 @@ class UIQueue:
         self._last_root: AtspiNode | None = None
         self._last_root_at: float = 0.0
 
+        set_ch_hooks = getattr(self._watcher, "set_channels_recovery_hooks", None)
+        if callable(set_ch_hooks) and getattr(self._watcher, "_channels_ui_key_recover_fn", None) is None:
+            set_ch_hooks(ui_recover_fn=self.recover_channels_decode_key)
+
     @property
     def queue_depth(self) -> int:
         return self._queued_count
@@ -1246,7 +1250,7 @@ class UIQueue:
             screen = await self._x11.capture_screen_png()
         if screen:
             norm_mtype = (msg_type or "").strip().lower()
-            is_visual_media = norm_mtype in {"image", "video", "file", "sticker"}
+            is_visual_media = norm_mtype in {"image", "video", "file", "sticker", "channels", "channels_live"}
             if is_visual_media:
                 media_pt = await asyncio.to_thread(
                     find_media_bubble_pillow,
@@ -3604,6 +3608,251 @@ class UIQueue:
             "baseline_size": baseline_size,
             "baseline_quality": baseline_quality,
         }
+
+    async def _list_visible_x11_windows(self) -> dict[str, tuple[str, tuple[int, int, int, int]]]:
+        list_fn = getattr(self._x11, "list_visible_windows", None)
+        if not callable(list_fn):
+            return {}
+        with contextlib.suppress(Exception):
+            wins = await list_fn()
+            if isinstance(wins, dict):
+                return wins
+        return {}
+
+    async def _close_channels_viewer_windows(
+        self,
+        before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
+    ) -> None:
+        """Close any standalone `视频号` / `WeChatAppEx` viewer window opened by card click, preserving main WeChat."""
+        close_fn = getattr(self._x11, "close_window", None)
+        if callable(close_fn):
+            after_wins = await self._list_visible_x11_windows()
+            for wid, meta in after_wins.items():
+                title = str(meta[0] if isinstance(meta, tuple) and meta else "").strip()
+                title_low = title.lower()
+                is_explicit_channels_win = "视频号" in title_low or "channels" in title_low
+                is_protected_win = any(
+                    tok in title_low
+                    for tok in ("朋友圈", "moments", "语音通话", "视频通话", "通话中", "voice call", "video call")
+                )
+                is_main_chat_win = title_low in {"微信", "wechat", "weixin"} and (
+                    not before_wins or wid in before_wins
+                )
+                if is_protected_win or is_main_chat_win:
+                    continue
+                if is_explicit_channels_win or (bool(before_wins) and wid not in before_wins):
+                    with contextlib.suppress(Exception):
+                        closed = await close_fn(wid)
+                        logger.info(
+                            "Closed Channels viewer X11 window: wid=%s title=%r closed=%s",
+                            wid,
+                            title,
+                            closed,
+                        )
+        with contextlib.suppress(Exception):
+            await self._dismiss_overlay_escape(
+                reason="close_channels_viewer_window",
+                allowed_contexts=frozenset({"media_preview_window"}),
+                refresh_root=True,
+            )
+
+    async def recover_channels_decode_key(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        scan_fn: Callable[[], str | None],
+        timeout_sec: float = 6.0,
+        poll_interval_sec: float = 0.25,
+    ) -> str | None:
+        """Zero-injection UI fallback: click a visible Channels card to populate WeChatAppEx memory, scan `/proc`, and close viewer."""
+        found = await asyncio.to_thread(scan_fn)
+        if found:
+            return found
+
+        clean_tid = (thread_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_svr = (svr_id or "").strip()
+        if not clean_tid and clean_uid and ":" in clean_uid:
+            clean_tid = clean_uid.rpartition(":")[0]
+        if not clean_tid or (not clean_uid and not clean_svr):
+            return None
+
+        if not self._wechat_running_fn() or self._voip_active_fn():
+            logger.info(
+                "Skipping Channels UI decode_key recovery for %s: wechat_running=%s voip_active=%s",
+                clean_uid or clean_svr,
+                self._wechat_running_fn(),
+                self._voip_active_fn(),
+            )
+            return None
+        if await self._get_active_voip_bounds() is not None:
+            logger.info("Skipping Channels UI decode_key recovery for %s: VoIP window active", clean_uid or clean_svr)
+            return None
+
+        inspect_fn = getattr(self._watcher, "inspect_target_message", None)
+        if not callable(inspect_fn):
+            return None
+        meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        if not isinstance(meta, dict):
+            return None
+
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        if total_offset > 15 or side_offset > 12:
+            logger.info(
+                "Skipping Channels UI decode_key recovery for %s: bubble out of viewport (total_offset=%d, side_offset=%d)",
+                clean_uid or clean_svr,
+                total_offset,
+                side_offset,
+            )
+            return None
+
+        return await self._recover_channels_decode_key_locked(
+            clean_tid,
+            clean_uid=clean_uid,
+            clean_svr=clean_svr,
+            inspect_fn=inspect_fn,
+            scan_fn=scan_fn,
+            timeout_sec=max(0.2, float(timeout_sec)),
+            poll_interval_sec=max(0.05, float(poll_interval_sec)),
+        )
+
+    @serialized_ui_op
+    async def _recover_channels_decode_key_locked(
+        self,
+        clean_tid: str,
+        *,
+        clean_uid: str,
+        clean_svr: str,
+        inspect_fn: Callable[..., dict[str, Any] | None],
+        scan_fn: Callable[[], str | None],
+        timeout_sec: float,
+        poll_interval_sec: float,
+    ) -> str | None:
+        found = await asyncio.to_thread(scan_fn)
+        if found:
+            return found
+
+        if not self._wechat_running_fn() or self._voip_active_fn():
+            return None
+        if await self._get_active_voip_bounds() is not None:
+            return None
+
+        root_check = await self._get_root()
+        if root_check is None:
+            return None
+        self._guard_no_exit_confirm(root_check)
+        if detect_login_state(root_check, self._wechat_running_fn()) != "online":
+            return None
+
+        meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        if not isinstance(meta, dict):
+            return None
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = int(meta.get("total_offset") or 0)
+        if total_offset > 15 or side_offset > 12:
+            return None
+
+        target = self._watcher.resolve_contact_target(clean_tid)
+        if target is None:
+            return None
+
+        is_outbound = bool(meta.get("is_outbound"))
+        suppress_fn = getattr(self._watcher, "suppress_session_read", None) if not is_outbound else None
+        if callable(suppress_fn):
+            suppress_fn(clean_tid, duration_sec=12.0)
+
+        before_wins = await self._list_visible_x11_windows()
+        clicked_card = False
+        try:
+            root = await self._ensure_active_chat(target, include_messages=True)
+            is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
+            hint_candidates: list[str] = []
+            for raw_h in (
+                str(meta.get("channels_title") or "").strip(),
+                str(meta.get("channels_author") or "").strip(),
+                "",
+            ):
+                if raw_h not in hint_candidates:
+                    hint_candidates.append(raw_h)
+
+            _bubble: AtspiNode | None = None
+            coords: tuple[int, int] | None = None
+            locator_kind = "none"
+            viewport = (0, 0, 1280, 800)
+            for h_cand in hint_candidates:
+                _bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
+                    root,
+                    is_outbound=is_outbound,
+                    side_offset=side_offset,
+                    total_offset=total_offset,
+                    hint_text=h_cand,
+                    msg_type="channels",
+                    is_group=is_group,
+                )
+                if coords is not None:
+                    break
+
+            if coords is None:
+                logger.warning(
+                    "Channels UI decode_key locate failed: msg=%s side_offset=%d total_offset=%d viewport=%s",
+                    clean_uid or clean_svr,
+                    side_offset,
+                    total_offset,
+                    viewport,
+                )
+                return None
+
+            pane_w = max(200, viewport[2] - viewport[0])
+            narrow_bubble = (
+                _bubble
+                if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
+                else None
+            )
+            coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
+            if coords is None:
+                return None
+
+            clicked_card = True
+            await self._x11.click(coords[0], coords[1], button=1)
+            deadline = time.monotonic() + timeout_sec
+            if self._switch_settle_sec > 0:
+                await self._settle(min(0.25, self._switch_settle_sec))
+
+            while True:
+                found = await asyncio.to_thread(scan_fn)
+                if found:
+                    logger.info(
+                        "Channels UI open-scan-close recovered decode_key for %s (locator=%s, coords=%s)",
+                        clean_uid or clean_svr,
+                        locator_kind,
+                        coords,
+                    )
+                    return found
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                await asyncio.sleep(min(poll_interval_sec, rem))
+
+            logger.warning(
+                "Channels UI open-scan-close timed out after %.1fs without decode_key for %s (locator=%s, coords=%s)",
+                timeout_sec,
+                clean_uid or clean_svr,
+                locator_kind,
+                coords,
+            )
+            return None
+        except UIQueueError as exc:
+            logger.warning("Channels UI decode_key recovery aborted for %s: %s", clean_uid or clean_svr, exc)
+            return None
+        finally:
+            if clicked_card:
+                await self._close_channels_viewer_windows(before_wins)
+            if callable(suppress_fn):
+                suppress_fn(clean_tid, duration_sec=8.0)
+            await self._park_cursor_if_voip_active()
 
     async def pat_message(
         self,

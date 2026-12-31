@@ -485,12 +485,14 @@ _PREVIEW_WINDOW_NAME_HINTS: tuple[str, ...] = (
     "视频播放",
     "图片预览",
     "视频预览",
+    "视频号",
     "预览",
     "查看图片",
     "image viewer",
     "media viewer",
     "photo viewer",
     "video player",
+    "channels",
     "preview",
 )
 _PREVIEW_CONTROL_LABELS: tuple[str, ...] = (

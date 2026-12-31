@@ -12,7 +12,9 @@ from wechat_box.sns.isaac64 import (
     detect_sns_media_mime,
     isaac64_keystream,
     isaac64_self_test,
+    parse_isaac64_seed_u64,
     strip_wechat_image_tail,
+    verify_isaac64_seed,
     xor_keystream,
 )
 from wechat_box.sns.manager import (
@@ -55,11 +57,13 @@ __all__ = [
     "isaac64_keystream",
     "isaac64_self_test",
     "normalize_sns_cache_key",
+    "parse_isaac64_seed_u64",
     "parse_timeline_xml",
     "sns_id_to_seconds",
     "strip_internal_moment_fields",
     "strip_wechat_image_tail",
     "tid_to_u64",
     "u64_to_signed64",
+    "verify_isaac64_seed",
     "xor_keystream",
 ]

@@ -60,6 +60,19 @@ _RECORD_TYPE_LABELS_ZH: dict[str, str] = {
     "sticker": "[动画表情]",
 }
 
+_FINDER_UPGRADE_TITLE_HINTS: tuple[str, ...] = (
+    "当前微信版本不支持",
+    "请升级至最新版本",
+    "does not support this content",
+    "update to the latest version",
+)
+_URL_MD5_PARAM_RE = re.compile(r"(?:^|[?&])(?:m|md5)=([0-9a-fA-F]{32})(?:[&#]|$)")
+
+
+def _is_finder_upgrade_placeholder(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return bool(low) and any(h in low for h in _FINDER_UPGRADE_TITLE_HINTS)
+
 
 def _infer_link_app_name(url: str, source_name: str, app_name: str, source_wxid: str) -> str:
     host = urlparse(url).netloc.lower() if url else ""
@@ -748,26 +761,65 @@ def parse_appmsg_message(
     if sub_type == 51 and appmsg is not None:
         feed = appmsg.find("finderFeed")
         author = _xml_text(feed, "nickname")
-        fdesc = _xml_text(feed, "desc") or title or des
+        raw_fdesc = _xml_text(feed, "desc")
+        if raw_fdesc:
+            fdesc = raw_fdesc
+        else:
+            fb_title = "" if _is_finder_upgrade_placeholder(title) else title
+            fb_des = "" if _is_finder_upgrade_placeholder(des) else des
+            fdesc = fb_title or fb_des
         obj_id = _xml_text(feed, "objectId")
+        obj_nonce_id = _xml_text(feed, "objectNonceId")
+        feed_decode_key = (
+            _xml_text(feed, "decodeKey")
+            or _xml_text(feed, "decode_key")
+            or _xml_text(feed, "videoDecodeKey")
+            or _xml_text(feed, "encKey")
+        )
         avatar = _xml_text(feed, "avatar") or _xml_text(feed, "headUrl")
         media_nodes = feed.findall(".//mediaList/media") if feed is not None else []
         media_items: list[dict[str, Any]] = []
         for idx, mnode in enumerate(media_nodes):
             m_type_num = _safe_int(_xml_text(mnode, "mediaType"), 0)
-            m_url = _xml_text(mnode, "url")
-            m_url_tok = _xml_text(mnode, "urlToken")
-            m_thumb = _xml_text(mnode, "thumbUrl") or _xml_text(mnode, "coverUrl")
-            m_thumb_tok = _xml_text(mnode, "thumbUrlToken") or _xml_text(mnode, "coverUrlToken")
-            m_decode_key = _xml_text(mnode, "decodeKey")
+            m_url = _xml_text(mnode, "url") or _xml_text(mnode, "fullUrl")
+            m_url_tok = _xml_text(mnode, "urlToken") or _xml_text(mnode, "fullUrlToken")
+            m_thumb = (
+                _xml_text(mnode, "thumbUrl")
+                or _xml_text(mnode, "coverUrl")
+                or _xml_text(mnode, "fullCoverUrl")
+                or _xml_text(mnode, "fullThumbUrl")
+            )
+            m_thumb_tok = (
+                _xml_text(mnode, "thumbUrlToken")
+                or _xml_text(mnode, "coverUrlToken")
+                or _xml_text(mnode, "fullCoverUrlToken")
+                or _xml_text(mnode, "fullThumbUrlToken")
+            )
+            m_decode_key = (
+                _xml_text(mnode, "decodeKey")
+                or _xml_text(mnode, "decode_key")
+                or _xml_text(mnode, "videoDecodeKey")
+                or _xml_text(mnode, "encKey")
+                or feed_decode_key
+            )
+            m_md5 = (_xml_text(mnode, "md5sum") or _xml_text(mnode, "md5")).strip().lower()
+            if not m_md5 and m_url:
+                md5_match = _URL_MD5_PARAM_RE.search(m_url)
+                if md5_match:
+                    m_md5 = md5_match.group(1).lower()
             m_dur = _safe_float(
                 _xml_text(mnode, "videoPlayLen") or _xml_text(mnode, "videoPlayDuration"),
                 0.0,
             )
-            m_width = _safe_int(_xml_text(mnode, "width"), 0)
-            m_height = _safe_int(_xml_text(mnode, "height"), 0)
-            m_size = _safe_int(_xml_text(mnode, "fileSize"), 0)
-            if m_type_num == 4 or (m_type_num == 0 and (m_dur > 0 or "video" in m_url.lower())):
+            m_width = int(round(_safe_float(_xml_text(mnode, "width"), 0.0)))
+            m_height = int(round(_safe_float(_xml_text(mnode, "height"), 0.0)))
+            m_size = int(
+                round(_safe_float(_xml_text(mnode, "fileSize") or _xml_text(mnode, "fullFileSize"), 0.0))
+            )
+            low_m_url = m_url.lower()
+            if m_type_num in (4, 9) or (
+                m_type_num == 0 and (m_dur > 0 or "video" in low_m_url or "/20302/" in low_m_url)
+            ):
                 m_kind = "video"
             else:
                 m_kind = "image"
@@ -781,6 +833,7 @@ def parse_appmsg_message(
                         "thumb_url": m_thumb,
                         "thumb_token": m_thumb_tok,
                         "decode_key": m_decode_key,
+                        "md5": m_md5,
                         "duration_sec": m_dur,
                         "width": m_width,
                         "height": m_height,
@@ -805,6 +858,7 @@ def parse_appmsg_message(
 
         channels_info = {
             "object_id": obj_id,
+            "object_nonce_id": obj_nonce_id,
             "author": author,
             "title": fdesc,
             "thumb_url": thumb_url,

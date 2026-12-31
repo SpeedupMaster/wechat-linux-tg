@@ -15,7 +15,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from wechat_box.dat_decrypt import detect_media_mime
+from wechat_box.dat_decrypt import _VALID_JPEG_MARKERS, detect_media_mime
 
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
 _VIDEO_ENCRYPT_PREFIX_BYTES = 131072  # 128 KiB
@@ -58,6 +58,21 @@ def _clean_meta_attr(*vals: Any) -> str:
         if s and s.lower() not in _NULL_META_VALUES:
             return s
     return ""
+
+
+def parse_isaac64_seed_u64(val: int | str | None) -> int | None:
+    """Parse an unsigned or negative two's-complement signed 64-bit decimal ISAAC-64 seed."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        u = val & _U64_MASK
+        return u if u != 0 else None
+    clean = _clean_meta_attr(val)
+    if not clean:
+        return None
+    digits = clean[1:] if clean.startswith("-") else clean
+    if not digits or not digits.isdigit():
+        return None
+    u = int(clean, 10) & _U64_MASK
+    return u if u != 0 else None
 
 
 def _isaac64_mix(
@@ -288,6 +303,42 @@ def detect_sns_media_mime(data: bytes) -> str | None:
     return None if mime == "application/octet-stream" else mime
 
 
+def verify_isaac64_seed(
+    enc_head: bytes,
+    seed: int | str,
+    *,
+    is_video: bool = True,
+) -> bool:
+    """Cryptographically verify a candidate ISAAC-64 `seed` against an encrypted CDN media header.
+
+    For MP4/MOV/3GP videos (`is_video=True`), checks:
+    - `dec[4:8] == b"ftyp"` (`detect_sns_media_mime` -> `video/*`)
+    - plausible big-endian `ftyp` box length `12 <= box_size <= 1024`
+    - printable ASCII major brand `dec[8:12]`
+    Combined false-positive rate per random candidate is `< 2^-60`.
+    """
+    if len(enc_head) < 12:
+        return False
+    seed_u64 = parse_isaac64_seed_u64(seed)
+    if seed_u64 is None:
+        return False
+    probe_len = min(len(enc_head), 32)
+    dec = xor_keystream(enc_head[:probe_len], isaac64_keystream(seed_u64, probe_len))
+    mime = detect_sns_media_mime(dec)
+    if mime is None:
+        return False
+    if is_video:
+        if not mime.startswith("video/"):
+            return False
+        box_size = int.from_bytes(dec[:4], "big")
+        if not (12 <= box_size <= 1024):
+            return False
+        return all(0x20 <= b <= 0x7E for b in dec[8:12])
+    if mime == "image/jpeg":
+        return len(dec) >= 6 and dec[3] in _VALID_JPEG_MARKERS and int.from_bytes(dec[4:6], "big") >= 2
+    return mime.startswith("image/")
+
+
 def decrypt_sns_media_bytes(
     raw: bytes,
     *,
@@ -304,20 +355,20 @@ def decrypt_sns_media_bytes(
     if not raw:
         raise SnsError("moment_media_unavailable", "Empty Moments media payload", status_code=502)
 
-    clean_key = _clean_meta_attr(key)
+    seed_u64 = parse_isaac64_seed_u64(key)
     existing_mime = detect_sns_media_mime(raw)
-    if existing_mime is not None and (not encrypted_hint or not clean_key):
+    if existing_mime is not None and (not encrypted_hint or seed_u64 is None):
         out = strip_wechat_image_tail(raw) if existing_mime == "image/jpeg" else raw
         return out, existing_mime
 
-    if not clean_key or not clean_key.isdigit():
+    if seed_u64 is None:
         if existing_mime is not None:
             out = strip_wechat_image_tail(raw) if existing_mime == "image/jpeg" else raw
             return out, existing_mime
         raise SnsError("moments_media_key_missing", "Missing Moments ISAAC-64 media key", status_code=422)
 
     xor_len = min(_VIDEO_ENCRYPT_PREFIX_BYTES, len(raw)) if is_video else len(raw)
-    ks = isaac64_keystream(int(clean_key, 10), xor_len)
+    ks = isaac64_keystream(seed_u64, xor_len)
     dec = xor_keystream(raw, ks)
     dec_mime = detect_sns_media_mime(dec)
 
@@ -382,15 +433,15 @@ def decrypt_sns_media_file(
     with src.open("rb") as fh:
         head = fh.read(32)
 
-    clean_key = _clean_meta_attr(key)
+    seed = parse_isaac64_seed_u64(key)
     existing_mime = detect_sns_media_mime(head)
-    if existing_mime is not None and (not encrypted_hint or not clean_key):
+    if existing_mime is not None and (not encrypted_hint or seed is None):
         shutil.copyfile(src, dst)
         if existing_mime == "image/jpeg":
             _trim_jpeg_tail_in_file(dst)
         return existing_mime
 
-    if not clean_key or not clean_key.isdigit():
+    if seed is None:
         if existing_mime is not None:
             shutil.copyfile(src, dst)
             if existing_mime == "image/jpeg":
@@ -398,7 +449,6 @@ def decrypt_sns_media_file(
             return existing_mime
         raise SnsError("moments_media_key_missing", "Missing Moments ISAAC-64 media key", status_code=422)
 
-    seed = int(clean_key, 10)
     probe_ks = isaac64_keystream(seed, len(head))
     dec_head = xor_keystream(head, probe_ks)
     dec_mime = detect_sns_media_mime(dec_head)

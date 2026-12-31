@@ -861,6 +861,52 @@ class LinuxX11Backend:
         if not used_xtest:
             await self._run_cmd(["xdotool", "mousemove", "--sync", str(cx), str(cy)])
 
+    async def list_visible_windows(self) -> dict[str, tuple[str, tuple[int, int, int, int]]]:
+        """Return `{wid: (window_title, (x, y, w, h))}` for currently visible X11 windows via `xdotool`."""
+        if not shutil.which("xdotool"):
+            return {}
+        try:
+            raw_ids = await self._run_cmd(["xdotool", "search", "--onlyvisible", "--name", "."])
+        except Exception:
+            return {}
+        out: dict[str, tuple[str, tuple[int, int, int, int]]] = {}
+        for line in raw_ids.decode(errors="ignore").splitlines():
+            wid = line.strip()
+            if not wid.isdigit():
+                continue
+            title = ""
+            with contextlib.suppress(Exception):
+                t_raw = await self._run_cmd(["xdotool", "getwindowname", wid])
+                title = t_raw.decode("utf-8", errors="replace").strip()
+            geom = (0, 0, 0, 0)
+            with contextlib.suppress(Exception):
+                g_out = await self._run_cmd(["xdotool", "getwindowgeometry", "--shell", wid])
+                kv: dict[str, int] = {}
+                for row in g_out.decode(errors="ignore").splitlines():
+                    if "=" in row:
+                        k, _, v = row.partition("=")
+                        with contextlib.suppress(ValueError):
+                            kv[k.strip().upper()] = int(v.strip())
+                geom = (
+                    kv.get("X", 0),
+                    kv.get("Y", 0),
+                    kv.get("WIDTH", 0),
+                    kv.get("HEIGHT", 0),
+                )
+            out[wid] = (title, geom)
+        return out
+
+    async def close_window(self, wid: str) -> bool:
+        """Send ICCCM `WM_DELETE_WINDOW` to a specific X11 window ID via `xdotool windowclose`."""
+        clean_wid = (wid or "").strip()
+        if not clean_wid.isdigit() or not shutil.which("xdotool"):
+            return False
+        try:
+            await self._run_cmd(["xdotool", "windowclose", clean_wid])
+            return True
+        except Exception:
+            return False
+
     async def _find_voip_x11_window(
         self,
         bounds: tuple[int, int, int, int],

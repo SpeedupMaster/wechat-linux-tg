@@ -108,14 +108,17 @@ def build_sns_media_url(
         ):
             frag = clean_tok.lstrip("?&")
             if frag:
-                existing_pairs = set(parse_qsl(query, keep_blank_values=True))
-                new_pairs = [
-                    (k, v)
-                    for k, v in parse_qsl(frag, keep_blank_values=True)
-                    if (k, v) not in existing_pairs
-                ]
-                if new_pairs:
-                    extra_qs = urlencode(new_pairs)
+                existing_keys = {k for k, _ in parse_qsl(query, keep_blank_values=True)}
+                raw_additions: list[str] = []
+                for raw_seg in frag.split("&"):
+                    if not raw_seg:
+                        continue
+                    seg_key = raw_seg.split("=", 1)[0]
+                    if seg_key and seg_key not in existing_keys:
+                        existing_keys.add(seg_key)
+                        raw_additions.append(raw_seg)
+                if raw_additions:
+                    extra_qs = "&".join(raw_additions)
                     query = f"{query}&{extra_qs}" if query else extra_qs
         else:
             existing_keys = {k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)}

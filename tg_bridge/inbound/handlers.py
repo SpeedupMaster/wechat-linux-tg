@@ -966,6 +966,8 @@ async def _handle_channels(core: BridgeCore, ctx: InboundMessageContext) -> None
     ).rstrip("\n") or None
 
     sent: Any = None
+    thumb_url = str(ch_info.get("thumb_url") or "").strip()
+    cover_hit: tuple[bytes, str] | None = None
     media_items = ch_info.get("media_items") if isinstance(ch_info.get("media_items"), list) else []
     if not is_live and core.config.channels_video_inline and ctx.msg_uid and media_items:
         max_bytes = max(1, int(core.config.channels_max_inline_mb)) * 1024 * 1024
@@ -975,13 +977,44 @@ async def _handle_channels(core: BridgeCore, ctx: InboundMessageContext) -> None
         )
         if vid_item is not None:
             v_size = int(vid_item.get("size") or 0)
+            v_idx = int(vid_item.get("index", 0))
             if v_size <= 0 or v_size <= max_bytes:
-                with contextlib.suppress(WeChatdError, Exception):
-                    v_idx = int(vid_item.get("index", 0))
+                try:
                     v_raw, _v_mime = await core.wechat.channels_media(ctx.msg_uid, v_idx, tier="full")
                     if v_raw and len(v_raw) <= max_bytes:
+                        dur_s = int(round(float(vid_item.get("duration_sec") or ch_info.get("duration_sec") or 0)))
+                        vw = int(vid_item.get("width") or 0)
+                        vh = int(vid_item.get("height") or 0)
+                        vthumb_bytes: bytes | None = None
+
+                        vmeta = await _stickers_mod.run_in_media_executor(
+                            lambda raw=v_raw: _stickers_mod.extract_video_meta_and_thumb(raw, "channels.mp4")
+                        )
+                        if vmeta is not None:
+                            pw, ph, pdur, p_thumb = vmeta
+                            if vw <= 0 or vh <= 0:
+                                vw, vh = pw, ph
+                            if dur_s <= 0 and pdur > 0:
+                                dur_s = int(round(pdur))
+                            vthumb_bytes = p_thumb
+
+                        if vthumb_bytes is None and thumb_url.startswith(("http://", "https://")):
+                            cover_hit = await fetch_link_cover_photo(
+                                thumb_url,
+                                http_client=core._get_http_client(),
+                            )
+                            if cover_hit is not None:
+                                cmeta = await _stickers_mod.run_in_media_executor(
+                                    lambda raw=cover_hit[0]: _stickers_mod.prepare_video_cover_and_thumb(raw)
+                                )
+                                if cmeta is not None:
+                                    cw, ch_h, c_thumb, _c_cover = cmeta
+                                    if vw <= 0 or vh <= 0:
+                                        vw, vh = cw, ch_h
+                                    vthumb_bytes = c_thumb
+
                         if len(v_raw) > 10 * 1024 * 1024:
-                            v_file = await upload_file_fast(
+                            v_file: Any = await upload_file_fast(
                                 core.bot,
                                 v_raw,
                                 file_name="channels.mp4",
@@ -991,9 +1024,12 @@ async def _handle_channels(core: BridgeCore, ctx: InboundMessageContext) -> None
                         else:
                             v_file = io.BytesIO(v_raw)
                             v_file.name = "channels.mp4"
-                        dur_s = int(round(float(vid_item.get("duration_sec") or ch_info.get("duration_sec") or 0)))
-                        vw = int(vid_item.get("width") or 0)
-                        vh = int(vid_item.get("height") or 0)
+
+                        v_kw = dict(ctx.send_kw)
+                        if vthumb_bytes:
+                            tb = io.BytesIO(vthumb_bytes)
+                            tb.name = "thumb.jpg"
+                            v_kw["thumb"] = tb
                         attrs = [
                             types.DocumentAttributeVideo(
                                 duration=max(0, dur_s),
@@ -1010,21 +1046,42 @@ async def _handle_channels(core: BridgeCore, ctx: InboundMessageContext) -> None
                             short_header=short_hdr,
                             supports_streaming=True,
                             attributes=attrs,
-                            **ctx.send_kw,
+                            **v_kw,
                         )
+                    elif v_raw:
+                        log.info(
+                            "Channels inline video exceeds max_bytes (%d > %d) for msg_uid=%s; falling back to cover",
+                            len(v_raw),
+                            max_bytes,
+                            ctx.msg_uid,
+                        )
+                except Exception as exc:
+                    log.warning(
+                        "Channels inline video fetch/send failed for msg_uid=%s idx=%d (%s); falling back to cover",
+                        ctx.msg_uid,
+                        v_idx,
+                        exc,
+                    )
         else:
             img_items = [it for it in media_items if isinstance(it, dict) and it.get("kind") == "image"][:10]
             sem = asyncio.Semaphore(4)
 
             async def _dl_ch_img(pos: int, it: dict[str, Any]) -> io.BytesIO | None:
                 async with sem:
-                    with contextlib.suppress(WeChatdError, Exception):
-                        i_idx = int(it.get("index", pos))
+                    i_idx = int(it.get("index", pos))
+                    try:
                         i_raw, _i_mime = await core.wechat.channels_media(ctx.msg_uid, i_idx, tier="full")
                         if i_raw:
                             bio = io.BytesIO(i_raw)
                             bio.name = f"channels_{pos + 1}.jpg"
                             return bio
+                    except Exception as exc:
+                        log.warning(
+                            "Channels inline image fetch failed for msg_uid=%s idx=%d: %s",
+                            ctx.msg_uid,
+                            i_idx,
+                            exc,
+                        )
                 return None
 
             dl_results = await asyncio.gather(*(_dl_ch_img(pos, it) for pos, it in enumerate(img_items)))
@@ -1049,12 +1106,12 @@ async def _handle_channels(core: BridgeCore, ctx: InboundMessageContext) -> None
                     **ctx.send_kw,
                 )
 
-    thumb_url = str(ch_info.get("thumb_url") or "").strip()
     if sent is None and thumb_url.startswith(("http://", "https://")) and (
         core.config.oa_cover_photo or core.config.render_image_cards
     ):
-        cover_client = core._get_http_client()
-        cover_hit = await fetch_link_cover_photo(thumb_url, http_client=cover_client)
+        if cover_hit is None:
+            cover_client = core._get_http_client()
+            cover_hit = await fetch_link_cover_photo(thumb_url, http_client=cover_client)
         if cover_hit is not None:
             cover_bytes, cover_name = cover_hit
             buf = io.BytesIO(cover_bytes)

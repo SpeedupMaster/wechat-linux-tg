@@ -796,7 +796,8 @@ class MessageInspector:
         )
 
         media = data.get("media") if isinstance(data.get("media"), dict) else {}
-        return {
+        ch = data.get("channels") if isinstance(data.get("channels"), dict) else {}
+        out_meta: dict[str, Any] = {
             "local_id": local_id,
             "svr_id": resolved_svr,
             "msg_uid": f"{clean_tid}:{local_id}",
@@ -809,6 +810,10 @@ class MessageInspector:
             "side_offset": side_offset,
             "total_offset": total_offset,
         }
+        if ch:
+            out_meta["channels_title"] = str(ch.get("title") or "")
+            out_meta["channels_author"] = str(ch.get("author") or ch.get("host") or "")
+        return out_meta
 
     def inspect_latest_incoming_message(self, thread_id: str) -> dict[str, Any] | None:
         clean_tid = (thread_id or "").strip()

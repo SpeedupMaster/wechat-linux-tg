@@ -14,10 +14,12 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from wechat_box.channels_key_scanner import scan_proc_for_channels_key
 from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime
 from wechat_box.parser import parse_friend_request_xml, parse_wcdb_message
 from wechat_box.sns import SnsError, SnsManager, tid_to_u64, u64_to_signed64
@@ -141,6 +143,9 @@ class DBWatcher:
         self_wxid: str = "",
         self_nickname: str = "",
         started_at_unix: int | None = None,
+        proc_root: Path = Path("/proc"),
+        wechat_pid_fn: Callable[[], int | None] | None = None,
+        channels_ui_key_recover_fn: Callable[..., Awaitable[str | None]] | None = None,
     ) -> None:
         self.pool = pool
         self.event_db_path = Path(event_db_path)
@@ -163,6 +168,10 @@ class DBWatcher:
         self.dat_aes_key = dat_aes_key
         self.ensure_dat_aes_key_fn = ensure_dat_aes_key_fn
         self._last_dat_aes_probe_at: float = 0.0
+        self._proc_root = Path(proc_root)
+        self._wechat_pid_fn = wechat_pid_fn
+        self._channels_ui_key_recover_fn = channels_ui_key_recover_fn
+        self._channels_decode_keys: OrderedDict[str, str] = OrderedDict()
 
         self.is_ready: bool = False
         self.self_wxid: str = self_wxid
@@ -243,6 +252,21 @@ class DBWatcher:
     def _set_self_nickname(self, nick: str) -> None:
         self.self_nickname = nick
 
+    def set_channels_recovery_hooks(
+        self,
+        *,
+        wechat_pid_fn: Callable[[], int | None] | None = None,
+        ui_recover_fn: Callable[..., Awaitable[str | None]] | None = None,
+        proc_root: Path | None = None,
+    ) -> None:
+        """Configure zero-injection `/proc/<pid>/mem` and `UIQueue` hooks for missing Channels `decode_key`."""
+        if wechat_pid_fn is not None:
+            self._wechat_pid_fn = wechat_pid_fn
+        if ui_recover_fn is not None:
+            self._channels_ui_key_recover_fn = ui_recover_fn
+        if proc_root is not None:
+            self._proc_root = Path(proc_root)
+
     def set_media_root(self, media_root: Path, *, reset_account: bool = False) -> None:
         """Update `media_root` and optionally reset all per-account caches & state on account switch."""
         with self._poll_lock:
@@ -261,6 +285,7 @@ class DBWatcher:
                 self._started_at_unix = int(time.time())
                 self._initial_watermark_done = bool(self.bootstrap_from_zero)
                 self._fmsg_initial_watermark_done = bool(self.bootstrap_from_zero)
+                self._channels_decode_keys.clear()
                 self._inspector.clear_caches()
                 self._event_store.reset_account_state()
 
@@ -1768,6 +1793,81 @@ class DBWatcher:
         if not raw_url:
             return None
 
+        item_md5 = str(target.get("md5") or "").strip().lower()
+        object_id = str(ch.get("object_id") or "").strip()
+        file_size = int(target.get("size") or 0)
+        width = int(target.get("width") or 0)
+        height = int(target.get("height") or 0)
+        duration_sec = float(target.get("duration_sec") or ch.get("duration_sec") or 0.0)
+        svr_id = str(msg_item.get("svr_id") or "").strip()
+        cache_keys = [
+            ck
+            for ck in (
+                f"md5:{item_md5}" if item_md5 else "",
+                f"uid:{uid_s}:{int(index)}:{norm_tier}",
+            )
+            if ck
+        ]
+
+        if not key:
+            for ck in cache_keys:
+                cached_k = self._channels_decode_keys.get(ck)
+                if cached_k:
+                    self._channels_decode_keys.move_to_end(ck)
+                    key = cached_k
+                    break
+
+        def _remember_key(recovered_key: str) -> None:
+            for ck in cache_keys:
+                self._channels_decode_keys[ck] = recovered_key
+                self._channels_decode_keys.move_to_end(ck)
+            while len(self._channels_decode_keys) > 256:
+                self._channels_decode_keys.popitem(last=False)
+
+        async def _provide_key(enc_head: bytes) -> str | None:
+            for ck in cache_keys:
+                cached_k = self._channels_decode_keys.get(ck)
+                if cached_k:
+                    self._channels_decode_keys.move_to_end(ck)
+                    return cached_k
+
+            def _scan_once() -> str | None:
+                primary_pid = self._wechat_pid_fn() if callable(self._wechat_pid_fn) else None
+                return scan_proc_for_channels_key(
+                    enc_head,
+                    proc_root=self._proc_root,
+                    primary_wechat_pid=primary_pid,
+                    raw_url=raw_url,
+                    md5=item_md5,
+                    object_id=object_id,
+                    is_video=is_video,
+                    file_size=file_size,
+                    width=width,
+                    height=height,
+                    duration_sec=duration_sec,
+                )
+
+            found = await asyncio.to_thread(_scan_once)
+            if not found and norm_tier == "full" and callable(self._channels_ui_key_recover_fn):
+                try:
+                    found = await self._channels_ui_key_recover_fn(
+                        thread_id,
+                        msg_uid=uid_s,
+                        svr_id=svr_id,
+                        scan_fn=_scan_once,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Channels UI decode_key recovery failed for %s[%s]: %s",
+                        uid_s,
+                        index,
+                        exc,
+                    )
+            if found:
+                _remember_key(found)
+                return found
+            return None
+
         try:
             path, mime = await self.sns.resolve_cdn_media_file(
                 cache_id=f"ch:{uid_s}:{int(index)}",
@@ -1777,9 +1877,17 @@ class DBWatcher:
                 is_video=is_video,
                 variant=norm_tier,
                 encrypted_hint=bool(key),
+                key_provider=_provide_key if not key else None,
             )
         except SnsError as exc:
-            logger.debug("Channels media resolve failed for %s[%s]: %s", uid_s, index, exc)
+            logger.warning(
+                "Channels media resolve failed for %s[%s] (tier=%s, is_video=%s): %s",
+                uid_s,
+                index,
+                norm_tier,
+                is_video,
+                exc,
+            )
             return None
 
         ext = ".mp4" if "video" in mime else ".jpg"

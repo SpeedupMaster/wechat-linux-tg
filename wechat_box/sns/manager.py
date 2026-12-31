@@ -10,7 +10,7 @@ import secrets
 import shutil
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,6 +22,7 @@ from wechat_box.sns.isaac64 import (
     _clean_meta_attr,
     decrypt_sns_media_file,
     detect_sns_media_mime,
+    parse_isaac64_seed_u64,
 )
 from wechat_box.sns.xml_parser import (
     _int_val,
@@ -822,7 +823,7 @@ class SnsManager:
                 if cl_hdr.isdigit() and int(cl_hdr) > _SNS_MEDIA_MAX_BYTES:
                     raise SnsError("moments_media_too_large", "Moments media exceeds size limit", status_code=413)
 
-                x_enc = (resp.headers.get("x-enc") or "").strip()
+                x_enc = (resp.headers.get("x-enc") or resp.headers.get("x-encflag") or "").strip()
                 written = 0
                 fh = dl_tmp.open("wb")
                 try:
@@ -894,6 +895,7 @@ class SnsManager:
         is_video: bool = False,
         variant: str = "full",
         encrypted_hint: bool = False,
+        key_provider: Callable[[bytes], Awaitable[str | None]] | None = None,
     ) -> tuple[Path, str]:
         """Download, ISAAC-64-decrypt, and disk-cache a WeChat CDN media file `(file_path, mime)`."""
         norm_var = "thumb" if variant == "thumb" else "full"
@@ -919,11 +921,20 @@ class SnsManager:
                 dec_tmp = self.cache_dir / f".{cache_key}.{secrets.token_hex(4)}.tmp"
                 is_enc = encrypted_hint or (x_enc == "1")
                 try:
+                    effective_key = key
+                    if parse_isaac64_seed_u64(effective_key) is None and key_provider is not None:
+                        with dl_tmp.open("rb") as fh:
+                            head32 = fh.read(32)
+                        if head32 and (is_enc or detect_sns_media_mime(head32) is None):
+                            recovered = await key_provider(head32)
+                            if recovered:
+                                effective_key = recovered
+                                is_enc = True
                     mime = await asyncio.to_thread(
                         decrypt_sns_media_file,
                         dl_tmp,
                         dec_tmp,
-                        key=key,
+                        key=effective_key,
                         is_video=is_video,
                         encrypted_hint=is_enc,
                     )

@@ -215,6 +215,20 @@ class WeChatdServer:
         self._ui_queue = ui_queue
         self._atspi = atspi
         self._supervisor = supervisor
+        set_ch_hooks = getattr(self._watcher, "set_channels_recovery_hooks", None)
+        if callable(set_ch_hooks):
+            pid_hook = (
+                (lambda: getattr(self._supervisor, "wechat_pid", None))
+                if (self._supervisor is not None and getattr(self._watcher, "_wechat_pid_fn", None) is None)
+                else None
+            )
+            ui_hook = (
+                getattr(self._ui_queue, "recover_channels_decode_key", None)
+                if getattr(self._watcher, "_channels_ui_key_recover_fn", None) is None
+                else None
+            )
+            if pid_hook is not None or ui_hook is not None:
+                set_ch_hooks(wechat_pid_fn=pid_hook, ui_recover_fn=ui_hook)
         self.sock_path = Path(sock_path) if sock_path is not None else None
         if voip is None:
             from wechat_box.voip import VoipManager, resolve_voip_shm_dir
