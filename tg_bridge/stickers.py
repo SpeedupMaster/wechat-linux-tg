@@ -1,7 +1,7 @@
 """Bidirectional sticker conversion between Telegram and WeChat.
 
-Telegram -> WeChat (native sticker, type=47):
-  - static stickers (.webp, 1-frame .tgs, 1-frame .gif) -> <= 512px <= 1 MB RGBA PNG (full alpha kept)
+Telegram -> WeChat (native sticker, type=47 via Linux WeChat 4.x clipboard file paste):
+  - static stickers (.webp, 1-frame .tgs, 1-frame .gif) -> <= 384px <= 1 MB 2-frame visually-static transparent GIF
   - animated stickers (.tgs/.webm/.webp) & GIFs         -> <= 384px <= 1 MB transparent GIF
 
 WeChat -> Telegram (native Telegram sticker):
@@ -82,12 +82,12 @@ async def run_in_media_executor(fn: Callable, *args):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(get_media_executor(), fn, *args)
 
-STICKER_CACHE_VERSION = 5
+STICKER_CACHE_VERSION = 6
 STICKER_CACHE_MAX_BYTES = 100 * 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 WX_STICKER_SIZE = 384
-WX_STICKER_STATIC_SIZE = 512
+WX_STICKER_STATIC_SIZE = WX_STICKER_SIZE
 WX_STICKER_MAX_BYTES = 1024 * 1024
 WX_STICKER_FAST_BYTES = WX_STICKER_MAX_BYTES
 WX_STICKER_MAX_FRAMES = 200
@@ -1111,15 +1111,121 @@ def _optimize_gif(data: bytes, target_bytes: int, gifsicle: str | None) -> bytes
     return best
 
 
+def _ensure_two_frame_static_gif(gif_bytes: bytes, *, delay_cs: int = 50) -> bytes:
+    """Wrap a 1-frame GIF into a visually-identical 2-frame GIF89a (`loop=0`, `disposal=1`, 1x1 no-op frame 2).
+
+    Linux WeChat 4.x Desktop (Qt6) treats pasted PNGs and may treat 1-frame GIFs as regular static photos
+    (`type=3`), whereas multi-frame GIF files (`<= 1 MiB`) pasted via `text/uri-list` send as native custom
+    stickers (`type=47`). Appending a 1x1 no-op second frame with a 2-entry local color table adds ~48 bytes
+    and keeps frame 0 and frame 1 pixel-for-pixel identical for both transparent and opaque stickers.
+    """
+    if len(gif_bytes) < 14 or gif_bytes[:6] not in (b"GIF87a", b"GIF89a"):
+        return gif_bytes
+    _ensure_pil()
+    with Image.open(io.BytesIO(gif_bytes)) as g:
+        if int(getattr(g, "n_frames", 1) or 1) > 1:
+            return gif_bytes
+        rgb00 = g.convert("RGB").getpixel((0, 0))
+        saved_trans = g.info.get("transparency")
+
+    out = bytearray(gif_bytes)
+    out[:6] = b"GIF89a"
+    pos = 13
+    packed = out[10]
+    if packed & 0x80:
+        pos += 3 * (1 << ((packed & 0x07) + 1))
+
+    netscape = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    has_netscape = b"NETSCAPE2.0" in out
+    cs = max(2, min(65535, int(delay_cs)))
+    cs_lo, cs_hi = cs & 0xFF, (cs >> 8) & 0xFF
+
+    cur = pos
+    saw_gce = False
+    first_image_pos: int | None = None
+    trailer_pos = len(out) - 1
+    frame0_trans_flag = 1 if saved_trans is not None else 0
+    frame0_trans_idx = int(saved_trans) & 0xFF if saved_trans is not None else 0
+
+    while cur < len(out):
+        tag = out[cur]
+        if tag == 0x3B:
+            trailer_pos = cur
+            break
+        if tag == 0x21:
+            if cur + 7 < len(out) and out[cur + 1] == 0xF9 and out[cur + 2] == 4:
+                if first_image_pos is None:
+                    orig_packed = out[cur + 3]
+                    frame0_trans_flag = orig_packed & 0x01
+                    frame0_trans_idx = out[cur + 6] if frame0_trans_flag else 0
+                    out[cur + 3] = frame0_trans_flag | (1 << 2)  # disposal=1 (do not dispose)
+                    out[cur + 4] = cs_lo
+                    out[cur + 5] = cs_hi
+                    saw_gce = True
+                cur += 8
+            else:
+                cur = _skip_gif_subblocks(out, cur + 2)
+        elif tag == 0x2C:
+            if first_image_pos is None:
+                first_image_pos = cur
+            if cur + 10 >= len(out):
+                return gif_bytes
+            ipacked = out[cur + 9]
+            cur += 10
+            if ipacked & 0x80:
+                cur += 3 * (1 << ((ipacked & 0x07) + 1))
+            cur += 1  # LZW minimum code size
+            cur = _skip_gif_subblocks(out, cur)
+        else:
+            return gif_bytes
+
+    if first_image_pos is None:
+        return gif_bytes
+
+    frame0_gce = bytes([0x21, 0xF9, 0x04, (1 << 2) | frame0_trans_flag, cs_lo, cs_hi, frame0_trans_idx, 0x00])
+    if frame0_trans_flag:
+        frame2_gce = bytes([0x21, 0xF9, 0x04, 0x05, cs_lo, cs_hi, 0x01, 0x00])
+        frame2_lct = b"\x00\x00\x00\x00\x00\x00"
+        frame2_lzw = b"\x02\x02\x4c\x01\x00"  # lzw_min=2: clear(4), pixel(1=transparent), eoi(5)
+    else:
+        r0, g0, b0 = (int(rgb00[0]) & 0xFF, int(rgb00[1]) & 0xFF, int(rgb00[2]) & 0xFF)
+        frame2_gce = bytes([0x21, 0xF9, 0x04, 0x04, cs_lo, cs_hi, 0x00, 0x00])
+        frame2_lct = bytes([r0, g0, b0, 0, 0, 0])
+        frame2_lzw = b"\x02\x02\x44\x01\x00"  # lzw_min=2: clear(4), pixel(0=exact (0,0) RGB), eoi(5)
+
+    frame2 = (
+        frame2_gce
+        + bytes([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x80])  # 1x1 at (0,0), 2-entry LCT
+        + frame2_lct
+        + frame2_lzw
+    )
+
+    res = bytearray(out[:pos])
+    if not has_netscape:
+        res.extend(netscape)
+    body = out[pos:trailer_pos]
+    if not saw_gce:
+        rel = first_image_pos - pos
+        res.extend(body[:rel])
+        res.extend(frame0_gce)
+        res.extend(body[rel:])
+    else:
+        res.extend(body)
+    res.extend(frame2)
+    res.append(0x3B)
+    return bytes(res)
+
+
 def _encode_static_rgba_to_gif(im: Image.Image, max_edge: int, fast_bytes: int, gifsicle: str | None) -> bytes:
-    """Encode a single RGBA frame into a <=max_edge <=1MB transparent GIF."""
+    """Encode a single RGBA frame into a <=max_edge <=1MB 2-frame visually-static transparent GIF."""
     cleaned = _clean_rgba_alpha(im)
     out = b""
     for edge, colors in _static_attempts(max_edge):
-        out = _optimize_gif(
+        raw_gif = _optimize_gif(
             _rgba_to_transparent_gif_pillow([(cleaned, 0)], max_edge=edge, max_colors=colors),
             fast_bytes, gifsicle,
         )
+        out = _ensure_two_frame_static_gif(raw_gif)
         if len(out) <= WX_STICKER_MAX_BYTES:
             return out
     return out
@@ -1213,7 +1319,7 @@ def _encode_rgba_attempts_to_gif(
             else:
                 static_im = kept_pils[0]
             eff_static_fast = default_fast_bytes(static_edge) if fast_bytes is None else fast_bytes
-            return _encode_static_rgba_to_png(static_im, static_edge, eff_static_fast, gifsicle)
+            return _encode_static_rgba_to_gif(static_im, static_edge, eff_static_fast, gifsicle)
         spec = (w, h, tuple(kept_indices), tuple(kept_cs), colors, stats_mode, dither)
         if spec in seen:
             continue
@@ -1261,7 +1367,7 @@ def webp_to_wechat_gif(
         if n_frames <= 1:
             im.load()
             eff_fast = default_fast_bytes(static_max_edge) if fast_bytes is None else fast_bytes
-            return _encode_static_rgba_to_png(im, static_max_edge, eff_fast, gifsicle)
+            return _encode_static_rgba_to_gif(im, static_max_edge, eff_fast, gifsicle)
 
         orig_w, orig_h = im.size
         base_w, base_h = _fit_size(orig_w, orig_h, max_edge)
@@ -1368,7 +1474,7 @@ def tgs_to_wechat_gif(
             w, h = _tgs_size(anim, static_max_edge)
             frame = _render_tgs_rgba(anim, 0, w, h)
             eff_fast = default_fast_bytes(static_max_edge) if fast_bytes is None else fast_bytes
-            return _encode_static_rgba_to_png(frame, static_max_edge, eff_fast, gifsicle)
+            return _encode_static_rgba_to_gif(frame, static_max_edge, eff_fast, gifsicle)
 
         duration = min(WX_STICKER_MAX_SECONDS, total / src_fps)
         usable_src_frames = max(1, min(total, round(duration * src_fps)))

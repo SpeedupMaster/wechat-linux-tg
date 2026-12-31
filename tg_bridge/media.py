@@ -691,8 +691,8 @@ async def tg_sticker_to_png_or_gif(
 ) -> tuple[bytes, str, str]:
     """Convert Telegram sticker to WeChat-compatible `(bytes, filename, kind)` via `tg_bridge.stickers`.
 
-    - Static WebP/PNG/JPEG & 1-frame TGS/GIF -> `(png_bytes, "sticker.png", "image")` (`<= 512px`, `<= 1 MiB`)
-    - Animated WebM/MP4/TGS/GIF/WebP -> `(gif_bytes, "sticker.gif", "sticker")` (`<= 384px`, `<= 1 MiB`)
+    - Static WebP/PNG/JPEG & 1-frame TGS/GIF -> `(gif_bytes, "sticker.gif", "sticker")` (`<= 384px`, 2-frame static transparent GIF, `<= 1 MiB`)
+    - Animated WebM/MP4/TGS/GIF/WebP         -> `(gif_bytes, "sticker.gif", "sticker")` (`<= 384px`, `<= 1 MiB`)
     """
     if not data:
         raise MediaConversionError("Empty sticker payload")

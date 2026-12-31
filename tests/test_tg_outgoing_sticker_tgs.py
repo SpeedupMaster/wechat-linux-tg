@@ -126,7 +126,7 @@ async def test_tg_sticker_to_png_or_gif_routes_mp4_video_sticker_to_ffmpeg() -> 
 @pytest.mark.asyncio
 async def test_outgoing_tgs_sticker_falls_back_to_raster_thumbnail_when_renderer_unavailable(tmp_path: Path) -> None:
     """If .tgs rendering fails (e.g. rlottie unavailable), outgoing Telegram sticker downloads the
-    largest raster PhotoSize thumb (skipping PhotoPathSize) and sends sticker.png to WeChat.
+    largest raster PhotoSize thumb (skipping PhotoPathSize) and sends sticker.gif (`kind='sticker'`) to WeChat.
     """
     tgs_bytes = _make_minimal_tgs_bytes()
     thumb_webp = _make_webp_bytes((128, 128))
@@ -188,8 +188,9 @@ async def test_outgoing_tgs_sticker_falls_back_to_raster_thumbnail_when_renderer
         assert res is not None
         assert res.get("svr_id") == "77001"
         assert len(sent_media_calls) == 1
-        assert b"sticker.png" in sent_media_calls[0]["body"]
-        assert b"\x89PNG\r\n\x1a\n" in sent_media_calls[0]["body"]
+        assert b'name="kind"\r\n\r\nsticker\r\n' in sent_media_calls[0]["body"]
+        assert b"sticker.gif" in sent_media_calls[0]["body"]
+        assert b"GIF89a" in sent_media_calls[0]["body"]
         assert user.thumb_args == [None, raster_thumb]
         assert bot.sent_messages == []
     finally:
@@ -302,8 +303,9 @@ async def test_forwarded_tgs_sticker_uses_raster_thumbnail_fallback(tmp_path: Pa
             await core.flush_tg_forwards(-1009903, 0)
 
         assert len(sent_media) == 1
-        assert b"sticker.png" in sent_media[0]
-        assert b"\x89PNG\r\n\x1a\n" in sent_media[0]
+        assert b'name="kind"\r\n\r\nsticker\r\n' in sent_media[0]
+        assert b"sticker.gif" in sent_media[0]
+        assert b"GIF89a" in sent_media[0]
     finally:
         await core.stop()
         await wechat.close()

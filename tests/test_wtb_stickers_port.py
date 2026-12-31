@@ -192,14 +192,15 @@ def _make_wxgf_v2_container(width: int, height: int, frames: list[tuple[bytes, b
 
 @pytest.mark.asyncio
 async def test_wtb_stickers_module_preserves_soft_alpha_and_unpremultiplies_tgs(tmp_path: Path) -> None:
-    """Ported `tg_bridge.stickers` preserves 8-bit soft alpha on static WebP, collapses still TGS to 512px PNG,
-    renders animated TGS at 384px GIF (with and without ffmpeg), and hits `StickerDiskCache` on repeat calls.
+    """Ported `tg_bridge.stickers` converts static WebP & still TGS to <=384px 2-frame transparent GIF stickers
+    (for Linux WeChat 4.x type=47 sticker paste), renders animated TGS at 384px GIF (with and without ffmpeg),
+    and hits `StickerDiskCache` on repeat calls.
     """
     from tg_bridge import stickers
 
     cache = stickers.StickerDiskCache(tmp_path / "sticker_cache")
 
-    # 1. Static WebP with soft semi-transparent pixels -> <=512px PNG preserving exact 1..254 alpha & zeroing alpha==0 RGB
+    # 1. Static WebP with semi-transparent & opaque pixels -> <=384px 2-frame transparent GIF (alpha <128 transparent, >=128 opaque)
     grad = Image.new("RGBA", (64, 64), (99, 88, 77, 0))
     samples = [
         (10, 20, 30, 1),
@@ -216,20 +217,23 @@ async def test_wtb_stickers_module_preserves_soft_alpha_and_unpremultiplies_tgs(
 
     res_static = await stickers.to_wechat_sticker(wbuf.getvalue(), "image/webp", cache=cache)
     assert not isinstance(res_static, str)
-    _, png_bytes = res_static
-    with Image.open(io.BytesIO(png_bytes)) as im:
-        assert im.format == "PNG"
+    _, static_gif_bytes = res_static
+    with Image.open(io.BytesIO(static_gif_bytes)) as im:
+        assert im.format == "GIF"
+        assert getattr(im, "n_frames", 1) == 2
         rgba = im.convert("RGBA")
-        assert rgba.getpixel((0, 0)) == (0, 0, 0, 0)
-        for idx, want in enumerate(samples):
-            assert rgba.getpixel((idx + 1, 10)) == want
+        assert rgba.getpixel((0, 0))[3] == 0
+        for idx, px in enumerate(samples):
+            got_a = rgba.getpixel((idx + 1, 10))[3]
+            assert got_a == (0 if px[3] < 128 else 255)
 
-    # 2. Visually static 2-frame TGS -> automatically collapses to 512x512 static PNG!
+    # 2. Visually static 2-frame TGS -> automatically collapses to 384x384 2-frame static GIF sticker!
     static_tgs = _make_static_tgs()
     out_b, out_name, out_kind = await tg_sticker_to_png_or_gif(static_tgs, "application/x-tgsticker", cache=cache)
-    assert (out_name, out_kind) == ("sticker.png", "image")
+    assert (out_name, out_kind) == ("sticker.gif", "sticker")
     with Image.open(io.BytesIO(out_b)) as im_st:
-        assert (im_st.format, im_st.size) == ("PNG", (512, 512))
+        assert (im_st.format, im_st.size) == ("GIF", (384, 384))
+        assert getattr(im_st, "n_frames", 1) == 2
 
     # 3. Animated TGS -> 384x384 transparent multi-frame GIF (works even without ffmpeg via Pillow quantizer!)
     anim_tgs = _make_rotating_tgs()
@@ -447,6 +451,137 @@ async def test_inbound_sticker_falls_back_cleanly_when_telegram_refuses_native_s
         assert bot.attempts == 2
         assert len(bot.sent_files) == 1
         assert bot.sent_files[0]["file"].name == "sticker.webp"
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_static_tg_stickers_convert_to_two_frame_gif_sticker_for_wechat_desktop(tmp_path: Path) -> None:
+    """Static Telegram stickers (.webp transparent/opaque, 1-frame .tgs, 1-frame .gif) must convert to
+    visually-static 2-frame GIF89a (`filename="sticker.gif"`, `kind="sticker"`) so Linux WeChat 4.x
+    sends them as native custom stickers (type=47) instead of regular images (type=3).
+    """
+    from tg_bridge import stickers
+
+    cache = stickers.StickerDiskCache(tmp_path / "static_gif_cache")
+
+    # 1. Transparent WebP with transparent corner and colored subject
+    trans_im = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    for y in range(120, 392):
+        for x in range(120, 392):
+            trans_im.putpixel((x, y), (220, 60, 80, 255))
+    trans_buf = io.BytesIO()
+    trans_im.save(trans_buf, format="WEBP", lossless=True)
+
+    out_b, out_name, out_kind = await tg_sticker_to_png_or_gif(trans_buf.getvalue(), "image/webp", cache=cache)
+    assert (out_name, out_kind) == ("sticker.gif", "sticker")
+    assert out_b[:6] == b"GIF89a"
+    assert len(out_b) <= stickers.WX_STICKER_MAX_BYTES
+    with Image.open(io.BytesIO(out_b)) as gim:
+        assert gim.format == "GIF"
+        assert gim.size == (384, 384)
+        assert getattr(gim, "n_frames", 1) == 2
+        assert getattr(gim, "is_animated", False) is True
+        assert gim.info.get("loop") == 0
+        gim.seek(0)
+        f0 = gim.convert("RGBA")
+        gim.seek(1)
+        f1 = gim.convert("RGBA")
+        assert f0.tobytes() == f1.tobytes()
+        assert f0.getpixel((0, 0))[3] == 0
+        r, g, b, a = f0.getpixel((192, 192))
+        assert a == 255 and r > 180 and g < 100 and b < 120
+
+    # 2. Opaque corner + transparent interior WebP -> frame 0 and frame 1 remain pixel-identical
+    hole_im = Image.new("RGBA", (128, 128), (50, 180, 90, 255))
+    for y in range(40, 88):
+        for x in range(40, 88):
+            hole_im.putpixel((x, y), (0, 0, 0, 0))
+    hole_buf = io.BytesIO()
+    hole_im.save(hole_buf, format="WEBP", lossless=True)
+
+    hole_b, hole_name, hole_kind = await tg_sticker_to_png_or_gif(hole_buf.getvalue(), "image/webp", cache=cache)
+    assert (hole_name, hole_kind) == ("sticker.gif", "sticker")
+    with Image.open(io.BytesIO(hole_b)) as gim:
+        assert getattr(gim, "n_frames", 1) == 2
+        gim.seek(0)
+        f0 = gim.convert("RGBA")
+        gim.seek(1)
+        f1 = gim.convert("RGBA")
+        assert f0.tobytes() == f1.tobytes()
+        assert f0.getpixel((0, 0))[3] == 255
+        assert f0.getpixel((64, 64))[3] == 0
+
+    # 3. Fully opaque static WebP -> 2-frame GIF89a with identical frames
+    op_im = Image.new("RGBA", (128, 128), (30, 120, 220, 255))
+    op_buf = io.BytesIO()
+    op_im.save(op_buf, format="WEBP", lossless=True)
+    op_b, op_name, op_kind = await tg_sticker_to_png_or_gif(op_buf.getvalue(), "image/webp", cache=cache)
+    assert (op_name, op_kind) == ("sticker.gif", "sticker")
+    with Image.open(io.BytesIO(op_b)) as gim:
+        assert getattr(gim, "n_frames", 1) == 2
+        gim.seek(0)
+        f0 = gim.convert("RGBA")
+        gim.seek(1)
+        f1 = gim.convert("RGBA")
+        assert f0.tobytes() == f1.tobytes()
+
+    # 4. Visually static 2-frame TGS -> collapses to 2-frame static GIF sticker (not PNG image)
+    st_b, st_name, st_kind = await tg_sticker_to_png_or_gif(_make_static_tgs(), "application/x-tgsticker", cache=cache)
+    assert (st_name, st_kind) == ("sticker.gif", "sticker")
+    with Image.open(io.BytesIO(st_b)) as gim:
+        assert gim.format == "GIF"
+        assert gim.size == (384, 384)
+        assert getattr(gim, "n_frames", 1) == 2
+
+    # 5. End-to-end outgoing static WebP Telegram sticker -> sends kind="sticker", filename="sticker.gif"
+    sent_bodies: list[bytes] = []
+
+    def wechatd_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/send/media":
+            sent_bodies.append(req.content)
+            return httpx.Response(200, json={"ok": True, "svr_id": "88101", "msg_uid": "wxid_alice:88101"})
+        return httpx.Response(404)
+
+    class _StaticStickerUser(FakeUser):
+        async def download_media(self, media: Any, *, file: Any = None, thumb: Any = None) -> Any:
+            _ = (media, file, thumb)
+            return trans_buf.getvalue()
+
+    store = Store(tmp_path / "out_static_stk.db")
+    store.owner = 42
+    store.link("wxid_alice", -1009971, "Alice")
+    bot = FakeBot()
+    user = _StaticStickerUser()
+    wechat = WeChatdClient(base_url="http://wechatd", token="t", transport=httpx.MockTransport(wechatd_handler))
+    core = BridgeCore(_make_config(tmp_path), store, wechat, bot, user)
+    try:
+        doc = SimpleNamespace(size=len(trans_buf.getvalue()), thumbs=[], attributes=[])
+        msg = SimpleNamespace(
+            id=901,
+            raw_text="",
+            text="",
+            fwd_from=None,
+            grouped_id=None,
+            geo=None,
+            voice=None,
+            photo=None,
+            video=None,
+            gif=None,
+            sticker=doc,
+            document=doc,
+            file=SimpleNamespace(mime_type="image/webp", name="sticker.webp"),
+            reply_to=None,
+            date=None,
+        )
+        res = await core.handle_telethon_outgoing_event(SimpleNamespace(chat_id=-1009971, message=msg, sender_id=42))
+        assert res is not None and res.get("svr_id") == "88101"
+        assert len(sent_bodies) == 1
+        assert b'name="kind"\r\n\r\nsticker\r\n' in sent_bodies[0]
+        assert b'filename="sticker.gif"' in sent_bodies[0]
+        assert b"GIF89a" in sent_bodies[0]
     finally:
         await core.stop()
         await wechat.close()
