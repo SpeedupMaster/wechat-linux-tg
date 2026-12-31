@@ -651,6 +651,10 @@ class LinuxAtspiBackend:
             _native=acc,
         )
 
+    _NON_CLICK_ATSPI_ACTIONS: frozenset[str] = frozenset(
+        {"setfocus", "focus", "showmenu", "showcontextmenu"}
+    )
+
     def click_node(self, node: AtspiNode) -> bool:
         native = node._native
         if native is None:
@@ -661,12 +665,14 @@ class LinuxAtspiBackend:
                 if act is None:
                     return False
                 n_actions = act.get_n_actions()
-                for preferred in ("click", "press", "activate", "select"):
+                for preferred in ("click", "press", "activate", "select", "toggle", "dodefault"):
                     for i in range(n_actions):
-                        if (act.get_action_name(i) or "").lower() == preferred:
+                        if (act.get_action_name(i) or "").strip().lower() == preferred:
                             return bool(act.do_action(i))
-                if n_actions > 0:
-                    return bool(act.do_action(0))
+                for i in range(n_actions):
+                    aname = (act.get_action_name(i) or "").strip().lower()
+                    if aname and aname not in self._NON_CLICK_ATSPI_ACTIONS:
+                        return bool(act.do_action(i))
             except Exception:
                 logger.debug("AT-SPI native action failed for node %r", node.display_text, exc_info=True)
             return False

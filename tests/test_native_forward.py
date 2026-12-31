@@ -1313,3 +1313,112 @@ async def test_build_batch_title_preserves_single_source_when_one_item_unindexed
     assert "📋" not in title
     assert title == "群聊的聊天记录（共 3 条）"
 
+
+def test_linux_atspi_click_node_ignores_setfocus_only_actions() -> None:
+    from wechat_box.ui.atspi_driver import LinuxAtspiBackend
+
+    class _FakeActionIface:
+        def __init__(self, names: list[str]) -> None:
+            self._names = names
+            self.invoked: list[int] = []
+
+        def get_n_actions(self) -> int:
+            return len(self._names)
+
+        def get_action_name(self, idx: int) -> str:
+            return self._names[idx]
+
+        def do_action(self, idx: int) -> bool:
+            self.invoked.append(idx)
+            return True
+
+    class _FakeNative:
+        def __init__(self, act: _FakeActionIface) -> None:
+            self._act = act
+
+        def get_action_iface(self) -> _FakeActionIface:
+            return self._act
+
+    backend = LinuxAtspiBackend()
+
+    # Qt6 WeChat 4.1.13 `Send` / `Cancel` buttons only expose `SetFocus` -> must return False so X11 clicks coords!
+    focus_only_act = _FakeActionIface(["SetFocus"])
+    focus_only_node = AtspiNode(
+        role="push button",
+        name="Send",
+        states=_VIS,
+        bounds=(676, 887, 112, 30),
+        actions=["setfocus"],
+        _native=_FakeNative(focus_only_act),
+    )
+    assert backend.click_node(focus_only_node) is False
+    assert focus_only_act.invoked == []
+
+    # When a real click action exists alongside SetFocus, invoke click (index 1) and return True.
+    real_click_act = _FakeActionIface(["SetFocus", "click"])
+    real_click_node = AtspiNode(
+        role="push button",
+        name="Send",
+        states=_VIS,
+        bounds=(676, 887, 112, 30),
+        actions=["setfocus", "click"],
+        _native=_FakeNative(real_click_act),
+    )
+    assert backend.click_node(real_click_node) is True
+    assert real_click_act.invoked == [1]
+
+
+@pytest.mark.asyncio
+async def test_ui_queue_forward_native_send_reinforces_with_x11_click_when_atspi_noop() -> None:
+    from wechat_box.ui_queue import UIQueue
+
+    class _NoopSendClickSM(_FakeForwardStateMachine):
+        def click_node(self, node: AtspiNode) -> bool:
+            # Simulate Qt6 `SetFocus` no-op on Send button: returns True without clicking!
+            if node.display_text.strip().lower() in {"send", "发送"}:
+                return True
+            return super().click_node(node)
+
+    sm = _NoopSendClickSM()
+    x11 = _FakeX11ForForward(sm)
+    metas = {
+        "wxid_baozi:101": {
+            "local_id": 101,
+            "svr_id": "s101",
+            "msg_uid": "wxid_baozi:101",
+            "msg_type": "text",
+            "is_outbound": False,
+            "sender_name": "宝子",
+            "text": "宝仔那个纸箱上面有一个纸袋",
+            "filename": "",
+            "side_offset": 1,
+            "total_offset": 2,
+        },
+        "wxid_baozi:103": {
+            "local_id": 103,
+            "svr_id": "s103",
+            "msg_uid": "wxid_baozi:103",
+            "msg_type": "text",
+            "is_outbound": True,
+            "sender_name": "我",
+            "text": "蜜雪冰城",
+            "filename": "",
+            "side_offset": 0,
+            "total_offset": 0,
+        },
+    }
+    watcher = _FakeWatcherForForward(metas=metas)
+    q = UIQueue(atspi=sm, x11=x11, watcher=watcher, switch_settle_sec=0.0, db_confirm_timeout=2.0)
+    res = await q.forward_native(
+        "wxid_baozi",
+        "filehelper",
+        [
+            {"msg_uid": "wxid_baozi:101", "svr_id": "s101"},
+            {"msg_uid": "wxid_baozi:103", "svr_id": "s103"},
+        ],
+        mode="combine",
+    )
+    assert res["ok"] is True
+    assert sm.send_clicked is True
+    assert sm.stage == "sent"
+

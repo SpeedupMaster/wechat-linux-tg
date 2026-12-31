@@ -5300,8 +5300,12 @@ class UIQueue:
 
             picker = inspect_forward_picker_dialog(root)
             if picker["dialog"] is not None:
-                if picker["cancel_button"] is not None:
-                    await self._click_node_or_coords(picker["cancel_button"])
+                cancel_btn = picker["cancel_button"]
+                if cancel_btn is not None and cancel_btn.has_bounds:
+                    cx, cy = await self._resolve_safe_bounds_click(cancel_btn.bounds)
+                    await self._x11.click(cx, cy)
+                elif cancel_btn is not None:
+                    await self._click_node_or_coords(cancel_btn)
                 else:
                     await self._dismiss_overlay_escape(
                         reason="cleanup_forward_picker",
@@ -5441,14 +5445,44 @@ class UIQueue:
                     matched_cand = c
                     break
 
-        if not verified or picker["send_button"] is None:
+        send_btn = picker["send_button"]
+        if not verified or send_btn is None:
             raise UIQueueError(
                 "target_mismatch",
                 f"Forward picker failed post-selection verification for {dest_thread_id}",
             )
 
-        await self._click_node_or_coords(picker["send_button"])
-        await self._park_cursor_if_voip_active()
+        # Qt6 WeChat 4.1.13 `Send` buttons expose `actions=(SetFocus)` only; click via X11 coords
+        # directly and confirm the picker dialog closes (retrying once if still open).
+        picker_closed = False
+        for _send_try in range(2):
+            if send_btn.has_bounds:
+                cx, cy = await self._resolve_safe_bounds_click(send_btn.bounds)
+                await self._x11.click(cx, cy)
+            else:
+                await self._click_node_or_coords(send_btn)
+            await self._park_cursor_if_voip_active()
+
+            close_deadline = time.monotonic() + (0.6 if self._switch_settle_sec > 0 else 0.05)
+            while True:
+                root = await self._get_root()
+                after_picker = inspect_forward_picker_dialog(root)
+                if after_picker["dialog"] is None:
+                    picker_closed = True
+                    break
+                if after_picker["send_button"] is not None:
+                    send_btn = after_picker["send_button"]
+                if time.monotonic() >= close_deadline:
+                    break
+                await asyncio.sleep(0.05)
+            if picker_closed:
+                break
+
+        if not picker_closed:
+            raise UIQueueError(
+                "forward_ui_failed",
+                f"Forward picker did not close after clicking Send for {dest_thread_id}",
+            )
 
     @serialized_ui_op(urgent=True)
     async def _forward_native_locked(
@@ -5659,6 +5693,7 @@ class UIQueue:
             timeout=self._db_confirm_timeout,
         )
         if confirmed is None:
+            await self._cleanup_forward_ui_state()
             raise UIQueueError(
                 "db_confirm_timeout",
                 f"Timed out waiting for native forward DB confirmation on {dest_thread_id}",
