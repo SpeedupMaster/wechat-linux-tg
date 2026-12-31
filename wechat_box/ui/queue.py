@@ -4421,7 +4421,7 @@ class UIQueue:
         msg_uid: str = "",
         svr_id: str = "",
         scan_fn: Callable[..., str | bytes | None],
-        timeout_sec: float = 8.5,
+        timeout_sec: float = 22.0,
         poll_interval_sec: float = 0.35,
         skip_initial_scan: bool = False,
     ) -> str | bytes | None:
@@ -4614,7 +4614,7 @@ class UIQueue:
         is_outbound = bool(meta.get("is_outbound"))
         suppress_fn = getattr(self._watcher, "suppress_session_read", None) if not is_outbound else None
         if callable(suppress_fn):
-            suppress_fn(clean_tid, duration_sec=12.0)
+            suppress_fn(clean_tid, duration_sec=max(12.0, timeout_sec + 4.0))
 
         def _is_wrong_channels_popup_title(title: str) -> bool:
             tl = (title or "").strip().lower()
@@ -4701,7 +4701,7 @@ class UIQueue:
             await self._x11.click(coords[0], coords[1], button=1)
             click_t0 = time.monotonic()
             deadline = click_t0 + timeout_sec
-            max_deadline = click_t0 + max(timeout_sec, 11.5)
+            max_deadline = click_t0 + max(timeout_sec, 24.0 if timeout_sec >= 12.0 else 11.5)
             no_viewer_cutoff = 3.0 if (timeout_sec >= 4.0 and self._switch_settle_sec > 0) else None
             if self._switch_settle_sec > 0:
                 await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
@@ -4792,7 +4792,7 @@ class UIQueue:
                             deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
 
                 rem_before_scan = deadline - time.monotonic()
-                per_scan_cap = 4.0 if viewer_opened_at is not None else 0.85
+                per_scan_cap = 2.2 if viewer_opened_at is not None else 0.85
                 scan_rem = max(0.25, min(per_scan_cap, rem_before_scan))
                 found = await asyncio.to_thread(
                     _invoke_scan,

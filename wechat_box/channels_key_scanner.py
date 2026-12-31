@@ -257,13 +257,20 @@ def _iter_binary_numeric_u64s(buf: bytes, *, limit: int = 32) -> list[int]:
     return out
 
 
+def _is_fast_primary_heap_path(pathname: str) -> bool:
+    p = pathname.strip()
+    return ("partition_alloc" in p) or (p == "[heap]")
+
+
 def _region_scan_priority(region: MemoryRegion) -> tuple[int, int]:
     path = region.pathname.strip()
     if "partition_alloc" in path:
         return (0, region.start)
-    if path in ("", "[heap]") or path.startswith("[anon"):
+    if path == "[heap]":
         return (1, region.start)
-    return (2, region.start)
+    if path == "" or path.startswith("[anon"):
+        return (2, region.start)
+    return (3, region.start)
 
 
 def _parse_candidate_regions_with_smaps(
@@ -294,7 +301,7 @@ def _parse_candidate_regions_with_smaps(
             nonlocal total_rss_kb, skipped_zero
             if cur_region is None or not _is_channels_candidate_region(cur_region):
                 return
-            if partition_alloc_only and "partition_alloc" not in cur_region.pathname:
+            if partition_alloc_only and not _is_fast_primary_heap_path(cur_region.pathname):
                 return
             if cur_rss is not None and cur_rss <= 0:
                 skipped_zero += 1
@@ -317,8 +324,7 @@ def _parse_candidate_regions_with_smaps(
                     cur_rss = int(m_rss.group(1), 10)
         _commit_current()
         if parsed or skipped_zero > 0:
-            if not partition_alloc_only:
-                parsed.sort(key=lambda item: _region_scan_priority(item[0]))
+            parsed.sort(key=lambda item: _region_scan_priority(item[0]))
             return parsed, total_rss_kb, skipped_zero
 
     maps_path = pid_dir / "maps"
@@ -329,10 +335,9 @@ def _parse_candidate_regions_with_smaps(
     fallback = [
         (r, None)
         for r in parse_proc_maps(maps_text)
-        if _is_channels_candidate_region(r) and (not partition_alloc_only or "partition_alloc" in r.pathname)
+        if _is_channels_candidate_region(r) and (not partition_alloc_only or _is_fast_primary_heap_path(r.pathname))
     ]
-    if not partition_alloc_only:
-        fallback.sort(key=lambda item: _region_scan_priority(item[0]))
+    fallback.sort(key=lambda item: _region_scan_priority(item[0]))
     return fallback, 0, 0
 
 
@@ -697,7 +702,7 @@ def _stream_candidate_rank(cand: ChannelsStreamCandidate) -> tuple[int, int, int
     return (
         1 if cand.matched_feed_anchor else 0,
         1 if cand.has_tagged_seed else 0,
-        1 if "finder.video.qq.com" in cand.raw_url.lower() else 0,
+        1 if ".video.qq.com" in cand.raw_url.lower() else 0,
         cand.affinity,
         len(cand.seeds),
     )
@@ -818,7 +823,7 @@ def _extract_stream_candidates_from_norm_window(
 
         if not q_dict.get("token") and not tok_str:
             continue
-        if url_parts.netloc.lower().endswith("finder.video.qq.com"):
+        if url_parts.netloc.lower().endswith(".video.qq.com"):
             affinity += 30
         if input_encfilekey and cand_efk and cand_efk == input_encfilekey:
             affinity += 40

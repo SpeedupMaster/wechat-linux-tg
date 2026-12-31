@@ -3380,6 +3380,82 @@ async def test_db_watcher_resets_cursor_when_chat_cleared_and_local_id_restarts(
         pool.close()
 
 
+def test_channels_scanner_fast_primary_prepass_scans_wechat_heap_and_findera_host(tmp_path: Path) -> None:
+    """Reproduces live VPS `filehelper:8`: `pc_findergetcommentdetail` JSON with `decode_key` at +4154B
+    lives in `wechat`'s `[heap]` (not `[anon:partition_alloc]`) and may use `findera4.video.qq.com`."""
+    import inspect
+
+    from wechat_box.channels_key_scanner import ChannelsStreamCandidate, scan_proc_for_channels_key
+    from wechat_box.sns.isaac64 import verify_isaac64_seed
+    from wechat_box.ui.queue import UIQueue
+
+    # Cold-started WeChatAppEx takes ~12-16s to boot + fetch pc_findergetcommentdetail; default timeout must allow it.
+    sig = inspect.signature(UIQueue.recover_channels_decode_key)
+    assert float(sig.parameters["timeout_sec"].default) >= 20.0
+
+    oid = "15088460349477428160"
+    seed = 1716575827
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x77" * 4096)
+    xml_enc_head = b"\xde\xad\xbe\xef" * 64
+    real_enc_head = xor_keystream(plain_mp4[:256], isaac64_keystream(seed, 256))
+
+    spec_pad = ",".join(f'{{"file_format":"xWT15{i}","bit_rate":1200000}}' for i in range(60))
+    heap_json = (
+        f'{{"id":"{oid}","nickname":"第一财经","object_desc":{{"media":[{{'
+        f'"url":"https://findera4.video.qq.com/251/20302/stodownload?encfilekey=rgjNqbibdAo0jic4ehEX",'
+        f'"spec":[{spec_pad}],'
+        f'"thumb_url":"https://findera4.video.qq.com/251/20350/stodownload?encfilekey=THM&picformat=200&wxampicformat=503",'
+        f'"decode_key":"{seed}","url_token":"&token=FRESH_HEAP_TOK_1716575827"'
+        f'}}]}}}}'
+    ).encode()
+
+    proc_root = tmp_path / "proc_heap_prepass"
+    pdir = proc_root / "42"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text("wechat\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(b"/opt/wechat/wechat\x00")
+    base_addr = 0x20000
+    payload = (b"\x00" * 128) + heap_json + (b"\x00" * 128)
+    end_addr = base_addr + ((len(payload) + 4095) // 4096) * 4096
+    (pdir / "smaps").write_text(
+        f"{base_addr:x}-{end_addr:x} rw-p 00000000 00:00 0 [heap]\n"
+        f"Size:                 {(end_addr - base_addr) // 1024} kB\n"
+        f"Rss:                  {(end_addr - base_addr) // 1024} kB\n",
+        encoding="utf-8",
+    )
+    with (pdir / "mem").open("wb") as fh:
+        fh.seek(base_addr)
+        fh.write(payload)
+        if fh.tell() < end_addr:
+            fh.seek(end_addr - 1)
+            fh.write(b"\x00")
+
+    def _verifier(cand: ChannelsStreamCandidate, shared_seeds: tuple[int, ...]):
+        for s in (*cand.seeds, *shared_seeds):
+            if s == seed and verify_isaac64_seed(real_enc_head, s, is_video=True):
+                return ("OK_HEAP_PREPASS", cand.raw_url, cand.token, str(s))
+        return None
+
+    found = scan_proc_for_channels_key(
+        xml_enc_head,
+        proc_root=proc_root,
+        primary_wechat_pid=42,
+        include_primary_wechat=False,
+        include_primary_partition_alloc=True,
+        raw_url="https://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=rgjNqbibdAo0jic4ehEX&token=OLD",
+        object_id=oid,
+        is_video=True,
+        stream_verifier=_verifier,
+    )
+    assert found == (
+        "OK_HEAP_PREPASS",
+        "https://findera4.video.qq.com/251/20302/stodownload?encfilekey=rgjNqbibdAo0jic4ehEX",
+        "&token=FRESH_HEAP_TOK_1716575827",
+        str(seed),
+    )
+
+
+
 
 
 

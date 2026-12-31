@@ -814,7 +814,7 @@ class SnsManager:
         if is_video:
             headers["Accept-Encoding"] = "identity"
         host_low = (urlsplit(req_url).hostname or "").lower()
-        if host_low in {"finder.video.qq.com", "wxapp.tc.qq.com"}:
+        if host_low.endswith(".video.qq.com") or host_low == "wxapp.tc.qq.com":
             headers["Referer"] = "https://channels.weixin.qq.com/"
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -923,7 +923,7 @@ class SnsManager:
             "Range": f"bytes=0-{target - 1}",
         }
         host_low = (urlsplit(req_url).hostname or "").lower()
-        if host_low in {"finder.video.qq.com", "wxapp.tc.qq.com"}:
+        if host_low.endswith(".video.qq.com") or host_low == "wxapp.tc.qq.com":
             headers["Referer"] = "https://channels.weixin.qq.com/"
         client = self._get_http_client()
         chunks: list[bytes] = []
