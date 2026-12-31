@@ -70,6 +70,7 @@ from wechat_box.ui.locators_chat import (
     find_voice_message_bubble,
     find_voice_recording_cancel_button,
     find_voice_recording_finish_button,
+    has_non_contact_search_only,
     inspect_friend_accept_dialog,
     inspect_media_preview_controls,
     inspect_payment_modal,
@@ -1115,6 +1116,7 @@ class UIQueue:
                 )
 
             cand_wait_sec = max(0.45, self._switch_settle_sec) if self._switch_settle_sec > 0 else 0.0
+            before_search_wins = await self._list_visible_x11_windows()
             for term_idx, cur_term in enumerate(search_terms):
                 await self._hotkey_audited("ctrl", "f", reason="search_contact_fallback", root=root)
 
@@ -1133,7 +1135,7 @@ class UIQueue:
                 chosen: AtspiNode | None = None
                 while True:
                     root = await self._require_workspace_root(include_messages=False, include_chats_list=True)
-                    candidates = find_search_candidates(root)
+                    candidates = find_search_candidates(root, search_term=cur_term)
                     chosen = self._pick_search_candidate(
                         candidates,
                         expected_titles,
@@ -1147,6 +1149,7 @@ class UIQueue:
                         break
                     await asyncio.sleep(min(0.035, rem))
 
+                clicked = False
                 if chosen is not None:
                     clicked = await self._click_node_or_coords(chosen)
                     if not clicked:
@@ -1175,8 +1178,18 @@ class UIQueue:
                         f"No unique exact search candidate matched unnamed group {expected_titles!r}",
                         details={"expected_titles": expected_titles},
                     )
-                elif term_idx + 1 < len(search_terms):
-                    continue
+                elif has_non_contact_search_only(root, search_term=cur_term):
+                    # Dropdown explicitly showed only Web Search / Chat History rows: never press Return
+                    # (which would launch WeChat's 搜一搜 browser popup!).
+                    if term_idx + 1 < len(search_terms):
+                        continue
+                    break
+                elif len(search_terms) > 1 and term_idx > 0:
+                    # Only fall back to blind Return on term_idx == 0 (locale-preferred term) when AT-SPI
+                    # sees zero dropdown items; avoid pressing Return on trailing mismatched-locale fallbacks.
+                    if term_idx + 1 < len(search_terms):
+                        continue
+                    break
                 else:
                     await self._press_key_audited("Return", reason="confirm_search_query", root=root)
 
@@ -1201,7 +1214,7 @@ class UIQueue:
 
                 if not matched_search and chosen is not None and clicked and not is_temp and is_search_overlay_active(root):
                     still_cand = self._pick_search_candidate(
-                        find_search_candidates(root),
+                        find_search_candidates(root, search_term=cur_term),
                         expected_titles,
                         cur_term,
                         exact_unique_only=False,
@@ -1229,6 +1242,7 @@ class UIQueue:
 
                 if matched_search:
                     break
+                await self._close_search_browser_windows(before_search_wins)
 
         # MANDATORY ANTI-WRONG-CHAT DOUBLE CHECK with retry loop for Qt header repaint lag:
         actual_title: str | None = None
@@ -4043,6 +4057,43 @@ class UIQueue:
                 return wins
         return {}
 
+    async def _close_search_browser_windows(
+        self,
+        before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
+    ) -> None:
+        """Close any stray WeChat Search (`搜一搜` / `- Search`) browser window opened during contact search."""
+        close_fn = getattr(self._x11, "close_window", None)
+        if not callable(close_fn):
+            return
+        after_wins = await self._list_visible_x11_windows()
+        for wid, meta in after_wins.items():
+            title = str(meta[0] if isinstance(meta, tuple) and meta else "").strip()
+            title_low = title.lower()
+            is_protected_win = any(
+                tok in title_low
+                for tok in ("朋友圈", "moments", "语音通话", "视频通话", "通话中", "voice call", "video call")
+            )
+            is_main_chat_win = title_low in {"微信", "wechat", "weixin"} and (
+                not before_wins or wid in before_wins
+            )
+            if is_protected_win or is_main_chat_win:
+                continue
+            is_search_win = (
+                "搜一搜" in title_low
+                or " - search" in title_low
+                or title_low.endswith("- search")
+                or "wechatappex" in title_low
+            )
+            if is_search_win and (not before_wins or wid not in before_wins):
+                with contextlib.suppress(Exception):
+                    closed = await close_fn(wid)
+                    logger.info(
+                        "Closed stray WeChat Search X11 window: wid=%s title=%r closed=%s",
+                        wid,
+                        title,
+                        closed,
+                    )
+
     async def _close_channels_viewer_windows(
         self,
         before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
@@ -4258,6 +4309,7 @@ class UIQueue:
                 str(meta.get("channels_title") or "").strip(),
                 str(meta.get("channels_author") or "").strip(),
                 "视频号",
+                "Channels",
             ):
                 if not raw_h:
                     continue
@@ -4716,7 +4768,7 @@ class UIQueue:
             await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
 
             menu_root = await self._get_root()
-            pat_item = find_context_menu_item(menu_root, ("拍一拍", "pat", "nudge"))
+            pat_item = find_context_menu_item(menu_root, ("拍一拍", "tickle", "pat", "nudge"))
             if pat_item is None:
                 with contextlib.suppress(Exception):
                     await self._dismiss_overlay_escape(

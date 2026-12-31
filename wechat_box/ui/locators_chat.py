@@ -63,6 +63,9 @@ _QR_LOGIN_KEYWORDS: tuple[str, ...] = (
     "scan to log in",
     "transfer files only",
     "enter wechat",
+    "enter weixin",
+    "weixin login",
+    "wechat login",
     "switch account",
     "scan qr",
     "qr code",
@@ -94,7 +97,9 @@ _RELOGIN_BUTTON_LABELS: tuple[str, ...] = (
     "登录",
     "重新登录",
     "enter wechat",
+    "enter weixin",
     "log in",
+    "re-login",
     "login",
 )
 
@@ -170,10 +175,16 @@ _HEADER_IGNORE_LABELS: frozenset[str] = frozenset(
         "close",
         "pin",
         "unpin",
+        "sticky on top",
+        "unsticky",
         "voice call",
+        "audio call",
         "video call",
         "search chat history",
+        "search messages",
         "chat info",
+        "chat details",
+        "group info",
         "more",
     }
 )
@@ -245,13 +256,26 @@ _SEARCH_SECTION_HEADERS: frozenset[str] = frozenset(
         "subscription accounts",
         "features",
         "mini programs",
+        "mini games",
         "more",
         "recently used",
         "top hits",
         "most used",
+        "search",
+        "weixin search",
+        "wechat search",
         "web search",
         "search web",
         "search network",
+        "network search",
+        "online search",
+        "search more",
+        "look up",
+        "channels",
+        "articles",
+        "top stories",
+        "inquiries",
+        "ai search",
     }
 )
 
@@ -286,10 +310,23 @@ _NON_CONTACT_SEARCH_SECTIONS: frozenset[str] = frozenset(
         "小程序",
         "小游戏",
         "chat history",
+        "search",
+        "weixin search",
+        "wechat search",
         "web search",
         "search web",
         "search network",
+        "network search",
+        "online search",
+        "search more",
+        "look up",
         "mini programs",
+        "mini games",
+        "channels",
+        "articles",
+        "top stories",
+        "inquiries",
+        "ai search",
     }
 )
 
@@ -304,26 +341,69 @@ _NON_CONTACT_SEARCH_ITEM_PREFIXES: tuple[str, ...] = (
     "更多公众号",
     "search web",
     "search network",
+    "search weixin",
+    "search wechat",
+    "search articles",
+    "search official",
+    "search mini",
+    "search moments",
+    "search channels",
     "search for ",
     'search "',
     "search '",
     "search “",
+    "search:",
+    "weixin search",
+    "wechat search",
+    "network search",
+    "online search",
     "web search",
+    "look up ",
+    "find weixin",
+    "find wechat",
+    "find mobile",
+    "find phone",
+    "find contact",
+    "add friend",
     "more contacts",
     "more group chats",
     "more chat history",
+    "more official accounts",
+    "more features",
+    "more mini programs",
+    "more channels",
+    "more articles",
 )
 
 _NON_CONTACT_SEARCH_SUBTITLE_HINTS: tuple[str, ...] = (
     "相关聊天记录",
     "相关的聊天记录",
     "条聊天记录",
+    "条相关",
     "related chat history",
     "related messages",
+    "related chat",
+    "chat history",
     "搜一搜",
     "网络查找",
+    "文章、公众号",
     "search web",
     "web search",
+    "search weixin",
+    "search wechat",
+    "weixin search",
+    "wechat search",
+    "network search",
+    "online search",
+    "search articles",
+    "search official accounts",
+    "official accounts, mini programs",
+    "articles, official",
+    "search mini programs",
+    "search moments",
+    "search channels",
+    "search stickers",
+    "more results",
 )
 
 _VOICE_SEND_KEYWORDS: tuple[str, ...] = (
@@ -417,6 +497,14 @@ _PAYMENT_UNSUPPORTED_KEYWORDS: tuple[str, ...] = (
     "暂不支持在电脑",
     "手机微信查看",
     "view on phone",
+    "view on your phone",
+    "check on your phone",
+    "check on phone",
+    "open on your phone",
+    "please view on phone",
+    "received a red packet",
+    "not supported on",
+    "only available on mobile",
     "mobile only",
 )
 
@@ -429,6 +517,18 @@ _PAYMENT_ALREADY_DONE_KEYWORDS: tuple[str, ...] = (
     "红包派完了",
     "已被领完",
     "已过期",
+    "already received",
+    "already claimed",
+    "received",
+    "accepted",
+    "deposited",
+    "refunded",
+    "returned",
+    "all claimed",
+    "red packet has been claimed",
+    "red packet expired",
+    "too slow",
+    "expired",
 )
 
 _TRANSFER_ACTION_LABELS: tuple[str, ...] = (
@@ -436,6 +536,9 @@ _TRANSFER_ACTION_LABELS: tuple[str, ...] = (
     "收款",
     "立即收款",
     "confirm receipt",
+    "accept transfer",
+    "receive",
+    "accept",
 )
 
 _RED_PACKET_ACTION_LABELS: tuple[str, ...] = (
@@ -444,6 +547,8 @@ _RED_PACKET_ACTION_LABELS: tuple[str, ...] = (
     "拆红包",
     "拆开",
     "open",
+    "open red packet",
+    "claim",
 )
 
 _REVOKE_MENU_LABELS: tuple[str, ...] = ("撤回", "revoke", "recall")
@@ -477,8 +582,29 @@ _COMPOSER_TOOLBAR_BUTTON_LABELS: frozenset[str] = frozenset(
 
 _CONTACTS_NAV_LABELS: frozenset[str] = frozenset({"通讯录", "联系人", "contacts"})
 _NEW_FRIENDS_LABELS: frozenset[str] = frozenset({"新的朋友", "新朋友", "new friends"})
-_FRIEND_ACCEPT_BTN_LABELS: tuple[str, ...] = ("接受", "前往验证", "通过验证", "通过", "accept")
-_FRIEND_ALREADY_LABELS: tuple[str, ...] = ("已添加", "已过期", "已拒绝", "等待验证", "added", "expired")
+_FRIEND_ACCEPT_BTN_LABELS: tuple[str, ...] = (
+    "接受",
+    "前往验证",
+    "通过验证",
+    "通过",
+    "accept",
+    "verify",
+    "go to verify",
+    "pass verification",
+    "agree",
+)
+_FRIEND_ALREADY_LABELS: tuple[str, ...] = (
+    "已添加",
+    "已过期",
+    "已拒绝",
+    "等待验证",
+    "added",
+    "expired",
+    "rejected",
+    "declined",
+    "awaiting verification",
+    "pending",
+)
 _FRIEND_CONFIRM_BTN_LABELS: frozenset[str] = frozenset({"确定", "完成", "通过", "done", "ok", "confirm"})
 
 _FILE_CHOOSER_HINTS: tuple[str, ...] = (
@@ -500,8 +626,12 @@ _EXIT_CONFIRM_KEYWORDS: tuple[str, ...] = (
     "是否要退出微信",
     "quit wechat?",
     "exit wechat?",
+    "quit weixin?",
+    "exit weixin?",
     "are you sure you want to quit wechat",
     "are you sure you want to exit wechat",
+    "are you sure you want to quit weixin",
+    "are you sure you want to exit weixin",
 )
 
 _EXIT_CANCEL_LABELS: frozenset[str] = frozenset({"取消", "否", "cancel", "no"})
@@ -677,7 +807,14 @@ def detect_exit_confirm_dialog(root: AtspiNode | None) -> bool:
             continue
         if _contains_any(sub_texts, _EXIT_CONFIRM_KEYWORDS):
             return True
-        has_quit_phrase = any("退出微信" in t or "quit wechat" in t.lower() or "exit wechat" in t.lower() for t in sub_texts)
+        has_quit_phrase = any(
+            "退出微信" in t
+            or "quit wechat" in t.lower()
+            or "exit wechat" in t.lower()
+            or "quit weixin" in t.lower()
+            or "exit weixin" in t.lower()
+            for t in sub_texts
+        )
         if has_quit_phrase:
             has_cancel = any(
                 child.is_visible
@@ -1276,19 +1413,34 @@ def find_relogin_or_qr_target(root: AtspiNode) -> dict[str, Any]:
 
 
 def find_search_input(root: AtspiNode) -> AtspiNode | None:
-    """Locate the left/top search input box in WeChat's main window."""
-    fallback: AtspiNode | None = None
-    for node in root.iter_descendants():
-        if not node.is_visible or not node.has_bounds:
-            continue
-        if node.role not in _INPUT_ROLES and "editable" not in node.states:
-            continue
-        label_l = f"{node.name} {node.text}".lower()
-        if "搜索" in label_l or "search" in label_l:
-            return node
-        if fallback is None and node.x < 420 and node.y < 140:
-            fallback = node
-    return fallback
+    """Locate the left/top search input box in WeChat's main window (never a popup Search browser)."""
+    main_win = _resolve_main_workspace_frame(root)
+    root_x = main_win.x if main_win.has_bounds else 0
+    root_y = main_win.y if main_win.has_bounds else 0
+
+    def _scan(scope: AtspiNode) -> AtspiNode | None:
+        named_any: AtspiNode | None = None
+        fallback: AtspiNode | None = None
+        for node in scope.iter_descendants():
+            if not node.is_visible or not node.has_bounds:
+                continue
+            if node.role not in _INPUT_ROLES and "editable" not in node.states:
+                continue
+            in_left_top = node.x < (root_x + 420) and node.y < (root_y + 160)
+            label_l = f"{node.name} {node.text}".lower()
+            if "搜索" in label_l or "search" in label_l:
+                if in_left_top:
+                    return node
+                if named_any is None:
+                    named_any = node
+            if fallback is None and in_left_top:
+                fallback = node
+        return named_any or fallback
+
+    found = _scan(main_win)
+    if found is not None or main_win is root:
+        return found
+    return _scan(root)
 
 
 def is_non_contact_search_item(label: str, search_term: str = "") -> bool:
@@ -1300,16 +1452,20 @@ def is_non_contact_search_item(label: str, search_term: str = "") -> bool:
     if not lines:
         return True
     first_l = lines[0].lower()
-    if first_l in _SEARCH_SECTION_HEADERS or first_l in _WINDOW_CONTROL_LABELS:
+    first_hdr = first_l.rstrip(":：").strip()
+    if first_hdr in _SEARCH_SECTION_HEADERS or first_hdr in _WINDOW_CONTROL_LABELS:
         return True
     if any(first_l.startswith(pfx) for pfx in _NON_CONTACT_SEARCH_ITEM_PREFIXES):
         return True
     term_l = (search_term or "").strip().lower()
+    if first_l.startswith("search ") and not (term_l and term_l.startswith("search ")):
+        return True
     if term_l and first_l in {
         f"search {term_l}",
         f"search: {term_l}",
         f'search "{term_l}"',
         f"search “{term_l}”",
+        f"search '{term_l}'",
     }:
         return True
     if len(lines) > 1:
@@ -1319,39 +1475,215 @@ def is_non_contact_search_item(label: str, search_term: str = "") -> bool:
     return False
 
 
+_ENGLISH_UI_CONTROL_LABELS: frozenset[str] = frozenset(
+    {
+        "minimize",
+        "maximize",
+        "unmaximize",
+        "restore",
+        "close",
+        "pin",
+        "unpin",
+        "chats",
+        "contacts",
+        "favorites",
+        "moments",
+        "channels",
+        "mini programs",
+        "settings",
+        "send(s)",
+        "send (s)",
+        "send",
+        "emoji",
+        "stickers",
+        "send file",
+        "screenshot",
+        "chat history",
+        "voice call",
+        "video call",
+        "audio call",
+        "hold to talk",
+    }
+)
+_CHINESE_UI_CONTROL_LABELS: frozenset[str] = frozenset(
+    {
+        "最小化",
+        "最大化",
+        "还原",
+        "关闭",
+        "置顶",
+        "取消置顶",
+        "通讯录",
+        "收藏",
+        "朋友圈",
+        "视频号",
+        "小程序",
+        "设置",
+        "发送(s)",
+        "发送（s）",
+        "发送",
+        "表情",
+        "发送文件",
+        "截图",
+        "聊天记录",
+        "语音聊天",
+        "视频聊天",
+        "语音通话",
+        "视频通话",
+        "按住说话",
+    }
+)
+_ENGLISH_SESSION_TITLES: frozenset[str] = frozenset(
+    {
+        "official accounts",
+        "weixin team",
+        "wechat team",
+        "file transfer",
+        "service notifications",
+        "service accounts",
+        "subscription accounts",
+        "minimized",
+        "minimized chats",
+    }
+)
+_CHINESE_SESSION_TITLES: frozenset[str] = frozenset(
+    {
+        "公众号",
+        "微信团队",
+        "文件传输助手",
+        "服务通知",
+        "服务号",
+        "订阅号",
+    }
+)
+_ENGLISH_SESSION_SNIPPETS: tuple[str, ...] = (
+    "[sticker]",
+    "[image]",
+    "[photo]",
+    "[voice]",
+    "[video]",
+    "[file]",
+    "[link]",
+    "voice call",
+    "video call",
+)
+_CHINESE_SESSION_SNIPPETS: tuple[str, ...] = (
+    "[动画表情]",
+    "[图片]",
+    "[语音]",
+    "[视频]",
+    "[文件]",
+    "[链接]",
+    "语音通话",
+    "视频通话",
+)
+
+
 def detect_wechat_ui_english(root: AtspiNode | None) -> bool:
-    """Return True when live WeChat workspace controls expose English UI labels (`Chats`/`Messages`/`Search`)."""
+    """Return True when live WeChat workspace controls expose predominantly English UI labels."""
     if root is None:
         return False
     main_win = _resolve_main_workspace_frame(root)
     en_hits = 0
     zh_hits = 0
+    win_name_l = main_win.name.strip().lower()
+    if win_name_l in {"weixin", "wechat"}:
+        en_hits += 1
+
     for node in main_win.iter_descendants():
         if not node.is_visible:
             continue
         name_l = node.name.strip().lower()
-        if not name_l:
+        text_l = node.text.strip().lower()
+        disp_l = node.display_text.strip().lower()
+        if not name_l and not text_l:
             continue
         if node.role in {"list", "table", "scroll pane", "panel"}:
             if name_l in {"chats", "chat list", "messages", "chat messages"}:
-                en_hits += 1
+                en_hits += 2
             elif name_l in {"会话", "会话列表", "聊天", "消息", "消息列表"}:
                 zh_hits += 1
         elif node.role in _INPUT_ROLES or "editable" in node.states:
-            if name_l in {"search", "input"}:
-                en_hits += 1
+            if text_l in {"search", "input"}:
+                en_hits += 3
+            elif name_l in {"search", "input"}:
+                en_hits += 2
+            if text_l in {"搜索", "输入", "输入消息"}:
+                zh_hits += 3
             elif name_l in {"搜索", "输入", "输入消息"}:
                 zh_hits += 1
-    return en_hits > 0 and zh_hits == 0
+        elif node.role in {
+            "push button",
+            "button",
+            "toggle button",
+            "tool button",
+            "radio button",
+            "page tab",
+            "icon",
+            "label",
+            "static",
+        }:
+            if disp_l in _ENGLISH_UI_CONTROL_LABELS or name_l in _ENGLISH_UI_CONTROL_LABELS:
+                en_hits += 2
+            elif disp_l in _CHINESE_UI_CONTROL_LABELS or name_l in _CHINESE_UI_CONTROL_LABELS:
+                zh_hits += 2
+        elif node.role in {"list item", "table cell", "tree item"}:
+            lines = [ln.strip().lower() for ln in disp_l.splitlines() if ln.strip()]
+            if not lines:
+                continue
+            first_l = lines[0]
+            if first_l in _ENGLISH_SESSION_TITLES:
+                en_hits += 2
+            elif first_l in _CHINESE_SESSION_TITLES:
+                zh_hits += 2
+            if len(lines) > 1:
+                rest_l = " ".join(lines[1:])
+                if any(tok in rest_l for tok in _ENGLISH_SESSION_SNIPPETS):
+                    en_hits += 2
+                elif any(tok in rest_l for tok in _CHINESE_SESSION_SNIPPETS):
+                    zh_hits += 2
+
+    return en_hits > zh_hits
 
 
-def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
-    """Return selectable contact/group candidate rows from the active search dropdown.
+def _extract_search_item_label(node: AtspiNode) -> str:
+    """Return a search dropdown item's direct label or compact Qt6 QML child static/label text."""
+    direct = node.display_text
+    if direct:
+        return direct
+    if node.role not in _CLICKABLE_ITEM_ROLES:
+        return ""
+    if node.has_bounds and (node.width > 480 or node.height > 120):
+        return ""
+    parts: list[str] = []
+    for child in node.iter_descendants(include_self=False):
+        if not child.is_visible or child.role not in {"label", "static", "text"}:
+            continue
+        ct = (child.display_text or child.name).strip()
+        if ct and len(ct) <= 80 and ct not in parts:
+            parts.append(ct)
+            if len(parts) >= 3:
+                break
+    return "\n".join(parts)
 
-    Strictly excludes the occluded background `'会话'` / `'Chats'` and `'消息'` / `'Messages'` lists,
-    excludes `'聊天记录'` (`Chat History`) and `'搜一搜'` (`Web Search`) sections/rows, and restricts
-    candidate coordinates to the left search pane below the window control strip.
-    """
+
+def _is_standalone_search_browser_window(node: AtspiNode) -> bool:
+    """Return True if a top-level frame/window is WeChat's standalone WeChatAppEx Search browser."""
+    if node.role not in {"frame", "window"}:
+        return False
+    wname_l = node.name.strip().lower()
+    if not wname_l or wname_l in _MAIN_WINDOW_NAMES:
+        return False
+    return (
+        wname_l.endswith("- search")
+        or " - search" in wname_l
+        or "搜一搜" in wname_l
+        or "wechatappex" in wname_l
+    )
+
+
+def _scan_search_dropdown(root: AtspiNode, *, search_term: str = "") -> tuple[list[AtspiNode], bool]:
+    """Scan active search dropdown and return `(contact_candidates, saw_non_contact_rows)`."""
     main_win = _resolve_main_workspace_frame(root)
     search_box = find_search_input(main_win)
     root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
@@ -1363,6 +1695,10 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
 
     excluded_bg_ids: set[int] = set()
     for container in root.iter_descendants():
+        if _is_standalone_search_browser_window(container):
+            for desc in container.iter_descendants(include_self=True):
+                excluded_bg_ids.add(id(desc))
+            continue
         if container.role in {"list", "table", "scroll pane", "panel"}:
             if container.name.strip().lower() in _BACKGROUND_MAIN_LIST_NAMES:
                 for desc in container.iter_descendants(include_self=True):
@@ -1370,25 +1706,48 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
 
     candidates: list[AtspiNode] = []
     seen_ids: set[int] = set()
+    saw_non_contact = False
 
     def _add_if_candidate(node: AtspiNode, *, in_search_container: bool) -> None:
+        nonlocal saw_non_contact
         if id(node) in seen_ids or not node.is_visible or not node.has_bounds:
             return
         if not in_search_container and id(node) in excluded_bg_ids:
+            return
+        if in_search_container and id(node) in excluded_bg_ids and _is_standalone_search_browser_window(node):
             return
         cx, cy = node.center
         if cx < root_x or cx > min(root_x + root_w, max_left_x):
             return
         if cy < min_safe_y or cy >= root_bottom:
             return
-        label = node.display_text
-        if not label or is_non_contact_search_item(label):
+        label = _extract_search_item_label(node)
+        if not label:
+            return
+        first_hdr = label.splitlines()[0].strip().lower().rstrip(":：").strip()
+        if is_non_contact_search_item(label, search_term):
+            if first_hdr not in _CONTACT_SEARCH_SECTIONS and first_hdr not in _WINDOW_CONTROL_LABELS:
+                saw_non_contact = True
             return
         seen_ids.add(id(node))
-        candidates.append(node)
+        if node.display_text:
+            candidates.append(node)
+        else:
+            candidates.append(
+                AtspiNode(
+                    role=node.role,
+                    name=label,
+                    text=label,
+                    states=node.states,
+                    bounds=node.bounds,
+                    actions=list(node.actions),
+                    children=node.children,
+                    _native=node._native,
+                )
+            )
 
     for container in root.iter_descendants():
-        if not container.is_visible:
+        if not container.is_visible or id(container) in excluded_bg_ids:
             continue
         cname = container.name.strip().lower()
         if cname in _BACKGROUND_MAIN_LIST_NAMES:
@@ -1398,22 +1757,27 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
         ):
             in_excluded_section = False
             for child in container.iter_descendants(include_self=False):
-                if not child.is_visible:
+                if not child.is_visible or id(child) in excluded_bg_ids:
                     continue
-                raw_lbl = child.display_text.strip()
+                raw_lbl = _extract_search_item_label(child).strip()
                 if raw_lbl and "\n" not in raw_lbl:
-                    hdr_l = raw_lbl.lower()
+                    hdr_l = raw_lbl.lower().rstrip(":：").strip()
                     if hdr_l in _NON_CONTACT_SEARCH_SECTIONS:
                         in_excluded_section = True
+                        saw_non_contact = True
                         continue
                     if hdr_l in _CONTACT_SEARCH_SECTIONS:
                         in_excluded_section = False
                         continue
-                if not in_excluded_section and child.role in _CLICKABLE_ITEM_ROLES:
+                if in_excluded_section:
+                    if child.role in _CLICKABLE_ITEM_ROLES and raw_lbl:
+                        saw_non_contact = True
+                    continue
+                if child.role in _CLICKABLE_ITEM_ROLES:
                     _add_if_candidate(child, in_search_container=True)
 
-    if candidates:
-        return candidates
+    if candidates or saw_non_contact:
+        return candidates, saw_non_contact
 
     if search_box is not None and search_box.has_bounds:
         min_y = max(min_safe_y, search_box.bottom - 4)
@@ -1424,19 +1788,41 @@ def find_search_candidates(root: AtspiNode) -> list[AtspiNode]:
             if id(node) in excluded_bg_ids:
                 continue
             if node.y >= min_y and node.x <= max_left_x:
-                raw_lbl = node.display_text.strip()
+                raw_lbl = _extract_search_item_label(node).strip()
                 if raw_lbl and "\n" not in raw_lbl:
-                    hdr_l = raw_lbl.lower()
+                    hdr_l = raw_lbl.lower().rstrip(":：").strip()
                     if hdr_l in _NON_CONTACT_SEARCH_SECTIONS:
                         in_excluded_section = True
+                        saw_non_contact = True
                         continue
                     if hdr_l in _CONTACT_SEARCH_SECTIONS:
                         in_excluded_section = False
                         continue
-                if not in_excluded_section and node.role in {"list item", "menu item", "table cell", "tree item"}:
+                if in_excluded_section:
+                    if node.role in {"list item", "menu item", "table cell", "tree item"} and raw_lbl:
+                        saw_non_contact = True
+                    continue
+                if node.role in {"list item", "menu item", "table cell", "tree item"}:
                     _add_if_candidate(node, in_search_container=False)
 
+    return candidates, saw_non_contact
+
+
+def find_search_candidates(root: AtspiNode, *, search_term: str = "") -> list[AtspiNode]:
+    """Return selectable contact/group candidate rows from the active search dropdown.
+
+    Strictly excludes the occluded background `'会话'` / `'Chats'` and `'消息'` / `'Messages'` lists,
+    excludes `'聊天记录'` (`Chat History`) and `'搜一搜'` (`Web Search` / `Search`) sections/rows, and restricts
+    candidate coordinates to the left search pane below the window control strip.
+    """
+    candidates, _ = _scan_search_dropdown(root, search_term=search_term)
     return candidates
+
+
+def has_non_contact_search_only(root: AtspiNode, *, search_term: str = "") -> bool:
+    """Return True iff the active search dropdown shows only non-contact rows (e.g. Search/Web Search/Chat History)."""
+    candidates, saw_non_contact = _scan_search_dropdown(root, search_term=search_term)
+    return not candidates and saw_non_contact
 
 
 def find_visible_session_item(
@@ -2069,13 +2455,24 @@ def detect_messages_viewport_bounds(root: AtspiNode) -> tuple[int, int, int, int
     return (pane_left, pane_top, pane_right, pane_bottom)
 
 
-_SYSTEM_ROW_TEXT_RE = re.compile(r"^(?:\d{1,2}:\d{2}|昨天\s*\d{1,2}:\d{2}|星期.\s*\d{1,2}:\d{2})$")
+_SYSTEM_ROW_TEXT_RE = re.compile(
+    r"^(?:\d{1,2}:\d{2}(?:\s*[APap][Mm])?|(?:昨天|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun|星期.)\s*\d{1,2}:\d{2}(?:\s*[APap][Mm])?)$",
+    re.IGNORECASE,
+)
 _SYSTEM_ROW_KEYWORDS: tuple[str, ...] = (
     "撤回了一条消息",
     "recalled a message",
     "拍了拍",
+    "tickled",
+    "patted",
+    "nudged",
     "以下为新消息",
+    "new messages below",
     "以上是打招呼的内容",
+    "above are greeting",
+    "you have added",
+    "you've added",
+    "now start chatting",
 )
 
 
@@ -2181,7 +2578,11 @@ def find_payment_bubble(
         if stripped_amt and stripped_amt not in specific_hints:
             specific_hints.append(stripped_amt)
 
-    generic_hints = ("转账", "待你收款", "收款") if kind == "transfer" else ("红包", "微信红包", "恭喜发财")
+    generic_hints = (
+        ("转账", "待你收款", "收款", "transfer", "confirm receipt", "pending receipt")
+        if kind == "transfer"
+        else ("红包", "微信红包", "恭喜发财", "red packet", "weixin red packet", "wechat red packet", "best wishes")
+    )
     scored: list[tuple[int, int, AtspiNode]] = []
     main_win = _resolve_main_workspace_frame(root)
     pane_left, pane_top, _pane_right, pane_bottom = detect_messages_viewport_bounds(main_win)
@@ -2790,6 +3191,7 @@ __all__ = [
     "find_voice_button",
     "find_voice_message_bubble",
     "find_voice_recording_finish_button",
+    "has_non_contact_search_only",
     "inspect_friend_accept_dialog",
     "inspect_media_preview_controls",
     "inspect_payment_modal",

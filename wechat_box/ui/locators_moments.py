@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from wechat_box.ui.models import _CLICKABLE_ITEM_ROLES, _INPUT_ROLES, AtspiNode
 
 _MOMENTS_NAV_LABELS: frozenset[str] = frozenset({"朋友圈", "moments"})
-_CHATS_NAV_LABELS: frozenset[str] = frozenset({"微信", "聊天", "wechat", "chats"})
+_CHATS_NAV_LABELS: frozenset[str] = frozenset({"微信", "聊天", "wechat", "weixin", "chats"})
 _MOMENTS_REFRESH_LABELS: frozenset[str] = frozenset({"刷新", "refresh"})
 _MOMENTS_CAMERA_KEYWORDS: tuple[str, ...] = (
     "发朋友圈",
@@ -18,6 +18,9 @@ _MOMENTS_CAMERA_KEYWORDS: tuple[str, ...] = (
     "拍照",
     "camera",
     "new post",
+    "post moment",
+    "share photo",
+    "create post",
 )
 _MOMENTS_SUBMIT_LABELS: frozenset[str] = frozenset({"发表", "post"})
 _MOMENTS_WINDOW_CTRL_EXCLUDES: frozenset[str] = frozenset(
@@ -226,7 +229,21 @@ def find_moments_composer_input(root: AtspiNode | None) -> AtspiNode | None:
         if "搜索" in combined or "search" in combined:
             continue
         score = 40
-        if any(k in combined for k in ("想法", "这一刻", "发表", "朋友圈", "说点什么", "moment", "thought")):
+        if any(
+            k in combined
+            for k in (
+                "想法",
+                "这一刻",
+                "发表",
+                "朋友圈",
+                "说点什么",
+                "moment",
+                "thought",
+                "say something",
+                "what's on your mind",
+                "share your thoughts",
+            )
+        ):
             score += 100
         if search_root is not root:
             score += 50

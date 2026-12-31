@@ -16,7 +16,7 @@ from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
 _TRAILING_NUM_PARENS_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
 _BUILTIN_LOCALIZED_TITLES: dict[str, tuple[str, ...]] = {
     "filehelper": ("文件传输助手", "File Transfer", "檔案傳輸助手"),
-    "weixin": ("微信团队", "WeChat Team", "微信團隊"),
+    "weixin": ("微信团队", "Weixin Team", "WeChat Team", "微信團隊"),
 }
 
 logger = logging.getLogger(__name__)

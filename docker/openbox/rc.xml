@@ -133,6 +133,84 @@
       </position>
       <focus>yes</focus>
     </application>
+    <application class="wechat*" title="*Image Viewer*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Photo Viewer*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Media Viewer*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Video Player*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Channels*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
+    <application class="wechat*" title="*Search*">
+      <decor>no</decor>
+      <maximized>no</maximized>
+      <size>
+        <width>default</width>
+        <height>default</height>
+      </size>
+      <position force="yes">
+        <x>center</x>
+        <y>center</y>
+      </position>
+      <focus>yes</focus>
+    </application>
 
     <!-- Keep modal dialogs (login, security verification, file confirmations) centered and focused -->
     <application class="wechat*" type="dialog">

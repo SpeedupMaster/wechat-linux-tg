@@ -399,11 +399,17 @@ class MessageInspector:
             payment = data.get("payment") if isinstance(data.get("payment"), dict) else {}
 
             matched = False
+            text_low = text.lower()
             if norm_kind == "transfer":
-                if payment.get("paysubtype") == 3 or any(k in text for k in ("已收款", "已接收", "你已收款")):
+                if payment.get("paysubtype") == 3 or any(
+                    k in text_low
+                    for k in ("已收款", "已接收", "你已收款", "received", "accepted", "confirmed receipt")
+                ):
                     matched = True
             elif norm_kind == "red_packet":
-                if msg_type == "system" and any(k in text for k in ("领取了", "红包")):
+                if msg_type == "system" and any(
+                    k in text_low for k in ("领取了", "红包", "claimed", "opened", "red packet")
+                ):
                     matched = True
 
             if matched:
@@ -745,7 +751,9 @@ class MessageInspector:
         clean = (sender_name or "").strip()
         if not clean:
             return ""
-        if self._w.self_wxid and clean in ("我", self._w.self_nickname, self._w.self_wxid):
+        if self._w.self_wxid and (
+            clean in ("我", self._w.self_nickname, self._w.self_wxid) or clean.lower() == "me"
+        ):
             return self._w.self_wxid
         hits = friend_map.get(clean, [])
         if hits:
@@ -805,7 +813,7 @@ class MessageInspector:
                         title_names.extend(g.strip() for g in m.groups() if g and g.strip())
                         break
                 for tn in title_names:
-                    if self_wxid and tn in ("我", self._w.self_nickname, self_wxid):
+                    if self_wxid and (tn in ("我", self._w.self_nickname, self_wxid) or tn.lower() == "me"):
                         continue
                     for cid in all_map.get(tn, ()):
                         _add_thread(cid)
@@ -1370,7 +1378,9 @@ class MessageInspector:
             )
             data = parsed.get("data") or {}
             txt = str(data.get("text") or "")
-            if data.get("msg_type") == "pat" or ("拍了拍" in txt):
+            if data.get("msg_type") == "pat" or any(
+                k in txt.lower() for k in ("拍了拍", "tickled", "patted", "nudged")
+            ):
                 lid = int(row["local_id"])
                 svr_raw = row.get("server_id", row.get("svr_id", row.get("MsgSvrID", "")))
                 svr_id = "" if svr_raw is None else str(svr_raw)
