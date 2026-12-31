@@ -1104,7 +1104,7 @@ def test_ensure_wechat_appex_no_sandbox_wrapper_idempotent_and_preserves_ldd_and
     assert (runtime_dir / "WeChatAppEx.bin").read_bytes() == appex_elf
     wrapper_txt = (runtime_dir / "WeChatAppEx").read_text(encoding="utf-8")
     assert wrapper_txt.startswith("#!/bin/sh\n")
-    assert 'WeChatAppEx.bin" --no-sandbox "$@"' in wrapper_txt
+    assert 'WeChatAppEx.bin" --no-sandbox --disable-gpu --renderer-process-limit=3 "$@"' in wrapper_txt
 
     # Idempotent on repeated container restarts: must NOT overwrite WeChatAppEx.bin with the shell script!
     wrapped_again = ensure_wechat_appex_no_sandbox_wrapper(
@@ -2705,5 +2705,217 @@ async def test_channels_ui_card_click_skips_short_text_row_and_waits_after_upper
     finally:
         await watcher.stop()
         pool.close()
+
+
+def test_appex_wrapper_adds_cpu_ram_caps_and_upgrades_legacy_wrapper(tmp_path: Path) -> None:
+    from wechat_box.process import ensure_wechat_appex_no_sandbox_wrapper
+
+    opt_wechat = tmp_path / "opt_wechat"
+    runtime_dir = opt_wechat / "RadiumWMPF" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    wechat_elf = b"\x7fELF\x02\x01\x01\x00WECHAT"
+    appex_elf = b"\x7fELF\x02\x01\x01\x00APPEX"
+    (opt_wechat / "wechat").write_bytes(wechat_elf)
+    (runtime_dir / "WeChatAppEx").write_bytes(appex_elf)
+
+    # Pre-existing legacy wrapper in persistent .xwechat volume (only `--no-sandbox`, missing caps)
+    wechat_home = tmp_path / "wechat_home"
+    hot_dir = wechat_home / ".xwechat" / "radium" / "v1"
+    hot_dir.mkdir(parents=True, exist_ok=True)
+    (hot_dir / "WeChatAppEx.bin").write_bytes(appex_elf)
+    (hot_dir / "WeChatAppEx").write_text(
+        '#!/bin/sh\nexec "$(dirname "$0")/WeChatAppEx.bin" --no-sandbox "$@"\n',
+        encoding="utf-8",
+    )
+
+    wrapped = ensure_wechat_appex_no_sandbox_wrapper(
+        wechat_bin=opt_wechat / "wechat",
+        wechat_home=wechat_home,
+        force=True,
+    )
+    assert len(wrapped) == 2
+    for target_dir in (runtime_dir, hot_dir):
+        assert (target_dir / "WeChatAppEx.bin").read_bytes() == appex_elf
+        txt = (target_dir / "WeChatAppEx").read_text(encoding="utf-8")
+        assert "--no-sandbox" in txt
+        assert "--disable-gpu" in txt
+        assert "--renderer-process-limit=3" in txt
+
+    # Already upgraded -> idempotent no-op
+    assert (
+        ensure_wechat_appex_no_sandbox_wrapper(
+            wechat_bin=opt_wechat / "wechat",
+            wechat_home=wechat_home,
+            force=True,
+        )
+        == []
+    )
+
+
+def test_reap_idle_wechat_appex_renderers_safety_and_reclaim(tmp_path: Path) -> None:
+    import signal
+
+    from wechat_box.process import reap_idle_wechat_appex_renderers
+
+    proc_root = tmp_path / "proc_reap"
+    proc_root.mkdir(parents=True, exist_ok=True)
+
+    def _mk_proc(pid: int, ppid: int, comm: str, cmd: list[str], rss_mb: int, start_ticks: int) -> None:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+        (pdir / "cmdline").write_bytes(b"\x00".join(s.encode("utf-8") for s in cmd) + b"\x00")
+        (pdir / "status").write_text(f"Name:\t{comm}\nVmRSS:\t{rss_mb * 1024} kB\n", encoding="utf-8")
+        # /proc/<pid>/stat after ')': state(0) ppid(1) ... starttime(19) (field 22 overall)
+        fields = ["S", str(ppid)] + ["0"] * 17 + [str(start_ticks)] + ["0"] * 5
+        (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n", encoding="utf-8")
+
+    # Uptime = 1000.0s, CLK_TCK = 100 -> start_ticks=50000 is 500s old; start_ticks=99500 is 5s old
+    (proc_root / "uptime").write_text("1000.00 2000.00\n", encoding="utf-8")
+
+    _mk_proc(42, 7, "wechat", ["/opt/wechat/wechat"], 300, 1000)
+    _mk_proc(123, 42, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"], 220, 2000)
+    _mk_proc(141, 123, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=zygote"], 35, 2100)
+    _mk_proc(
+        155,
+        123,
+        "WeChatAppEx.bin",
+        ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=utility", "--utility-sub-type=network.mojom.NetworkService"],
+        70,
+        2200,
+    )
+    _mk_proc(254, 42, "wxocr", ["/opt/wechat/wxocr"], 25, 2300)
+    # 4 idle old renderers (total 400 MB) + 1 brand-new renderer (5s old, 60 MB)
+    _mk_proc(501, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 110, 50000)
+    _mk_proc(502, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 100, 52000)
+    _mk_proc(503, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 95, 54000)
+    _mk_proc(504, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 95, 56000)
+    _mk_proc(505, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 60, 99500)
+
+    killed: list[tuple[int, int]] = []
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+
+    # 1. Fail safe when visible_window_pids is None (xdotool error/unavailable)
+    assert (
+        reap_idle_wechat_appex_renderers(
+            proc_root=proc_root,
+            visible_window_pids=None,
+            visible_window_titles=(),
+            kill_fn=_fake_kill,
+            clk_tck=100,
+        )
+        == []
+    )
+    assert killed == []
+
+    # 2. Fail safe when a WeChatAppEx window is visibly open (pid=123 owns an open window)
+    assert (
+        reap_idle_wechat_appex_renderers(
+            proc_root=proc_root,
+            visible_window_pids={42, 123},
+            visible_window_titles=("Weixin", "WeChat"),
+            kill_fn=_fake_kill,
+            clk_tck=100,
+        )
+        == []
+    )
+    assert killed == []
+
+    # 3. Fail safe when a Channels/Mini-Program title is visible even if window PID is missing
+    assert (
+        reap_idle_wechat_appex_renderers(
+            proc_root=proc_root,
+            visible_window_pids={42},
+            visible_window_titles=("Weixin", "视频号"),
+            kill_fn=_fake_kill,
+            clk_tck=100,
+        )
+        == []
+    )
+    assert killed == []
+
+    # 4. Periodic hygiene: only main Weixin (pid=42) visible -> reaps old renderers (501..504),
+    # spares brand-new 505 (< min_age_sec=20) and NEVER touches main/browser/zygote/utility/wxocr!
+    reaped = reap_idle_wechat_appex_renderers(
+        proc_root=proc_root,
+        visible_window_pids={42},
+        visible_window_titles=("Weixin",),
+        max_idle_renderers=2,
+        max_idle_rss_mb=256.0,
+        min_age_sec=20.0,
+        kill_fn=_fake_kill,
+        clk_tck=100,
+    )
+    assert reaped == [501, 502, 503, 504]
+    assert killed == [(501, signal.SIGTERM), (502, signal.SIGTERM), (503, signal.SIGTERM), (504, signal.SIGTERM)]
+    assert not any(pid in {42, 123, 141, 155, 254, 505} for pid, _ in killed)
+
+    # 5. Post-Channels-close explicit reap (`force_reap_all=True, min_age_sec=0.0`): also reaps 505
+    killed.clear()
+    reaped_all = reap_idle_wechat_appex_renderers(
+        proc_root=proc_root,
+        visible_window_pids={42},
+        visible_window_titles=("Weixin",),
+        force_reap_all=True,
+        min_age_sec=0.0,
+        kill_fn=_fake_kill,
+        clk_tck=100,
+    )
+    assert reaped_all == [501, 502, 503, 504, 505]
+
+
+def test_channels_scanner_records_open_failed_pids_on_eacces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+    import os
+
+    from wechat_box.channels_key_scanner import scan_proc_for_channels_key
+
+    seed = 2136343393
+    plain_mp4 = b"\x00\x00\x00 ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + (b"\x55" * 4096)
+    enc_mp4 = xor_keystream(plain_mp4, isaac64_keystream(seed, len(plain_mp4)))
+
+    proc_root = tmp_path / "proc_eacces"
+    _write_fake_proc_pid(
+        proc_root,
+        4200,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer", "--crashpad-handler-pid=132"],
+        comm="WeChatAppEx.bin",
+        mem_payload=b"\x00" * 4096,
+        base_addr=0x20000,
+    )
+    _write_fake_proc_pid(
+        proc_root,
+        4100,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"],
+        comm="WeChatAppEx.bin",
+        mem_payload=f'{{"decode_key":"{seed}"}}'.encode(),
+        base_addr=0x30000,
+    )
+
+    real_open = os.open
+
+    def _deny_renderer_open(path: str, flags: int, *args, **kwargs):
+        if str(path).endswith(os.path.join("4200", "mem")):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _deny_renderer_open)
+
+    stats: dict[str, object] = {}
+    found = scan_proc_for_channels_key(
+        enc_mp4[:256],
+        proc_root=proc_root,
+        include_primary_wechat=False,
+        is_video=True,
+        stats_out=stats,
+    )
+    assert found == str(seed)
+    assert stats.get("open_failed_pids") == {4200: errno.EACCES}
+
 
 

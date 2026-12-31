@@ -13,8 +13,11 @@ import contextlib
 import ipaddress
 import logging
 import os
+import re
 import shutil
+import signal
 import socket
+import subprocess
 import tempfile
 import time
 from collections import deque
@@ -629,22 +632,38 @@ def build_wechat_cmd(config: SupervisorConfig) -> list[str]:
     return [config.wechat_bin]
 
 
+_WECHAT_APPEX_WRAPPER_SCRIPT = (
+    '#!/bin/sh\nexec "$(dirname "$0")/WeChatAppEx.bin" --no-sandbox --disable-gpu --renderer-process-limit=3 "$@"\n'
+)
+_APPEX_OPEN_WINDOW_TITLE_TOKENS: tuple[str, ...] = (
+    "视频号",
+    "channels",
+    "小程序",
+    "mini program",
+    "miniprogram",
+    "搜一搜",
+    "看一看",
+)
+_PROC_VMRSS_RE = re.compile(r"^VmRSS:\s*(\d+)\s*kB", re.MULTILINE)
+
+
 def ensure_wechat_appex_no_sandbox_wrapper(
     wechat_bin: str | Path = "/opt/wechat/wechat",
     wechat_home: str | Path = "/var/lib/wechat",
     *,
     force: bool = False,
 ) -> list[Path]:
-    """Wrap `WeChatAppEx` with `--no-sandbox` when running inside a container / as root.
+    """Wrap `WeChatAppEx` with container-safe flags (`--no-sandbox --disable-gpu --renderer-process-limit=3`).
 
     Why this is required:
     Official Linux WeChat 4.x spawns `/opt/wechat/RadiumWMPF/runtime/WeChatAppEx` (Chromium/WMPF)
     without `--no-sandbox` to render Channels (`视频号`), Mini-Programs, and built-in web views.
-    Inside Docker (running as `root` or without privileged user namespaces), Chromium immediately
-    aborts (`Running as root without --no-sandbox is not supported` / `No usable sandbox!`), causing
-    clicking Channels cards in VNC or `UIQueue` to silently do nothing.
-    Matches the upstream Flathub `com.tencent.WeChat` (`WeChatAppEx.bin --no-sandbox "$@"`) pattern
-    while keeping `WeChatAppEx.bin` 100% bit-for-bit unmodified and zero-injection pure.
+    Inside headless Docker containers (running as `root` with 2 GiB RAM and no hardware GPU):
+    - Missing `--no-sandbox` causes immediate Chromium abort (`crbug.com/638180`).
+    - Unbounded renderer pools + SwiftShader software GPU can leak 20+ renderer processes, pinning
+      CPU at 700%+ and triggering hard 2 GiB cgroup OOM kills that break all popups.
+    Matches the upstream Flathub `com.tencent.WeChat` wrapper pattern while keeping `WeChatAppEx.bin`
+    100% bit-for-bit unmodified and zero-injection pure, and idempotently upgrades older wrappers.
     """
     geteuid = getattr(os, "geteuid", None)
     is_root = bool(callable(geteuid) and geteuid() == 0)
@@ -670,26 +689,229 @@ def ensure_wechat_appex_no_sandbox_wrapper(
                     candidates.append(hot_cand)
 
     wrapped: list[Path] = []
-    wrapper_script = '#!/bin/sh\nexec "$(dirname "$0")/WeChatAppEx.bin" --no-sandbox "$@"\n'
     for appex_path in candidates:
         try:
             if not appex_path.is_file() or appex_path.is_symlink():
                 continue
-            with appex_path.open("rb") as fh:
-                magic = fh.read(4)
-            if magic != b"\x7fELF":
-                continue
             bin_path = appex_path.with_name("WeChatAppEx.bin")
-            os.replace(appex_path, bin_path)
+            with appex_path.open("rb") as fh:
+                head = fh.read(256)
+            if head[:4] == b"\x7fELF":
+                os.replace(appex_path, bin_path)
+            elif head.startswith(b"#!/bin/sh") and b"WeChatAppEx.bin" in head and bin_path.is_file():
+                current_txt = appex_path.read_text(encoding="utf-8", errors="ignore")
+                if current_txt == _WECHAT_APPEX_WRAPPER_SCRIPT:
+                    continue
+            else:
+                continue
             with appex_path.open("w", encoding="utf-8", newline="\n") as fh:
-                fh.write(wrapper_script)
+                fh.write(_WECHAT_APPEX_WRAPPER_SCRIPT)
             os.chmod(appex_path, 0o755)
             wrapped.append(appex_path)
-            logger.info("Configured container --no-sandbox launcher for %s -> %s", appex_path, bin_path.name)
+            logger.info("Configured container WeChatAppEx launcher for %s -> %s", appex_path, bin_path.name)
         except OSError as exc:
             logger.warning("Could not configure WeChatAppEx container launcher at %s: %s", appex_path, exc)
 
     return wrapped
+
+
+def query_visible_x11_windows_with_pids(
+    display: str = ":1",
+    *,
+    timeout_sec: float = 2.0,
+) -> tuple[set[int], tuple[str, ...]] | None:
+    """Return `(visible_window_pids, visible_window_titles)` via `xdotool`, or `None` on failure (fail-safe)."""
+    if not shutil.which("xdotool"):
+        return None
+    env = dict(os.environ)
+    env["DISPLAY"] = display
+    wids: list[str] = []
+    seen_wids: set[str] = set()
+    any_ok = False
+    for flag in ("--class", "--name"):
+        try:
+            res = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", flag, "."],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            if res.returncode == 0 or res.stdout.strip():
+                any_ok = True
+            for line in res.stdout.splitlines():
+                wid = line.strip()
+                if wid.isdigit() and wid not in seen_wids:
+                    seen_wids.add(wid)
+                    wids.append(wid)
+        except Exception:
+            return None
+    if not any_ok and not wids:
+        return None
+
+    pids: set[int] = set()
+    titles: list[str] = []
+    for wid in wids:
+        try:
+            p_res = subprocess.run(
+                ["xdotool", "getwindowpid", wid],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            p_txt = p_res.stdout.strip()
+            if p_txt.isdigit():
+                pids.add(int(p_txt, 10))
+            t_res = subprocess.run(
+                ["xdotool", "getwindowname", wid],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            title = t_res.stdout.strip()
+            if title:
+                titles.append(title)
+        except Exception:
+            return None
+    return pids, tuple(titles)
+
+
+def reap_idle_wechat_appex_renderers(
+    *,
+    proc_root: Path = Path("/proc"),
+    visible_window_pids: set[int] | None,
+    visible_window_titles: Sequence[str] = (),
+    max_idle_renderers: int = 2,
+    max_idle_rss_mb: float = 256.0,
+    min_age_sec: float = 20.0,
+    force_reap_all: bool = False,
+    kill_fn: Callable[[int, int], None] | None = None,
+    clk_tck: int | None = None,
+) -> list[int]:
+    """Reclaim leaked idle `WeChatAppEx.bin --type=renderer` processes when no AppEx X11 window is visible.
+
+    Safety invariants:
+    - Fails safe (reaps nothing) if `visible_window_pids is None` (X11 probe failed), if ANY visible
+      X11 window belongs to a `WeChatAppEx` process, or if any visible window title looks like Channels
+      or a Mini-Program.
+    - NEVER signals `wechat`, `WeChatAppEx` browser/zygote/utility/gpu processes, `wxocr`, or `wxplayer`.
+    - Strictly OS-level `SIGTERM` process hygiene (zero process injection).
+    """
+    if visible_window_pids is None:
+        return []
+    root = Path(proc_root)
+    if not root.is_dir():
+        return []
+
+    for title in visible_window_titles:
+        tl = (title or "").strip().lower()
+        if any(tok in tl for tok in _APPEX_OPEN_WINDOW_TITLE_TOKENS):
+            return []
+
+    uptime_sec: float | None = None
+    try:
+        up_txt = (root / "uptime").read_text(encoding="utf-8", errors="ignore").split()
+        if up_txt:
+            uptime_sec = float(up_txt[0])
+    except (OSError, ValueError):
+        uptime_sec = None
+
+    eff_tck = clk_tck
+    if eff_tck is None:
+        sysconf = getattr(os, "sysconf", None)
+        if callable(sysconf):
+            with contextlib.suppress(ValueError, OSError):
+                eff_tck = int(sysconf("SC_CLK_TCK"))
+        if not eff_tck or eff_tck <= 0:
+            eff_tck = 100
+
+    appex_all_pids: set[int] = set()
+    # (pid, rss_mb, age_sec_or_None)
+    renderers: list[tuple[int, float, float | None]] = []
+    self_pid = os.getpid()
+
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name, 10)
+        if pid <= 1 or pid == self_pid:
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        combined = f"{comm} {cmd}"
+        if "python" in combined or "wechat_box" in combined or "tg_bridge" in combined:
+            continue
+        if "wechatappex" not in combined and "radiumwmpf" not in combined:
+            continue
+        if comm in {"chrome_crashpad", "chrome_crashpad_handler", "crashpad_handler"} or "--type=crashpad-handler" in cmd:
+            continue
+        appex_all_pids.add(pid)
+        if "--type=renderer" not in cmd:
+            continue
+
+        rss_mb = 0.0
+        try:
+            st_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            m_rss = _PROC_VMRSS_RE.search(st_txt)
+            if m_rss:
+                rss_mb = int(m_rss.group(1), 10) / 1024.0
+        except OSError:
+            pass
+
+        age_sec: float | None = None
+        if uptime_sec is not None:
+            try:
+                stat_tail = (entry / "stat").read_text(encoding="utf-8", errors="ignore").rpartition(")")[2].split()
+                if len(stat_tail) > 19 and stat_tail[19].isdigit():
+                    start_sec = int(stat_tail[19], 10) / float(eff_tck)
+                    age_sec = max(0.0, uptime_sec - start_sec)
+            except (OSError, ValueError):
+                pass
+        renderers.append((pid, rss_mb, age_sec))
+
+    if not renderers:
+        return []
+    if visible_window_pids & appex_all_pids:
+        return []
+
+    total_rss_mb = sum(r[1] for r in renderers)
+    if not force_reap_all and len(renderers) <= max_idle_renderers and total_rss_mb < max_idle_rss_mb:
+        return []
+
+    renderers.sort(key=lambda item: item[0])
+    sig_fn = os.kill if kill_fn is None else kill_fn
+    reaped: list[int] = []
+    for pid, _rss_mb, age_sec in renderers:
+        if min_age_sec > 0.0 and age_sec is not None and age_sec < min_age_sec:
+            continue
+        try:
+            sig_fn(pid, signal.SIGTERM)
+            reaped.append(pid)
+        except OSError:
+            continue
+
+    if reaped:
+        logger.info(
+            "Reaped %d idle WeChatAppEx renderer(s) (total_renderer_rss=%.1fMB, force=%s, pids=%s)",
+            len(reaped),
+            total_rss_mb,
+            force_reap_all,
+            reaped,
+        )
+    return reaped
 
 
 def _find_atspi_launcher() -> str | None:
@@ -1132,11 +1354,28 @@ class ProcessSupervisor:
         check_interval = min(1.0, max(0.05, self.config.restart_backoff_sec))
         stable_window = max(10.0, self.config.restart_backoff_sec * 5.0)
         proc_seen_at = time.monotonic()
+        last_appex_hygiene_at = time.monotonic()
         tracked_proc = self._wechat_proc
         while not self._stopping:
             await self._supervise_support_daemons_once()
             if self._stopping:
                 break
+
+            now_mono = time.monotonic()
+            if (now_mono - last_appex_hygiene_at) >= 25.0:
+                last_appex_hygiene_at = now_mono
+                with contextlib.suppress(Exception):
+                    vis = await asyncio.to_thread(
+                        query_visible_x11_windows_with_pids,
+                        self.config.display,
+                    )
+                    if vis is not None:
+                        vis_pids, vis_titles = vis
+                        await asyncio.to_thread(
+                            reap_idle_wechat_appex_renderers,
+                            visible_window_pids=vis_pids,
+                            visible_window_titles=vis_titles,
+                        )
 
             proc = self._wechat_proc
             epoch = self._restart_epoch

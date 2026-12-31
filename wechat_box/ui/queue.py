@@ -4242,6 +4242,26 @@ class UIQueue:
             log_label="Channels viewer",
             escape_reason="close_channels_viewer_window",
         )
+        # Reap background WeChatAppEx renderers immediately after closing the viewer so hidden
+        # auto-looping Channels HTML5 videos do not keep burning CPU or leaking RAM in 2 GiB containers.
+        display = getattr(self._x11, "display", None)
+        if isinstance(display, str) and display:
+            with contextlib.suppress(Exception):
+                from wechat_box.process import (
+                    query_visible_x11_windows_with_pids,
+                    reap_idle_wechat_appex_renderers,
+                )
+
+                vis = await asyncio.to_thread(query_visible_x11_windows_with_pids, display)
+                if vis is not None:
+                    vis_pids, vis_titles = vis
+                    await asyncio.to_thread(
+                        reap_idle_wechat_appex_renderers,
+                        visible_window_pids=vis_pids,
+                        visible_window_titles=vis_titles,
+                        force_reap_all=True,
+                        min_age_sec=0.0,
+                    )
 
     async def _scroll_messages_to_bottom(
         self,

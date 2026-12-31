@@ -1052,6 +1052,7 @@ def scan_proc_for_channels_key(
     regions_skipped_zero_rss = 0
     total_rss_kb_seen = 0
     truncated_by_budget = False
+    open_failed_pids: dict[int, int] = {}
     eff_win = max(512, int(window_bytes))
     back_win = min(4096, eff_win)
     overlap = max(512, min(eff_win + 512, 16384))
@@ -1069,21 +1070,22 @@ def scan_proc_for_channels_key(
 
     def _record_stats() -> None:
         if stats_out is not None:
-            stats_out.update(
-                {
-                    "pids": pids,
-                    "pid_comms": pid_comms,
-                    "regions_scanned": regions_scanned,
-                    "regions_skipped_zero_rss": regions_skipped_zero_rss,
-                    "rss_mb": round(total_rss_kb_seen / 1024.0, 1),
-                    "read_mb": round(bytes_read_total / (1024.0 * 1024.0), 1),
-                    "tagged_evals": tagged_evals,
-                    "anchor_evals": anchor_evals,
-                    "stream_candidates": len(stream_candidates_by_key),
-                    "truncated_by_budget": truncated_by_budget,
-                    "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
-                }
-            )
+            payload: dict[str, Any] = {
+                "pids": pids,
+                "pid_comms": pid_comms,
+                "regions_scanned": regions_scanned,
+                "regions_skipped_zero_rss": regions_skipped_zero_rss,
+                "rss_mb": round(total_rss_kb_seen / 1024.0, 1),
+                "read_mb": round(bytes_read_total / (1024.0 * 1024.0), 1),
+                "tagged_evals": tagged_evals,
+                "anchor_evals": anchor_evals,
+                "stream_candidates": len(stream_candidates_by_key),
+                "truncated_by_budget": truncated_by_budget,
+                "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
+            }
+            if open_failed_pids:
+                payload["open_failed_pids"] = dict(open_failed_pids)
+            stats_out.update(payload)
 
     def _check_tagged_seed(cand_u64: int | None) -> str | None:
         nonlocal tagged_evals
@@ -1307,7 +1309,8 @@ def scan_proc_for_channels_key(
                             break
                         step = max(1, len(chunk) - overlap)
                         addr += step
-        except OSError:
+        except OSError as exc:
+            open_failed_pids[pid] = int(exc.errno) if exc.errno is not None else -1
             continue
         finally:
             if mem_fd >= 0:
