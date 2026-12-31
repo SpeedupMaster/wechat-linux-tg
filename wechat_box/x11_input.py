@@ -295,17 +295,24 @@ class _XTestDriver:
                 return None
             self._dpy = int(dpy)
             self._screen = int(libx11.XDefaultScreen(self._dpy))
-            root = libx11.XDefaultRootWindow(self._dpy)
-            attrs = _XWindowAttributes()
-            if libx11.XGetWindowAttributes(self._dpy, root, ctypes.byref(attrs)):
-                if attrs.width > 0 and attrs.height > 0:
-                    self._viewport = (int(attrs.width), int(attrs.height))
+            self._refresh_viewport_locked(libx11, self._dpy)
         return libx11, libxtst, self._dpy
+
+    def _refresh_viewport_locked(self, libx11: Any, dpy: int) -> tuple[int, int]:
+        """Query the live X11 root window dimensions so RandR / noVNC resizes never leave stale clamping bounds."""
+        root = libx11.XDefaultRootWindow(dpy)
+        attrs = _XWindowAttributes()
+        if libx11.XGetWindowAttributes(dpy, root, ctypes.byref(attrs)):
+            if attrs.width > 0 and attrs.height > 0:
+                self._viewport = (int(attrs.width), int(attrs.height))
+        return self._viewport
 
     def get_viewport(self) -> tuple[int, int]:
         with self._lock:
-            if self._ensure_open_locked() is not None:
-                return self._viewport
+            handles = self._ensure_open_locked()
+            if handles is not None:
+                libx11, _libxtst, dpy = handles
+                return self._refresh_viewport_locked(libx11, dpy)
             return self._fallback_viewport
 
     def _resolve_keycode_locked(self, libx11: Any, dpy: int, key: str) -> tuple[int, bool]:
@@ -340,7 +347,8 @@ class _XTestDriver:
             if handles is None:
                 return False
             libx11, libxtst, dpy = handles
-            cx, cy = clamp_viewport_coords(x, y, self._viewport)
+            vp = self._refresh_viewport_locked(libx11, dpy)
+            cx, cy = clamp_viewport_coords(x, y, vp)
             btn = max(1, int(button))
             reps = max(1, int(clicks))
             try:
@@ -370,7 +378,8 @@ class _XTestDriver:
             if handles is None:
                 return False
             libx11, libxtst, dpy = handles
-            cx, cy = clamp_viewport_coords(x, y, self._viewport)
+            vp = self._refresh_viewport_locked(libx11, dpy)
+            cx, cy = clamp_viewport_coords(x, y, vp)
             try:
                 if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
                     return False
@@ -386,7 +395,8 @@ class _XTestDriver:
             if handles is None:
                 return False
             libx11, libxtst, dpy = handles
-            cx, cy = clamp_viewport_coords(x, y, self._viewport)
+            vp = self._refresh_viewport_locked(libx11, dpy)
+            cx, cy = clamp_viewport_coords(x, y, vp)
             try:
                 if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
                     return False
@@ -676,13 +686,21 @@ class LinuxX11Backend:
         self.jitter = jitter or JitterConfig()
         self.type_delay_ms = type_delay_ms
         self.cmd_timeout = max(0.05, float(cmd_timeout))
-        self.viewport = (max(1, int(viewport[0])), max(1, int(viewport[1])))
+        self._viewport = (max(1, int(viewport[0])), max(1, int(viewport[1])))
         if xtest_driver is not None:
             self._xtest: Any | None = xtest_driver
         elif use_xtest:
-            self._xtest = _XTestDriver(display, fallback_viewport=self.viewport)
+            self._xtest = _XTestDriver(display, fallback_viewport=self._viewport)
         else:
             self._xtest = None
+
+    @property
+    def viewport(self) -> tuple[int, int]:
+        return self._effective_viewport()
+
+    @viewport.setter
+    def viewport(self, value: tuple[int, int]) -> None:
+        self._viewport = (max(1, int(value[0])), max(1, int(value[1])))
 
     def close(self) -> None:
         if self._xtest is not None and hasattr(self._xtest, "close"):
@@ -694,14 +712,16 @@ class LinuxX11Backend:
             with contextlib.suppress(Exception):
                 vp = self._xtest.get_viewport()
                 if isinstance(vp, tuple) and len(vp) == 2 and vp[0] > 0 and vp[1] > 0:
-                    return (int(vp[0]), int(vp[1]))
-        return self.viewport
+                    live = (int(vp[0]), int(vp[1]))
+                    self._viewport = live
+                    return live
+        return self._viewport
 
     def _clamp_coords(self, x: int, y: int) -> tuple[int, int]:
         vp = self._effective_viewport()
         cx, cy = clamp_viewport_coords(x, y, vp)
         if (cx, cy) != (int(x), int(y)):
-            logger.debug("Clamped X11 target coords (%d, %d) -> (%d, %d) within viewport %s", x, y, cx, cy, vp)
+            logger.warning("Clamped X11 target coords (%d, %d) -> (%d, %d) within viewport %s", x, y, cx, cy, vp)
         return cx, cy
 
     def _env(self) -> dict[str, str]:

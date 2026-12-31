@@ -1495,3 +1495,399 @@ async def test_channels_ui_recovery_survives_cold_start_viewer_and_skips_slow_ma
         pool.close()
         await runner.cleanup()
 
+
+def test_xtest_driver_refreshes_viewport_after_dynamic_vnc_resize(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clicking coordinates > 800px tall after a TigerVNC/noVNC RandR resize must NOT clamp to stale 1280x800."""
+    import ctypes
+
+    from wechat_box import x11_input
+
+    live_size = [1280, 800]
+    motion_events: list[tuple[int, int]] = []
+
+    class _FakeLibX11:
+        def XOpenDisplay(self, _name: bytes) -> int:
+            return 0x1234
+
+        def XDefaultScreen(self, _dpy: int) -> int:
+            return 0
+
+        def XDefaultRootWindow(self, _dpy: int) -> int:
+            return 1
+
+        def XGetWindowAttributes(self, _dpy: int, _win: int, attrs_ptr: object) -> int:
+            attrs = ctypes.cast(attrs_ptr, ctypes.POINTER(x11_input._XWindowAttributes)).contents
+            attrs.width = live_size[0]
+            attrs.height = live_size[1]
+            return 1
+
+        def XFlush(self, _dpy: int) -> int:
+            return 1
+
+        def XSync(self, _dpy: int, _discard: int) -> int:
+            return 1
+
+        def XCloseDisplay(self, _dpy: int) -> int:
+            return 1
+
+    class _FakeLibXtst:
+        def XTestFakeMotionEvent(self, _dpy: int, _scr: int, x: int, y: int, _delay: int) -> int:
+            motion_events.append((int(x), int(y)))
+            return 1
+
+        def XTestFakeButtonEvent(self, _dpy: int, _btn: int, _is_press: int, _delay: int) -> int:
+            return 1
+
+    monkeypatch.setattr(x11_input, "_get_libx11", lambda: _FakeLibX11())
+    monkeypatch.setattr(x11_input, "_get_libxtst", lambda: _FakeLibXtst())
+
+    driver = x11_input._XTestDriver(":1", fallback_viewport=(1280, 800))
+    backend = x11_input.LinuxX11Backend(
+        display=":1",
+        jitter=JitterConfig(enabled=False),
+        viewport=(1280, 800),
+        xtest_driver=driver,
+    )
+
+    # First click opens the persistent X11 display at initial 1280x800
+    assert driver.click(200, 150) is True
+    assert backend.viewport == (1280, 800)
+
+    # Simulate TigerVNC/noVNC RandR resize to 1280x1322 while display connection remains open
+    live_size[0], live_size[1] = 1280, 1322
+
+    assert backend.viewport == (1280, 1322)
+    assert backend._clamp_coords(494, 1087) == (494, 1087)
+    assert driver.click(494, 1087) is True
+    assert driver.click(520, 1240) is True
+    assert motion_events[-2:] == [(494, 1087), (520, 1240)]
+
+
+def test_channels_scanner_respects_max_duration_sec_and_reports_pid_comms(tmp_path: Path) -> None:
+    """`scan_proc_for_channels_key` must honor `max_duration_sec` and include `pid_comms` in `stats_out`."""
+    from wechat_box.channels_key_scanner import scan_proc_for_channels_key
+
+    proc_root = tmp_path / "proc_budget"
+    # Create multiple synthetic PIDs with 8 MiB each so an unconstrained scan would read > 24 MiB
+    for pid, comm in ((42, "wechat"), (123, "WeChatAppEx.bin"), (124, "WeChatAppEx.bin")):
+        _write_fake_proc_pid(
+            proc_root,
+            pid,
+            cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin" if pid != 42 else "/opt/wechat/wechat"],
+            comm=comm,
+            mem_payload=(b"A" * (8 * 1024 * 1024)),
+            base_addr=0x20000,
+        )
+
+    stats: dict = {}
+    res = scan_proc_for_channels_key(
+        b"\xff" * 64,
+        proc_root=proc_root,
+        primary_wechat_pid=42,
+        include_primary_wechat=True,
+        max_duration_sec=0.0,
+        stats_out=stats,
+    )
+    assert res is None
+    assert stats.get("pid_comms") == {124: "WeChatAppEx.bin", 123: "WeChatAppEx.bin", 42: "wechat"}
+    assert stats.get("truncated_by_budget") is True
+    assert float(stats.get("read_mb") or 0.0) < 8.0
+
+
+@pytest.mark.asyncio
+async def test_channels_ui_recovery_yields_to_concurrent_send_media_and_scans_primary_outside_lock(
+    tmp_path: Path,
+) -> None:
+    """Background Channels key recovery must never starve a concurrent user `send_media` to timeout."""
+    import asyncio
+    import time
+
+    from PIL import Image
+
+    db_dir = tmp_path / "wxid_starve" / "db_storage"
+    contact_db = db_dir / "contact.db"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("wxid_peer_starve")
+    _init_plain_db(
+        contact_db,
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            type INTEGER DEFAULT 1,
+            verify_flag INTEGER DEFAULT 0
+        );
+        INSERT INTO contact VALUES ('wxid_peer_starve', '', 'Alice', '', 1, 0);
+        """,
+    )
+    xml = """<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <nickname>熊熊村的布布</nickname>
+        <desc>提前跨年</desc>
+        <mediaList><media><mediaType>4</mediaType><url>https://wxapp.tc.qq.com/251/20302/stodownload?m=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</url></media></mediaList>
+    </finderFeed></appmsg></msg>"""
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_peer_starve');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        """,
+    )
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (47, 90047, 49, 1798688600, 0, xml))
+    conn.commit()
+    conn.close()
+
+    main_frame = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+            AtspiNode(role="label", name="Alice", text="Alice", bounds=(360, 24, 200, 28)),
+            AtspiNode(
+                role="list",
+                name="Messages",
+                bounds=(301, 81, 978, 1100),
+                children=[
+                    AtspiNode(
+                        role="panel",
+                        name="视频号 · 熊熊村的布布",
+                        text="视频号 · 熊熊村的布布",
+                        bounds=(380, 990, 240, 180),
+                        actions=["click"],
+                    ),
+                ],
+            ),
+            AtspiNode(
+                role="text",
+                name="Input",
+                bounds=(340, 1190, 900, 110),
+                states=frozenset({"visible", "editable"}),
+            ),
+        ],
+    )
+    atspi = _FakeAtspi(
+        AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_frame])
+    )
+
+    sticker_path = tmp_path / "sticker.png"
+    Image.new("RGB", (64, 64), (255, 200, 200)).save(sticker_path, format="PNG")
+
+    class _SendCapableFakeX11(_FakeX11):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visible_windows = {"6291470": "Weixin"}
+            self.pasted_png = False
+
+        async def set_clipboard_png(self, data: bytes) -> None:
+            self.pasted_png = bool(data)
+
+        async def set_clipboard_files(self, paths) -> None:
+            _ = paths
+
+        async def key_press(self, key: str) -> None:
+            await super().key_press(key)
+            if key == "Return" and self.pasted_png:
+                c = sqlite3.connect(str(msg_db))
+                c.execute(
+                    f'INSERT OR IGNORE INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)',
+                    (48, 90048, 3, 1798688605, 1, ""),
+                )
+                c.commit()
+                c.close()
+
+    x11 = _SendCapableFakeX11()
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=True, self_wxid="wxid_self")
+    ui = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.05,
+        send_timeout_s=2.5,
+        db_confirm_timeout=2.0,
+    )
+
+    clicked_ev = asyncio.Event()
+    primary_scan_done_at: list[float] = []
+
+    def _slow_scan(*, include_primary_wechat: bool = True, max_duration_sec: float | None = None):
+        _ = max_duration_sec
+        if not clicked_ev.is_set() and x11.clicks:
+            clicked_ev.set()
+        if include_primary_wechat:
+            # Sleep 0.8s: if Channels still held UIQueue._lock here, send_media could NOT finish beforehand
+            time.sleep(0.8)
+            primary_scan_done_at.append(time.monotonic())
+            return "recovered_from_primary_after_unlock"
+        time.sleep(0.15)
+        return None
+
+    try:
+        t0 = time.monotonic()
+        ch_task = asyncio.create_task(
+            ui.recover_channels_decode_key(
+                "wxid_peer_starve",
+                msg_uid="wxid_peer_starve:47",
+                svr_id="90047",
+                scan_fn=_slow_scan,
+                timeout_sec=8.5,
+                poll_interval_sec=0.10,
+                skip_initial_scan=True,
+            )
+        )
+        await asyncio.wait_for(clicked_ev.wait(), timeout=2.0)
+
+        send_t0 = time.monotonic()
+        send_res = await ui.send_media("wxid_peer_starve", "sticker", sticker_path)
+        send_done_at = time.monotonic()
+        send_elapsed = send_done_at - send_t0
+
+        ch_res = await ch_task
+        total_elapsed = time.monotonic() - t0
+
+        assert send_res["ok"] is True
+        assert send_res["local_id"] == 48
+        assert send_elapsed < 1.8, f"Concurrent send_media waited too long behind Channels recovery: {send_elapsed:.2f}s"
+        assert ch_res == "recovered_from_primary_after_unlock"
+        assert len(primary_scan_done_at) == 1
+        assert send_done_at < primary_scan_done_at[0], (
+            "send_media must acquire UIQueue._lock and finish while slow primary-wechat scan runs outside the lock"
+        )
+        assert total_elapsed < 3.5
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_channels_ui_recovery_early_exits_when_no_viewer_window_opens(tmp_path: Path) -> None:
+    """When clicking the Channels card opens NO new window after retry, release UIQueue._lock early (~3s, not 8.5s+)."""
+    import time
+
+    db_dir = tmp_path / "wxid_nowin" / "db_storage"
+    contact_db = db_dir / "contact.db"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("wxid_peer_nowin")
+    _init_plain_db(
+        contact_db,
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            type INTEGER DEFAULT 1,
+            verify_flag INTEGER DEFAULT 0
+        );
+        INSERT INTO contact VALUES ('wxid_peer_nowin', '', 'Bob', '', 1, 0);
+        """,
+    )
+    xml = """<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <nickname>熊熊村的布布</nickname>
+        <mediaList><media><mediaType>4</mediaType><url>https://wxapp.tc.qq.com/251/20302/stodownload?m=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</url></media></mediaList>
+    </finderFeed></appmsg></msg>"""
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_peer_nowin');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        """,
+    )
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (12, 90012, 49, 1798688700, 0, xml))
+    conn.commit()
+    conn.close()
+
+    main_frame = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+            AtspiNode(role="label", name="Bob", text="Bob", bounds=(360, 24, 200, 28)),
+            AtspiNode(
+                role="list",
+                name="Messages",
+                bounds=(301, 81, 978, 1100),
+                children=[
+                    AtspiNode(
+                        role="panel",
+                        name="视频号 · 熊熊村的布布",
+                        text="视频号 · 熊熊村的布布",
+                        bounds=(380, 990, 240, 180),
+                        actions=["click"],
+                    ),
+                ],
+            ),
+            AtspiNode(
+                role="text",
+                name="Input",
+                bounds=(340, 1190, 900, 110),
+                states=frozenset({"visible", "editable"}),
+            ),
+        ],
+    )
+    atspi = _FakeAtspi(
+        AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_frame])
+    )
+    x11 = _FakeX11()
+    x11.visible_windows = {"6291470": "Weixin"}
+
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=True, self_wxid="wxid_self")
+    ui = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.05,
+    )
+
+    def _never_finds(*, include_primary_wechat: bool = True, max_duration_sec: float | None = None):
+        _ = (include_primary_wechat, max_duration_sec)
+        return None
+
+    try:
+        t0 = time.monotonic()
+        res = await ui.recover_channels_decode_key(
+            "wxid_peer_nowin",
+            msg_uid="wxid_peer_nowin:12",
+            svr_id="90012",
+            scan_fn=_never_finds,
+            timeout_sec=8.5,
+            poll_interval_sec=0.10,
+            skip_initial_scan=True,
+        )
+        elapsed = time.monotonic() - t0
+        assert res is None
+        # Both initial click and upper retry click should have been attempted, then early-exited well before 8.5s
+        assert len(x11.clicks) >= 2
+        assert elapsed < 4.5, f"No-viewer Channels click held lock for {elapsed:.2f}s (expected early exit < 4.5s)"
+    finally:
+        await watcher.stop()
+        pool.close()
+

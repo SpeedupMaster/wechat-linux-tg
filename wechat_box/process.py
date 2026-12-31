@@ -1028,8 +1028,12 @@ class ProcessSupervisor:
                                 for tok in (
                                     "FATAL:",
                                     "WeChatAppEx",
+                                    "RadiumWMPF",
                                     "No usable sandbox",
+                                    "Running as root",
                                     "--no-sandbox",
+                                    "Check failed:",
+                                    "cannot open shared object",
                                     "error while loading shared libraries",
                                 )
                             ):

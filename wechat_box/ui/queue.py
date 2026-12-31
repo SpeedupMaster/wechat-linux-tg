@@ -399,24 +399,40 @@ def pick_unoccluded_click_point(
 
 
 def serialized_ui_op[T](
-    fn: Callable[..., Coroutine[Any, Any, T]],
-) -> Callable[..., Coroutine[Any, Any, T]]:
-    """Serialize a UIQueue method under `self._lock`, tracking queue depth and active-op start time."""
+    fn: Callable[..., Coroutine[Any, Any, T]] | None = None,
+    *,
+    urgent: bool = False,
+) -> Any:
+    """Serialize a UIQueue method under `self._lock`, tracking queue depth, urgent waiters, and active-op start time."""
 
-    @functools.wraps(fn)
-    async def _wrapper(self: UIQueue, *args: Any, **kwargs: Any) -> T:
-        self._queued_count += 1
-        try:
-            async with self._lock:
-                self._active_op_started_at = time.monotonic()
-                try:
-                    return await fn(self, *args, **kwargs)
-                finally:
-                    self._active_op_started_at = None
-        finally:
-            self._queued_count -= 1
+    def _decorate(func: Callable[..., Coroutine[Any, Any, T]]) -> Callable[..., Coroutine[Any, Any, T]]:
+        @functools.wraps(func)
+        async def _wrapper(self: UIQueue, *args: Any, **kwargs: Any) -> T:
+            self._queued_count += 1
+            urgent_waiting = False
+            if urgent:
+                self._urgent_waiters += 1
+                urgent_waiting = True
+            try:
+                async with self._lock:
+                    if urgent_waiting:
+                        self._urgent_waiters = max(0, self._urgent_waiters - 1)
+                        urgent_waiting = False
+                    self._active_op_started_at = time.monotonic()
+                    try:
+                        return await func(self, *args, **kwargs)
+                    finally:
+                        self._active_op_started_at = None
+            finally:
+                if urgent_waiting:
+                    self._urgent_waiters = max(0, self._urgent_waiters - 1)
+                self._queued_count -= 1
 
-    return _wrapper
+        return _wrapper
+
+    if fn is not None:
+        return _decorate(fn)
+    return _decorate
 
 
 MAX_FILES_PER_PASTE = 9
@@ -473,6 +489,7 @@ class UIQueue:
 
         self._lock = asyncio.Lock()
         self._queued_count = 0
+        self._urgent_waiters = 0
         self._active_op_started_at: float | None = None
         self._last_root: AtspiNode | None = None
         self._last_root_at: float = 0.0
@@ -1972,7 +1989,7 @@ class UIQueue:
             reply_svr_id=reply_svr_id,
         )
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _send_text_locked(
         self,
         thread_id: str,
@@ -2172,7 +2189,7 @@ class UIQueue:
             mentions=mentions,
         )
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _send_media_batch_locked(
         self,
         thread_id: str,
@@ -2277,7 +2294,7 @@ class UIQueue:
             caption=caption,
         )
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _send_media_locked(
         self,
         thread_id: str,
@@ -2402,7 +2419,7 @@ class UIQueue:
         mode = (hold_mode or self._voice_hold_mode or "button").strip().lower()
         return await self._send_voice_locked(thread_id, path, mode=mode, template_png=template_png)
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _send_voice_locked(
         self,
         thread_id: str,
@@ -2891,7 +2908,7 @@ class UIQueue:
             raise UIQueueError("bad_request", "msg_uid or svr_id is required")
         return await self._revoke_message_locked(clean_tid, clean_uid=clean_uid, clean_svr=clean_svr)
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _revoke_message_locked(
         self,
         clean_tid: str,
@@ -3155,7 +3172,7 @@ class UIQueue:
         if await self._get_active_voip_bounds() is not None:
             await self._park_cursor_outside_voip()
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _dial_voip_call_locked(self, clean_tid: str, *, norm_media: str) -> dict[str, Any]:
         target = self._watcher.resolve_contact_target(clean_tid)
         if target is None:
@@ -3209,7 +3226,7 @@ class UIQueue:
             raise UIQueueError("bad_request", f"Unsupported VoIP action: {action!r}")
         return await self._click_voip_control_locked(norm_action)
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _click_voip_control_locked(self, norm_action: str) -> dict[str, Any]:
         if not self._wechat_running_fn():
             raise UIQueueError("wechat_offline", "WeChat process is not running")
@@ -4206,14 +4223,24 @@ class UIQueue:
     ) -> str | bytes | None:
         """Zero-injection UI fallback: click a visible Channels card to populate WeChatAppEx memory, scan `/proc`, and close viewer."""
 
-        def _invoke_scan(include_primary: bool) -> str | bytes | None:
+        def _invoke_scan(
+            include_primary: bool,
+            *,
+            max_duration_sec: float | None = None,
+        ) -> str | bytes | None:
             try:
-                return scan_fn(include_primary_wechat=include_primary)
+                return scan_fn(
+                    include_primary_wechat=include_primary,
+                    max_duration_sec=max_duration_sec,
+                )
             except TypeError:
-                return scan_fn()
+                try:
+                    return scan_fn(include_primary_wechat=include_primary)
+                except TypeError:
+                    return scan_fn()
 
         if not skip_initial_scan:
-            found = await asyncio.to_thread(_invoke_scan, False)
+            found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=2.5)
             if found:
                 return found
 
@@ -4223,7 +4250,7 @@ class UIQueue:
         if not clean_tid and clean_uid and ":" in clean_uid:
             clean_tid = clean_uid.rpartition(":")[0]
         if not clean_tid or (not clean_uid and not clean_svr):
-            return await asyncio.to_thread(_invoke_scan, True)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
         if not self._wechat_running_fn() or self._voip_active_fn():
             logger.info(
@@ -4232,17 +4259,17 @@ class UIQueue:
                 self._wechat_running_fn(),
                 self._voip_active_fn(),
             )
-            return await asyncio.to_thread(_invoke_scan, True)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
         if await self._get_active_voip_bounds() is not None:
             logger.info("Skipping Channels UI decode_key recovery for %s: VoIP window active", clean_uid or clean_svr)
-            return await asyncio.to_thread(_invoke_scan, True)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
         if not callable(inspect_fn):
-            return await asyncio.to_thread(_invoke_scan, True)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
         meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
         if not isinstance(meta, dict):
-            return await asyncio.to_thread(_invoke_scan, True)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
         side_offset = int(meta.get("side_offset") or 0)
         total_offset = int(meta.get("total_offset") or 0)
@@ -4253,10 +4280,10 @@ class UIQueue:
                 total_offset,
                 side_offset,
             )
-            return await asyncio.to_thread(_invoke_scan, True)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
         enqueued_at = time.monotonic()
-        return await self._recover_channels_decode_key_locked(
+        found = await self._recover_channels_decode_key_locked(
             clean_tid,
             clean_uid=clean_uid,
             clean_svr=clean_svr,
@@ -4266,6 +4293,18 @@ class UIQueue:
             poll_interval_sec=max(0.05, float(poll_interval_sec)),
             enqueued_at=enqueued_at,
         )
+        if found:
+            return found
+        # Run the slower primary-wechat process scan AFTER releasing UIQueue._lock so outbound
+        # user messages (`send_text`/`send_media`/`send_voice`) are never starved behind a 10s scan.
+        found = await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
+        if found:
+            logger.info(
+                "Channels post-unlock primary scan recovered key for %s (stats=%s)",
+                clean_uid or clean_svr,
+                getattr(scan_fn, "last_stats", None),
+            )
+        return found
 
     @serialized_ui_op
     async def _recover_channels_decode_key_locked(
@@ -4280,15 +4319,25 @@ class UIQueue:
         poll_interval_sec: float,
         enqueued_at: float,
     ) -> str | bytes | None:
-        def _invoke_scan(include_primary: bool) -> str | bytes | None:
+        def _invoke_scan(
+            include_primary: bool,
+            *,
+            max_duration_sec: float | None = None,
+        ) -> str | bytes | None:
             try:
-                return scan_fn(include_primary_wechat=include_primary)
+                return scan_fn(
+                    include_primary_wechat=include_primary,
+                    max_duration_sec=max_duration_sec,
+                )
             except TypeError:
-                return scan_fn()
+                try:
+                    return scan_fn(include_primary_wechat=include_primary)
+                except TypeError:
+                    return scan_fn()
 
         # Only re-run fast helper passive scan before clicking if another UI op held the lock for >= 0.25s
         if (time.monotonic() - enqueued_at) >= 0.25:
-            found = await asyncio.to_thread(_invoke_scan, False)
+            found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=1.5)
             if found:
                 return found
 
@@ -4322,6 +4371,7 @@ class UIQueue:
             suppress_fn(clean_tid, duration_sec=12.0)
 
         before_wins = await self._list_visible_x11_windows()
+        initial_helper_pids = set((getattr(scan_fn, "last_stats", None) or {}).get("pids") or ())
         clicked_card = False
         try:
             root = await self._ensure_active_chat(target, include_messages=True)
@@ -4395,11 +4445,13 @@ class UIQueue:
             click_t0 = time.monotonic()
             deadline = click_t0 + timeout_sec
             max_deadline = click_t0 + max(timeout_sec, 11.5)
+            no_viewer_cutoff = 3.0 if (timeout_sec >= 4.0 and self._switch_settle_sec > 0) else None
             if self._switch_settle_sec > 0:
                 await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
 
             tried_upper_click = False
             viewer_opened_at: float | None = None
+            yielded_to_urgent = False
             while True:
                 cur_wins = await self._list_visible_x11_windows()
                 if viewer_opened_at is None and bool(set(cur_wins) - set(before_wins)):
@@ -4407,7 +4459,8 @@ class UIQueue:
                     if timeout_sec >= 4.0:
                         deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
 
-                found = await asyncio.to_thread(_invoke_scan, False)
+                scan_rem = max(0.25, min(2.5, deadline - time.monotonic()))
+                found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=scan_rem)
                 if found:
                     logger.info(
                         "Channels UI open-scan-close recovered key for %s (locator=%s, coords=%s, stats=%s)",
@@ -4417,6 +4470,22 @@ class UIQueue:
                         getattr(scan_fn, "last_stats", None),
                     )
                     return found
+
+                cur_helper_pids = set((getattr(scan_fn, "last_stats", None) or {}).get("pids") or ())
+                if viewer_opened_at is None and bool(cur_helper_pids - initial_helper_pids):
+                    viewer_opened_at = time.monotonic()
+                    if timeout_sec >= 4.0:
+                        deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
+
+                if self._urgent_waiters > 0:
+                    yielded_to_urgent = True
+                    logger.info(
+                        "Channels UI recovery yielding lock after %.1fs for %d queued user UI op(s) on %s",
+                        time.monotonic() - click_t0,
+                        self._urgent_waiters,
+                        clean_uid or clean_svr,
+                    )
+                    break
 
                 now = time.monotonic()
                 if (
@@ -4433,31 +4502,31 @@ class UIQueue:
                     if upper_pt is not None:
                         await self._x11.click(upper_pt[0], upper_pt[1], button=1)
 
+                if (
+                    viewer_opened_at is None
+                    and tried_upper_click
+                    and no_viewer_cutoff is not None
+                    and (now - click_t0) >= no_viewer_cutoff
+                ):
+                    break
+
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 await asyncio.sleep(min(poll_interval_sec, rem))
 
-            # Guaranteed final scan including main WeChat process before closing the viewer window
-            found = await asyncio.to_thread(_invoke_scan, True)
-            if found:
-                logger.info(
-                    "Channels UI open-scan-close recovered key on final pass for %s (locator=%s, coords=%s, stats=%s)",
-                    clean_uid or clean_svr,
-                    locator_kind,
-                    coords,
-                    getattr(scan_fn, "last_stats", None),
-                )
-                return found
-
             after_wins = await self._list_visible_x11_windows()
+            x11_vp = getattr(self._x11, "viewport", None)
             logger.warning(
-                "Channels UI open-scan-close timed out after %.1fs without decode_key for %s "
-                "(locator=%s, coords=%s, before_wins=%s, after_wins=%s, scan_stats=%s)",
+                "Channels UI open-scan-close %s after %.1fs without decode_key for %s "
+                "(locator=%s, coords=%s, x11_viewport=%s, pane_viewport=%s, before_wins=%s, after_wins=%s, scan_stats=%s)",
+                "yielded to user send" if yielded_to_urgent else "timed out",
                 time.monotonic() - click_t0,
                 clean_uid or clean_svr,
                 locator_kind,
                 coords,
+                x11_vp,
+                viewport,
                 {k: v[0] for k, v in before_wins.items()},
                 {k: v[0] for k, v in after_wins.items()},
                 getattr(scan_fn, "last_stats", None),
@@ -4850,7 +4919,7 @@ class UIQueue:
             mentions=mentions,
         )
 
-    @serialized_ui_op
+    @serialized_ui_op(urgent=True)
     async def _replace_text_message_locked(
         self,
         clean_tid: str,

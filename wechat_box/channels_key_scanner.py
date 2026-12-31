@@ -616,10 +616,12 @@ def scan_proc_for_channels_key(
     window_bytes: int = 8192,
     max_candidates: int = 1000,
     max_tagged_candidates: int = 1000,
+    max_duration_sec: float | None = None,
     stats_out: dict[str, Any] | None = None,
 ) -> str | bytes | None:
     """Scan read-only `/proc/<pid>/mem` of `WeChatAppEx` and `wechat` for a verified `decode_key` or 128K keystream."""
     t0 = time.monotonic()
+    deadline = (t0 + max(0.0, float(max_duration_sec))) if max_duration_sec is not None else None
     if stats_out is not None:
         stats_out.clear()
     if len(enc_head) < 12:
@@ -630,9 +632,18 @@ def scan_proc_for_channels_key(
         primary_wechat_pid=primary_wechat_pid,
         include_primary_wechat=include_primary_wechat,
     )
+    root = Path(proc_root)
+    pid_comms: dict[int, str] = {}
+    for pid in pids:
+        try:
+            comm_p = root / str(pid) / "comm"
+            if comm_p.is_file():
+                pid_comms[pid] = comm_p.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
     if not pids:
         if stats_out is not None:
-            stats_out.update({"pids": [], "elapsed_ms": 0})
+            stats_out.update({"pids": [], "pid_comms": {}, "elapsed_ms": 0})
         return None
 
     anchors, ignored_u64s = build_channels_memory_anchors(
@@ -653,22 +664,32 @@ def scan_proc_for_channels_key(
     regions_scanned = 0
     regions_skipped_zero_rss = 0
     total_rss_kb_seen = 0
+    truncated_by_budget = False
     eff_win = max(512, int(window_bytes))
     back_win = min(4096, eff_win)
     overlap = max(512, min(eff_win + 512, 16384))
     eff_chunk = max(65536, int(chunk_size))
+
+    def _budget_exceeded() -> bool:
+        nonlocal truncated_by_budget
+        if deadline is not None and time.monotonic() >= deadline:
+            truncated_by_budget = True
+            return True
+        return False
 
     def _record_stats() -> None:
         if stats_out is not None:
             stats_out.update(
                 {
                     "pids": pids,
+                    "pid_comms": pid_comms,
                     "regions_scanned": regions_scanned,
                     "regions_skipped_zero_rss": regions_skipped_zero_rss,
                     "rss_mb": round(total_rss_kb_seen / 1024.0, 1),
                     "read_mb": round(bytes_read_total / (1024.0 * 1024.0), 1),
                     "tagged_evals": tagged_evals,
                     "anchor_evals": anchor_evals,
+                    "truncated_by_budget": truncated_by_budget,
                     "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
                 }
             )
@@ -753,8 +774,9 @@ def scan_proc_for_channels_key(
                     return hit
         return None
 
-    root = Path(proc_root)
     for pid in pids:
+        if _budget_exceeded():
+            break
         pid_anchor_evals = 0
         pid_dir = root / str(pid)
         regions_with_rss, pid_rss_kb, pid_skipped = _parse_candidate_regions_with_smaps(pid_dir)
@@ -769,11 +791,17 @@ def scan_proc_for_channels_key(
         try:
             mem_fd = os.open(str(mem_path), open_flags)
             for region, rss_kb in regions_with_rss:
+                if _budget_exceeded():
+                    break
                 regions_scanned += 1
                 spans = _resolve_region_scan_spans(pid_dir, region, rss_kb=rss_kb)
                 for span_start, span_end in spans:
+                    if _budget_exceeded():
+                        break
                     addr = span_start
                     while addr < span_end:
+                        if _budget_exceeded():
+                            break
                         to_read = min(eff_chunk, span_end - addr)
                         try:
                             os.lseek(mem_fd, addr, os.SEEK_SET)
