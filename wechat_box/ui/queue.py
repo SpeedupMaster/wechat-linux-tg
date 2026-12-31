@@ -54,6 +54,7 @@ from wechat_box.ui.locators_chat import (
     find_context_menu_revoke_item,
     find_friend_request_accept_button,
     find_logout_notice_dismiss_button,
+    find_matching_message_row,
     find_media_preview_original_button,
     find_media_preview_window,
     find_mention_popup_candidates,
@@ -4119,42 +4120,177 @@ class UIQueue:
                         closed,
                     )
 
+    async def _close_extra_x11_viewer_windows(
+        self,
+        before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
+        *,
+        explicit_tokens: tuple[str, ...],
+        log_label: str,
+        escape_reason: str,
+    ) -> None:
+        """Close standalone popup viewer X11 windows opened by card clicks without leaking Escape to main WeChat."""
+        protected_tokens = ("朋友圈", "moments", "语音通话", "视频通话", "通话中", "voice call", "video call")
+        main_titles = {"微信", "wechat", "weixin"}
+
+        def _is_target_viewer(wid: str, title_low: str) -> bool:
+            if any(tok in title_low for tok in protected_tokens):
+                return False
+            if title_low in main_titles and (not before_wins or wid in before_wins):
+                return False
+            return any(tok in title_low for tok in explicit_tokens) or (bool(before_wins) and wid not in before_wins)
+
+        close_fn = getattr(self._x11, "close_window", None)
+        x11_wins_checked = False
+        extra_still_open = False
+        closed_any = False
+        if callable(close_fn):
+            after_wins = await self._list_visible_x11_windows()
+            if after_wins:
+                x11_wins_checked = True
+            for wid, meta in after_wins.items():
+                title = str(meta[0] if isinstance(meta, tuple) and meta else "").strip()
+                if _is_target_viewer(wid, title.lower()):
+                    with contextlib.suppress(Exception):
+                        closed = await close_fn(wid)
+                        if closed:
+                            closed_any = True
+                        logger.info(
+                            "Closed %s X11 window: wid=%s title=%r closed=%s",
+                            log_label,
+                            wid,
+                            title,
+                            closed,
+                        )
+            if closed_any and self._switch_settle_sec > 0:
+                await self._settle(min(0.18, self._switch_settle_sec))
+            if x11_wins_checked:
+                rem_wins = await self._list_visible_x11_windows()
+                for wid, meta in rem_wins.items():
+                    title_low = str(meta[0] if isinstance(meta, tuple) and meta else "").strip().lower()
+                    if _is_target_viewer(wid, title_low):
+                        extra_still_open = True
+                        break
+
+        # Never send Escape once X11 confirms no extra viewer window remains mapped: a stale AT-SPI
+        # closing window entry would deliver Escape straight to main WeChat and trigger "Log out?".
+        if not x11_wins_checked or extra_still_open:
+            with contextlib.suppress(Exception):
+                await self._dismiss_overlay_escape(
+                    reason=escape_reason,
+                    allowed_contexts=frozenset({"media_preview_window"}),
+                    refresh_root=True,
+                )
+
     async def _close_channels_viewer_windows(
         self,
         before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
     ) -> None:
         """Close any standalone `视频号` / `WeChatAppEx` viewer window opened by card click, preserving main WeChat."""
-        close_fn = getattr(self._x11, "close_window", None)
-        if callable(close_fn):
-            after_wins = await self._list_visible_x11_windows()
-            for wid, meta in after_wins.items():
-                title = str(meta[0] if isinstance(meta, tuple) and meta else "").strip()
-                title_low = title.lower()
-                is_explicit_channels_win = "视频号" in title_low or "channels" in title_low
-                is_protected_win = any(
-                    tok in title_low
-                    for tok in ("朋友圈", "moments", "语音通话", "视频通话", "通话中", "voice call", "video call")
-                )
-                is_main_chat_win = title_low in {"微信", "wechat", "weixin"} and (
-                    not before_wins or wid in before_wins
-                )
-                if is_protected_win or is_main_chat_win:
-                    continue
-                if is_explicit_channels_win or (bool(before_wins) and wid not in before_wins):
-                    with contextlib.suppress(Exception):
-                        closed = await close_fn(wid)
-                        logger.info(
-                            "Closed Channels viewer X11 window: wid=%s title=%r closed=%s",
-                            wid,
-                            title,
-                            closed,
-                        )
+        await self._close_extra_x11_viewer_windows(
+            before_wins,
+            explicit_tokens=("视频号", "channels"),
+            log_label="Channels viewer",
+            escape_reason="close_channels_viewer_window",
+        )
+
+    async def _scroll_messages_to_bottom(
+        self,
+        viewport: tuple[int, int, int, int],
+    ) -> None:
+        """Scroll the right-hand WeChat Messages pane to the bottom via X11 wheel-down (button=5)."""
+        vp_l, vp_t, vp_r, vp_b = viewport
+        cx = (vp_l + vp_r) // 2
+        cy = (vp_t + vp_b) // 2
+        pt = await self._resolve_safe_node_or_point_coords(None, (cx, cy))
+        if pt is None:
+            return
         with contextlib.suppress(Exception):
-            await self._dismiss_overlay_escape(
-                reason="close_channels_viewer_window",
-                allowed_contexts=frozenset({"media_preview_window"}),
-                refresh_root=True,
+            await self._x11.click(pt[0], pt[1], button=5, clicks=8)
+        if self._switch_settle_sec > 0:
+            await self._settle(min(0.22, max(0.08, self._switch_settle_sec)))
+
+    async def _locate_channels_card(
+        self,
+        root: AtspiNode,
+        *,
+        meta: dict[str, Any],
+        is_outbound: bool,
+        side_offset: int,
+        total_offset: int,
+        is_group: bool,
+    ) -> tuple[AtspiNode | None, tuple[int, int] | None, str, tuple[int, int, int, int], list[AtspiNode]]:
+        """Locate a Channels card via narrow AT-SPI bubble, full-width AT-SPI row text, or Pillow row offset."""
+        viewport = detect_messages_viewport_bounds(root)
+        rows = list_chat_message_rows(root)
+        channels_hints = tuple(
+            h
+            for h in (
+                str(meta.get("channels_title") or "").strip(),
+                str(meta.get("channels_author") or "").strip(),
+                "视频号",
+                "Channels",
             )
+            if h
+        )
+        non_channels_excludes = ("聊天记录", "chat history")
+
+        # 1. Direct narrow AT-SPI bubble match across text hints
+        for raw_h in channels_hints:
+            cand_b = find_chat_message_bubble(
+                root,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+                hint_text=raw_h,
+            )
+            if cand_b is not None and cand_b.has_bounds:
+                if rows:
+                    newer_rows = sum(1 for r in rows if r.y >= cand_b.bottom - 4)
+                    if newer_rows > max(0, total_offset):
+                        cand_b = None
+                if cand_b is not None:
+                    return cand_b, cand_b.center, "atspi_bubble", viewport, rows
+
+        # 2. Full-width QListView `list item` text match (WeChat 4.1.13 puts card labels on full-width rows)
+        if rows and channels_hints:
+            matched_row = find_matching_message_row(
+                rows,
+                hint_texts=channels_hints,
+                exclude_hints=non_channels_excludes,
+            )
+            if matched_row is not None and matched_row.has_bounds:
+                capture_fn = getattr(self._x11, "capture_screen_png", None)
+                screen = await capture_fn() if callable(capture_fn) else None
+                if screen:
+                    refined = await asyncio.to_thread(
+                        refine_bubble_point_in_rows_pillow,
+                        screen,
+                        [matched_row.bounds],
+                        is_outbound=is_outbound,
+                        side_offset=0,
+                        total_offset=0,
+                        pane_bounds=viewport,
+                    )
+                    if refined is not None:
+                        return matched_row, refined[1], "atspi_row_text_pillow", viewport, rows
+                anchor_pt = compute_row_bubble_anchor(
+                    matched_row.bounds,
+                    is_outbound=is_outbound,
+                    is_group=is_group,
+                    pane_bounds=viewport,
+                )
+                return matched_row, anchor_pt, "atspi_row_text_anchor", viewport, rows
+
+        # 3. Fallback to row/Pillow visual offset locator
+        bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
+            root,
+            is_outbound=is_outbound,
+            side_offset=side_offset,
+            total_offset=total_offset,
+            hint_text="",
+            msg_type="channels",
+            is_group=is_group,
+        )
+        return bubble, coords, locator_kind, viewport, rows
 
     async def recover_channels_decode_key(
         self,
@@ -4173,17 +4309,26 @@ class UIQueue:
             include_primary: bool,
             *,
             max_duration_sec: float | None = None,
+            abort_on_urgent: bool = False,
         ) -> str | bytes | None:
+            abort_fn = (lambda: self._urgent_waiters > 0) if abort_on_urgent else None
             try:
                 return scan_fn(
                     include_primary_wechat=include_primary,
                     max_duration_sec=max_duration_sec,
+                    should_abort=abort_fn,
                 )
             except TypeError:
                 try:
-                    return scan_fn(include_primary_wechat=include_primary)
+                    return scan_fn(
+                        include_primary_wechat=include_primary,
+                        max_duration_sec=max_duration_sec,
+                    )
                 except TypeError:
-                    return scan_fn()
+                    try:
+                        return scan_fn(include_primary_wechat=include_primary)
+                    except TypeError:
+                        return scan_fn()
 
         if not skip_initial_scan:
             found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=2.5)
@@ -4269,17 +4414,26 @@ class UIQueue:
             include_primary: bool,
             *,
             max_duration_sec: float | None = None,
+            abort_on_urgent: bool = False,
         ) -> str | bytes | None:
+            abort_fn = (lambda: self._urgent_waiters > 0) if abort_on_urgent else None
             try:
                 return scan_fn(
                     include_primary_wechat=include_primary,
                     max_duration_sec=max_duration_sec,
+                    should_abort=abort_fn,
                 )
             except TypeError:
                 try:
-                    return scan_fn(include_primary_wechat=include_primary)
+                    return scan_fn(
+                        include_primary_wechat=include_primary,
+                        max_duration_sec=max_duration_sec,
+                    )
                 except TypeError:
-                    return scan_fn()
+                    try:
+                        return scan_fn(include_primary_wechat=include_primary)
+                    except TypeError:
+                        return scan_fn()
 
         # Only re-run fast helper passive scan before clicking if another UI op held the lock for >= 0.25s
         if (time.monotonic() - enqueued_at) >= 0.25:
@@ -4316,56 +4470,67 @@ class UIQueue:
         if callable(suppress_fn):
             suppress_fn(clean_tid, duration_sec=12.0)
 
+        def _is_wrong_channels_popup_title(title: str) -> bool:
+            tl = (title or "").strip().lower()
+            if not tl or "视频号" in tl or "channels" in tl:
+                return False
+            return any(
+                tok in tl
+                for tok in (
+                    "聊天记录",
+                    "chat history",
+                    "图片查看",
+                    "image viewer",
+                    "photo viewer",
+                    "图片预览",
+                )
+            )
+
         before_wins = await self._list_visible_x11_windows()
         initial_helper_pids = set((getattr(scan_fn, "last_stats", None) or {}).get("pids") or ())
         clicked_card = False
+        wrong_wins_seen: list[str] = []
         try:
             root = await self._ensure_active_chat(target, include_messages=True)
             is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
-            viewport = detect_messages_viewport_bounds(root)
-            rows = list_chat_message_rows(root)
 
-            _bubble: AtspiNode | None = None
-            coords: tuple[int, int] | None = None
-            locator_kind = "none"
+            _bubble, coords, locator_kind, viewport, rows = await self._locate_channels_card(
+                root,
+                meta=meta,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+                total_offset=total_offset,
+                is_group=is_group,
+            )
 
-            # 1. Check direct AT-SPI bubble match across all text hints first before falling back to Pillow
-            for raw_h in (
-                str(meta.get("channels_title") or "").strip(),
-                str(meta.get("channels_author") or "").strip(),
-                "视频号",
-                "Channels",
+            # Offset-based row locators assume Messages is scrolled to the bottom; if no direct
+            # text-matched Channels card was found (or the bottom row is clipped past pane_bottom),
+            # scroll to the bottom once and re-locate so we don't click an older card above it.
+            bottom_row_clipped = bool(rows and rows[-1].bottom > viewport[3] + 8)
+            if (
+                self._switch_settle_sec > 0
+                and total_offset <= 6
+                and (
+                    locator_kind not in {"atspi_bubble", "atspi_row_text_pillow", "atspi_row_text_anchor"}
+                    or bottom_row_clipped
+                )
             ):
-                if not raw_h:
-                    continue
-                cand_b = find_chat_message_bubble(
-                    root,
-                    is_outbound=is_outbound,
-                    side_offset=side_offset,
-                    hint_text=raw_h,
+                await self._scroll_messages_to_bottom(viewport)
+                refreshed_root = await self._get_workspace_root(
+                    include_messages=True,
+                    include_chats_list=False,
                 )
-                if cand_b is not None and cand_b.has_bounds:
-                    if rows:
-                        newer_rows = sum(1 for r in rows if r.y >= cand_b.bottom - 4)
-                        if newer_rows > max(0, total_offset):
-                            cand_b = None
-                    if cand_b is not None:
-                        _bubble = cand_b
-                        coords = cand_b.center
-                        locator_kind = "atspi_bubble"
-                        break
-
-            # 2. Fallback to row/Pillow visual card locator
-            if coords is None:
-                _bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
-                    root,
-                    is_outbound=is_outbound,
-                    side_offset=side_offset,
-                    total_offset=total_offset,
-                    hint_text="",
-                    msg_type="channels",
-                    is_group=is_group,
-                )
+                if refreshed_root is not None:
+                    self._guard_no_exit_confirm(refreshed_root)
+                    root = refreshed_root
+                    _bubble, coords, locator_kind, viewport, rows = await self._locate_channels_card(
+                        root,
+                        meta=meta,
+                        is_outbound=is_outbound,
+                        side_offset=side_offset,
+                        total_offset=total_offset,
+                        is_group=is_group,
+                    )
 
             if coords is None:
                 logger.warning(
@@ -4397,17 +4562,96 @@ class UIQueue:
                 await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
 
             tried_upper_click = False
+            tried_wrong_window_retry = False
             viewer_opened_at: float | None = None
             yielded_to_urgent = False
+            close_fn = getattr(self._x11, "close_window", None)
             while True:
                 cur_wins = await self._list_visible_x11_windows()
-                if viewer_opened_at is None and bool(set(cur_wins) - set(before_wins)):
-                    viewer_opened_at = time.monotonic()
-                    if timeout_sec >= 4.0:
-                        deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
+                new_wids = [wid for wid in cur_wins if wid not in before_wins]
+                if new_wids:
+                    new_titles = [
+                        str(cur_wins[wid][0] if isinstance(cur_wins[wid], tuple) and cur_wins[wid] else "").strip()
+                        for wid in new_wids
+                    ]
+                    if all(_is_wrong_channels_popup_title(t) for t in new_titles):
+                        wrong_wins_seen.extend(t for t in new_titles if t and t not in wrong_wins_seen)
+                        logger.warning(
+                            "Channels UI click opened non-Channels window %s for %s (coords=%s, locator=%s); "
+                            "closing wrong window%s",
+                            new_titles,
+                            clean_uid or clean_svr,
+                            coords,
+                            locator_kind,
+                            " and retrying after scroll" if not tried_wrong_window_retry else "",
+                        )
+                        if callable(close_fn):
+                            for wid in new_wids:
+                                with contextlib.suppress(Exception):
+                                    await close_fn(wid)
+                            if self._switch_settle_sec > 0:
+                                await self._settle(min(0.20, self._switch_settle_sec))
+                        if tried_wrong_window_retry:
+                            break
+                        tried_wrong_window_retry = True
+                        await self._scroll_messages_to_bottom(viewport)
+                        retry_root = await self._get_workspace_root(
+                            include_messages=True,
+                            include_chats_list=False,
+                        )
+                        if retry_root is None:
+                            break
+                        self._guard_no_exit_confirm(retry_root)
+                        root = retry_root
+                        prev_coords = coords
+                        _bubble, retry_coords, retry_loc, viewport, rows = await self._locate_channels_card(
+                            root,
+                            meta=meta,
+                            is_outbound=is_outbound,
+                            side_offset=side_offset,
+                            total_offset=total_offset,
+                            is_group=is_group,
+                        )
+                        # If scrolling didn't move the mis-clicked bottom row, step up one row on the same side
+                        if retry_coords is not None and abs(retry_coords[1] - prev_coords[1]) <= 16:
+                            _bubble, retry_coords, retry_loc, viewport, rows = await self._locate_channels_card(
+                                root,
+                                meta=meta,
+                                is_outbound=is_outbound,
+                                side_offset=side_offset + 1,
+                                total_offset=total_offset + 1,
+                                is_group=is_group,
+                            )
+                        if retry_coords is None:
+                            break
+                        pane_w = max(200, viewport[2] - viewport[0])
+                        narrow_bubble = (
+                            _bubble
+                            if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
+                            else None
+                        )
+                        resolved_retry = await self._resolve_safe_node_or_point_coords(narrow_bubble, retry_coords)
+                        if resolved_retry is None:
+                            break
+                        coords = resolved_retry
+                        locator_kind = f"{retry_loc}_retry"
+                        await self._x11.click(coords[0], coords[1], button=1)
+                        if self._switch_settle_sec > 0:
+                            await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
+                        continue
 
-                scan_rem = max(0.25, min(2.5, deadline - time.monotonic()))
-                found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=scan_rem)
+                    if viewer_opened_at is None:
+                        viewer_opened_at = time.monotonic()
+                        if timeout_sec >= 4.0:
+                            deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
+
+                scan_rem = max(0.25, min(6.0, deadline - time.monotonic()))
+                found = await asyncio.to_thread(
+                    _invoke_scan,
+                    False,
+                    max_duration_sec=scan_rem,
+                    abort_on_urgent=True,
+                )
                 if found:
                     logger.info(
                         "Channels UI open-scan-close recovered key for %s (locator=%s, coords=%s, stats=%s)",
@@ -4466,12 +4710,17 @@ class UIQueue:
             x11_vp = getattr(self._x11, "viewport", None)
             logger.warning(
                 "Channels UI open-scan-close %s after %.1fs without decode_key for %s "
-                "(locator=%s, coords=%s, x11_viewport=%s, pane_viewport=%s, before_wins=%s, after_wins=%s, scan_stats=%s)",
+                "(locator=%s, coords=%s, side_offset=%d, total_offset=%d, row_count=%d, wrong_wins=%s, "
+                "x11_viewport=%s, pane_viewport=%s, before_wins=%s, after_wins=%s, scan_stats=%s)",
                 "yielded to user send" if yielded_to_urgent else "timed out",
                 time.monotonic() - click_t0,
                 clean_uid or clean_svr,
                 locator_kind,
                 coords,
+                side_offset,
+                total_offset,
+                len(rows),
+                wrong_wins_seen,
                 x11_vp,
                 viewport,
                 {k: v[0] for k, v in before_wins.items()},
@@ -4494,37 +4743,12 @@ class UIQueue:
         before_wins: dict[str, tuple[str, tuple[int, int, int, int]]],
     ) -> None:
         """Close any standalone `聊天记录` / `Chat History` popup window opened by bubble click, preserving main WeChat."""
-        close_fn = getattr(self._x11, "close_window", None)
-        if callable(close_fn):
-            after_wins = await self._list_visible_x11_windows()
-            for wid, meta in after_wins.items():
-                title = str(meta[0] if isinstance(meta, tuple) and meta else "").strip()
-                title_low = title.lower()
-                is_explicit_hist_win = "聊天记录" in title_low or "chat history" in title_low
-                is_protected_win = any(
-                    tok in title_low
-                    for tok in ("朋友圈", "moments", "语音通话", "视频通话", "通话中", "voice call", "video call")
-                )
-                is_main_chat_win = title_low in {"微信", "wechat", "weixin"} and (
-                    not before_wins or wid in before_wins
-                )
-                if is_protected_win or is_main_chat_win:
-                    continue
-                if is_explicit_hist_win or (bool(before_wins) and wid not in before_wins):
-                    with contextlib.suppress(Exception):
-                        closed = await close_fn(wid)
-                        logger.info(
-                            "Closed Chat History viewer X11 window: wid=%s title=%r closed=%s",
-                            wid,
-                            title,
-                            closed,
-                        )
-        with contextlib.suppress(Exception):
-            await self._dismiss_overlay_escape(
-                reason="close_chat_history_viewer_window",
-                allowed_contexts=frozenset({"media_preview_window"}),
-                refresh_root=True,
-            )
+        await self._close_extra_x11_viewer_windows(
+            before_wins,
+            explicit_tokens=("聊天记录", "chat history"),
+            log_label="Chat History viewer",
+            escape_reason="close_chat_history_viewer_window",
+        )
 
     async def hydrate_chat_history_media(
         self,

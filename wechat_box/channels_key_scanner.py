@@ -21,6 +21,7 @@ import os
 import re
 import struct
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -40,22 +41,28 @@ logger = logging.getLogger(__name__)
 _ASCII_TAGGED_KEY_RE = re.compile(
     rb"""(?:decode_key|decodeKey|videoDecodeKey|decrypt_key|decryptKey|enc_key|encKey|"seed"|'seed'|\\"seed\\")(?:%[0-9a-fA-F]{2}|\s|[\\:=><"']){1,28}(-?[1-9][0-9]{4,19})(?![0-9])"""
 )
+_ASCII_TAG_GROUPS: tuple[tuple[bytes, tuple[bytes, ...]], ...] = (
+    (b"decode", (b"decode_key", b"decodeKey")),
+    (b"DecodeKey", (b"videoDecodeKey",)),
+    (b"decrypt", (b"decrypt_key", b"decryptKey")),
+    (b"enc_key", (b"enc_key",)),
+    (b"encKey", (b"encKey",)),
+    (b"seed", (b'"seed"', b"'seed'", b'\\"seed\\"')),
+)
 _ASCII_BARE_NUM_RE = re.compile(rb"(?<![0-9])-?[1-9][0-9]{4,19}(?![0-9])")
 
-_UTF16LE_TAG_PATTERNS: tuple[bytes, ...] = tuple(
-    s.encode("utf-16le")
-    for s in (
-        "decode_key",
-        "decodeKey",
-        "videoDecodeKey",
-        "decrypt_key",
-        "decryptKey",
-        "enc_key",
-        "encKey",
-        '"seed"',
-        '\\"seed\\"',
-    )
+_UTF16LE_TAG_GROUPS: tuple[tuple[bytes, tuple[bytes, ...]], ...] = (
+    ("decode".encode("utf-16le"), ("decode_key".encode("utf-16le"), "decodeKey".encode("utf-16le"))),
+    ("DecodeKey".encode("utf-16le"), ("videoDecodeKey".encode("utf-16le"),)),
+    ("decrypt".encode("utf-16le"), ("decrypt_key".encode("utf-16le"), "decryptKey".encode("utf-16le"))),
+    ("enc_key".encode("utf-16le"), ("enc_key".encode("utf-16le"),)),
+    ("encKey".encode("utf-16le"), ("encKey".encode("utf-16le"),)),
+    ("seed".encode("utf-16le"), ('"seed"'.encode("utf-16le"), '\\"seed\\"'.encode("utf-16le"))),
 )
+_UTF16LE_TAG_PATTERNS: tuple[bytes, ...] = tuple(
+    pat for _coarse, pats in _UTF16LE_TAG_GROUPS for pat in pats
+)
+_ZERO_8K = b"\x00" * 8192
 _UTF16LE_BARE_NUM_RE = re.compile(rb"(?:-\x00)?[1-9]\x00(?:[0-9]\x00){4,19}")
 _ASCII_PRINTABLE_RUN_RE = re.compile(rb"[\x20-\x7e]{20,}")
 _UTF16LE_PRINTABLE_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){16,}")
@@ -95,21 +102,48 @@ def _decode_utf16le_digits(raw: bytes) -> str:
     return raw[::2].decode("ascii", errors="ignore")
 
 
+def _iter_ascii_tagged_seeds(buf: bytes) -> list[int]:
+    """Fast C-level `bytes.find` prefilter for `_ASCII_TAGGED_KEY_RE` across multi-MiB binary chunks."""
+    out: list[int] = []
+    n = len(buf)
+    for coarse, needles in _ASCII_TAG_GROUPS:
+        if buf.find(coarse) == -1:
+            continue
+        for needle in needles:
+            pos = 0
+            nlen = len(needle)
+            while True:
+                idx = buf.find(needle, pos)
+                if idx == -1:
+                    break
+                pos = idx + nlen
+                m = _ASCII_TAGGED_KEY_RE.match(buf, idx, min(n, idx + nlen + 128))
+                if m is not None:
+                    u = parse_isaac64_seed_u64(m.group(1).decode("ascii", errors="ignore"))
+                    if u is not None:
+                        out.append(u)
+    return out
+
+
 def _iter_utf16le_tagged_seeds(buf: bytes) -> list[int]:
     out: list[int] = []
-    for tag_b in _UTF16LE_TAG_PATTERNS:
-        pos = 0
-        while True:
-            idx = buf.find(tag_b, pos)
-            if idx == -1:
-                break
-            pos = idx + len(tag_b)
-            tail = buf[pos : pos + 96]
-            m = _UTF16LE_BARE_NUM_RE.search(tail)
-            if m and m.start() <= 48:
-                u = parse_isaac64_seed_u64(_decode_utf16le_digits(m.group(0)))
-                if u is not None:
-                    out.append(u)
+    for coarse, tag_patterns in _UTF16LE_TAG_GROUPS:
+        if buf.find(coarse) == -1:
+            continue
+        for tag_b in tag_patterns:
+            pos = 0
+            tlen = len(tag_b)
+            while True:
+                idx = buf.find(tag_b, pos)
+                if idx == -1:
+                    break
+                pos = idx + tlen
+                tail = buf[pos : pos + 96]
+                m = _UTF16LE_BARE_NUM_RE.search(tail)
+                if m and m.start() <= 48:
+                    u = parse_isaac64_seed_u64(_decode_utf16le_digits(m.group(0)))
+                    if u is not None:
+                        out.append(u)
     return out
 
 
@@ -231,8 +265,10 @@ def _trim_zero_64k_edges(chunk: bytes) -> tuple[bytes, int]:
         end -= 65536
     if start == end and start < n:
         return b"", n
+    if start == 0 and end == n and n >= 65536:
+        return chunk, 0
     active = chunk[start:end]
-    if not any(active):
+    if not active or active == (b"\x00" * len(active)):
         return b"", n
     return active, start
 
@@ -291,22 +327,29 @@ def _resolve_region_scan_spans(
     pages_per_block = max(1, _PAGEMAP_BLOCK_BYTES // _PAGE_SIZE)
     pm_block_stride = pages_per_block * 8
     zero_block = b"\x00" * pm_block_stride
+    coarse_stride = len(_ZERO_8K)  # 8192 pagemap bytes = 1024 pages = 4 MiB VA
     spans: list[tuple[int, int]] = []
     any_flag_seen = False
 
-    for block_idx, pm_off in enumerate(range(0, len(pm_buf), pm_block_stride)):
-        sl = pm_buf[pm_off : pm_off + pm_block_stride]
-        if len(sl) == pm_block_stride and sl == zero_block:
+    pm_len = len(pm_buf)
+    for coarse_off in range(0, pm_len, coarse_stride):
+        coarse_end = min(pm_len, coarse_off + coarse_stride)
+        if (coarse_end - coarse_off) == coarse_stride and pm_buf[coarse_off:coarse_end] == _ZERO_8K:
             continue
-        # Bit 63 = page present in RAM, Bit 62 = page in swap
-        if any(b & 0xC0 for b in sl[7::8]):
-            any_flag_seen = True
-            b_start = region.start + block_idx * _PAGEMAP_BLOCK_BYTES
-            b_end = min(region.end, b_start + _PAGEMAP_BLOCK_BYTES)
-            if spans and b_start <= spans[-1][1]:
-                spans[-1] = (spans[-1][0], max(spans[-1][1], b_end))
-            elif b_end > b_start:
-                spans.append((b_start, b_end))
+        for pm_off in range(coarse_off, coarse_end, pm_block_stride):
+            sl = pm_buf[pm_off : min(coarse_end, pm_off + pm_block_stride)]
+            if len(sl) == pm_block_stride and sl == zero_block:
+                continue
+            # Bit 63 = page present in RAM, Bit 62 = page in swap
+            if any(b & 0xC0 for b in sl[7::8]):
+                any_flag_seen = True
+                block_idx = pm_off // pm_block_stride
+                b_start = region.start + block_idx * _PAGEMAP_BLOCK_BYTES
+                b_end = min(region.end, b_start + _PAGEMAP_BLOCK_BYTES)
+                if spans and b_start <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], b_end))
+                elif b_end > b_start:
+                    spans.append((b_start, b_end))
 
     if not any_flag_seen and bool(rss_kb and rss_kb > 0):
         return _fallback_spans()
@@ -617,6 +660,7 @@ def scan_proc_for_channels_key(
     max_candidates: int = 1000,
     max_tagged_candidates: int = 1000,
     max_duration_sec: float | None = None,
+    should_abort: Callable[[], bool] | None = None,
     stats_out: dict[str, Any] | None = None,
 ) -> str | bytes | None:
     """Scan read-only `/proc/<pid>/mem` of `WeChatAppEx` and `wechat` for a verified `decode_key` or 128K keystream."""
@@ -672,6 +716,9 @@ def scan_proc_for_channels_key(
 
     def _budget_exceeded() -> bool:
         nonlocal truncated_by_budget
+        if should_abort is not None and should_abort():
+            truncated_by_budget = True
+            return True
         if deadline is not None and time.monotonic() >= deadline:
             truncated_by_budget = True
             return True
@@ -816,10 +863,8 @@ def scan_proc_for_channels_key(
                         if active:
                             # 1. Immediate high-precision tagged `decode_key` / `\"decode_key\"` / `seed` literals
                             if tagged_evals < max_tagged_candidates:
-                                for m in _ASCII_TAGGED_KEY_RE.finditer(active):
-                                    found = _check_tagged_seed(
-                                        parse_isaac64_seed_u64(m.group(1).decode("ascii", errors="ignore"))
-                                    )
+                                for u in _iter_ascii_tagged_seeds(active):
+                                    found = _check_tagged_seed(u)
                                     if found is not None:
                                         _record_stats()
                                         logger.info(

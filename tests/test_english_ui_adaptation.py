@@ -859,3 +859,71 @@ async def test_english_pat_tickle_menu_and_wcdb_confirm(tmp_path: Path) -> None:
     finally:
         await watcher.stop()
         pool.close()
+
+
+def test_english_logout_confirm_dialog_detected_and_not_misclassified() -> None:
+    """WeChat 4.1.13 English 'Log out?' prompt must trigger exit-confirm guard, never signed_out or media_preview."""
+    from wechat_box.ui.locators_chat import classify_ui_window_context, detect_logout_reason
+
+    main_win = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing"}),
+        children=[
+            AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+            AtspiNode(
+                role="list",
+                name="Messages",
+                bounds=(301, 81, 978, 1100),
+                children=[
+                    AtspiNode(role="list item", name="please log out of the test server", bounds=(301, 900, 978, 48)),
+                ],
+            ),
+            AtspiNode(role="text", name="Input", bounds=(340, 1190, 900, 110), states=frozenset({"visible", "editable"})),
+        ],
+    )
+    # Normal chat containing the phrase "log out" must NOT trigger exit-confirm
+    normal_app = AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_win])
+    assert detect_exit_confirm_dialog(normal_app) is False
+
+    # Actual WeChat 4.1.13 English logout confirmation dialog
+    logout_confirm = AtspiNode(
+        role="dialog",
+        name="Weixin",
+        bounds=(430, 500, 420, 220),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(
+                role="label",
+                name="You won't be notified of any new messages after logging out. Log out?",
+                bounds=(460, 540, 360, 60),
+            ),
+            AtspiNode(role="push button", name="OK", bounds=(490, 640, 110, 36)),
+            AtspiNode(role="push button", name="Cancel", bounds=(650, 640, 110, 36)),
+        ],
+    )
+    app_with_prompt = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 1322),
+        children=[main_win, logout_confirm],
+    )
+    assert detect_exit_confirm_dialog(app_with_prompt) is True
+    assert classify_ui_window_context(app_with_prompt) == "exit_confirm_dialog"
+    assert detect_logout_reason(app_with_prompt) == ""
+
+    # Chinese equivalent logout confirmation dialog
+    zh_confirm = AtspiNode(
+        role="dialog",
+        name="提示",
+        bounds=(430, 500, 420, 220),
+        states=frozenset({"visible", "showing", "active"}),
+        children=[
+            AtspiNode(role="label", name="退出登录后，将无法接收新消息。是否退出登录？", bounds=(460, 540, 360, 60)),
+            AtspiNode(role="push button", name="确定", bounds=(490, 640, 110, 36)),
+            AtspiNode(role="push button", name="取消", bounds=(650, 640, 110, 36)),
+        ],
+    )
+    assert detect_exit_confirm_dialog(zh_confirm) is True
+    assert detect_logout_reason(zh_confirm) == ""

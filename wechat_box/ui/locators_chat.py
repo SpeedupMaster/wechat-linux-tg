@@ -624,6 +624,11 @@ _EXIT_CONFIRM_KEYWORDS: tuple[str, ...] = (
     "确定退出微信",
     "确定要退出微信",
     "是否要退出微信",
+    "是否退出登录",
+    "确认退出登录",
+    "确定退出登录",
+    "退出登录后，将无法接收新消息",
+    "退出登录后将无法接收新消息",
     "quit wechat?",
     "exit wechat?",
     "quit weixin?",
@@ -632,6 +637,9 @@ _EXIT_CONFIRM_KEYWORDS: tuple[str, ...] = (
     "are you sure you want to exit wechat",
     "are you sure you want to quit weixin",
     "are you sure you want to exit weixin",
+    "won't be notified of any new messages after logging out",
+    "will not be notified of any new messages after logging out",
+    "after logging out. log out?",
 )
 
 _EXIT_CANCEL_LABELS: frozenset[str] = frozenset({"取消", "否", "cancel", "no"})
@@ -797,8 +805,10 @@ def detect_exit_confirm_dialog(root: AtspiNode | None) -> bool:
     if _contains_any(texts, _EXIT_CONFIRM_KEYWORDS):
         return True
 
-    for node in root.iter_descendants(include_self=False):
+    for node in root.iter_descendants(include_self=True):
         if not node.is_visible or node.role not in {"dialog", "alert", "frame", "window"}:
+            continue
+        if _has_main_workspace_markers(node):
             continue
         sub_texts = _collect_visible_texts(node)
         if not sub_texts:
@@ -809,10 +819,14 @@ def detect_exit_confirm_dialog(root: AtspiNode | None) -> bool:
             return True
         has_quit_phrase = any(
             "退出微信" in t
+            or "退出登录" in t
             or "quit wechat" in t.lower()
             or "exit wechat" in t.lower()
             or "quit weixin" in t.lower()
             or "exit weixin" in t.lower()
+            or "log out?" in t.lower()
+            or "logout?" in t.lower()
+            or "logging out" in t.lower()
             for t in sub_texts
         )
         if has_quit_phrase:
@@ -2505,9 +2519,9 @@ def list_chat_message_rows(root: AtspiNode) -> list[AtspiNode]:
                 continue
             if node.x < pane_left - 6 or node.right > pane_right + 12:
                 continue
-            if node.bottom <= pane_top + 12 or node.y >= pane_bottom - 4:
-                continue
-            if node.y < pane_top - 48 or node.bottom > pane_bottom + 48:
+            vis_top = max(node.y, pane_top)
+            vis_bottom = min(node.bottom, pane_bottom)
+            if vis_bottom - vis_top < 28:
                 continue
             if node.width < int(pane_w * 0.72) or node.height < 36:
                 continue
@@ -2528,6 +2542,38 @@ def list_chat_message_rows(root: AtspiNode) -> list[AtspiNode]:
             continue
         deduped.append(row)
     return deduped
+
+
+def find_matching_message_row(
+    rows: Sequence[AtspiNode],
+    *,
+    hint_texts: Sequence[str],
+    exclude_hints: Sequence[str] = (),
+) -> AtspiNode | None:
+    """Match a full-width AT-SPI message row by text hints (preferring earlier/more-specific hints, bottom-most row)."""
+    clean_hints = [str(h or "").strip().lower() for h in hint_texts if str(h or "").strip()]
+    clean_excludes = [str(e or "").strip().lower() for e in exclude_hints if str(e or "").strip()]
+    if not rows or not clean_hints:
+        return None
+
+    row_texts: list[tuple[AtspiNode, str]] = []
+    for row in rows:
+        parts = _collect_visible_texts(row)
+        combined = " ".join(parts).strip().lower()
+        if not combined:
+            continue
+        if clean_excludes and any(ex in combined for ex in clean_excludes):
+            continue
+        row_texts.append((row, combined))
+
+    if not row_texts:
+        return None
+
+    for hint in clean_hints:
+        matches = [row for row, txt in row_texts if hint in txt]
+        if matches:
+            return matches[-1]
+    return None
 
 
 def compute_row_bubble_anchor(
@@ -3176,6 +3222,7 @@ __all__ = [
     "find_context_menu_revoke_item",
     "find_friend_request_accept_button",
     "find_logout_notice_dismiss_button",
+    "find_matching_message_row",
     "find_media_preview_original_button",
     "find_media_preview_window",
     "find_mention_popup_candidates",

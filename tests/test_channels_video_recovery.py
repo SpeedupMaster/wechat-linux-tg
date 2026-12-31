@@ -1891,3 +1891,296 @@ async def test_channels_ui_recovery_early_exits_when_no_viewer_window_opens(tmp_
         await watcher.stop()
         pool.close()
 
+
+@pytest.mark.asyncio
+async def test_close_channels_viewer_skips_escape_when_x11_already_closed_popup_despite_stale_atspi(
+    tmp_path: Path,
+) -> None:
+    """After `close_window` closes the only popup X11 window, NEVER fire Escape at main Weixin even if AT-SPI is stale."""
+    db_dir = tmp_path / "wxid_noesc" / "db_storage"
+    _init_plain_db(
+        db_dir / "contact.db",
+        "CREATE TABLE contact (username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, type INTEGER DEFAULT 1, verify_flag INTEGER DEFAULT 0);",
+    )
+    # Stale AT-SPI snapshot still shows the closing popup as an active secondary frame!
+    main_frame = AtspiNode(
+        role="frame",
+        name="Weixin",
+        bounds=(0, 0, 1280, 1322),
+        states=frozenset({"visible", "showing"}),
+        children=[
+            AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 1100)),
+            AtspiNode(role="text", name="Input", bounds=(340, 1190, 900, 110), states=frozenset({"visible", "editable"})),
+        ],
+    )
+    stale_popup = AtspiNode(
+        role="frame",
+        name="淡淡定定有钱剩和Bowie的聊天记录",
+        bounds=(300, 200, 560, 680),
+        states=frozenset({"visible", "showing", "active"}),
+    )
+    atspi = _FakeAtspi(
+        AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 1322), children=[main_frame, stale_popup])
+    )
+    x11 = _FakeX11()
+    x11.visible_windows = {
+        "6291470": "Weixin",
+        "6291556": "淡淡定定有钱剩和Bowie的聊天记录",
+    }
+
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=True, self_wxid="wxid_self")
+    ui = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+    try:
+        before_wins = {"6291470": ("Weixin", (0, 0, 1280, 1322))}
+        await ui._close_channels_viewer_windows(before_wins)
+        assert x11.closed_wids == ["6291556"]
+        assert "Escape" not in x11.keys, "Stray Escape after X11 windowclose triggers WeChat's 'Log out?' modal!"
+
+        # Same guarantee for Chat History viewer cleanup
+        x11.visible_windows["6291557"] = "Chat History for Alice"
+        await ui._close_chat_history_viewer_windows(before_wins)
+        assert "6291557" in x11.closed_wids
+        assert "Escape" not in x11.keys
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_channels_tall_clipped_row_full_width_text_and_wrong_window_retry(tmp_path: Path) -> None:
+    """Tall clipped Channels rows must not be dropped; wrong Chat History popup triggers close + scroll + retry."""
+    from wechat_box.ui.locators_chat import find_matching_message_row, list_chat_message_rows
+
+    # A. Tall 280px Channels row extending 120px past pane_bottom (1181) must still be returned by list_chat_message_rows
+    row_hist = AtspiNode(
+        role="list item",
+        name="淡淡定定有钱剩和Bowie的聊天记录",
+        bounds=(301, 910, 978, 100),
+    )
+    row_ch_clipped = AtspiNode(
+        role="list item",
+        name="视频号 · 小一二爱布布",
+        bounds=(301, 1020, 978, 280),  # bottom=1300 > pane_bottom(1181)+48, visible=161px
+    )
+    tree_a = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 1322),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 1280, 1322),
+                children=[
+                    AtspiNode(
+                        role="list",
+                        name="Messages",
+                        bounds=(301, 81, 978, 1100),
+                        children=[row_hist, row_ch_clipped],
+                    ),
+                ],
+            )
+        ],
+    )
+    rows_a = list_chat_message_rows(tree_a)
+    assert len(rows_a) == 2
+    assert rows_a[-1] is row_ch_clipped
+    matched = find_matching_message_row(
+        rows_a,
+        hint_texts=("小一二爱布布", "视频号", "Channels"),
+        exclude_hints=("聊天记录", "chat history"),
+    )
+    assert matched is row_ch_clipped
+
+    # B. E2E wrong-window recovery: first click opens '淡淡定定有钱剩和Bowie的聊天记录' -> closes it (0 Escape),
+    #    scrolls down, clicks the newly visible Channels card, and recovers decode_key!
+    db_dir = tmp_path / "wxid_wrongwin" / "db_storage"
+    contact_db = db_dir / "contact.db"
+    msg_db = db_dir / "message_0.db"
+    tname = _md5_table("filehelper")
+    _init_plain_db(
+        contact_db,
+        """
+        CREATE TABLE contact (
+            username TEXT PRIMARY KEY,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            type INTEGER DEFAULT 1,
+            verify_flag INTEGER DEFAULT 0
+        );
+        INSERT INTO contact VALUES ('filehelper', '', 'File Transfer', '', 1, 0);
+        """,
+    )
+    xml = """<msg><appmsg><type>51</type><finderFeed>
+        <objectId>14264358459626428566</objectId>
+        <nickname>小一二爱布布</nickname>
+        <desc>测试视频</desc>
+        <mediaList><media><mediaType>4</mediaType><url>https://wxapp.tc.qq.com/251/20302/stodownload?m=cccccccccccccccccccccccccccccccc</url></media></mediaList>
+    </finderFeed></appmsg></msg>"""
+    _init_plain_db(
+        msg_db,
+        f"""
+        CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+        INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'filehelper');
+        CREATE TABLE "{tname}" (
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            is_sender INTEGER,
+            message_content TEXT
+        );
+        """,
+    )
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?)', (19, 90019, 49, 1798713250, 1, xml))
+    conn.commit()
+    conn.close()
+
+    scrolled = {"count": 0}
+    opened_channels = {"ok": False}
+
+    def _build_tree() -> AtspiNode:
+        # Before scroll, an older chat-history row sits at the bottom (y=1085..1180);
+        # after scrolling (or on retry), the tall Channels card sits at y=860..1150!
+        if scrolled["count"] == 0:
+            msg_children = [
+                AtspiNode(role="list item", name="", bounds=(301, 1085, 978, 95)),
+            ]
+        else:
+            msg_children = [
+                AtspiNode(role="list item", name="", bounds=(301, 740, 978, 95)),
+                AtspiNode(role="list item", name="", bounds=(301, 860, 978, 290)),
+            ]
+        return AtspiNode(
+            role="application",
+            name="wechat",
+            bounds=(0, 0, 1280, 1322),
+            children=[
+                AtspiNode(
+                    role="frame",
+                    name="Weixin",
+                    bounds=(0, 0, 1280, 1322),
+                    states=frozenset({"visible", "showing", "active"}),
+                    children=[
+                        AtspiNode(role="entry", name="Search", bounds=(80, 24, 200, 28), states=frozenset({"visible", "editable"})),
+                        AtspiNode(role="label", name="File Transfer", text="File Transfer", bounds=(360, 24, 200, 28)),
+                        AtspiNode(role="list", name="Messages", bounds=(301, 81, 978, 1100), children=msg_children),
+                        AtspiNode(role="text", name="Input", bounds=(340, 1190, 900, 110), states=frozenset({"visible", "editable"})),
+                    ],
+                )
+            ],
+        )
+
+    class _DynamicAtspi:
+        def get_wechat_root(self) -> AtspiNode:
+            return _build_tree()
+
+        def get_chat_workspace_root(self, **_kw) -> AtspiNode:
+            return _build_tree()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    x11: _FakeX11
+
+    def _on_click(x: int, y: int, button: int) -> None:
+        if button == 5:
+            scrolled["count"] += 1
+            return
+        if button == 1 and y >= 1080 and scrolled["count"] == 0:
+            # First click landed on the chat history card -> wrong popup window opens!
+            x11.visible_windows["6291556"] = "淡淡定定有钱剩和Bowie的聊天记录"
+        elif button == 1 and 860 <= y <= 1150 and scrolled["count"] >= 1:
+            # Retry click landed on the real Channels card!
+            x11.visible_windows["6291999"] = "Channels"
+            opened_channels["ok"] = True
+
+    x11 = _FakeX11(on_click=_on_click)
+    x11.visible_windows = {"6291470": "Weixin"}
+
+    pool = SQLCipherPool(db_dir)
+    watcher = DBWatcher(pool, tmp_path / "events.db", bootstrap_from_zero=True, self_wxid="wxid_self")
+    # switch_settle_sec=0.0 disables pre-click scroll so we specifically test the wrong-window retry path too!
+    ui = UIQueue(
+        atspi=_DynamicAtspi(),  # type: ignore[arg-type]
+        x11=x11,
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+
+    def _scan(*, include_primary_wechat: bool = True, max_duration_sec: float | None = None, should_abort=None):
+        _ = (include_primary_wechat, max_duration_sec, should_abort)
+        return "2136343393" if opened_channels["ok"] else None
+
+    try:
+        key = await ui.recover_channels_decode_key(
+            "filehelper",
+            msg_uid="filehelper:19",
+            svr_id="90019",
+            scan_fn=_scan,
+            timeout_sec=4.0,
+            poll_interval_sec=0.05,
+            skip_initial_scan=True,
+        )
+        assert key == "2136343393"
+        assert "6291556" in x11.closed_wids, "Wrong Chat History window must be closed immediately"
+        assert "6291999" in x11.closed_wids, "Channels viewer window must be closed after key recovery"
+        assert "6291470" not in x11.closed_wids
+        assert "Escape" not in x11.keys
+        assert scrolled["count"] >= 1
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+def test_channels_scanner_prefilter_and_cooperative_should_abort(tmp_path: Path) -> None:
+    """Fast literal prefilter must match all tagged key forms and honor `should_abort` immediately."""
+    from wechat_box.channels_key_scanner import (
+        _iter_ascii_tagged_seeds,
+        _iter_utf16le_tagged_seeds,
+        scan_proc_for_channels_key,
+    )
+
+    sample = (
+        b'{"decode_key":"1111111","decodeKey":2222222,"videoDecodeKey":"3333333",'
+        b'\\"seed\\":\\"4444444\\",\'seed\':5555555,"encKey":"6666666"}'
+    )
+    ascii_hits = set(_iter_ascii_tagged_seeds(sample))
+    assert {1111111, 2222222, 3333333, 4444444, 5555555, 6666666}.issubset(ascii_hits)
+
+    u16_sample = '{"decode_key":"7777777","videoDecodeKey":"8888888"}'.encode("utf-16le")
+    u16_hits = set(_iter_utf16le_tagged_seeds(u16_sample))
+    assert {7777777, 8888888}.issubset(u16_hits)
+
+    proc_root = tmp_path / "proc_abort"
+    _write_fake_proc_pid(
+        proc_root,
+        200,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"],
+        comm="WeChatAppEx.bin",
+        mem_payload=(b"B" * (4 * 1024 * 1024)),
+        base_addr=0x20000,
+    )
+    stats: dict = {}
+    res = scan_proc_for_channels_key(
+        b"\xff" * 64,
+        proc_root=proc_root,
+        include_primary_wechat=False,
+        max_duration_sec=10.0,
+        should_abort=lambda: True,
+        stats_out=stats,
+    )
+    assert res is None
+    assert stats.get("truncated_by_budget") is True
+    assert float(stats.get("read_mb") or 0.0) == 0.0
+

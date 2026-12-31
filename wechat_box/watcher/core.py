@@ -2260,6 +2260,7 @@ class DBWatcher:
                 *,
                 include_primary_wechat: bool = True,
                 max_duration_sec: float | None = None,
+                should_abort: Callable[[], bool] | None = None,
             ) -> str | bytes | None:
                 primary_pid = self._wechat_pid_fn() if callable(self._wechat_pid_fn) else None
                 return scan_proc_for_channels_key(
@@ -2277,6 +2278,7 @@ class DBWatcher:
                     height=height,
                     duration_sec=duration_sec,
                     max_duration_sec=max_duration_sec,
+                    should_abort=should_abort,
                     stats_out=last_scan_stats,
                 )
 
