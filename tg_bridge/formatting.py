@@ -62,6 +62,23 @@ _OG_IMAGE_RE = re.compile(
     r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
     re.IGNORECASE,
 )
+_OG_SITE_NAME_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\']og:site_name["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_MP_NICKNAME_JS_RE = re.compile(
+    r'(?:\bvar\s+nickname\s*=\s*(?:(?:htmlDecode|JsDecode)\s*\(\s*)?["\']([^"\']+)["\']|'
+    r'\bnick_?name\s*[:=]\s*(?:(?:htmlDecode|JsDecode)\s*\(\s*)?["\']([^"\']+)["\'])',
+    re.IGNORECASE,
+)
+_MP_JS_NAME_EL_RE = re.compile(
+    r'id=["\']js_name["\'][^>]*>\s*([^<]{1,80}?)\s*<',
+    re.IGNORECASE,
+)
+_MP_CDN_COVER_RE = re.compile(
+    r'\bmsg_cdn_url\s*=\s*["\'](https?://[^"\']+)["\']',
+    re.IGNORECASE,
+)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SAFE_FILE_RE = re.compile(r"[^\w\u4e00-\u9fff.-]+")
 
@@ -273,17 +290,36 @@ async def enrich_link_metadata(
     if not raw_title:
         t_match = _TITLE_RE.search(body)
         raw_title = t_match.group(1) if t_match else ""
+
+    raw_cover = html.unescape(og_img.group(1)).strip() if og_img else ""
+    if not raw_cover:
+        m_cdn = _MP_CDN_COVER_RE.search(body)
+        if m_cdn:
+            raw_cover = html.unescape(m_cdn.group(1)).strip()
+
+    raw_account = ""
+    host_low = (urlparse(final_url or url).hostname or "").lower()
+    if "mp.weixin.qq.com" in host_low:
+        if m_nick := _MP_NICKNAME_JS_RE.search(body):
+            raw_account = html.unescape(m_nick.group(1) or m_nick.group(2) or "").strip()
+        if not raw_account and (m_jsn := _MP_JS_NAME_EL_RE.search(body)):
+            raw_account = html.unescape(m_jsn.group(1)).strip()
+    if not raw_account and (m_site := _OG_SITE_NAME_RE.search(body)):
+        cand_site = html.unescape(m_site.group(1)).strip()
+        if cand_site and cand_site not in ("微信公众平台", "Weixin Official Accounts Platform"):
+            raw_account = cand_site
+
     data = {
         "url": final_url,
         "title": html.unescape(raw_title).strip(),
         "description": html.unescape(og_desc.group(1)).strip() if og_desc else "",
-        "account": "",
+        "account": raw_account,
         "author": "",
         "published": 0,
-        "cover": html.unescape(og_img.group(1)).strip() if og_img else "",
+        "cover": raw_cover,
         "content": "",
     }
-    if store is not None and (data["title"] or data["description"] or data["cover"]):
+    if store is not None and (data["title"] or data["description"] or data["cover"] or data["account"]):
         store.save_cached_article(url, data)
     return data
 
@@ -480,17 +516,69 @@ def _render_history_items_html(items: list[dict[str, Any]], *, depth: int = 0) -
                 f"</div>"
             )
         elif kind == "link" and url.startswith(("http://", "https://")):
+            from .cards import identify_link_source
+
             ltitle = html.escape(raw_title or raw_content or url)
-            ldesc = (
-                f'<div class="msg-link-desc">{html.escape(raw_content)}</div>'
-                if (raw_content and raw_content != raw_title)
-                else ""
-            )
+            desc_clean = raw_content if (raw_content and raw_content != raw_title and raw_content != "[链接]") else ""
+            raw_src = convert_wechat_emojis(str(item.get("source_name") or "").strip())
+            raw_app = convert_wechat_emojis(str(item.get("app_name") or "").strip())
+            src_wxid = str(item.get("source_wxid") or "").strip()
+            lhost = (urlparse(url).hostname or "").lower()
+            is_oa = bool("mp.weixin.qq.com" in lhost or src_wxid.startswith("gh_") or raw_app == "微信公众号")
+            link_src_info = identify_link_source({"url": url, "source_name": raw_src, "app_name": raw_app})
+            brand = "wxmp" if is_oa else link_src_info.brand
+            source_label = (raw_src or "微信公众号") if is_oa else link_src_info.label
+            raw_thumb = str(item.get("thumb_url") or item.get("cdn_thumb_url") or "").strip()
+            thumb_src = raw_thumb if raw_thumb.startswith(("http://", "https://")) else ""
+
+            if desc_clean or thumb_src:
+                thumb_html = (
+                    f'<div class="msg-link-thumb"><img src="{html.escape(thumb_src, quote=True)}" alt="" loading="lazy" decoding="async"></div>'
+                    if thumb_src
+                    else ""
+                )
+                lbody_html = (
+                    f'<div class="msg-link-body">'
+                    f'<div class="msg-link-desc">{html.escape(desc_clean)}</div>'
+                    f"{thumb_html}"
+                    f"</div>"
+                )
+            else:
+                lbody_html = ""
+
+            brand_badges = {
+                "xhs": ("红", "#ff2442"),
+                "bili": ("B", "#fb7299"),
+                "douyin": ("抖", "#181820"),
+                "kuaishou": ("快", "#ff5000"),
+                "zhihu": ("知", "#0066ff"),
+                "weibo": ("微", "#e6162d"),
+                "github": ("G", "#24292f"),
+                "music": ("♪", "#e63946"),
+                "video": ("▶", "#3b82f6"),
+            }
+            if is_oa or brand == "wxmp":
+                icon_html = (
+                    '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">'
+                    '<path d="M8 4.9C6.6 3.5 4.4 3.1 2.2 3.4v7.5c2.2-.2 4.4.3 5.8 1.6 1.4-1.3 3.6-1.8 5.8-1.6V3.4c-2.2-.3-4.4.1-5.8 1.5zm0 0v7.6" '
+                    'stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+                )
+            elif brand in brand_badges:
+                bglyph, bcol = brand_badges[brand]
+                icon_html = f'<span class="msg-link-brand-badge" style="background:{bcol}">{bglyph}</span>'
+            else:
+                icon_html = (
+                    '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">'
+                    '<path d="M6.6 9.4l2.8-2.8M6.1 6.7L4.7 8.1a2.2 2.2 0 0 0 3.1 3.1l1.4-1.4M9.9 9.3l1.4-1.4a2.2 2.2 0 0 0-3.1-3.1L6.8 6.2" '
+                    'stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+                )
+
             body_html = (
                 f'<a class="msg-link" href="{html.escape(url, quote=True)}" rel="noopener noreferrer">'
                 f'<div class="msg-link-title">{ltitle}</div>'
-                f"{ldesc}"
-                f'<div class="msg-link-host">🔗 {html.escape(url)}</div>'
+                f"{lbody_html}"
+                f'<div class="msg-link-foot"><span class="msg-link-icon">{icon_html}</span>'
+                f'<span class="msg-link-source">{html.escape(source_label)}</span></div>'
                 f"</a>"
             )
         elif kind == "file":
@@ -632,12 +720,38 @@ main {{ max-width: 660px; margin: 0 auto; padding: 2px 16px 36px; }}
   color: #fff; font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center;
 }}
 .msg-link {{
-  margin-top: 2px; padding: 10px 12px; border-radius: 8px; background: var(--card-bg);
-  border: 1px solid var(--card-border); display: block; max-width: 356px; text-decoration: none; color: inherit;
+  margin-top: 2px; padding: 12px 13px 10px; border-radius: 6px; background: var(--card-bg);
+  border: 0.5px solid var(--card-border); display: block; width: min(304px, 100%);
+  text-decoration: none; color: inherit;
 }}
-.msg-link-title {{ font-size: 14.5px; font-weight: 500; }}
-.msg-link-desc {{ margin-top: 4px; font-size: 12.5px; color: var(--sender); }}
-.msg-link-host {{ margin-top: 6px; font-size: 11.5px; color: var(--link); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.msg-link-title {{
+  font-size: 15.5px; font-weight: 400; line-height: 1.42; color: var(--fg);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
+}}
+.msg-link-body {{
+  margin-top: 6px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+}}
+.msg-link-desc {{
+  flex: 1; min-width: 0; font-size: 13px; line-height: 1.45; color: var(--sender);
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
+}}
+.msg-link-thumb {{
+  flex: 0 0 54px; width: 54px; height: 54px; border-radius: 4px; overflow: hidden; background: rgba(0,0,0,0.055);
+}}
+.msg-link-thumb img {{ display: block; width: 100%; height: 100%; object-fit: cover; }}
+.msg-link-foot {{
+  margin-top: 10px; display: flex; align-items: center; gap: 5px;
+  font-size: 12px; line-height: 1.25; color: var(--sender); min-width: 0;
+}}
+.msg-link-icon {{
+  flex: 0 0 auto; width: 15px; height: 15px; display: inline-flex; align-items: center; justify-content: center; color: var(--sender);
+}}
+.msg-link-icon svg {{ width: 15px; height: 15px; display: block; }}
+.msg-link-brand-badge {{
+  width: 14px; height: 14px; border-radius: 3px; color: #fff; font-size: 9.5px; font-weight: 700;
+  line-height: 1; display: inline-flex; align-items: center; justify-content: center;
+}}
+.msg-link-source {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 .nested-card {{
   margin-top: 3px; padding: 10px 12px 8px 13px; border-radius: 8px;
   background: var(--card-bg); border: 1px solid var(--card-border);

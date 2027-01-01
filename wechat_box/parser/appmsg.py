@@ -241,6 +241,11 @@ def _parse_chat_history_record(
         time_str = _xml_text(item, "sourcetime")
         datatitle = _clean_record_non_text_xml(item_type, raw_datatitle)
         datadesc = _clean_record_non_text_xml(item_type, raw_datadesc)
+        if item_type == "link":
+            if not datatitle:
+                datatitle = (_xml_text(item, "weburlitem/pagetitle") or _xml_text(item, "weburlitem/title")).strip()
+            if not datadesc:
+                datadesc = (_xml_text(item, "weburlitem/pagedesc") or _xml_text(item, "weburlitem/desc")).strip()
         content = datadesc or datatitle
 
         nested_data: dict[str, Any] | None = None
@@ -345,7 +350,7 @@ def _parse_chat_history_record(
         if _is_clean_token(from_svr_id, max_len=64):
             entry["from_svr_id"] = from_svr_id
 
-        clean_title = datatitle or _xml_text(item, "weburlitem/title")
+        clean_title = datatitle or _xml_text(item, "weburlitem/pagetitle") or _xml_text(item, "weburlitem/title")
         if clean_title and item_type not in ("text", "chat_history"):
             entry["title"] = clean_title
         file_ext = (_xml_text(item, "datafmt") or _xml_text(item, "filetype")).strip().lstrip(".")
@@ -379,6 +384,47 @@ def _parse_chat_history_record(
         ).strip()
         if link_url.startswith(("http://", "https://")):
             entry["url"] = link_url
+        if item_type == "link":
+            link_source_name = (
+                _xml_text(item, "weburlitem/appmsgshareitem/src_displayname")
+                or _xml_text(item, "appmsgshareitem/src_displayname")
+                or _xml_text(item, "weburlitem/sourcedisplayname")
+                or _xml_text(item, "sourcedisplayname")
+                or _xml_text(item, "dataitemsource/sourcedisplayname")
+                or _xml_text(item, "weburlitem/publisher/nickname")
+                or _xml_text(item, "mmreader/publisher/nickname")
+                or _xml_text(item, "weburlitem/nickname")
+            ).strip()
+            link_source_wxid = (
+                _xml_text(item, "weburlitem/appmsgshareitem/src_username")
+                or _xml_text(item, "appmsgshareitem/src_username")
+                or _xml_text(item, "weburlitem/sourceusername")
+                or _xml_text(item, "sourceusername")
+                or _xml_text(item, "dataitemsource/sourceusername")
+                or _xml_text(item, "weburlitem/publisher/username")
+                or _xml_text(item, "mmreader/publisher/username")
+            ).strip()
+            raw_link_app_name = (
+                _xml_text(item, "weburlitem/appname")
+                or _xml_text(item, "dataitemsource/appname")
+                or _xml_text(item, "appname")
+            ).strip()
+            inferred_app = _infer_link_app_name(link_url, link_source_name, raw_link_app_name, link_source_wxid)
+            effective_source = link_source_name or raw_link_app_name
+            if effective_source:
+                entry["source_name"] = effective_source
+            if _is_clean_token(link_source_wxid, max_len=128):
+                entry["source_wxid"] = link_source_wxid
+            if inferred_app:
+                entry["app_name"] = inferred_app
+            link_thumb_url = html.unescape(
+                _xml_text(item, "weburlitem/thumburl")
+                or _xml_text(item, "weburlitem/appmsgshareitem/cover")
+                or _xml_text(item, "thumburl")
+                or _xml_text(item, "weburlitem/cover")
+            ).strip()
+            if link_thumb_url.startswith(("http://", "https://")) and _is_clean_token(link_thumb_url, max_len=2048):
+                entry["thumb_url"] = link_thumb_url
         cdn_data_url = html.unescape(
             _xml_text(item, "cdndataurl") or _xml_text(item, "cdn_dataurl")
         ).strip()

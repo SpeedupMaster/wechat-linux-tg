@@ -963,6 +963,7 @@ class DBWatcher:
                             if event_type == "message.created" and data.get("msg_type") == "chat_history":
                                 self._contacts.enrich_chat_history_stickers(data.get("chat_history"))
                                 self._inspector.enrich_chat_history_stickers_from_wcdb(data)
+                                self._inspector.enrich_chat_history_links_from_wcdb(data)
                             self.emit_event(event_type, data)
                             emitted += 1
                             table_emitted += 1
@@ -1863,6 +1864,72 @@ class DBWatcher:
         if recovered is not None and len(recovered) == 16:
             self.dat_aes_key = recovered
 
+    def has_local_history_link_thumb(
+        self,
+        thread_id: str,
+        entry: dict[str, Any],
+    ) -> bool:
+        """Fast non-recursive check for a locally cached `Rec/` or explicit thumbnail for a `49/19` link item."""
+        account_root = self.pool.db_storage_dir.parent
+        allowed_roots: list[Path] = []
+        for root_cand in (self.media_root, account_root):
+            try:
+                allowed_roots.append(root_cand.resolve())
+            except OSError:
+                continue
+
+        def _valid_file(p: Path) -> bool:
+            try:
+                rp = p.resolve()
+                return rp.is_file() and rp.stat().st_size > 0 and any(rp.is_relative_to(ar) for ar in allowed_roots)
+            except OSError:
+                return False
+
+        raw_tpath = str(entry.get("thumb_path") or "").strip()
+        if raw_tpath:
+            tp = Path(raw_tpath)
+            for c in ([tp] if tp.is_absolute() else [self.media_root / tp, account_root / tp]):
+                if _valid_file(c):
+                    return True
+
+        data_id = str(entry.get("data_id") or "").strip().lower()
+        thumb_md5 = str(entry.get("thumb_md5") or "").strip().lower()
+        if not data_id and not thumb_md5:
+            return False
+
+        thread_md5 = hashlib.md5(thread_id.encode("utf-8")).hexdigest().lower()
+        data_id_re = re.compile(rf"(?:^|[_.-]){re.escape(data_id)}(?:$|[_.-])") if data_id else None
+        for base_cand in (
+            self.media_root / "attach" / thread_md5,
+            account_root / "msg" / "attach" / thread_md5,
+            self.media_root / thread_md5,
+        ):
+            if not base_cand.is_dir():
+                continue
+            for rec_dir in base_cand.rglob("*"):
+                if not rec_dir.is_dir() or rec_dir.name.lower() != "rec":
+                    continue
+                for cand in rec_dir.rglob("*"):
+                    if cand.suffix.lower() in (".db", ".db-wal", ".db-shm", ".sqlite", ".json"):
+                        continue
+                    name_low = cand.name.lower()
+                    stem_low = cand.stem.lower()
+                    hit = bool(
+                        (thumb_md5 and thumb_md5 in name_low)
+                        or (
+                            data_id
+                            and (
+                                stem_low in (data_id, f"{data_id}_t", f"{data_id}_thumb")
+                                or name_low.startswith((f"{data_id}.", f"{data_id}_t.", f"{data_id}_thumb."))
+                                or data_id in _strip_variant_stem(stem_low)
+                                or (data_id_re is not None and data_id_re.search(stem_low) is not None)
+                            )
+                        )
+                    )
+                    if hit and _valid_file(cand):
+                        return True
+        return False
+
     def resolve_history_item_media(
         self,
         msg_uid: str,
@@ -1903,7 +1970,7 @@ class DBWatcher:
             return None
 
         item_type = str(target.get("type") or "").strip()
-        if item_type not in {"image", "video", "file", "sticker", "video_channel"}:
+        if item_type not in {"image", "video", "file", "sticker", "video_channel", "link"}:
             return None
 
         account_root = self.pool.db_storage_dir.parent
@@ -2162,7 +2229,7 @@ class DBWatcher:
                     thumb_path = _confined_nonempty(loc_thumb)
 
         if tier == "thumb":
-            chosen = thumb_path or (full_path if item_type in {"image", "sticker"} else None)
+            chosen = thumb_path or (full_path if item_type in {"image", "sticker", "link"} else None)
         else:
             chosen = full_path or (thumb_path if item_type == "sticker" else None)
         if chosen is None:

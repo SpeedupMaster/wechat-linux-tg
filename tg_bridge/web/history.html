@@ -504,12 +504,12 @@
   }
   .msg-link {
     margin-top: 2px;
-    padding: 10px 12px;
-    border-radius: 8px;
+    padding: 12px 13px 10px;
+    border-radius: 6px;
     background: var(--card-bg);
-    border: 1px solid var(--card-border);
+    border: 0.5px solid var(--card-border);
     display: block;
-    max-width: 356px;
+    width: min(304px, 100%);
     text-decoration: none;
     color: inherit;
     cursor: pointer;
@@ -517,29 +517,87 @@
   }
   .msg-link:active { background: var(--card-active); }
   .msg-link-title {
-    font-size: 14.5px;
-    font-weight: 500;
+    font-size: 15.5px;
+    font-weight: 400;
     color: var(--fg);
-    line-height: 1.38;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .msg-link-desc {
-    margin-top: 4px;
-    font-size: 12.5px;
-    color: var(--sender);
     line-height: 1.42;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    word-break: break-word;
   }
-  .msg-link-host {
+  .msg-link-body {
     margin-top: 6px;
-    font-size: 11.5px;
-    color: var(--link);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .msg-link-desc {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    color: var(--sender);
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .msg-link-thumb {
+    flex: 0 0 54px;
+    width: 54px;
+    height: 54px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--sec-bg);
+  }
+  .msg-link-thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .msg-link-foot {
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    line-height: 1.25;
+    color: var(--sender);
+    min-width: 0;
+  }
+  .msg-link-icon {
+    flex: 0 0 auto;
+    width: 15px;
+    height: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--sender);
+  }
+  .msg-link-icon svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+  .msg-link-brand-badge {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    color: #ffffff;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+  }
+  .msg-link-source {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1436,20 +1494,99 @@
       lcard.className = 'msg-link';
       lcard.href = item.url;
       lcard.rel = 'noopener noreferrer';
+
       var lt = document.createElement('div');
       lt.className = 'msg-link-title';
       lt.textContent = item.title || item.url;
       lcard.appendChild(lt);
-      if (item.text && item.text !== item.title) {
+
+      var descText = (item.text && item.text !== item.title && item.text !== '[链接]') ? item.text : '';
+      var hasThumb = !!item.thumbUrl;
+      if (descText || hasThumb) {
+        var lbody = document.createElement('div');
+        lbody.className = 'msg-link-body';
         var ld = document.createElement('div');
         ld.className = 'msg-link-desc';
-        ld.textContent = item.text;
-        lcard.appendChild(ld);
+        ld.textContent = descText;
+        lbody.appendChild(ld);
+        if (hasThumb) {
+          var lthumb = document.createElement('div');
+          lthumb.className = 'msg-link-thumb';
+          var limg = document.createElement('img');
+          limg.loading = 'lazy';
+          limg.decoding = 'async';
+          limg.alt = '';
+          limg.src = item.thumbUrl;
+          limg.addEventListener('error', function () {
+            if (lthumb.parentNode) lthumb.parentNode.removeChild(lthumb);
+            if (!descText && lbody.parentNode) lbody.parentNode.removeChild(lbody);
+          });
+          lthumb.appendChild(limg);
+          lbody.appendChild(lthumb);
+        }
+        lcard.appendChild(lbody);
       }
-      var lh = document.createElement('div');
-      lh.className = 'msg-link-host';
-      try { lh.textContent = '🔗 ' + new URL(item.url).hostname; } catch (e) { lh.textContent = '🔗 ' + item.url; }
-      lcard.appendChild(lh);
+
+      var lfoot = document.createElement('div');
+      lfoot.className = 'msg-link-foot';
+      var licon = document.createElement('span');
+      licon.className = 'msg-link-icon';
+      var brand = item.sourceBrand || (item.isOa ? 'wxmp' : 'link');
+      var svgNS = 'http://www.w3.org/2000/svg';
+      var BRAND_META = {
+        xhs: {glyph: '红', bg: '#ff2442'},
+        bili: {glyph: 'B', bg: '#fb7299'},
+        douyin: {glyph: '抖', bg: '#181820'},
+        kuaishou: {glyph: '快', bg: '#ff5000'},
+        zhihu: {glyph: '知', bg: '#0066ff'},
+        weibo: {glyph: '微', bg: '#e6162d'},
+        github: {glyph: 'G', bg: '#24292f'},
+        music: {glyph: '♪', bg: '#e63946'},
+        video: {glyph: '▶', bg: '#3b82f6'}
+      };
+      if (item.isOa || brand === 'wxmp') {
+        var oaSvg = document.createElementNS(svgNS, 'svg');
+        oaSvg.setAttribute('viewBox', '0 0 16 16');
+        oaSvg.setAttribute('fill', 'none');
+        oaSvg.setAttribute('aria-hidden', 'true');
+        var oaPath = document.createElementNS(svgNS, 'path');
+        oaPath.setAttribute('d', 'M8 4.9C6.6 3.5 4.4 3.1 2.2 3.4v7.5c2.2-.2 4.4.3 5.8 1.6 1.4-1.3 3.6-1.8 5.8-1.6V3.4c-2.2-.3-4.4.1-5.8 1.5zm0 0v7.6');
+        oaPath.setAttribute('stroke', 'currentColor');
+        oaPath.setAttribute('stroke-width', '1.25');
+        oaPath.setAttribute('stroke-linecap', 'round');
+        oaPath.setAttribute('stroke-linejoin', 'round');
+        oaSvg.appendChild(oaPath);
+        licon.appendChild(oaSvg);
+      } else if (BRAND_META[brand]) {
+        var bdg = document.createElement('span');
+        bdg.className = 'msg-link-brand-badge';
+        bdg.style.background = BRAND_META[brand].bg;
+        bdg.textContent = BRAND_META[brand].glyph;
+        licon.appendChild(bdg);
+      } else {
+        var lnkSvg = document.createElementNS(svgNS, 'svg');
+        lnkSvg.setAttribute('viewBox', '0 0 16 16');
+        lnkSvg.setAttribute('fill', 'none');
+        lnkSvg.setAttribute('aria-hidden', 'true');
+        var p1 = document.createElementNS(svgNS, 'path');
+        p1.setAttribute('d', 'M6.6 9.4l2.8-2.8M6.1 6.7L4.7 8.1a2.2 2.2 0 0 0 3.1 3.1l1.4-1.4M9.9 9.3l1.4-1.4a2.2 2.2 0 0 0-3.1-3.1L6.8 6.2');
+        p1.setAttribute('stroke', 'currentColor');
+        p1.setAttribute('stroke-width', '1.25');
+        p1.setAttribute('stroke-linecap', 'round');
+        p1.setAttribute('stroke-linejoin', 'round');
+        lnkSvg.appendChild(p1);
+        licon.appendChild(lnkSvg);
+      }
+      lfoot.appendChild(licon);
+
+      var lsrc = document.createElement('span');
+      lsrc.className = 'msg-link-source';
+      var fallbackHost = item.url;
+      try { fallbackHost = new URL(item.url).hostname.replace(/^www\./, ''); } catch (e) {}
+      lsrc.textContent = item.sourceName || (item.isOa ? '微信公众号' : fallbackHost);
+      lfoot.appendChild(lsrc);
+      lcard.appendChild(lfoot);
+
       lcard.addEventListener('click', function (ev) {
         ev.preventDefault();
         openShareUrl(item.url, item.readerUrl || '');

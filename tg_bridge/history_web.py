@@ -28,8 +28,10 @@ from urllib.parse import quote, urlsplit
 import httpx
 from aiohttp import web
 
+from .cards import identify_link_source
 from .client import WeChatdError
 from .emojis import convert_wechat_emojis
+from .formatting import enrich_link_metadata
 from .media import (
     MediaConversionError,
     decrypt_wechat_emoticon_aes,
@@ -573,6 +575,7 @@ class HistoryWebController:
         desc = convert_wechat_emojis(str(ch.get("desc") or "").strip())
 
         unresolved_names: set[str] = set()
+        link_enrich_urls: list[str] = []
 
         def _collect(nodes: list[Any]) -> None:
             for node in nodes:
@@ -582,12 +585,58 @@ class HistoryWebController:
                     s_clean = convert_wechat_emojis(str(node.get("sender") or "").strip())
                     if s_clean:
                         unresolved_names.add(s_clean)
+                if normalize_history_item_kind(str(node.get("type") or "text")) == "link":
+                    lu = str(node.get("url") or "").strip()
+                    if lu.startswith(("http://", "https://")) and lu not in link_enrich_urls:
+                        has_thumb = bool(
+                            node.get("has_local_thumb")
+                            or str(node.get("thumb_url") or "").strip().startswith(("http://", "https://"))
+                            or str(node.get("cdn_thumb_url") or "").strip().startswith(("http://", "https://"))
+                        )
+                        src_n = str(node.get("source_name") or "").strip()
+                        lhost = (urlsplit(lu).hostname or "").lower()
+                        is_oa_cand = bool(
+                            "mp.weixin.qq.com" in lhost
+                            or str(node.get("source_wxid") or "").strip().startswith("gh_")
+                            or str(node.get("app_name") or "").strip() == "微信公众号"
+                        )
+                        need_src = is_oa_cand and (not src_n or src_n == "微信公众号")
+                        if not has_thumb or need_src:
+                            link_enrich_urls.append(lu)
                 nested = node.get("nested_items")
                 if isinstance(nested, list) and nested:
                     _collect(nested)
 
         _collect(raw_items)
         name_map, remark_map, group_avatars, self_id = await self._resolve_senders(wx_thread, unresolved_names)
+
+        enriched_links: dict[str, dict[str, Any]] = {}
+        uncached_enrich: list[str] = []
+        for lu in link_enrich_urls:
+            cached_art = self.core.store.get_cached_article(lu)
+            if isinstance(cached_art, dict):
+                enriched_links[lu] = cached_art
+            elif len(uncached_enrich) < 6:
+                uncached_enrich.append(lu)
+
+        if uncached_enrich:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_one(u: str) -> tuple[str, dict[str, Any] | None]:
+                async with sem:
+                    with contextlib.suppress(Exception):
+                        return u, await enrich_link_metadata(
+                            u,
+                            store=self.core.store,
+                            http_client=self.core.link_http_client,
+                            timeout=3.5,
+                        )
+                    return u, None
+
+            fetched_pairs = await asyncio.gather(*(_fetch_one(u) for u in uncached_enrich))
+            for u, meta in fetched_pairs:
+                if isinstance(meta, dict):
+                    enriched_links[u] = meta
 
         allowed_avatars: set[str] = set()
         allowed_item_media: dict[str, dict[str, str]] = {}
@@ -719,6 +768,60 @@ class HistoryWebController:
                         }
                         thumb_url = f"{base_media}&variant=thumb"
 
+                link_is_oa: bool | None = None
+                link_source_name = ""
+                link_source_brand = ""
+                if kind == "link":
+                    emeta = enriched_links.get(item_url) or {}
+                    src_wxid = str(it.get("source_wxid") or "").strip()
+                    raw_src = convert_wechat_emojis(str(it.get("source_name") or "").strip())
+                    raw_app = convert_wechat_emojis(str(it.get("app_name") or "").strip())
+                    lhost = (urlsplit(item_url).hostname or "").lower() if item_url else ""
+                    link_is_oa = bool(
+                        "mp.weixin.qq.com" in lhost
+                        or src_wxid.startswith("gh_")
+                        or raw_app == "微信公众号"
+                    )
+                    if not raw_src or raw_src == "微信公众号":
+                        em_acc = convert_wechat_emojis(str(emeta.get("account") or "").strip())
+                        if em_acc:
+                            raw_src = em_acc
+                    link_src_info = identify_link_source(
+                        {"url": item_url, "source_name": raw_src, "app_name": raw_app}
+                    )
+                    if link_is_oa:
+                        link_source_brand = "wxmp"
+                        link_source_name = raw_src or "微信公众号"
+                    else:
+                        link_source_brand = link_src_info.brand
+                        link_source_name = link_src_info.label
+                    if (not raw_content or raw_content == "[链接]" or raw_content == raw_title) and emeta.get(
+                        "description"
+                    ):
+                        raw_content = convert_wechat_emojis(str(emeta["description"]).strip())
+                    if not raw_title and emeta.get("title"):
+                        raw_title = convert_wechat_emojis(str(emeta["title"]).strip())
+
+                    ext_link_thumb = str(it.get("thumb_url") or emeta.get("cover") or "").strip()
+                    if not ext_link_thumb.startswith(("http://", "https://")):
+                        ext_link_thumb = ""
+                    cdn_link_thumb = str(it.get("cdn_thumb_url") or "").strip()
+                    if not cdn_link_thumb.startswith(("http://", "https://")):
+                        cdn_link_thumb = ""
+                    cdn_link_tkey = str(it.get("cdn_thumb_key") or "").strip()
+                    has_local_thumb = bool(it.get("has_local_thumb"))
+                    if ext_link_thumb or cdn_link_thumb or (wx_msg and has_local_thumb):
+                        allowed_item_media[item_id] = {
+                            "kind": "link",
+                            "title": "link-thumb.jpg",
+                            "wx_msg": wx_msg,
+                            "ext_url": ext_link_thumb,
+                            "cdn_thumb_url": cdn_link_thumb,
+                            "cdn_thumb_key": cdn_link_tkey,
+                            "has_local_thumb": "1" if has_local_thumb else "",
+                        }
+                        thumb_url = f"{base_media}&variant=thumb"
+
                 if kind == "text":
                     body_text = raw_content or raw_title
                 elif kind in _KIND_LABELS_ZH and not raw_content:
@@ -763,6 +866,10 @@ class HistoryWebController:
                     entry["channelsAuthor"] = ch_auth
                 if ch_desc := convert_wechat_emojis(str(it.get("channels_desc") or "").strip()):
                     entry["channelsDesc"] = ch_desc
+                if link_is_oa is not None:
+                    entry["isOa"] = link_is_oa
+                    entry["sourceName"] = link_source_name
+                    entry["sourceBrand"] = link_source_brand
 
                 nested_raw = it.get("nested_items")
                 is_nested = (
@@ -1078,11 +1185,11 @@ class HistoryWebController:
         want_thumb = request.query.get("variant") == "thumb"
         as_download = request.query.get("dl") == "1"
 
-        if want_thumb and kind not in ("image", "video", "channels"):
+        if want_thumb and kind not in ("image", "video", "channels", "link"):
             return web.json_response({"error": "该附件无缩略图"}, status=404, headers={"Cache-Control": "no-store"})
 
         # Buffered + WXGF-transcoding path for images, stickers, and thumbnails
-        if want_thumb or kind in ("image", "sticker", "channels"):
+        if want_thumb or kind in ("image", "sticker", "channels", "link"):
             tier = "thumb" if want_thumb else "full"
             cache_key = (wx_msg or hid, item_id, tier)
             now = time.monotonic()
@@ -1111,7 +1218,8 @@ class HistoryWebController:
                         if decoded is not None:
                             from_sticker_disk_cache = True
 
-            if decoded is None and wx_msg:
+            should_try_local = bool(wx_msg) and (kind != "link" or bool(meta.get("has_local_thumb")))
+            if decoded is None and should_try_local:
                 local_raw: bytes | None = None
                 local_mime = "image/jpeg"
                 try:
@@ -1149,6 +1257,13 @@ class HistoryWebController:
                         cdn_candidates.extend([(c_thumb_u, c_thumb_k), (c_data_u, c_data_k)])
                     else:
                         cdn_candidates.extend([(c_data_u, c_data_k), (c_thumb_u, c_thumb_k)])
+                elif kind == "link":
+                    if ext_url:
+                        cdn_candidates.append((ext_url, ""))
+                    c_thumb_u = meta.get("cdn_thumb_url", "")
+                    c_thumb_k = meta.get("cdn_thumb_key", "")
+                    if c_thumb_u:
+                        cdn_candidates.append((c_thumb_u, c_thumb_k))
                 elif ext_url:
                     cdn_candidates.append((ext_url, ""))
 

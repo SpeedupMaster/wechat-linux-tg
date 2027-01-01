@@ -713,6 +713,7 @@ class MessageInspector:
         elif data.get("msg_type") == "chat_history":
             self._w._contacts.enrich_chat_history_stickers(data.get("chat_history"))
             self.enrich_chat_history_stickers_from_wcdb(data)
+            self.enrich_chat_history_links_from_wcdb(data)
             if media_hints.get("paths"):
                 data["_packed_paths"] = list(media_hints["paths"])
 
@@ -1053,6 +1054,102 @@ class MessageInspector:
 
         _walk(chat_history.get("items"), chat_history)
 
+    def enrich_chat_history_links_from_wcdb(self, data: dict[str, Any]) -> None:
+        """Enrich `49/19` link / Official Account items from original WCDB `49/5` rows when XML omits source/thumb."""
+        chat_history = data.get("chat_history")
+        if not isinstance(chat_history, dict):
+            return
+        thread_id = str(data.get("thread_id") or "").strip()
+        anchor_ts = int(data.get("create_time") or 0)
+        contact_index = self._build_contact_name_index()
+
+        def _has_thumb(entry: dict[str, Any]) -> bool:
+            return any(
+                str(entry.get(k) or "").strip().startswith(("http://", "https://"))
+                for k in ("thumb_url", "cdn_thumb_url")
+            )
+
+        def _has_specific_source(entry: dict[str, Any]) -> bool:
+            src = str(entry.get("source_name") or "").strip()
+            return bool(src) and src != "微信公众号"
+
+        def _apply_source_link(entry: dict[str, Any], src_tid: str, src_lid: int) -> bool:
+            src_uid = f"{src_tid}:{src_lid}"
+            src_item = self._w.get_message_item(src_tid, msg_uid=src_uid)
+            if not isinstance(src_item, dict) or str(src_item.get("msg_type") or "") != "link":
+                return False
+            slink = src_item.get("link") if isinstance(src_item.get("link"), dict) else {}
+            if not slink:
+                return False
+            src_url = str(slink.get("url") or "").strip()
+            entry_url = str(entry.get("url") or "").strip()
+            if entry_url and src_url and src_url != entry_url:
+                return False
+            if src_url and not entry_url:
+                entry["url"] = src_url
+            src_name = str(slink.get("source_name") or "").strip()
+            if src_name and (not _has_specific_source(entry)):
+                entry["source_name"] = src_name
+            src_wxid = str(slink.get("source_wxid") or "").strip()
+            if src_wxid and not entry.get("source_wxid"):
+                entry["source_wxid"] = src_wxid
+            src_app = str(slink.get("app_name") or "").strip()
+            if src_app and not entry.get("app_name"):
+                entry["app_name"] = src_app
+            if not _has_thumb(entry):
+                for tk in ("thumb_1_1_url", "thumb_url", "cover_235_url"):
+                    tu = str(slink.get(tk) or "").strip()
+                    if tu.startswith(("http://", "https://")):
+                        entry["thumb_url"] = tu
+                        break
+            src_desc = str(slink.get("description") or "").strip()
+            if src_desc and (not entry.get("content") or entry.get("content") == "[链接]"):
+                entry["content"] = src_desc
+            return True
+
+        def _walk(nodes: Any, cur_ch: dict[str, Any]) -> None:
+            if not isinstance(nodes, list):
+                return
+            for entry in nodes:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("type") or "") == "link" and (
+                    not _has_thumb(entry) or not _has_specific_source(entry)
+                ):
+                    cand_threads, expected_sender = self.collect_history_candidate_threads(
+                        thread_id,
+                        cur_ch,
+                        entry,
+                        contact_index=contact_index,
+                    )
+                    src_hit = self.find_history_source_message(
+                        candidate_threads=cand_threads,
+                        item_type="link",
+                        from_svr_id=str(entry.get("from_svr_id") or ""),
+                        timestamp=int(entry.get("timestamp") or 0),
+                        raw_time=str(entry.get("time") or ""),
+                        anchor_ts=anchor_ts,
+                        expected_sender_id=expected_sender,
+                        expected_url=str(entry.get("url") or ""),
+                        expected_title=str(entry.get("title") or ""),
+                    )
+                    if src_hit is not None:
+                        _apply_source_link(entry, src_hit[0], src_hit[1])
+                if (
+                    str(entry.get("type") or "") == "link"
+                    and not _has_thumb(entry)
+                    and thread_id
+                    and self._w.has_local_history_link_thumb(thread_id, entry)
+                ):
+                    entry["has_local_thumb"] = True
+
+                nested = entry.get("nested_items")
+                if isinstance(nested, list) and nested:
+                    nested_ch = {"title": entry.get("nested_title") or "", "items": nested}
+                    _walk(nested, nested_ch)
+
+        _walk(chat_history.get("items"), chat_history)
+
     def find_history_source_message(
         self,
         *,
@@ -1066,6 +1163,8 @@ class MessageInspector:
         size: int = 0,
         expected_sender_id: str = "",
         require_sender_match: bool = False,
+        expected_url: str = "",
+        expected_title: str = "",
     ) -> tuple[str, int] | None:
         """Locate original `(thread_id, local_id)` in WCDB for a `49/19` sub-item by `svr_id`, `(chat, time, type)`, or sticker MD5."""
         clean_svr = (from_svr_id or "").strip()
@@ -1144,8 +1243,12 @@ class MessageInspector:
                     return base_t == 47 or (base_t == 49 and sub_t in (0, 8))
                 if item_type == "file":
                     return base_t == 49 and sub_t in (0, 6, 130)
+                if item_type == "link":
+                    return base_t == 49 and sub_t in (0, 5, 33, 36, 3, 76, 4)
                 return False
 
+            clean_exp_url = (expected_url or "").strip()
+            clean_exp_title = (expected_title or "").strip()
             best_match: tuple[str, int] | None = None
             best_score: tuple[int, int, int, int] | None = None
 
@@ -1195,18 +1298,27 @@ class MessageInspector:
                         continue
                     chints = parsed_c.get("media_hints") or {}
                     cmedia = cdata.get("media") if isinstance(cdata.get("media"), dict) else {}
+                    clink = cdata.get("link") if isinstance(cdata.get("link"), dict) else {}
 
-                    md5_hit = 1 if (
-                        clean_md5
-                        and (
-                            clean_md5 == str(cmedia.get("md5") or "").strip().lower()
-                            or clean_md5 in (chints.get("md5s") or ())
-                        )
-                    ) else 0
-                    csize = int(cmedia.get("declared_size") or cmedia.get("size") or 0)
-                    size_hit = 1 if (
-                        size > 0 and csize > 0 and abs(csize - size) <= max(64, int(size * 0.08))
-                    ) else 0
+                    if item_type == "link":
+                        row_url = str(clink.get("url") or "").strip()
+                        row_title = str(clink.get("title") or "").strip()
+                        if clean_exp_url and row_url and row_url != clean_exp_url:
+                            continue
+                        md5_hit = 1 if (clean_exp_url and row_url == clean_exp_url) else 0
+                        size_hit = 1 if (clean_exp_title and row_title == clean_exp_title) else 0
+                    else:
+                        md5_hit = 1 if (
+                            clean_md5
+                            and (
+                                clean_md5 == str(cmedia.get("md5") or "").strip().lower()
+                                or clean_md5 in (chints.get("md5s") or ())
+                            )
+                        ) else 0
+                        csize = int(cmedia.get("declared_size") or cmedia.get("size") or 0)
+                        size_hit = 1 if (
+                            size > 0 and csize > 0 and abs(csize - size) <= max(64, int(size * 0.08))
+                        ) else 0
                     sender_hit = 0
                     if clean_sender:
                         row_sid = str(cdata.get("sender_id") or "").strip()
