@@ -1,23 +1,53 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Fetch standalone static noVNC web assets (avoiding Debian novnc libjs-* symlinks).
+# Stage 1: Fetch standalone static noVNC web assets (avoiding Debian novnc libjs-* symlinks)
+# and optional hev-socks5-tunnel (tun2socks) binary for zero-injection NIC-level WECHAT_PROXY.
 FROM python:3.12-slim-bookworm AS novnc-fetcher
 
+ARG TARGETARCH
 ARG NOVNC_VERSION="1.5.0"
+ARG HEV_SOCKS5_TUNNEL_VERSION="2.7.5"
+ARG HEV_SOCKS5_TUNNEL_SHA256=""
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
+         amd64) HEV_BIN="hev-socks5-tunnel-linux-x86_64" ;; \
+         arm64) HEV_BIN="hev-socks5-tunnel-linux-arm64" ;; \
+         *) echo "Unsupported architecture for hev-socks5-tunnel: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && apt-get update && apt-get install -y --no-install-recommends \
        ca-certificates \
        curl \
     && mkdir -p /out/novnc \
     && curl -fsSL "https://github.com/novnc/noVNC/archive/refs/tags/v${NOVNC_VERSION}.tar.gz" \
          | tar -xz --strip-components=1 -C /out/novnc \
-    && rm -rf /out/novnc/tests /out/novnc/docs \
+    && rm -rf \
+       /out/novnc/tests \
+       /out/novnc/docs \
+       /out/novnc/po \
+       /out/novnc/snap \
+       /out/novnc/utils \
+       /out/novnc/.github \
+       /out/novnc/.eslintrc* \
+       /out/novnc/vnc_lite.html \
+       /out/novnc/package.json \
+       /out/novnc/karma.conf.js \
+       /out/novnc/README.md \
     && test -f /out/novnc/vnc.html \
+    && curl -fsSL \
+         "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_SOCKS5_TUNNEL_VERSION}/${HEV_BIN}" \
+         -o /out/hev-socks5-tunnel \
+    && if [ -n "${HEV_SOCKS5_TUNNEL_SHA256}" ]; then \
+         echo "${HEV_SOCKS5_TUNNEL_SHA256}  /out/hev-socks5-tunnel" | sha256sum -c -; \
+       fi \
+    && chmod 0755 /out/hev-socks5-tunnel \
     && rm -rf /var/lib/apt/lists/*
 
-# Stage 2: Build Python 3.12 virtualenv (no websockify/numpy — noVNC WS proxy is built into aiohttp, stripped .so),
+# Stage 2: Build minimal Python 3.12 virtualenv (no httpx/segno/pycairo/websockify/numpy,
+# source-built minimal Pillow without libavif/freetype/tiff/lcms/openjpeg, stripped .so),
+# trim unused pip/ensurepip/idlelib/tkinter from /usr/local Python runtime,
 # extract PulseAudio-only ALSA modules without libavcodec59, and build a 1 KB fonts-noto-cjk shim.
 FROM python:3.12-slim-bookworm AS venv-builder
 
@@ -44,15 +74,60 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
        libffi-dev \
        libglib2.0-dev \
        libgirepository1.0-dev \
-       libcairo2-dev \
+       zlib1g-dev \
+       libjpeg62-turbo-dev \
+       libwebp-dev \
     && uv venv --python /usr/local/bin/python3.12 /opt/venv \
     && uv pip install --no-cache --python /opt/venv/bin/python \
-       aiohttp "httpx[socks]>=0.27" cryptography zstandard Pillow segno \
-       "PyGObject>=3.42,<3.50" \
+       aiohttp cryptography zstandard \
        "${SQLCIPHER_PKG}" \
+    && uv pip install --no-cache --python /opt/venv/bin/python \
+       --no-deps \
+       -C setup-args=-Dpycairo=disabled \
+       "PyGObject>=3.42,<3.50" \
+    && uv pip install --no-cache --python /opt/venv/bin/python \
+       --no-binary Pillow \
+       -C zlib=enable \
+       -C jpeg=enable \
+       -C webp=enable \
+       -C freetype=disable \
+       -C raqm=disable \
+       -C tiff=disable \
+       -C lcms=disable \
+       -C jpeg2000=disable \
+       -C xcb=disable \
+       "Pillow>=11.0" \
     && ! test -d /opt/venv/lib/python3.12/site-packages/numpy \
+    && ! test -d /opt/venv/lib/python3.12/site-packages/httpx \
+    && ! test -d /opt/venv/lib/python3.12/site-packages/segno \
+    && ! test -d /opt/venv/lib/python3.12/site-packages/cairo \
+    && ! test -d /opt/venv/lib/python3.12/site-packages/pillow.libs \
     && rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so \
+    && find /opt/venv/lib/python3.12/site-packages -type d \( -name tests -o -name test -o -name __pycache__ \) -prune -exec rm -rf {} + \
+    && find /opt/venv/lib/python3.12/site-packages -type f \( -name "*.pyi" -o -name "*.c" -o -name "*.h" -o -name "*.pxd" -o -name "*.pyx" \) -delete \
     && find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} + \
+    && mkdir -p /out/pyroot/usr/local \
+    && cp -a /usr/local/bin /usr/local/lib /out/pyroot/usr/local/ \
+    && rm -rf \
+       /out/pyroot/usr/local/bin/uv \
+       /out/pyroot/usr/local/bin/pip* \
+       /out/pyroot/usr/local/bin/wheel* \
+       /out/pyroot/usr/local/bin/idle* \
+       /out/pyroot/usr/local/bin/pydoc* \
+       /out/pyroot/usr/local/bin/python*-config \
+       /out/pyroot/usr/local/lib/pkgconfig \
+       /out/pyroot/usr/local/lib/python3.12/site-packages/* \
+       /out/pyroot/usr/local/lib/python3.12/ensurepip \
+       /out/pyroot/usr/local/lib/python3.12/idlelib \
+       /out/pyroot/usr/local/lib/python3.12/tkinter \
+       /out/pyroot/usr/local/lib/python3.12/turtledemo \
+       /out/pyroot/usr/local/lib/python3.12/pydoc_data \
+       /out/pyroot/usr/local/lib/python3.12/lib2to3 \
+       /out/pyroot/usr/local/lib/python3.12/config-3.12-* \
+       /out/pyroot/usr/local/lib/python3.12/test \
+    && find /out/pyroot/usr/local/lib/python3.12 -type d -name "__pycache__" -prune -exec rm -rf {} + \
+    && find /out/pyroot/usr/local/lib -type f -name "*.so*" -exec strip --strip-unneeded {} + \
+    && strip --strip-unneeded /out/pyroot/usr/local/bin/python3.12 \
     && mkdir -p /tmp/alsa-dl /tmp/alsa-pkg /out/alsa-pulse /tmp/noto-shim/DEBIAN \
     && chmod 1777 /tmp/alsa-dl \
     && (cd /tmp/alsa-dl && apt-get download libasound2-plugins) \
@@ -70,16 +145,14 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && dpkg-deb --build /tmp/noto-shim /out/fonts-noto-cjk-shim.deb \
     && rm -rf /tmp/alsa-dl /tmp/alsa-pkg /tmp/noto-shim /var/lib/apt/lists/*
 
-# Stage 3: Minimal Debian 12 Bookworm runtime (matching official WeChat 4.x .deb ABI).
-FROM python:3.12-slim-bookworm
+# Stage 3: Minimal Debian 12 Bookworm runtime (shared base layer with tg-bridge, matching official WeChat 4.x .deb ABI).
+FROM debian:bookworm-slim
 
 ARG TARGETARCH
 # Leave WECHAT_DEB_URL empty to auto-select the official package matching TARGETARCH
 # (WeChatLinux_x86_64.deb for amd64, WeChatLinux_arm64.deb for arm64).
 ARG WECHAT_DEB_URL=""
 ARG WECHAT_DEB_SHA256=""
-ARG HEV_SOCKS5_TUNNEL_VERSION="2.7.5"
-ARG HEV_SOCKS5_TUNNEL_SHA256=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -87,12 +160,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
     PATH="/opt/venv/bin:/usr/local/bin:${PATH}"
 
-# Single-layer runtime install: minimal desktop/accessibility/PulseAudio/X11 deps,
-# lightweight CJK font shim, official Linux WeChat 4.x (.deb) 100% unmodified (NEVER touch,
-# strip, or modify /opt/wechat), and same-layer purge of unused transitive Ghostscript/Perl/
-# Debian Python 3.11 bloat pulled by openbox/libimlib2/tigervnc-standalone-server.
+COPY --from=venv-builder /out/pyroot/usr/local /usr/local
+
+# Single-layer runtime install: Python stdlib/Pillow runtime libs, minimal desktop/accessibility/
+# PulseAudio/X11 deps, lightweight CJK font shim, official Linux WeChat 4.x (.deb) 100% unmodified
+# (NEVER touch, strip, or modify /opt/wechat), and same-layer purge of unused transitive Ghostscript/
+# Perl/Debian Python 3.11 bloat pulled by openbox/libimlib2/tigervnc-standalone-server.
 # Anti-goals strictly enforced: NO xfce4, NO selkies, NO pytorch/yolo/ocr,
 # NO frida, NO gdb, NO proxychains4, NO LD_PRELOAD.
 RUN --mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,target=/tmp/fonts-noto-cjk-shim.deb \
@@ -107,7 +184,17 @@ RUN --mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,targ
        fi \
     && apt-get update && apt-get install -y --no-install-recommends \
        ca-certificates \
+       tzdata \
        curl \
+       libexpat1 \
+       libffi8 \
+       libsqlite3-0 \
+       libssl3 \
+       libuuid1 \
+       libjpeg62-turbo \
+       libwebp7 \
+       libwebpdemux2 \
+       libwebpmux3 \
        tigervnc-standalone-server \
        openbox \
        dbus-x11 \
@@ -115,13 +202,10 @@ RUN --mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,targ
        libatk-adaptor \
        gir1.2-atspi-2.0 \
        libgirepository-1.0-1 \
-       libcairo2 \
-       libffi8 \
        libxtst6 \
        xclip \
        xdotool \
        iproute2 \
-       iptables \
        fonts-wqy-microhei \
        libatomic1 \
        libnss3 \
@@ -148,6 +232,7 @@ RUN --mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,targ
        libwayland-egl1 \
        libegl1 \
        libgl1 \
+    && ldconfig \
     && dpkg -i /tmp/fonts-noto-cjk-shim.deb \
     && curl -fsSL "${DEB_URL}" -o /tmp/wechat.deb \
     && if [ -n "${WECHAT_DEB_SHA256}" ]; then \
@@ -177,21 +262,7 @@ RUN --mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,targ
          2>/dev/null || true) \
     && rm -rf /var/lib/apt/lists/* /var/log/dpkg.log /var/log/apt/*
 
-# Install hev-socks5-tunnel (tun2socks) for optional zero-injection NIC-level WECHAT_PROXY.
-RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && case "${ARCH}" in \
-         amd64) HEV_BIN="hev-socks5-tunnel-linux-x86_64" ;; \
-         arm64) HEV_BIN="hev-socks5-tunnel-linux-arm64" ;; \
-         *) echo "Unsupported architecture for hev-socks5-tunnel: ${ARCH}" >&2; exit 1 ;; \
-       esac \
-    && curl -fsSL \
-         "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_SOCKS5_TUNNEL_VERSION}/${HEV_BIN}" \
-         -o /usr/local/bin/hev-socks5-tunnel \
-    && if [ -n "${HEV_SOCKS5_TUNNEL_SHA256}" ]; then \
-         echo "${HEV_SOCKS5_TUNNEL_SHA256}  /usr/local/bin/hev-socks5-tunnel" | sha256sum -c -; \
-       fi \
-    && chmod 0755 /usr/local/bin/hev-socks5-tunnel
-
+COPY --from=novnc-fetcher /out/hev-socks5-tunnel /usr/local/bin/hev-socks5-tunnel
 COPY --from=venv-builder /out/alsa-pulse/ /
 COPY --from=novnc-fetcher /out/novnc /usr/share/novnc
 COPY --from=venv-builder /opt/venv /opt/venv
@@ -206,13 +277,15 @@ COPY docker/wechat-entrypoint.sh /usr/local/bin/wechat-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/wechat-entrypoint.sh /app/scripts/inspect_atspi.py \
     && mkdir -p /var/lib/wechat /run/wxbridge \
     && test -f /usr/share/novnc/vnc.html \
+    && test -x /usr/local/bin/hev-socks5-tunnel \
     && test -f /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so \
     && ldd /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so >/dev/null \
     && ! ldd /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so | grep -q "not found" \
     && ldd /usr/bin/openbox >/dev/null && ! ldd /usr/bin/openbox | grep -q "not found" \
     && openbox --version >/dev/null \
     && ldd /usr/bin/Xtigervnc >/dev/null && ! ldd /usr/bin/Xtigervnc | grep -q "not found" \
-    && PYTHONPATH=/app /opt/venv/bin/python -c "import zstandard, gi; zstandard.ZstdDecompressor(); gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; import sqlcipher3, wechat_box, wechat_box.server, wechat_box.novnc; from wechat_box.process import verify_wechat_runtime_deps; from wechat_box.sns import isaac64_self_test; verify_wechat_runtime_deps(); conn = sqlcipher3.connect(':memory:'); ver = conn.execute('PRAGMA cipher_version').fetchone()[0]; assert ver.startswith('4.'), f'Expected SQLCipher 4.x, got {ver}'; conn.close(); assert isaac64_self_test()"
+    && ! ldd /opt/venv/lib/python3.12/site-packages/PIL/_imaging*.so | grep -q "not found" \
+    && PYTHONPATH=/app /opt/venv/bin/python -c "import io, ssl, sqlite3, ctypes, xml.etree.ElementTree, zlib, bz2, lzma, uuid, zoneinfo, zstandard, gi; zstandard.ZstdDecompressor(); gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; import sqlcipher3, wechat_box, wechat_box.server, wechat_box.novnc, wechat_box.sns; from PIL import Image; im = Image.new('RGB', (8, 8), (1, 2, 3)); [im.save(io.BytesIO(), format=fmt) for fmt in ('PNG', 'JPEG', 'WEBP', 'GIF')]; from wechat_box.process import verify_wechat_runtime_deps; from wechat_box.sns import isaac64_self_test; verify_wechat_runtime_deps(); conn = sqlcipher3.connect(':memory:'); ver = conn.execute('PRAGMA cipher_version').fetchone()[0]; assert ver.startswith('4.'), f'Expected SQLCipher 4.x, got {ver}'; conn.close(); assert isaac64_self_test()"
 
 EXPOSE 6080
 

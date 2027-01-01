@@ -19,8 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from PIL import Image
-
+from wechat_box.mem import configure_pil_plugins
 from wechat_box.protocols import AudioPlayerBackend, X11Backend
 
 logger = logging.getLogger(__name__)
@@ -650,6 +649,9 @@ def _capture_x11_root_png_ctypes(display: str) -> bytes:
             red_mask=int(ximg.red_mask),
             blue_mask=int(ximg.blue_mask),
         )
+        from PIL import Image
+
+        configure_pil_plugins()
         image = Image.frombuffer("RGB", (width, height), raw_bytes, "raw", raw_mode, int(ximg.bytes_per_line), 1)
         buf = io.BytesIO()
         image.save(buf, format="PNG")

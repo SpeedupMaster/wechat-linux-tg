@@ -135,7 +135,6 @@ _RSS_LINE_RE = re.compile(r"^Rss:\s*(\d+)\s*kB", re.IGNORECASE)
 _HEX_FIRST_CHARS = frozenset("0123456789abcdefABCDEF")
 _PAGE_SIZE = _detect_page_size()
 _ZERO_64K = b"\x00" * 65536
-_ZERO_4M = b"\x00" * (4 * 1024 * 1024)
 _PAGEMAP_MIN_VMA_BYTES = 256 * 1024  # 256 KiB
 _PAGEMAP_BLOCK_BYTES = 65536  # 64 KiB (16 pages = 128 pagemap bytes)
 _PAGEMAP_COALESCE_GAP_BYTES = 256 * 1024  # Merge resident blocks separated by <= 256 KiB to cut lseek/read syscalls
@@ -344,14 +343,11 @@ def _parse_candidate_regions_with_smaps(
 def _trim_zero_64k_edges(chunk: bytes) -> tuple[bytes, int]:
     """Strip leading and trailing 64 KiB all-zero blocks in C `memcmp` speed; return `(slice, start_offset)`."""
     n = len(chunk)
-    if n == len(_ZERO_4M) and chunk == _ZERO_4M:
-        return b"", n
     start = 0
     while start + 65536 <= n and chunk[start : start + 65536] == _ZERO_64K:
         start += 65536
     if start >= n:
-        if chunk[start:] == (b"\x00" * (n - start)):
-            return b"", n
+        return b"", n
     end = n
     while end - 65536 >= start and chunk[end - 65536 : end] == _ZERO_64K:
         end -= 65536

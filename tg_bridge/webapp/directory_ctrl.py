@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -145,7 +146,24 @@ class DirectoryWebController:
         except ValueError:
             self.prefix = ""
 
-        self._allowed_avatar_uids: set[str] = set()
+        self._allowed_avatar_uids: OrderedDict[str, float] = OrderedDict()
+
+    def _allow_avatar_uid(self, uid: str, *, ttl_sec: float = 7200.0) -> None:
+        if not uid:
+            return
+        self._allowed_avatar_uids[uid] = time.monotonic() + max(0.0, float(ttl_sec))
+        self._allowed_avatar_uids.move_to_end(uid)
+        while len(self._allowed_avatar_uids) > 4096:
+            self._allowed_avatar_uids.popitem(last=False)
+
+    def prune_expired_caches(self, *, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else float(now)
+        removed = 0
+        for uid, exp in list(self._allowed_avatar_uids.items()):
+            if ts >= exp:
+                self._allowed_avatar_uids.pop(uid, None)
+                removed += 1
+        return removed
 
     @property
     def _bot_token(self) -> str:
@@ -301,7 +319,7 @@ class DirectoryWebController:
             raw_name = str(r.get("nickname") or (existing or {}).get("remark") or (existing or {}).get("nickname") or peer_id or rid).strip()
             greeting = str(r.get("greeting") or r.get("content") or r.get("message") or "").strip()
             if peer_id:
-                self._allowed_avatar_uids.add(peer_id)
+                self._allow_avatar_uid(peer_id)
             out.append(
                 {
                     "id": rid or peer_id,
@@ -523,7 +541,8 @@ class DirectoryWebController:
         ]
 
         _, pending_reqs = self._format_friend_requests(raw_reqs, eid, ticket)
-        self._allowed_avatar_uids.update(allowed_uids)
+        for uid in allowed_uids:
+            self._allow_avatar_uid(uid)
 
         chats_only_count = sum(1 for f in friends_out if f["chatsOnly"])
         saved_groups_count = sum(1 for g in groups_out if g["savedToContacts"])
@@ -705,7 +724,7 @@ class DirectoryWebController:
             name = str(c.get("remark") or c.get("nickname") or uid).strip()
             verify_info = str(oa_meta.get("verify_info") or "").strip()
             sig_raw = str(c.get("signature") or "").strip()
-            self._allowed_avatar_uids.add(uid)
+            self._allow_avatar_uid(uid)
             oa_obj = {
                 "id": uid,
                 "name": name,

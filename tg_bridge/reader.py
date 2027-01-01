@@ -279,6 +279,9 @@ class ReaderServer:
             removed += self.history.prune_expired_caches(now=ts)
         if self.contacts is not None:
             removed += self.contacts.prune_expired_caches(now=ts)
+        if self.directory is not None:
+            removed += self.directory.prune_expired_caches(now=ts)
+        removed += self.article_cache.prune_expired(now=ts)
         for url_key, retry_at in list(self._article_retry_at.items()):
             if ts >= retry_at:
                 self._article_retry_at.pop(url_key, None)

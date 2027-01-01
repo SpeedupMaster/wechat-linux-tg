@@ -525,6 +525,16 @@ class ArticleCache:
     def delete(self, url: str) -> None:
         self._items.pop(url, None)
 
+    def prune_expired(self, *, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else float(now)
+        removed = 0
+        for url, (created_at, value) in list(self._items.items()):
+            ttl = self.fail_ttl if isinstance(value, ArticleError) else self.ttl
+            if ts - created_at > ttl:
+                self._items.pop(url, None)
+                removed += 1
+        return removed
+
     def clear(self) -> bool:
         if not self._items:
             return False

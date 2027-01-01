@@ -59,6 +59,8 @@ services:
       WECHAT_DAT_AES_KEY: ${WECHAT_DAT_AES_KEY:-}
       TZ: ${TZ:-Asia/Shanghai}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      MALLOC_MMAP_THRESHOLD_: "${MALLOC_MMAP_THRESHOLD_:-131072}"
+      MALLOC_TRIM_THRESHOLD_: "${MALLOC_TRIM_THRESHOLD_:-131072}"
       NO_AT_BRIDGE: "0"
       GTK_MODULES: "gail:atk-bridge"
       QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1"
@@ -107,6 +109,8 @@ services:
       NOVNC_PORT: ${NOVNC_PORT:-6080}
       TZ: ${TZ:-Asia/Shanghai}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      MALLOC_MMAP_THRESHOLD_: "${MALLOC_MMAP_THRESHOLD_:-131072}"
+      MALLOC_TRIM_THRESHOLD_: "${MALLOC_TRIM_THRESHOLD_:-131072}"
 
   # Optional: Cloudflare Tunnel for exposing tg-bridge's built-in reader & Moments Mini App over HTTPS
   # without publishing host ports. Not started by default (`docker compose up -d`).

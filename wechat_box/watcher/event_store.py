@@ -53,6 +53,8 @@ class EventStore:
         conn = sqlite3.connect(str(path), check_same_thread=False)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA cache_size = -1024")
+        conn.execute("PRAGMA journal_size_limit = 4194304")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS events (
@@ -134,18 +136,35 @@ class EventStore:
                 for db_rel, tname, lid in cursor_rows
             }
             self._emitted_svr_ids.clear()
-            ev_rows = self.conn.execute(
-                "SELECT data_json FROM events WHERE type = 'message.created' ORDER BY id ASC"
-            ).fetchall()
-            for (raw_json,) in ev_rows:
+            try:
+                cur = self.conn.execute(
+                    "SELECT json_extract(data_json, '$.thread_id'), json_extract(data_json, '$.svr_id') "
+                    "FROM events WHERE type = 'message.created' AND json_valid(data_json) ORDER BY id ASC"
+                )
                 try:
-                    parsed = json.loads(raw_json)
-                except ValueError:
-                    continue
-                if isinstance(parsed, dict):
-                    svr_key = self._extract_message_svr_key("message.created", parsed)
-                    if svr_key is not None:
-                        self._remember_svr_key_unlocked(svr_key)
+                    for raw_tid, raw_svr in cur:
+                        tid = str(raw_tid or "").strip()
+                        svr = str(raw_svr or "").strip()
+                        if tid and svr and svr != "0":
+                            self._remember_svr_key_unlocked((tid, svr))
+                finally:
+                    cur.close()
+            except sqlite3.OperationalError:
+                cur = self.conn.execute(
+                    "SELECT data_json FROM events WHERE type = 'message.created' ORDER BY id ASC"
+                )
+                try:
+                    for (raw_json,) in cur:
+                        try:
+                            parsed = json.loads(raw_json)
+                        except ValueError:
+                            continue
+                        if isinstance(parsed, dict):
+                            svr_key = self._extract_message_svr_key("message.created", parsed)
+                            if svr_key is not None:
+                                self._remember_svr_key_unlocked(svr_key)
+                finally:
+                    cur.close()
 
     def shrink_memory(self) -> None:
         with self.lock:

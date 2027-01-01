@@ -26,10 +26,9 @@ import time
 import wave
 from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image, ImageOps, UnidentifiedImageError
-
+from wechat_box.mem import configure_pil_plugins
 from wechat_box.protocols import AtspiBackend, AudioPlayerBackend, X11Backend
 from wechat_box.ui.atspi_driver import (
     async_click_node,
@@ -116,6 +115,23 @@ from wechat_box.ui.pillow_fallback import (
     refine_bubble_point_in_rows_pillow,
 )
 from wechat_box.x11_input import JitterConfig, micro_jitter
+
+if TYPE_CHECKING:  # pragma: no cover
+    from PIL import Image, ImageOps, UnidentifiedImageError
+else:
+    Image = ImageOps = UnidentifiedImageError = None
+
+
+def _ensure_pil() -> None:
+    """Lazily import Pillow on first image operation and restrict plugin scanning."""
+    global Image, ImageOps, UnidentifiedImageError
+    if Image is None:
+        from PIL import Image as _Image
+        from PIL import ImageOps as _ImageOps
+        from PIL import UnidentifiedImageError as _UnidentifiedImageError
+
+        configure_pil_plugins()
+        Image, ImageOps, UnidentifiedImageError = _Image, _ImageOps, _UnidentifiedImageError
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +249,7 @@ def _is_static_image_to_png(file_path: Path) -> bytes | None:
             return raw
         if png_state is False:
             return None
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(raw)) as img:
             is_animated = (
@@ -254,6 +271,7 @@ def _crop_png_region(png_bytes: bytes, bounds: tuple[int, int, int, int], *, pad
     x, y, w, h = bounds
     if w <= 0 or h <= 0:
         return png_bytes
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(png_bytes)) as img:
             iw, ih = img.size

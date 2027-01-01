@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from typing import Any
 
 from .web import load_bytes
@@ -161,25 +162,35 @@ class _RegionIndex:
 
 _INDEX_LOCK = threading.Lock()
 _INDEX: _RegionIndex | None = None
+_INDEX_LAST_USED_AT: float | None = None
 
 
 def _get_index() -> _RegionIndex:
-    global _INDEX
+    global _INDEX, _INDEX_LAST_USED_AT
     idx = _INDEX
     if idx is not None:
+        _INDEX_LAST_USED_AT = time.monotonic()
         return idx
     with _INDEX_LOCK:
         if _INDEX is None:
             tree = json.loads(load_bytes("regions.json"))
             _INDEX = _RegionIndex(tree)
+        _INDEX_LAST_USED_AT = time.monotonic()
         return _INDEX
 
 
-def clear_region_cache() -> None:
+def clear_region_cache(*, idle_sec: float | None = None) -> bool:
     """Drop the lazy in-memory region lookup index (called by WebApp idle cache sweeper)."""
-    global _INDEX
+    global _INDEX, _INDEX_LAST_USED_AT
     with _INDEX_LOCK:
+        if _INDEX is None:
+            return False
+        if idle_sec is not None and idle_sec > 0.0 and _INDEX_LAST_USED_AT is not None:
+            if (time.monotonic() - _INDEX_LAST_USED_AT) < idle_sec:
+                return False
         _INDEX = None
+        _INDEX_LAST_USED_AT = None
+        return True
 
 
 def region_cache_loaded() -> bool:

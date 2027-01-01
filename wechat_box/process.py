@@ -1127,8 +1127,9 @@ class ProcessSupervisor:
                 "--exit-idle-time=-1",
                 "--disallow-exit",
                 "--no-cpu-limit",
+                "--disable-shm=yes",
+                "--resample-method=speex-fixed-1",
                 f"--load=module-native-protocol-unix auth-anonymous=1 socket={socket_path}",
-                "--load=module-always-sink",
             ],
             env=pa_env,
         )

@@ -4,8 +4,25 @@ from __future__ import annotations
 
 import io
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageChops
+from wechat_box.mem import configure_pil_plugins
+
+if TYPE_CHECKING:  # pragma: no cover
+    from PIL import Image, ImageChops
+else:
+    Image = ImageChops = None
+
+
+def _ensure_pil() -> None:
+    """Lazily import Pillow on first fallback screenshot analysis and restrict plugin scanning."""
+    global Image, ImageChops
+    if Image is None:
+        from PIL import Image as _Image
+        from PIL import ImageChops as _ImageChops
+
+        configure_pil_plugins()
+        Image, ImageChops = _Image, _ImageChops
 
 
 def find_orange_payment_bubble_pillow(
@@ -14,6 +31,7 @@ def find_orange_payment_bubble_pillow(
     viewport: tuple[int, int, int, int] = (320, 95, 1240, 615),
 ) -> tuple[int, int] | None:
     """Pure-Pillow fallback locating the bottom-most WeChat orange (#FA9D3B) payment card bubble."""
+    _ensure_pil()
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     w, h = img.size
     left = max(0, min(w - 1, viewport[0]))
@@ -60,6 +78,7 @@ def find_orange_payment_bubble_pillow(
 
 def find_payment_modal_button_pillow(screen_png: bytes, *, kind: str) -> tuple[int, int] | None:
     """Pure-Pillow fallback locating green '收款' button or gold circular '開' button in centered modal."""
+    _ensure_pil()
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     w, h = img.size
     left, top = int(w * 0.25), int(h * 0.25)
@@ -139,6 +158,7 @@ def find_outgoing_bubble_pillow(
     """Pure-Pillow fallback locating the N-th from bottom WeChat green (#95EC69 / #A6F29C) self-sent bubble."""
     if not screen_png:
         return None
+    _ensure_pil()
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     w, h = img.size
     if viewport is not None:
@@ -229,6 +249,7 @@ def find_voice_bubble_pillow(
     if is_outbound:
         return find_outgoing_bubble_pillow(screen_png, outbound_offset=side_offset, viewport=viewport)
 
+    _ensure_pil()
     img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     w, h = img.size
     if viewport is not None:
@@ -409,6 +430,7 @@ def refine_bubble_point_in_rows_pillow(
     """Classify full-width AT-SPI message rows by avatar side and refine the exact bubble/photo center `(row_idx, (cx, cy))`."""
     if not screen_png or not row_bounds_list:
         return None
+    _ensure_pil()
     try:
         img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     except Exception:
@@ -511,6 +533,7 @@ def find_media_bubble_pillow(
     """Pure-Pillow background-difference locator for ANY incoming/outgoing bubble (including non-white photos & videos)."""
     if not screen_png:
         return None
+    _ensure_pil()
     try:
         img = Image.open(io.BytesIO(screen_png)).convert("RGB")
     except Exception:
@@ -601,6 +624,7 @@ def find_media_bubble_pillow(
 
 
 def _exact_similarity(screen_gray: Image.Image, template_gray: Image.Image, x: int, y: int) -> float:
+    _ensure_pil()
     tw, th = template_gray.size
     crop = screen_gray.crop((x, y, x + tw, y + th))
     diff = ImageChops.difference(crop, template_gray)
@@ -621,6 +645,7 @@ def match_template_pillow(
 
     Returns (center_x, center_y) of the best match with similarity >= threshold, or None.
     """
+    _ensure_pil()
     screen_img = Image.open(io.BytesIO(screen_png)).convert("L")
     tmpl_img = Image.open(io.BytesIO(template_png)).convert("L")
     sw, sh = screen_img.size
@@ -698,6 +723,7 @@ def is_valid_login_card_crop(png_bytes: bytes) -> bool:
     """Validate that a cropped WeChat login/QR PNG is neither blank/all-black nor garbled static noise."""
     if not png_bytes:
         return False
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(png_bytes)) as opened:
             img = opened.convert("RGB")
@@ -749,6 +775,7 @@ def find_login_window_pillow(screen_png: bytes) -> tuple[int, int, int, int] | N
     """Locate the compact bright WeChat login card `(x, y, w, h)` directly on the dark X11 desktop."""
     if not screen_png:
         return None
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(screen_png)) as opened:
             img = opened.convert("RGB")
@@ -937,6 +964,7 @@ def find_voice_button_pillow(
     """
     if not screen_png:
         return None
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(screen_png)) as opened:
             img = opened.convert("RGB")
@@ -1076,6 +1104,7 @@ def has_composer_recording_bar_changed_pillow(
     """Return True if the composer action bar visually morphed into an active click-to-record bar."""
     if not pre_png or not post_png or pre_png == post_png:
         return False
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(pre_png)) as i1, Image.open(io.BytesIO(post_png)) as i2:
             if i1.size != i2.size or i1.size[0] < 640 or i1.size[1] < 480:
@@ -1122,6 +1151,7 @@ def find_voice_recording_bar_pillow(
     """
     if not screen_png:
         return None
+    _ensure_pil()
     try:
         with Image.open(io.BytesIO(screen_png)) as opened:
             img = opened.convert("RGB")

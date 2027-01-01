@@ -236,9 +236,10 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     runtime_stage_lower = runtime_stage.lower()
 
     # Keep Debian 12 Bookworm ABI across all stages for official WeChat .deb compatibility
+    # and share the debian:bookworm-slim runtime base layer with tg-bridge
     assert "from python:3.12-slim-bookworm as novnc-fetcher" in novnc_stage_lower
     assert "from python:3.12-slim-bookworm as venv-builder" in venv_stage_lower
-    assert runtime_stage_lower.splitlines()[0].strip() == "from python:3.12-slim-bookworm"
+    assert runtime_stage_lower.splitlines()[0].strip() == "from debian:bookworm-slim"
     assert "--platform=linux/amd64" not in df_lower
     assert "arg targetarch" in df_lower
     assert "arg wechat_deb_url" in df_lower
@@ -246,21 +247,27 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     assert "sha256sum -c" in df_lower
     assert "WeChatLinux_x86_64.deb" in runtime_stage
     assert "WeChatLinux_arm64.deb" in runtime_stage
-    assert "hev-socks5-tunnel-linux-x86_64" in runtime_stage
-    assert "hev-socks5-tunnel-linux-arm64" in runtime_stage
+    assert "hev-socks5-tunnel-linux-x86_64" in novnc_stage
+    assert "hev-socks5-tunnel-linux-arm64" in novnc_stage
+    assert "COPY --from=novnc-fetcher /out/hev-socks5-tunnel /usr/local/bin/hev-socks5-tunnel" in runtime_stage
+    assert "MALLOC_MMAP_THRESHOLD_=131072" in runtime_stage
+    assert "MALLOC_TRIM_THRESHOLD_=131072" in runtime_stage
 
-    # Stage 1 (novnc-fetcher): standalone noVNC web assets only (no VoIP ffmpeg compile)
+    # Stage 1 (novnc-fetcher): standalone trimmed noVNC web assets + hev-socks5-tunnel (no VoIP ffmpeg)
     for token in (
         "https://github.com/novnc/noVNC/archive/refs/tags/v",
         "/out/novnc/vnc.html",
+        "/out/novnc/po",
+        "/out/hev-socks5-tunnel",
     ):
         assert token in novnc_stage, f"Missing {token!r} in Dockerfile.wechat novnc-fetcher stage"
     assert "ffmpeg" not in novnc_stage_lower
     assert "dpkg-deb" not in novnc_stage_lower
 
     # Stage 2 (venv-builder): uses image's Python 3.12 (never uv python install) with --no-cache,
-    # installs websockify with --no-deps (zero numpy/OpenBLAS), strips ELF debug info, extracts
-    # PulseAudio-only ALSA modules (no libavcodec59), and builds a 1 KB fonts-noto-cjk shim.
+    # omits unused httpx/segno/pycairo/numpy, builds minimal Pillow from source without libavif/freetype,
+    # trims /usr/local Python runtime, strips ELF debug info, extracts PulseAudio-only ALSA modules,
+    # and builds a 1 KB fonts-noto-cjk shim.
     assert "uv python install" not in df_lower
     assert "uv venv --python /usr/local/bin/python3.12 /opt/venv" in venv_stage
     assert "uv pip install --no-cache" in venv_stage
@@ -268,11 +275,19 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "libc6-dev",
         "libglib2.0-dev",
         "PyGObject>=3.42,<3.50",
+        "-C setup-args=-Dpycairo=disabled",
+        "--no-binary Pillow",
+        "-C freetype=disable",
         "sqlcipher3-binary",
         "sqlcipher3-wheels",
         "! test -d /opt/venv/lib/python3.12/site-packages/numpy",
+        "! test -d /opt/venv/lib/python3.12/site-packages/httpx",
+        "! test -d /opt/venv/lib/python3.12/site-packages/segno",
+        "! test -d /opt/venv/lib/python3.12/site-packages/cairo",
+        "! test -d /opt/venv/lib/python3.12/site-packages/pillow.libs",
         "rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so",
         'find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} +',
+        "/out/pyroot/usr/local/lib/python3.12/ensurepip",
         "apt-get download libasound2-plugins",
         "dpkg-deb -x",
         "libasound_module_*_pulse.so",
@@ -285,12 +300,14 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     ):
         assert token in venv_stage, f"Missing {token!r} in Dockerfile.wechat venv-builder stage"
 
-    # Stage 3 (runtime): copies artifacts cleanly, single apt+wechat+purge layer, official WeChat untouched
+    # Stage 3 (runtime): copies trimmed Python + artifacts cleanly, single apt+wechat+purge layer, official WeChat untouched
     for token in (
+        "COPY --from=venv-builder /out/pyroot/usr/local /usr/local",
         "COPY --from=venv-builder /out/alsa-pulse/ /",
         "COPY --from=novnc-fetcher /out/novnc /usr/share/novnc",
         "COPY --from=venv-builder /opt/venv /opt/venv",
         "--mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,target=/tmp/fonts-noto-cjk-shim.deb",
+        "ldconfig",
         "dpkg -i /tmp/fonts-noto-cjk-shim.deb",
         "rm -f /usr/lib/*-linux-gnu/imlib2/loaders/ps.so",
         "dpkg --purge --force-depends",
@@ -302,6 +319,17 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         assert token in runtime_stage, f"Missing {token!r} in Dockerfile.wechat runtime stage"
 
     required_runtime_packages = (
+        "ca-certificates",
+        "tzdata",
+        "libexpat1",
+        "libffi8",
+        "libsqlite3-0",
+        "libssl3",
+        "libuuid1",
+        "libjpeg62-turbo",
+        "libwebp7",
+        "libwebpdemux2",
+        "libwebpmux3",
         "tigervnc-standalone-server",
         "openbox",
         "dbus-x11",
@@ -309,13 +337,10 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "libatk-adaptor",
         "gir1.2-atspi-2.0",
         "libgirepository-1.0-1",
-        "libcairo2",
-        "libffi8",
         "libxtst6",
         "xclip",
         "xdotool",
         "iproute2",
-        "iptables",
         "fonts-wqy-microhei",
         "libasound2",
         "pulseaudio",
@@ -335,6 +360,9 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     )
     for pkg in required_runtime_packages:
         assert pkg in runtime_stage, f"Missing required runtime component {pkg!r} in Dockerfile.wechat"
+
+    # Unused iptables must not be installed in runtime stage
+    assert "iptables" not in runtime_stage_lower
 
     # Build-time self-check covers noVNC, Pulse ALSA module, openbox, Xtigervnc,
     # zstandard, Atspi, SQLCipher 4, and WeChat ELF/dlopen stubs
@@ -455,9 +483,9 @@ def test_dockerfile_bridge_requirements() -> None:
     builder_lower = builder_stage.lower()
     runtime_lower = runtime_stage.lower()
 
-    assert "from python:3.12-slim as ffmpeg-builder" in ffmpeg_lower
-    assert "from python:3.12-slim as builder" in builder_lower
-    assert runtime_lower.splitlines()[0].strip() == "from python:3.12-slim"
+    assert "from python:3.12-slim-bookworm as ffmpeg-builder" in ffmpeg_lower
+    assert "from python:3.12-slim-bookworm as builder" in builder_lower
+    assert runtime_lower.splitlines()[0].strip() == "from debian:bookworm-slim"
 
     # Stage 1 (ffmpeg-builder): purpose-built stripped FFmpeg replacing mwader/static-ffmpeg
     bridge_non_comment = "\n".join(
@@ -502,7 +530,7 @@ def test_dockerfile_bridge_requirements() -> None:
     ):
         assert token in ffmpeg_stage, f"Missing {token!r} in Dockerfile.bridge ffmpeg-builder stage"
 
-    # Stage 2 (builder): uv + build-essential + --no-cache venv build + ELF strip
+    # Stage 2 (builder): uv + build-essential + minimal source-built Pillow + trimmed Python + ELF strip (no cryptography)
     for token in (
         "UV_PYTHON_DOWNLOADS=never",
         "COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv",
@@ -515,24 +543,42 @@ def test_dockerfile_bridge_requirements() -> None:
         "rlottie-python",
         "curl_cffi",
         "python-socks[asyncio]",
-        "rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so",
+        "--no-binary Pillow",
+        "-C freetype=enable",
+        "! test -d /opt/venv/lib/python3.12/site-packages/cryptography",
+        "! test -d /opt/venv/lib/python3.12/site-packages/pillow.libs",
+        "/out/pyroot/usr/local/lib/python3.12/ensurepip",
         'find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} +',
     ):
         assert token in builder_stage, f"Missing {token!r} in Dockerfile.bridge builder stage"
     assert "py-tgcalls" not in df_text.lower()
     assert "pytgcalls" not in df_text.lower()
     assert "ntgcalls" not in df_text.lower()
+    assert "zstandard" not in df_text.lower()
 
-    # Stage 3 (runtime): custom FFmpeg + fonts-wqy-microhei + live FFmpeg & C-ext self-checks
+    # Stage 3 (runtime): shared debian:bookworm-slim base, trimmed Python, custom FFmpeg, minimal Pillow libs & self-checks
     for token in (
+        "COPY --from=builder /out/pyroot/usr/local /usr/local",
         "COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg",
         "COPY --from=builder /opt/venv /opt/venv",
+        "MALLOC_MMAP_THRESHOLD_=131072",
+        "MALLOC_TRIM_THRESHOLD_=131072",
         "ca-certificates",
+        "tzdata",
+        "libexpat1",
+        "libffi8",
+        "libsqlite3-0",
+        "libssl3",
+        "libjpeg62-turbo",
+        "libwebp7",
+        "libfreetype6",
         "gifsicle",
         "fonts-wqy-microhei",
         "fonts-noto-color-emoji",
         '! ldd /usr/local/bin/ffmpeg | grep -q "not found"',
+        '! ldd /opt/venv/lib/python3.12/site-packages/PIL/_imaging*.so | grep -q "not found"',
         "ffmpeg -version >/dev/null",
+        "_get_libcrypto_aes128",
         "libvpx-vp9",
         "libopus",
         "libmp3lame",

@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import io
 import shutil
 import struct
+import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
-
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from . import stickers as _stickers_mod
 from .mem import configure_pil_plugins
@@ -261,6 +262,111 @@ def _parse_emoticon_aes_key(raw: str | bytes | None) -> bytes | None:
     return None
 
 
+_LIBCRYPTO_LOCK = threading.Lock()
+_LIBCRYPTO_CHECKED = False
+_LIBCRYPTO_API: tuple[Any, Any, Any, Any, Any, Any, Any, Any] | None = None
+
+
+def _get_libcrypto_aes128() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any] | None:
+    """Lazily bind OpenSSL libcrypto EVP AES-128 functions on Linux (zero external Python wheel)."""
+    global _LIBCRYPTO_CHECKED, _LIBCRYPTO_API
+    if _LIBCRYPTO_CHECKED:
+        return _LIBCRYPTO_API
+    with _LIBCRYPTO_LOCK:
+        if _LIBCRYPTO_CHECKED:
+            return _LIBCRYPTO_API
+        _LIBCRYPTO_CHECKED = True
+        if sys.platform != "linux":
+            return None
+        for soname in ("libcrypto.so.3", "libcrypto.so.1.1"):
+            try:
+                lib = ctypes.CDLL(soname)
+                ctx_new = lib.EVP_CIPHER_CTX_new
+                ctx_new.argtypes = []
+                ctx_new.restype = ctypes.c_void_p
+
+                ctx_free = lib.EVP_CIPHER_CTX_free
+                ctx_free.argtypes = [ctypes.c_void_p]
+                ctx_free.restype = None
+
+                aes_cbc = lib.EVP_aes_128_cbc
+                aes_cbc.argtypes = []
+                aes_cbc.restype = ctypes.c_void_p
+
+                aes_ecb = lib.EVP_aes_128_ecb
+                aes_ecb.argtypes = []
+                aes_ecb.restype = ctypes.c_void_p
+
+                dec_init = lib.EVP_DecryptInit_ex
+                dec_init.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                ]
+                dec_init.restype = ctypes.c_int
+
+                set_pad = lib.EVP_CIPHER_CTX_set_padding
+                set_pad.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                set_pad.restype = ctypes.c_int
+
+                dec_update = lib.EVP_DecryptUpdate
+                dec_update.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                ]
+                dec_update.restype = ctypes.c_int
+
+                dec_final = lib.EVP_DecryptFinal_ex
+                dec_final.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_int),
+                ]
+                dec_final.restype = ctypes.c_int
+
+                _LIBCRYPTO_API = (ctx_new, ctx_free, aes_cbc, aes_ecb, dec_init, set_pad, dec_update, dec_final)
+                return _LIBCRYPTO_API
+            except (OSError, AttributeError):
+                continue
+        return None
+
+
+def _aes128_decrypt_raw(key: bytes, data: bytes, *, iv: bytes | None) -> bytes:
+    """Decrypt raw AES-128-CBC (`iv != None`) or AES-128-ECB (`iv is None`) without padding removal."""
+    api = _get_libcrypto_aes128()
+    if api is not None:
+        ctx_new, ctx_free, aes_cbc, aes_ecb, dec_init, set_pad, dec_update, dec_final = api
+        ctx = ctx_new()
+        if not ctx:
+            raise RuntimeError("EVP_CIPHER_CTX_new failed")
+        try:
+            evp = aes_cbc() if iv is not None else aes_ecb()
+            if not dec_init(ctx, evp, None, key, iv):
+                raise RuntimeError("EVP_DecryptInit_ex failed")
+            set_pad(ctx, 0)
+            out_buf = ctypes.create_string_buffer(len(data) + 16)
+            out_len = ctypes.c_int(0)
+            if not dec_update(ctx, out_buf, ctypes.byref(out_len), data, len(data)):
+                raise RuntimeError("EVP_DecryptUpdate failed")
+            final_len = ctypes.c_int(0)
+            tail_ptr = ctypes.cast(ctypes.addressof(out_buf) + out_len.value, ctypes.c_char_p)
+            if not dec_final(ctx, tail_ptr, ctypes.byref(final_len)):
+                raise RuntimeError("EVP_DecryptFinal_ex failed")
+            return out_buf.raw[: out_len.value + final_len.value]
+        finally:
+            ctx_free(ctx)
+
+    import pyaes
+
+    cipher = pyaes.AESModeOfOperationCBC(key, iv=iv) if iv is not None else pyaes.AESModeOfOperationECB(key)
+    return b"".join(cipher.decrypt(data[off : off + 16]) for off in range(0, len(data), 16))
+
+
 def decrypt_wechat_emoticon_aes(data: bytes, aes_key: str | bytes | None) -> bytes | None:
     """Decrypt WeChat AES-128 encrypted emoticon payloads (`CBC(key, iv=key)` / `CBC(0)` / `ECB`),
     returning plaintext bytes only when decrypted magic matches a known sticker container format.
@@ -275,13 +381,11 @@ def decrypt_wechat_emoticon_aes(data: bytes, aes_key: str | bytes | None) -> byt
 
     fallback_plain: bytes | None = None
     fallback_has_pad = False
-    for mode in (modes.CBC(key), modes.ECB(), modes.CBC(b"\x00" * 16)):
-        dec_head = Cipher(algorithms.AES(key), mode).decryptor()
-        head16 = dec_head.update(data[:16]) + dec_head.finalize()
+    for iv in (key, None, b"\x00" * 16):
+        head16 = _aes128_decrypt_raw(key, data[:16], iv=iv)
         if sniff_sticker_format(head16) is None:
             continue
-        dec_full = Cipher(algorithms.AES(key), mode).decryptor()
-        raw_plain = dec_full.update(data) + dec_full.finalize()
+        raw_plain = _aes128_decrypt_raw(key, data, iv=iv)
         pad = raw_plain[-1]
         has_pad = bool(1 <= pad <= 16 and raw_plain[-pad:] == bytes([pad]) * pad)
         plain = raw_plain[:-pad] if has_pad else raw_plain

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
+import aiohttp
 
 from wechat_box.parser.protobuf import extract_protobuf_strings, parse_protobuf_fields
 from wechat_box.sns.isaac64 import (
@@ -85,7 +85,7 @@ class SnsManager:
         staging_dir: Path | None = None,
         self_wxid_fn: Callable[[], str] | None = None,
         contact_name_fn: Callable[[str], str] | None = None,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: Any = None,
         allow_test_hosts: bool = False,
         max_cache_items: int = _SNS_MEDIA_DISK_CACHE_MAX_ITEMS,
         max_cache_bytes: int = _SNS_MEDIA_DISK_CACHE_MAX_BYTES,
@@ -192,14 +192,19 @@ class SnsManager:
 
     async def close(self) -> None:
         if self._owns_http_client and self._http_client is not None:
-            await self._http_client.aclose()
-            self._http_client = None
+            client, self._http_client = self._http_client, None
+            aclose = getattr(client, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            else:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    await close_fn()
 
-    def _get_http_client(self) -> httpx.AsyncClient:
+    def _get_http_client(self) -> Any:
         if self._http_client is None:
-            self._http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(25.0, connect=8.0),
-                follow_redirects=True,
+            self._http_client = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=25.0, connect=8.0),
                 trust_env=True,
             )
         return self._http_client
@@ -1013,46 +1018,81 @@ class SnsManager:
         client = self._get_http_client()
         x_enc = ""
         try:
-            async with client.stream("GET", req_url, headers=headers) as resp:
-                if resp.status_code in (401, 403, 410):
-                    raise SnsError("media_expired", f"CDN returned HTTP {resp.status_code}", status_code=404)
-                if resp.status_code == 404:
-                    raise SnsError("moment_media_unavailable", "CDN returned HTTP 404", status_code=404)
-                if resp.status_code >= 400:
-                    raise SnsError(
-                        "moments_media_download_failed",
-                        f"CDN returned HTTP {resp.status_code}",
-                        status_code=502,
-                    )
-                cl_hdr = (resp.headers.get("content-length") or "").strip()
-                if cl_hdr.isdigit() and int(cl_hdr) > _SNS_MEDIA_MAX_BYTES:
-                    raise SnsError("moments_media_too_large", "Moments media exceeds size limit", status_code=413)
+            if callable(getattr(client, "stream", None)):
+                async with client.stream("GET", req_url, headers=headers) as resp:
+                    status_code = int(resp.status_code)
+                    if status_code in (401, 403, 410):
+                        raise SnsError("media_expired", f"CDN returned HTTP {status_code}", status_code=404)
+                    if status_code == 404:
+                        raise SnsError("moment_media_unavailable", "CDN returned HTTP 404", status_code=404)
+                    if status_code >= 400:
+                        raise SnsError(
+                            "moments_media_download_failed",
+                            f"CDN returned HTTP {status_code}",
+                            status_code=502,
+                        )
+                    cl_hdr = (resp.headers.get("content-length") or "").strip()
+                    if cl_hdr.isdigit() and int(cl_hdr) > _SNS_MEDIA_MAX_BYTES:
+                        raise SnsError("moments_media_too_large", "Moments media exceeds size limit", status_code=413)
 
-                x_enc = (resp.headers.get("x-enc") or resp.headers.get("x-encflag") or "").strip()
-                written = 0
-                fh = dl_tmp.open("wb")
-                try:
-                    async for chunk in resp.aiter_bytes(65536):
-                        if not chunk:
-                            continue
-                        written += len(chunk)
-                        if written > _SNS_MEDIA_MAX_BYTES:
-                            raise SnsError(
-                                "moments_media_too_large",
-                                "Moments media exceeds size limit",
-                                status_code=413,
-                            )
-                        await asyncio.to_thread(fh.write, chunk)
-                finally:
-                    await asyncio.to_thread(fh.close)
+                    x_enc = (resp.headers.get("x-enc") or resp.headers.get("x-encflag") or "").strip()
+                    written = 0
+                    fh = dl_tmp.open("wb")
+                    try:
+                        async for chunk in resp.aiter_bytes(65536):
+                            if not chunk:
+                                continue
+                            written += len(chunk)
+                            if written > _SNS_MEDIA_MAX_BYTES:
+                                raise SnsError(
+                                    "moments_media_too_large",
+                                    "Moments media exceeds size limit",
+                                    status_code=413,
+                                )
+                            await asyncio.to_thread(fh.write, chunk)
+                    finally:
+                        await asyncio.to_thread(fh.close)
+            else:
+                async with client.get(req_url, headers=headers, allow_redirects=True) as resp:
+                    status_code = int(resp.status)
+                    if status_code in (401, 403, 410):
+                        raise SnsError("media_expired", f"CDN returned HTTP {status_code}", status_code=404)
+                    if status_code == 404:
+                        raise SnsError("moment_media_unavailable", "CDN returned HTTP 404", status_code=404)
+                    if status_code >= 400:
+                        raise SnsError(
+                            "moments_media_download_failed",
+                            f"CDN returned HTTP {status_code}",
+                            status_code=502,
+                        )
+                    cl_hdr = (resp.headers.get("content-length") or "").strip()
+                    if cl_hdr.isdigit() and int(cl_hdr) > _SNS_MEDIA_MAX_BYTES:
+                        raise SnsError("moments_media_too_large", "Moments media exceeds size limit", status_code=413)
+
+                    x_enc = (resp.headers.get("x-enc") or resp.headers.get("x-encflag") or "").strip()
+                    written = 0
+                    fh = dl_tmp.open("wb")
+                    try:
+                        async for chunk in resp.content.iter_chunked(65536):
+                            if not chunk:
+                                continue
+                            written += len(chunk)
+                            if written > _SNS_MEDIA_MAX_BYTES:
+                                raise SnsError(
+                                    "moments_media_too_large",
+                                    "Moments media exceeds size limit",
+                                    status_code=413,
+                                )
+                            await asyncio.to_thread(fh.write, chunk)
+                    finally:
+                        await asyncio.to_thread(fh.close)
         except SnsError:
             dl_tmp.unlink(missing_ok=True)
             raise
-        except httpx.HTTPError as exc:
+        except Exception as exc:
             dl_tmp.unlink(missing_ok=True)
-            raise SnsError("moments_media_download_failed", f"CDN request failed: {exc}", status_code=502) from exc
-        except Exception:
-            dl_tmp.unlink(missing_ok=True)
+            if isinstance(exc, (aiohttp.ClientError, TimeoutError)) or type(exc).__module__.startswith("httpx"):
+                raise SnsError("moments_media_download_failed", f"CDN request failed: {exc}", status_code=502) from exc
             raise
 
         return dl_tmp, x_enc
@@ -1120,19 +1160,34 @@ class SnsManager:
         chunks: list[bytes] = []
         collected = 0
         try:
-            async with client.stream("GET", req_url, headers=headers) as resp:
-                if resp.status_code not in (200, 206):
-                    return None
-                async for chunk in resp.aiter_bytes(min(16384, target)):
-                    if not chunk:
-                        continue
-                    need = target - collected
-                    if len(chunk) >= need:
-                        chunks.append(chunk[:need])
-                        collected += need
-                        break
-                    chunks.append(chunk)
-                    collected += len(chunk)
+            if callable(getattr(client, "stream", None)):
+                async with client.stream("GET", req_url, headers=headers) as resp:
+                    if int(resp.status_code) not in (200, 206):
+                        return None
+                    async for chunk in resp.aiter_bytes(min(16384, target)):
+                        if not chunk:
+                            continue
+                        need = target - collected
+                        if len(chunk) >= need:
+                            chunks.append(chunk[:need])
+                            collected += need
+                            break
+                        chunks.append(chunk)
+                        collected += len(chunk)
+            else:
+                async with client.get(req_url, headers=headers, allow_redirects=True) as resp:
+                    if int(resp.status) not in (200, 206):
+                        return None
+                    async for chunk in resp.content.iter_chunked(min(16384, target)):
+                        if not chunk:
+                            continue
+                        need = target - collected
+                        if len(chunk) >= need:
+                            chunks.append(chunk[:need])
+                            collected += need
+                            break
+                        chunks.append(chunk)
+                        collected += len(chunk)
         except Exception:
             return None
         return b"".join(chunks) if collected >= 16 else None

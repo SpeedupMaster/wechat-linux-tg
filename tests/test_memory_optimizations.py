@@ -451,12 +451,14 @@ async def test_bridge_core_run_memory_hygiene_once_prunes_and_shrinks(tmp_path: 
 
 
 def test_tg_bridge_media_modules_keep_pillow_lazy_and_core_trims_plugins() -> None:
-    """Importing media, formatting, and moments_ctrl keeps PIL unloaded; configure_pil_plugins trims Image._plugins."""
+    """Importing media, formatting, and moments_ctrl keeps PIL and cryptography unloaded; configure_pil_plugins trims Image._plugins."""
     code = (
         "import sys; "
         "import tg_bridge.media, tg_bridge.formatting, tg_bridge.webapp.moments_ctrl; "
-        "loaded = [m for m in sys.modules if m == 'PIL' or m.startswith('PIL.')]; "
-        "assert not loaded, f'PIL was eagerly imported: {loaded}'; "
+        "loaded_pil = [m for m in sys.modules if m == 'PIL' or m.startswith('PIL.')]; "
+        "assert not loaded_pil, f'PIL was eagerly imported: {loaded_pil}'; "
+        "loaded_crypto = [m for m in sys.modules if m == 'cryptography' or m.startswith('cryptography.')]; "
+        "assert not loaded_crypto, f'cryptography was eagerly imported: {loaded_crypto}'; "
         "from PIL import Image; "
         "from tg_bridge.mem import configure_pil_plugins, _PIL_ALLOWED_PLUGINS; "
         "configure_pil_plugins(); "
@@ -464,3 +466,187 @@ def test_tg_bridge_media_modules_keep_pillow_lazy_and_core_trims_plugins() -> No
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_wechat_box_modules_keep_pillow_lazy_and_never_import_httpx() -> None:
+    """Importing wechat_box UI/X11/SNS modules keeps PIL unloaded and never imports httpx."""
+    code = (
+        "import sys; "
+        "import wechat_box.x11_input, wechat_box.ui.queue, wechat_box.ui.pillow_fallback, wechat_box.sns.manager, wechat_box.channels_key_scanner; "
+        "loaded_pil = [m for m in sys.modules if m == 'PIL' or m.startswith('PIL.')]; "
+        "assert not loaded_pil, f'PIL was eagerly imported in wechat_box: {loaded_pil}'; "
+        "loaded_httpx = [m for m in sys.modules if m == 'httpx' or m.startswith('httpx.')]; "
+        "assert not loaded_httpx, f'httpx was imported in wechat_box: {loaded_httpx}'; "
+        "assert not hasattr(wechat_box.channels_key_scanner, '_ZERO_4M'); "
+        "from PIL import Image; "
+        "from wechat_box.mem import configure_pil_plugins, _PIL_ALLOWED_PLUGINS; "
+        "configure_pil_plugins(); "
+        "assert set(Image._plugins).issubset(_PIL_ALLOWED_PLUGINS), Image._plugins"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_tg_bridge_emoticon_aes_decrypts_all_modes_without_cryptography() -> None:
+    """decrypt_wechat_emoticon_aes decrypts CBC(key), CBC(0), and ECB stickers without importing cryptography."""
+    import pyaes
+
+    from tg_bridge.media import decrypt_wechat_emoticon_aes
+
+    key = b"0123456789abcdef"
+    gif_plain = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+    pad_len = 16 - (len(gif_plain) % 16)
+    padded = gif_plain + bytes([pad_len]) * pad_len
+
+    def _enc_cbc(iv: bytes) -> bytes:
+        c = pyaes.AESModeOfOperationCBC(key, iv=iv)
+        return b"".join(c.encrypt(padded[i : i + 16]) for i in range(0, len(padded), 16))
+
+    def _enc_ecb() -> bytes:
+        c = pyaes.AESModeOfOperationECB(key)
+        return b"".join(c.encrypt(padded[i : i + 16]) for i in range(0, len(padded), 16))
+
+    for ct in (_enc_cbc(key), _enc_cbc(b"\x00" * 16), _enc_ecb()):
+        dec = decrypt_wechat_emoticon_aes(ct, key.hex())
+        assert dec == gif_plain
+
+
+@pytest.mark.asyncio
+async def test_sns_manager_downloads_media_and_range_head_via_default_aiohttp(tmp_path: Path) -> None:
+    """SnsManager downloads CDN media and range heads using its built-in aiohttp.ClientSession (zero httpx)."""
+    from aiohttp import web
+
+    from wechat_box.sns.manager import SnsManager
+
+    payload = b"\xff\xd8\xff\xe0" + b"A" * 200 + b"\xff\xd9"
+    seen_ranges: list[str] = []
+
+    async def _handle_media(request: web.Request) -> web.Response:
+        rng = request.headers.get("Range", "")
+        if rng:
+            seen_ranges.append(rng)
+            return web.Response(body=payload[:64], status=206, content_type="image/jpeg")
+        return web.Response(body=payload, status=200, content_type="image/jpeg")
+
+    app = web.Application()
+    app.router.add_get("/pic.jpg", _handle_media)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    pool = SQLCipherPool(tmp_path / "db_storage")
+    sns = SnsManager(pool, cache_dir=tmp_path / "sns_cache", allow_test_hosts=True)
+    try:
+        url = f"http://127.0.0.1:{port}/pic.jpg"
+        head = await sns.fetch_cdn_range_head(raw_url=url, is_video=False, num_bytes=64)
+        assert head == payload[:64]
+        assert seen_ranges == ["bytes=0-63"]
+
+        path, mime = await sns.resolve_cdn_media_file(
+            cache_id="m1:0",
+            raw_url=url,
+            is_video=False,
+        )
+        assert mime == "image/jpeg"
+        assert path.read_bytes() == payload
+        assert isinstance(sns._http_client, aiohttp.ClientSession)
+    finally:
+        await sns.close()
+        pool.close()
+        await runner.cleanup()
+
+
+def test_event_store_warms_emitted_svr_ids_streaming_and_bounds_sqlite_cache(tmp_path: Path) -> None:
+    """EventStore sets compact SQLite pragmas and streams json_extract warmup while skipping corrupt rows."""
+    from wechat_box.watcher.event_store import EventStore
+
+    ev_db = tmp_path / "events.db"
+    es1 = EventStore(ev_db)
+    try:
+        cache_sz = es1.conn.execute("PRAGMA cache_size").fetchone()[0]
+        assert abs(int(cache_sz)) <= 2048
+        jsz = es1.conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+        assert int(jsz) == 4194304
+        es1.insert_event("message.created", {"thread_id": "wxid_a", "svr_id": "1001"})
+        es1.insert_event("message.created", {"thread_id": "wxid_b", "svr_id": "0"})
+        # Inject a malformed JSON row to prove json_valid skips it cleanly
+        es1.conn.execute(
+            "INSERT INTO events(type, timestamp, data_json) VALUES ('message.created', 1, '{bad json')"
+        )
+        es1.conn.commit()
+    finally:
+        es1.close()
+
+    es2 = EventStore(ev_db)
+    try:
+        assert es2.has_emitted_message_svr_id("wxid_a", "1001") is True
+        assert es2.has_emitted_message_svr_id("wxid_b", "0") is False
+    finally:
+        es2.close()
+
+
+def test_channels_key_scanner_trim_zero_edges_handles_4mb_without_static_buffer() -> None:
+    from wechat_box.channels_key_scanner import _trim_zero_64k_edges
+
+    zeros_4m = b"\x00" * (4 * 1024 * 1024)
+    assert _trim_zero_64k_edges(zeros_4m) == (b"", 4 * 1024 * 1024)
+
+    padded = (b"\x00" * 65536) + b"decode_key=123456" + (b"\x00" * 65536)
+    active, off = _trim_zero_64k_edges(padded)
+    assert off == 65536
+    assert b"decode_key=123456" in active
+
+
+@pytest.mark.asyncio
+async def test_bridge_core_hygiene_evicts_regions_web_article_and_directory_caches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tg_bridge import regions as regions_mod
+    from tg_bridge import web as web_mod
+    from tg_bridge.article import Article
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="123:tok",
+        data_dir=tmp_path,
+        web_app_url="https://example.test",
+    )
+    store = Store(tmp_path / "bridge.db")
+    bot_sess_conn = sqlite3.connect(":memory:")
+    try:
+        core = BridgeCore(
+            config=cfg,
+            store=store,
+            wechat=SimpleNamespace(),
+            bot=SimpleNamespace(session=SimpleNamespace(_conn=bot_sess_conn)),
+        )
+        # Populate web cache, regions index (aged past 300s idle), expired article & expired directory uid
+        web_mod.load_bytes("redirect.html")
+        assert web_mod.web_cache_bytes() > 0
+
+        assert regions_mod.localize_region_text("Shanghai") == "上海"
+        assert regions_mod.region_cache_loaded() is True
+        monkeypatch.setattr(regions_mod, "_INDEX_LAST_USED_AT", time.monotonic() - 600.0)
+
+        core.reader.article_cache.put("https://example.test/old", Article(url="https://example.test/old", title="Old"))
+        old_ts, old_art = core.reader.article_cache._items["https://example.test/old"]
+        core.reader.article_cache._items["https://example.test/old"] = (old_ts - 3600.0, old_art)
+
+        assert core.reader.directory is not None
+        core.reader.directory._allow_avatar_uid("wxid_old", ttl_sec=0.0)
+        assert "wxid_old" in core.reader.directory._allowed_avatar_uids
+
+        monkeypatch.setattr("tg_bridge.core.maybe_trim_memory_async", AsyncMock(return_value=True))
+        await core.run_memory_hygiene_once()
+
+        assert web_mod.web_cache_bytes() == 0
+        assert regions_mod.region_cache_loaded() is False
+        assert "https://example.test/old" not in core.reader.article_cache._items
+        assert "wxid_old" not in core.reader.directory._allowed_avatar_uids
+    finally:
+        bot_sess_conn.close()
+        store.close()

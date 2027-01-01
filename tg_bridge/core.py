@@ -779,6 +779,20 @@ class BridgeCore(
                 self._recent_tg_media_out.pop(tid, None)
         self.reader.prune_caches(now=now_m)
         self.store.shrink_memory()
+        for client in (self.bot, self.user):
+            sess = getattr(client, "session", None)
+            conn = getattr(sess, "_conn", None)
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.execute("PRAGMA shrink_memory")
+        web_mod = sys.modules.get("tg_bridge.web")
+        clear_web = getattr(web_mod, "clear_web_cache", None) if web_mod is not None else None
+        if callable(clear_web):
+            clear_web()
+        regions_mod = sys.modules.get("tg_bridge.regions")
+        clear_regions = getattr(regions_mod, "clear_region_cache", None) if regions_mod is not None else None
+        if callable(clear_regions):
+            clear_regions(idle_sec=300.0)
         cards_mod = sys.modules.get("tg_bridge.cards")
         clear_fonts = getattr(cards_mod, "clear_font_caches", None) if cards_mod is not None else None
         if callable(clear_fonts):
