@@ -424,15 +424,6 @@ class _DummyWeChatClient:
         return self.avatar_bytes if wx_id != "wxid_no_avatar" else None
 
 
-class _DummyCallsManager:
-    def __init__(self) -> None:
-        self.dialed: list[dict[str, Any]] = []
-
-    async def start_outbound_call(self, **kwargs: Any) -> dict[str, Any]:
-        self.dialed.append(dict(kwargs))
-        return {"ok": True, "message": "ok"}
-
-
 class _DummyBot:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
@@ -474,9 +465,6 @@ class _DummyCore:
         self.store.set("self_wxid", "wxid_self")
         self.wechat = wechat
         self.bot = _DummyBot()
-        self.calls = _DummyCallsManager()
-        self.relay_enabled = True
-        self.relay_ready = True
         self.user_ready = True
         self.mode = "groups"
         self._bot_username_cache = "my_wx_bot"
@@ -701,35 +689,13 @@ async def test_contacts_and_directory_miniapp_end_to_end(tmp_path: Path) -> None
             assert c_alice["pinned"] is True
             assert [lb["name"] for lb in c_alice["labels"]] == ["家人", "工作伙伴"]
             assert c_alice["canMessage"] is True
-            assert c_alice["canCall"] is True
-            assert c_alice["showCallButton"] is True
-            assert c_alice["callDisabled"] is False
+            assert "canCall" not in c_alice
+            assert "showCallButton" not in c_alice
             assert c_alice["canEditRemark"] is False
             assert c_alice["canEditPrivacy"] is False
             assert c_alice["canEditChatSettings"] is False
             assert c_alice["momentsUrl"] == ""
             assert c_alice["momentsPageUrl"] == ""
-
-            # 7a) When relay VoIP is disabled or not logged in, call button remains visible but disabled
-            core.relay_enabled = False
-            r_alice_nocall = await cli.post("/contact/u_wxid_alice/data", json={"action": "get", "ticket": ct_ticket})
-            assert r_alice_nocall.status == 200
-            c_nocall = (await r_alice_nocall.json())["contact"]
-            assert c_nocall["canCall"] is False
-            assert c_nocall["showCallButton"] is True
-            assert c_nocall["callDisabled"] is True
-            assert c_nocall["callDisabledReason"] == "未开启音视频通话"
-
-            core.relay_enabled = True
-            core.relay_ready = False
-            r_alice_norelay = await cli.post("/contact/u_wxid_alice/data", json={"action": "get", "ticket": ct_ticket})
-            assert r_alice_norelay.status == 200
-            c_norelay = (await r_alice_norelay.json())["contact"]
-            assert c_norelay["canCall"] is False
-            assert c_norelay["showCallButton"] is True
-            assert c_norelay["callDisabled"] is True
-            assert c_norelay["callDisabledReason"] == "未登录辅助通话号"
-            core.relay_ready = True
 
             # 7b) Signed-URL browser flow (no initData, using HMAC sig) also succeeds
             alice_signed_url = core.reader.build_contact_url("wxid_alice", signed=True)
@@ -756,14 +722,12 @@ async def test_contacts_and_directory_miniapp_end_to_end(tmp_path: Path) -> None
             assert c_wc["wecomInfo"]["channelsUsername"] == "v2_060000231003channels"
             assert len(c_wc["wecomInfo"]["customInfo"]) == 2
 
-            # 9) Contact Profile -> start_call & unsupported write rejection
+            # 9) Contact Profile -> unsupported write & removed start_call rejection
             r_call = await cli.post(
                 "/contact/u_wxid_alice/data",
                 json={"action": "start_call", "callType": "voice", "name": "宝子", "ticket": ct_ticket},
             )
-            assert r_call.status == 200
-            assert len(core.calls.dialed) == 1
-            assert core.calls.dialed[0]["thread_id"] == "wxid_alice"
+            assert r_call.status == 400
 
             r_mut = await cli.post(
                 "/contact/u_wxid_alice/data",

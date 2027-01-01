@@ -2779,39 +2779,6 @@
     }
   }
 
-  function closeMiniAppAfterVoip() {
-    if (inTg || embedded) {
-      if (postTg('web_app_close')) return;
-      try {
-        if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.close === 'function') {
-          window.Telegram.WebApp.close();
-          return;
-        }
-      } catch (e) {}
-    }
-    try { window.close(); } catch (e) {}
-  }
-
-  async function startContactCall(callType) {
-    var c = state.contact;
-    if (!c || !c.canCall || state.busyAction) return;
-    haptic('light');
-    state.busyAction = true;
-    showToast(callType === 'video' ? '正在发起原生视频呼叫…' : '正在发起原生语音呼叫…');
-    try {
-      var res = await apiCall({action: 'start_call', callType: callType, name: c.displayName || c.id});
-      closeModal();
-      if (res.nativeVoip) {
-        if (res.message) showToast(res.message);
-        if (res.closeApp !== false) closeMiniAppAfterVoip();
-      }
-    } catch (e) {
-      showToast(e.message || '发起通话失败');
-    } finally {
-      state.busyAction = false;
-    }
-  }
-
   async function startAddFriend() {
     var c = state.contact;
     if (!c || !c.canAddFriend || state.busyAddDiscover) return;
@@ -3171,62 +3138,6 @@
     setTimeout(function () { inpM.focus(); }, 40);
   }
 
-  function openCallSheet() {
-    var c = state.contact;
-    if (!c || !c.canCall || state.busyAction) return;
-    if (!c.canVideoCall) {
-      startContactCall('voice');
-      return;
-    }
-    haptic('light');
-    modalSheet.textContent = '';
-
-    var handle = document.createElement('div');
-    handle.className = 'sheet-handle';
-    modalSheet.appendChild(handle);
-
-    var list = document.createElement('div');
-    list.className = 'action-list';
-
-    function makeCallOpt(label, iconEl, callType) {
-      var btn = document.createElement('button');
-      btn.className = 'action-item';
-      btn.type = 'button';
-      btn.appendChild(iconEl);
-      btn.appendChild(document.createTextNode(label));
-      btn.addEventListener('click', async function () {
-        btn.disabled = true;
-        try {
-          await startContactCall(callType);
-        } finally {
-          btn.disabled = false;
-        }
-      });
-      return btn;
-    }
-
-    list.appendChild(makeCallOpt(
-      '视频通话',
-      makeFillSvg(21, 21, '<path fill-rule="evenodd" d="M3.2 6.7v10.6h12.6V6.7zM3 5.5h13a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1m16.2 7.923l2.6 2.08V8.497l-2.6 2.08zM18 10l3.375-2.7A1 1 0 0 1 23 8.08v7.84a1 1 0 0 1-1.625.78L18 14z"/>'),
-      'video'
-    ));
-    list.appendChild(makeCallOpt(
-      '语音通话',
-      makeSvg(20, 20, '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>'),
-      'voice'
-    ));
-
-    var cancelBtn = document.createElement('button');
-    cancelBtn.className = 'action-item cancel';
-    cancelBtn.type = 'button';
-    cancelBtn.textContent = '取消';
-    cancelBtn.addEventListener('click', closeModal);
-    list.appendChild(cancelBtn);
-
-    modalSheet.appendChild(list);
-    setModalVisible(true);
-  }
-
   async function saveSelectedLabels() {
     if (state.busySaveLabels || !isDraftDirty()) return;
     state.busySaveLabels = true;
@@ -3422,43 +3333,21 @@
     hero.appendChild(body);
     wrap.appendChild(hero);
 
-    // 1b. Prominent top quick-action row (发消息 & 音视频通话, or 添加到通讯录)
-    var hasCallSlot = !!(c.canCall || c.showCallButton);
-    if (c.canMessage || hasCallSlot) {
+    // 1b. Prominent top quick-action row (发消息, or 添加到通讯录)
+    if (c.canMessage) {
       var actRow = document.createElement('div');
-      actRow.className = 'hero-act-row' + ((c.canMessage && hasCallSlot) ? '' : ' single');
+      actRow.className = 'hero-act-row single';
 
-      if (c.canMessage) {
-        var msgBtn = document.createElement('button');
-        msgBtn.className = 'hero-act-btn primary';
-        msgBtn.type = 'button';
-        msgBtn.appendChild(makeFillSvg(
-          18, 18,
-          '<path fill-rule="evenodd" d="M10.503 17.8H20.5a.3.3 0 0 0 .3-.3v-12a.3.3 0 0 0-.3-.3h-17a.3.3 0 0 0-.3.3v12a.3.3 0 0 0 .3.3h4.7v2.303zM11 19l-2.293 2.293A1 1 0 0 1 7 20.586V19H3.5A1.5 1.5 0 0 1 2 17.5v-12A1.5 1.5 0 0 1 3.5 4h17A1.5 1.5 0 0 1 22 5.5v12a1.5 1.5 0 0 1-1.5 1.5z"/>'
-        ));
-        msgBtn.appendChild(document.createTextNode('发消息'));
-        msgBtn.addEventListener('click', openContactChat);
-        actRow.appendChild(msgBtn);
-      }
-
-      if (hasCallSlot) {
-        var callBtn = document.createElement('button');
-        callBtn.className = 'hero-act-btn';
-        callBtn.type = 'button';
-        callBtn.appendChild(makeFillSvg(
-          18, 18,
-          '<path fill-rule="evenodd" d="M3.2 6.7v10.6h12.6V6.7zM3 5.5h13a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1m16.2 7.923l2.6 2.08V8.497l-2.6 2.08zM18 10l3.375-2.7A1 1 0 0 1 23 8.08v7.84a1 1 0 0 1-1.625.78L18 14z"/>'
-        ));
-        callBtn.appendChild(document.createTextNode('音视频通话'));
-        if (c.canCall && !c.callDisabled) {
-          callBtn.addEventListener('click', openCallSheet);
-        } else {
-          callBtn.disabled = true;
-          callBtn.setAttribute('aria-disabled', 'true');
-          if (c.callDisabledReason) callBtn.title = c.callDisabledReason;
-        }
-        actRow.appendChild(callBtn);
-      }
+      var msgBtn = document.createElement('button');
+      msgBtn.className = 'hero-act-btn primary';
+      msgBtn.type = 'button';
+      msgBtn.appendChild(makeFillSvg(
+        18, 18,
+        '<path fill-rule="evenodd" d="M10.503 17.8H20.5a.3.3 0 0 0 .3-.3v-12a.3.3 0 0 0-.3-.3h-17a.3.3 0 0 0-.3.3v12a.3.3 0 0 0 .3.3h4.7v2.303zM11 19l-2.293 2.293A1 1 0 0 1 7 20.586V19H3.5A1.5 1.5 0 0 1 2 17.5v-12A1.5 1.5 0 0 1 3.5 4h17A1.5 1.5 0 0 1 22 5.5v12a1.5 1.5 0 0 1-1.5 1.5z"/>'
+      ));
+      msgBtn.appendChild(document.createTextNode('发消息'));
+      msgBtn.addEventListener('click', openContactChat);
+      actRow.appendChild(msgBtn);
       wrap.appendChild(actRow);
     } else if (c.canAddFriend) {
       var addWrap = document.createElement('div');

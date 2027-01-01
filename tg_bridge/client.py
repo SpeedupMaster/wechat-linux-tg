@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import aiohttp
 import httpx
 
 _SAFE_FILENAME_RE = re.compile(r"[^\w\u4e00-\u9fff._ -]+")
@@ -843,72 +842,6 @@ class WeChatdClient:
         if reply_svr_id:
             body["reply_svr_id"] = reply_svr_id
         return await self._request_json("POST", "/v1/replace_text", json_body=body, timeout=60.0)
-
-    async def calls_current(self) -> dict[str, Any]:
-        """Fetch current 1-on-1 VoIP call state and virtual device capabilities via `GET /v1/calls/current`."""
-        return await self._request_json("GET", "/v1/calls/current", timeout=15.0)
-
-    async def dial_call(self, thread_id: str, *, media: str = "voice") -> dict[str, Any]:
-        """Initiate an outbound 1-on-1 direct WeChat call via `POST /v1/calls/dial`."""
-        body: dict[str, Any] = {
-            "thread_id": thread_id,
-            "media": "video" if (media or "").strip().lower() == "video" else "voice",
-        }
-        return await self._request_json("POST", "/v1/calls/dial", json_body=body, timeout=30.0)
-
-    async def answer_call(self, call_id: str = "") -> dict[str, Any]:
-        """Answer an incoming 1-on-1 WeChat call via `POST /v1/calls/answer`."""
-        body: dict[str, Any] = {"call_id": call_id} if call_id else {}
-        return await self._request_json("POST", "/v1/calls/answer", json_body=body, timeout=20.0)
-
-    async def reject_call(self, call_id: str = "") -> dict[str, Any]:
-        """Reject an incoming 1-on-1 WeChat call via `POST /v1/calls/reject`."""
-        body: dict[str, Any] = {"call_id": call_id} if call_id else {}
-        return await self._request_json("POST", "/v1/calls/reject", json_body=body, timeout=20.0)
-
-    async def hangup_call(self, call_id: str = "") -> dict[str, Any]:
-        """Hang up an active or dialing 1-on-1 WeChat call via `POST /v1/calls/hangup`."""
-        body: dict[str, Any] = {"call_id": call_id} if call_id else {}
-        return await self._request_json("POST", "/v1/calls/hangup", json_body=body, timeout=20.0)
-
-    async def mute_call(self, muted: bool, *, call_id: str = "") -> dict[str, Any]:
-        """Toggle uplink microphone mute via `POST /v1/calls/mute`."""
-        body: dict[str, Any] = {"muted": bool(muted)}
-        if call_id:
-            body["call_id"] = call_id
-        return await self._request_json("POST", "/v1/calls/mute", json_body=body, timeout=15.0)
-
-    async def set_call_camera(self, enabled: bool, *, call_id: str = "") -> dict[str, Any]:
-        """Toggle uplink camera streaming via `POST /v1/calls/camera`."""
-        body: dict[str, Any] = {"enabled": bool(enabled)}
-        if call_id:
-            body["call_id"] = call_id
-        return await self._request_json("POST", "/v1/calls/camera", json_body=body, timeout=15.0)
-
-    async def switch_call_to_voice(self, call_id: str = "") -> dict[str, Any]:
-        """Downgrade an active video call to voice-only via `POST /v1/calls/switch_voice`."""
-        body: dict[str, Any] = {"call_id": call_id} if call_id else {}
-        return await self._request_json("POST", "/v1/calls/switch_voice", json_body=body, timeout=20.0)
-
-    @asynccontextmanager
-    async def connect_call_media(self, call_id: str) -> AsyncIterator[aiohttp.ClientWebSocketResponse]:
-        """Open a full-duplex binary media WebSocket `/v1/calls/{call_id}/media` over UDS or TCP."""
-        safe_id = quote((call_id or "").strip(), safe="")
-        connector: aiohttp.BaseConnector | None = None
-        if self.uds_path and (not self.base_url or self.base_url == "http://wechatd"):
-            connector = aiohttp.UnixConnector(path=self.uds_path)
-            ws_url = f"http://localhost/v1/calls/{safe_id}/media"
-        else:
-            ws_base = self.base_url
-            if ws_base.startswith("https://"):
-                ws_base = "wss://" + ws_base[8:]
-            elif ws_base.startswith("http://"):
-                ws_base = "ws://" + ws_base[7:]
-            ws_url = f"{ws_base}/v1/calls/{safe_id}/media"
-
-        async with aiohttp.ClientSession(connector=connector, headers=self._auth_headers()) as session:
-            async with session.ws_connect(ws_url, max_msg_size=4 * 1024 * 1024, heartbeat=15.0) as ws:
-                yield ws
 
     # --- Moments (朋友圈) -------------------------------------------------
     async def moments(

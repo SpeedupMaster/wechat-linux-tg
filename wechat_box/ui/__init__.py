@@ -48,7 +48,6 @@ from wechat_box.ui.locators_moments import (
     find_moments_window,
 )
 from wechat_box.ui.locators_voip import (
-    find_voip_dial_button,
     inspect_voip_window,
 )
 from wechat_box.ui.models import (
@@ -67,7 +66,6 @@ from wechat_box.ui.pillow_fallback import (
     find_voice_bubble_pillow,
     find_voice_button_pillow,
     find_voice_recording_bar_pillow,
-    find_voip_action_buttons_pillow,
     match_template_pillow,
 )
 from wechat_box.ui.queue import (
@@ -132,8 +130,6 @@ __all__ = [
     "find_voice_recording_bar_pillow",
     "find_voice_recording_cancel_button",
     "find_voice_recording_finish_button",
-    "find_voip_action_buttons_pillow",
-    "find_voip_dial_button",
     "inspect_friend_accept_dialog",
     "inspect_payment_modal",
     "inspect_voip_window",

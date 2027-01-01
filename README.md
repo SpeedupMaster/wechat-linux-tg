@@ -23,7 +23,7 @@
 
 ### 2. 轻量无桌面膨胀与稳定性优先隔离
 - **去重型桌面与视觉模型**：彻底剔除 XFCE4、Selkies WebRTC 及 PyTorch / YOLO / OCR 等高内存依赖，精简为 `Xtigervnc (1280×800×24) + Openbox (无边框固定几何) + AT-SPI2 + noVNC`。
-- **双容器安全限额与僵尸回收**：`wechat-box` 默认内存上限 `2048 MiB`（`shm_size: 1024 MiB`，彻底避免内置 WebEngine / VoIP 共享内存撞线 OOM），`tg-bridge` 默认内存上限 `768 MiB`，双容器均启用 `init: true` 自动回收孤儿与僵尸子进程（Pillow 渲染引擎按需懒加载，内置阅读器未配置时零端口/零内存占用）。
+- **双容器安全限额与僵尸回收**：`wechat-box` 默认内存上限 `2048 MiB`（`shm_size: 1024 MiB`，彻底避免内置 WebEngine 共享内存撞线 OOM），`tg-bridge` 默认内存上限 `768 MiB`，双容器均启用 `init: true` 自动回收孤儿与僵尸子进程（Pillow 渲染引擎按需懒加载，内置阅读器未配置时零端口/零内存占用）。
 - **最小暴露面**：双容器仅通过共享卷上的 Unix Domain Socket（`/run/wxbridge/wechatd.sock`）与一次性生成的 32 字节 Bearer Token（`0600`）通信；应急 `noVNC` 严格仅绑定宿主机 `127.0.0.1:6080`，杜绝公网裸奔。
 
 ### 3. 防发错群双重闭环核验
@@ -48,19 +48,19 @@
 ┌─────────────────────────────────────┐     ┌─────────────────────────────────────┐
 │ wechat-box (wx_net · 上限 2048 MiB) │     │ tg-bridge (tg_net · 上限 768 MiB)   │
 │                                     │     │                                     │
-│ • 官方 Linux 微信 4.x (/opt/wechat) │     │ • Telethon MTProto (User+Bot+Relay) │
-│ • Xtigervnc + Openbox + AT-SPI2     │     │ • PyTgCalls 单聊原生 1v1 电话桥接   │
-│ • PulseAudio 双隔离虚拟声卡(零回声) │     │ • BridgeCore 路由 / 相册聚合 / 队列 │
-│ • VoipManager 实时音视频捕获与推流  │     │ • Pillow 800px 微信风格高清卡片引擎 │
+│ • 官方 Linux 微信 4.x (/opt/wechat) │     │ • Telethon MTProto (User + Bot)     │
+│ • Xtigervnc + Openbox + AT-SPI2     │     │ • CallBridgeManager 来电卡片与同步  │
+│ • PulseAudio 虚拟麦克风(原生语音条) │     │ • BridgeCore 路由 / 相册聚合 / 队列 │
+│ • VoipManager 只读单聊来电监测      │     │ • Pillow 800px 微信风格高清卡片引擎 │
 │ • KeyExtractor (/proc/<pid>/mem RO) │     │ • SocialLinkFetcher 社交口令/预取   │
 │ • DBWatcher + SnsManager (ISAAC-64) │     │ • StickerPackManager 贴纸包自动归集 │
 │ • UIQueue (单锁串行 + 标题强核验)   │     │ • ReaderServer + 朋友圈 Mini App    │
 │ • noVNC 应急桌面 (仅 127.0.0.1:6080)│     │ • SQLite 状态库 (/app/data/bridge.db)│
-│ • 可选 hev-socks5-tunnel / v4l2 虚拟摄│     │                                     │
+│ • 可选 hev-socks5-tunnel 网卡代理   │     │                                     │
 └─────────────────┬───────────────────┘     └─────────────────▲───────────────────┘
                   │   Unix Domain Socket + Bearer Token       │
                   └────── /run/wxbridge/wechatd.sock ─────────┘
-                   (REST 控制/媒体流 + SSE 事件流 + VoIP 全双工 WS)
+                            (REST 控制/媒体流 + SSE 事件流)
 ```
 
 - **收信链路（微信 → Telegram）**：Linux `inotify` 结合 WAL 轮询亚秒级感知微信落库 → SQLCipher 4 连接池解密并解压 WCDB Zstd 字段 → XML + Wire Protobuf 解析器提取结构化消息，配合 `.dat`（V3 XOR / V4 AES-128-ECB+XOR）与 `WXGF` 动态表情实时解密 → 写入持久化环形事件表并通过 SSE（支持 `after=<cursor>` 断线续传）推送至 `tg-bridge` 渲染投递。
@@ -85,7 +85,7 @@
 | **多类型名片** | 联动 `contact.db` 与 `openim_contact.db`（企业微信联系人与机构后缀），自动拉取微信头像（含 HTTP URL 兜底）渲染高清名片卡，覆盖个人、公众号、企业微信、微信客服与视频号名片 |
 | **微信转账与红包** | 渲染 800px 亮橙色 `#EB9338` 视觉卡片：**单聊好友转账附 `[💸 确认收款]`、单聊红包附 `[🧧 拆开红包]` 按钮**，点击领取后卡片原地切换为已收款暗橙色 `#AF6E2A`；群红包遵循官方桌面端限制仅提示前往手机查看 |
 | **位置与实时位置** | 静态位置以原生 **Telegram Venue 地点卡片**（含地标名、详细地址与地图坐标）发送；实时位置共享发送状态提醒 |
-| **单聊实时音视频通话** | 基于用户态**收发隔离双虚拟声卡（零回声全双工）+ `x11grab` 实时画面捕获**，收到微信好友单聊语音/视频来电时，通过**辅助 Telegram 小号（Relay）直接触发手机原生 TG 电话全屏响铃**，接起即可双向实时语音及观看对方实时视频（支持动态显示来电好友昵称与一键静音/拒接/挂断；严格仅限单聊，保持 100% 零注入抗风控） |
+| **单聊音视频来电通知与通话卡片** | 只读监测微信单聊语音/视频来电弹窗，来电时在对应会话发送通话卡片提醒「请在手机上接听」（由官方微信客户端接听或拒接）；通话结束、拒接或对方取消后，自动原地更新同一张通话卡片展示最终状态与通话时长，不重复刷屏 |
 | **微信朋友圈（实时通知与 Mini App）** | `sns/sns.db` 实时解析 `<TimelineObject>` / `<LocalExtraInfo>`（文字、九宫格多图、短视频、公众号文章、外部链接、视频号/直播、音乐/听一听、笔记、小程序、定位），内置纯 Python 64 位 `ISAAC-64` 流式解密代理与 `WXGF` 自动转码；**好友点赞/评论/回复/提交通知实时推送至 Bot 私聊**（到期自动清理），内置完整 `moments.html` Mini App 浏览时间线与好友/个人相册 |
 | **视频号原视频直放、直播与丰富通知** | **`49/51` 视频号作品基于 `ISAAC-64` 实时流式解密，在 TG 直出原生可播放 MP4 视频与多图相册**（超限自动无损回退封面卡）；同时完整解析视频号直播卡片、VoIP 通话记录、群接龙、群公告、收藏笔记、群收款、微信支付/服务通知卡片、拍一拍及 `<sysmsgtemplate>` 系统消息 |
 | **新的朋友 / 好友验证申请** | 实时解析 `type=37` / `fmessage` 好友验证申请（昵称、微信号、地区、添加场景与打招呼留言）推送至 Bot 私聊，附 **`[✅ 通过验证]`** 与 **`[✏️ 通过并设备注]`** 按钮（也可使用 `/accept <申请码> [备注]`），经 AT-SPI2 核验申请人昵称通过并确认 `contact.db` 落库 |
@@ -95,7 +95,6 @@
 
 | Telegram 操作 | 微信端效果与处理机制 |
 | :--- | :--- |
-| **发起单聊实时语音/视频通话** | 在已绑定单聊好友会话发送 `/call`（语音）或 `/vcall`（视频），或在私聊发送 `/call <好友名/拼音>`：辅助 TG 号先回拨你的 Telegram 原生电话，接起后经防发错人标题强核验自动呼叫微信好友（宿主机可选挂载 `v4l2loopback` 开启双向摄像头上行） |
 | **发表朋友圈（`/moments` / `/pyq`）** | 通过 Mini App 发布器或 `/pyq <网页/公众号链接> [配文]` 串行触发桌面微信发表朋友圈：支持**长按相机纯文字**、**`1..9` 图九宫格**、**短视频**、**链接分享草稿**及公开/仅自己可见隐私安全守卫，发表后自动核验 `sns.db` 落库 `tid`（给他人动态点赞/评论遵循零注入边界暂不启用） |
 | **发送文本与 Emoji** | 直发对应微信好友或群聊；可在 `config.toml` 开启 `emoji_to_wechat = true` 将常见 Unicode Emoji 反向转换为微信 `[微笑]` 等原生小黄脸代码 |
 | **`//` 内部备忘消息** | 在已绑定群或话题内发送以 **`//` 开头**的任意文本，仅保留在 Telegram 内作为个人备忘录，**绝不会转发至微信** |
@@ -170,11 +169,6 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build
 3. **扫码登录 Linux 微信**  
    私聊 Bot 发送 `/login`，机器人会自动截取微信登录二维码发回（若此前已登录过，会自动触发「进入微信」一键重登）；手机微信扫码确认后，`KeyExtractor` 与 `DBWatcher` 将自动提取密钥并就绪，可通过 `/status` 查看实时状态。
 
-4. **（可选，当前默认关闭）授权辅助通话 Telegram 小号（开启单聊原生音视频电话）**  
-   > ⚠️ **注意**：当前音视频通话功能存在问题，默认已关闭（`CALL_RELAY_ENABLED=0`），**暂时不要开启**；微信来电将仅推送提醒卡片，建议直接在手机微信接听。
-   
-   如需尝鲜测试，先在 `.env` 设置 `CALL_RELAY_ENABLED=1` 并重启 `tg-bridge`，再准备一个**独立的辅助 Telegram 小号**，私聊 Bot 发送 `/login relay`（零明文数字键盘）或 `/login relay qr`（扫码）完成登录。授权后系统会自动在主人号与辅助号之间建立通讯录互信并动态同步来电好友昵称。
-
 ### 4. 应急远程桌面（可选）
 
 如遇新设备滑块或安全验证弹窗，除了直接发 `/screen` 查看桌面截图外，也可在本地电脑通过 SSH 端口转发安全访问容器内的 `noVNC` 桌面（仅监听 `127.0.0.1:6080`）：
@@ -208,7 +202,6 @@ ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
 
 - **拼音首字母极速找人**：无需打开微信客户端，私聊 Bot 发送 `/find zs` 即可通过零依赖汉字拼音引擎匹配「张三」并点击内联按钮一键创建/跳转对应 Telegram 群或话题。
 - **主动发起新对话**：对尚未发来过消息的微信好友或群聊，使用 `/find <关键词>` 点选或直接 `/open <关键词|wxid>` 即可立即建好会话开始发消息。
-- **单聊原生实时音视频对讲**：授权 `/login relay` 后，微信好友打来语音或视频时手机 Telegram 会像接普通电话一样全屏响铃；主动呼叫只需在好友群/话题发 `/call`（语音）或 `/vcall`（视频），接起回拨即可实时对讲。
 - **群聊真 `@` 成员**：在微信群对应的 TG 群/话题内发送 `/members`（或 `/at`，支持拼音筛选如 `/at lisi`），点按返回的 `@昵称` 代码块即可复制，粘贴发出后自动触发微信原生 `@` 弹窗选中对应群友。
 - **`//` 内部备忘不外发**：在任何已绑定的微信群/话题中，发送 `// 待会儿记得回他合同` 等以 `//` 开头的消息，桥接会自动忽略外发，方便在聊天上下文里随手记备忘。
 - **删消息即撤回**：发现发错消息时，除了回复 `/recall`，**直接在 Telegram 里删除刚刚发出的那条单条消息（勾选为所有人删除）**，桥接就会自动在微信端执行撤回，并在 `5 秒` 后自动清理「`↩️ 已从微信撤回`」静默提示（手机微信发出的消息同步到 TG 后同样支持远程撤回）。
@@ -228,17 +221,6 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `/chats [关键词]` | `/list` | 分页查看当前已绑定的全部微信会话列表与一键跳转链接 |
 | `/wx` | — | 在已绑定群或话题内查看对应的微信备注、昵称、微信号与原始会话 ID（1v1 好友附带 `📸 朋友圈` 快捷入口） |
 | `/members [关键词]` | `/at` | 在微信群会话内列出群成员（支持拼音首字母筛选与分页），点按代码块即可复制 `@昵称` |
-
-#### 📞 单聊实时音视频通话
-
-> ⚠️ **注意**：当前音视频通话功能存在问题，默认已关闭（`CALL_RELAY_ENABLED=0`），**暂时不要开启**。
-
-| 命令 | 别名 | 说明 |
-| :--- | :--- | :--- |
-| `/login relay [qr]` | — | 授权**辅助通话 Telegram 小号**（零明文数字键盘或扫码），开启单聊原生音视频来电响铃与外呼 |
-| `/call [关键词\|wxid]` | `/voip` | 向当前绑定单聊好友（或私聊拼音/关键词检索好友）发起**实时语音通话** |
-| `/vcall [关键词\|wxid]` | — | 向当前绑定单聊好友（或私聊拼音/关键词检索好友）发起**实时视频通话** |
-| `/hangup` | `/endcall` | 立即挂断当前正在进行的微信单聊通话与 Telegram 通话腿 |
 
 #### 🔗 绑定、外观与消息操作
 | 命令 | 别名 | 说明 |
@@ -261,7 +243,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `/mode [groups\|topics]` | — | 查看或切换 `groups`（独立普通群）与 `topics`（单超级群多话题）路由模式 |
 | `/forum` | — | 在开启话题的超级群内执行，将其绑定为 `topics` 模式的默认总群 |
 | `/oaforum [off]` | — | 在开启话题的超级群内执行，将其设为 `gh_*` 公众号聚合群（传 `off` 取消绑定） |
-| `/status` | — | 查看微信进程 PID、登录态、SQLCipher 解密就绪度、全双工虚拟声卡、辅助通话号与绑定统计 |
+| `/status` | — | 查看微信进程 PID、登录态、SQLCipher 解密就绪度、虚拟麦克风与绑定统计 |
 | `/screen` | — | 实时截取 `:1` 虚拟桌面完整 PNG 发回 Telegram，用于秒级查看弹窗或排障 |
 | `/vnc` | — | 查看本地 SSH 隧道映射 `noVNC` 应急桌面的完整命令提示 |
 | `/help` | — | 查看完整命令帮助指南 |
@@ -272,7 +254,7 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 
 配置采用**单一配置源分工（互不重复）**：
 - **`.env`**：仅存放密钥凭据、可能含账号密码的网络代理，以及宿主机/Docker 编排级参数（权限 `0600`）；
-- **`config.toml`**：存放所有业务行为、路由模式、媒体/通话画质与日志参数（由 `./setup.sh` 生成，[`compose.yaml`](./compose.yaml) 默认已只读挂载至双容器 `/etc/wxbridge/config.toml`）。
+- **`config.toml`**：存放所有业务行为、路由模式、媒体策略与日志参数（由 `./setup.sh` 生成，[`compose.yaml`](./compose.yaml) 默认已只读挂载至双容器 `/etc/wxbridge/config.toml`）。
 
 ### 1. `.env` 环境变量（密钥、代理与宿主机编排）
 
@@ -285,8 +267,6 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `WECHAT_PROXY` | *空（直连）* | `wechat-box` 容器网卡层透明 SOCKS5 代理（`socks5://[user:pass@]host:port`），由 `hev-socks5-tunnel` 接管 |
 | `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
 | `WECHAT_HOSTNAME` | `wechat-linux` | 可选：自定义微信「登录设备管理」显示的容器主机名（仅限英文字母、数字与连字符 `-`），固定后重建容器不会变为随机容器 ID |
-| `WECHAT_V4L2_DEVICE` | *空（仅下行看对方）* | 可选宿主机 `v4l2loopback` 虚拟摄像头设备（如 `/dev/video0`），开启后支持把 TG 摄像头画面实时注入微信视频通话上行 |
-| `CALL_RELAY_ENABLED` | `0`（关闭） | 是否开启使用辅助 Telegram 小号（Relay）接打单聊音视频通话；⚠️ **当前音视频通话功能存在问题，默认关闭，暂时不要开启**（关闭时不连接 `relay.session`，微信来电仅发送卡片通知，可在手机微信接听；设为 `1` / `true` 并重启可启用） |
 | `WECHAT_DAT_AES_KEY` | *空（自动只读提取）* | 可选：Linux 微信 4.x `V4 V2` `.dat` 图片解密的 16 字节 AES-128-ECB 密钥手动兜底（填 16 位 ASCII 或 32 位十六进制；留空时由 `KeyExtractor` 自动从只读进程内存提取并以 `0600` 缓存） |
 | `TZ` | `Asia/Shanghai` | 双容器系统时区 |
 | `WECHAT_DEB_URL` | *空（按架构自动选择）* | 本地源码构建（`compose.build.yaml`）时可选自定义的官方微信 `.deb` 地址；留空则按架构自动下载 `WeChatLinux_x86_64.deb` 或 `WeChatLinux_arm64.deb` |
@@ -313,7 +293,6 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
 | `bridge.web_app_name` | `""` | 在 `@BotFather` 创建的 Telegram Mini App 短名（配置后支持 TG 内嵌一键弹窗阅读与浏览朋友圈） |
 | `bridge.web_app_listen` | `"127.0.0.1:8780"` | 内置阅读器在 `tg-bridge` 容器内的监听地址（若使用可选 `cloudflared` 模块或映射宿主机端口反代，请设为 `"0.0.0.0:8780"`；映射宿主机端口时另在 `compose.override.yaml` 暴露 `127.0.0.1:8780:8780`） |
 | `bridge.location_coord_system` | `"gcj02"` | TG 发送地理位置坐标基准（`"gcj02"` 或 `"wgs84"`）；可选配 `tencent_map_key` / `amap_key` 提升国内商户逆地理编码精度（留空默认走 OSM） |
-| `media.voip_video_quality` | `"360p"` | 单聊实时视频通话画质档位：`"240p"`（`"eco"`，`12fps`）、`"360p"`（`15fps`）、`"480p"`（`20fps`）或 `"720p"`（`24fps`） |
 | `media.native_voice_out` | `true` | 开启 Telegram → 微信 PulseAudio 虚拟麦克风原生「按住说话」语音条（`false` 则发 `.m4a` 音频文件） |
 | `media.original_grace_s` | `0.0` | 普通图片先落盘时额外异步等待高清原图（`_h.dat`）的宽限秒数（`0` 表示关闭） |
 | `media.auto_fetch_self_images` | `true` | 允许对手机等其他设备同步来的自发图片（含文件传输助手）主动触发原图下载（内置三重 TG 出站回显防循环保护） |
@@ -331,76 +310,6 @@ Bot 启动时会自动按「私聊」与「群聊/话题群」注册不同作用
   1. 在 Cloudflare Zero Trust Dashboard 创建 Tunnel，添加 Public Hostname 指向 `http://tg-bridge:8780`；
   2. 在 `config.toml` 设置 `bridge.web_app_url = "https://read.example.com"` 与 `bridge.web_app_listen = "0.0.0.0:8780"`；
   3. 在 `.env` 填入 `CLOUDFLARE_TUNNEL_TOKEN`，执行 `docker compose --profile cloudflare up -d`（或在 `.env` 取消 `# COMPOSE_PROFILES=cloudflare` 注释后直接 `docker compose up -d`）。
-
-### 4. 单聊视频通话画质档位、横竖屏自适应与双向摄像头（`v4l2loopback`）
-
-#### 画质档位与手机竖屏自动适配
-
-由于绝大多数 VPS 无独立显卡硬件编码（WebRTC 视频全靠 CPU 软编），系统内置四档画质（在 `config.toml` 的 `[media]` 段修改 `voip_video_quality`），并默认开启**横竖屏自动适配**（`voip_video_auto_orientation = true`：微信好友用手机竖屏呼叫时自动以 `9:16` 竖屏推流铺满你的手机 TG 全屏，中途旋转手机横屏或电脑横屏呼叫时自动检测黑边无感切换 `16:9` 横屏；`480p`/`720p` 档位下虚拟画布高度自动按需扩展，通话卡片支持中途一键开关己方画面与切到语音）：
-
-| 画质档位 (`media.voip_video_quality`) | 手机竖屏输出 (`9:16`) | 电脑横屏输出 (`16:9`) | 帧率 | V4L2 上行摄像头规格（默认竖屏） | 推荐 VPS 算力 |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`"240p"`**（`"eco"`） | `240 × 426` | `426 × 240` | `12 fps` | `240 × 426` | 1 核共享 CPU / 极致省资源小鸡 |
-| **`"360p"`**（默认） | `360 × 640` | `640 × 360` | `15 fps` | `360 × 640` | 1~2 核共享 CPU 轻量 VPS（省 CPU 与内存） |
-| **`"480p"`** | `480 × 854` | `854 × 480` | `20 fps` | `480 × 854` | 2 核常规 VPS（清晰度与流畅度均衡） |
-| **`"720p"`** | `720 × 1280` | `1280 × 720` | `24 fps` | `720 × 1280` | 2~4 核高性能/独享 CPU VPS（高清细腻） |
-
-#### 双向摄像头上行（宿主机可选挂载 `v4l2loopback`）
-
-**不挂载 `v4l2loopback` 也完全可以开箱即用！** 由于本项目坚持 100% 零注入（不 Hook 官方微信进程），音频由容器内纯用户态 PulseAudio 双虚拟声卡承载，而官方 Linux 微信读取摄像头仅识别内核级 V4L2 设备（`/dev/video*`）。因此宿主机挂载与否的差异**仅限「微信好友能否看到你的摄像头画面」**：
-
-| 单聊通话场景 / 媒体流方向 | 默认（宿主机零改动，不挂载） | 宿主机挂载 `v4l2loopback` 后 |
-| :--- | :---: | :---: |
-| **语音通话（双向实时说话 + 听对方）** | **完全正常** | **完全正常** |
-| **视频通话：双向实时语音对讲** | **完全正常** | **完全正常** |
-| **视频通话：你在 TG 看微信好友实时画面** | **完全正常**（走容器内 `x11grab` 抓帧） | **完全正常** |
-| **视频通话：微信好友看你的 TG 摄像头画面** | 无画面（自动跳过上行推流，不报错、不中断通话） | **完全正常（双向露脸）** |
-
-如果你希望在视频通话中把自己在 Telegram 侧的摄像头画面也实时传给微信好友，绝大多数主流 VPS（KVM / Xen / 独立物理机）均可直接通过 DKMS 加载 `v4l2loopback` 模块，**无需替换系统内核，也无需重启 VPS**：
-
-1. **一秒确认 VPS 虚拟化架构是否支持**  
-   在 VPS 终端执行：
-   ```bash
-   systemd-detect-virt
-   ```
-   - 输出 `kvm`、`qemu`、`xen`、`vmware`、`oracle`、`microsoft` 或 `none`（阿里云、腾讯云、AWS、甲骨文、搬瓦工、DMIT、Vultr、Hetzner、DigitalOcean、RackNerd 等主流云服务器均在此列）：**支持直接安装**。
-   - 输出 `openvz` 或 `lxc`（共享母鸡内核的容器型小鸡）：不支持加载内核模块，保持默认无挂载模式即可。
-
-2. **KVM VPS（Debian / Ubuntu）一键安装并设置开机自动加载**  
-   > 许多云厂商精简镜像默认未预装内核头文件，需同时安装 `linux-headers-$(uname -r)`，否则 DKMS 会跳过编译：
-   ```bash
-   # 安装当前内核头文件与 v4l2loopback 模块
-   sudo apt update
-   sudo apt install -y linux-headers-$(uname -r) v4l2loopback-dkms
-
-   # 立即加载虚拟摄像头（免重启生成 /dev/video0）
-   sudo modprobe v4l2loopback devices=1 video_nr=0 card_label="WeChatCam" exclusive_caps=1
-
-   # 写入开机自动加载与模块参数持久化配置
-   echo "v4l2loopback" | sudo tee /etc/modules-load.d/v4l2loopback.conf
-   echo 'options v4l2loopback devices=1 video_nr=0 card_label="WeChatCam" exclusive_caps=1' \
-     | sudo tee /etc/modprobe.d/v4l2loopback.conf
-
-   # 确认设备节点已就绪
-   ls -l /dev/video0
-   ```
-   *(注：若 `apt` 提示找不到 `linux-headers-$(uname -r)`，说明当前运行的是云镜像旧内核而软件源中仅保留新内核头文件，执行一次 `sudo apt install -y linux-image-$(dpkg --print-architecture) linux-headers-$(dpkg --print-architecture) && sudo reboot` 升级内核重启后再运行上述命令即可。)*
-
-3. **映射进 `wechat-box` 容器并启用**  
-   在项目目录新建或编辑 `compose.override.yaml`（避免直接修改主 `compose.yaml` 影响后续 `git pull`）：
-   ```yaml
-   services:
-     wechat-box:
-       devices:
-         - /dev/video0:/dev/video0
-   ```
-   并在 `.env` 中开启配置后重建容器即可生效（可通过 `/status` 确认虚拟摄像头状态）：
-   ```dotenv
-   WECHAT_V4L2_DEVICE=/dev/video0
-   ```
-   ```bash
-   docker compose up -d
-   ```
 
 ---
 
@@ -475,12 +384,12 @@ docker compose exec wechat-box python /app/scripts/inspect_atspi.py \
 │   ├── atspi_tree.py        # AT-SPI2 无障碍树探针、登录态检测与聊天顶栏标题提取
 │   ├── x11_input.py         # X11 XTEST 拟人键鼠、多目标剪贴板、截图与 PulseAudio 虚拟麦播音
 │   ├── ui_queue.py          # 单锁串行 UI 队列、防发错群核验与 is_sender=1 出站确认闭环
-│   ├── voip.py              # 单聊实时音视频通话守护、双虚拟声卡/x11grab/v4l2 媒体流与全双工 WS
-│   ├── process.py           # Xtigervnc / Openbox / 双声卡 / 微信进程监管与可选 tun2socks 代理
-│   └── server.py            # Unix Socket HTTP REST + SSE + VoIP WS 服务端 (wechatd)
+│   ├── voip.py              # 只读单聊来电弹窗监测（AT-SPI2 轮询 -> call.offered / call.ended SSE）
+│   ├── process.py           # Xtigervnc / Openbox / 虚拟麦克风 / 微信进程监管与可选 tun2socks 代理
+│   └── server.py            # Unix Socket HTTP REST + SSE 服务端 (wechatd)
 ├── tg_bridge/               # tg-bridge 容器桥接引擎（运行于 Telegram MTProto 侧）
 │   ├── core.py              # SSE 消费、双模式路由、相册防抖、出站队列与双向消息调度
-│   ├── calls.py             # 辅助 TG 号 (Relay) PyTgCalls 单聊原生 1v1 音视频电话桥接引擎
+│   ├── calls.py             # 单聊来电卡片通知与 type=50 通话记录原地更新管理
 │   ├── cards.py             # Pillow 800px 微信风格高清卡片渲染与纯文本社交分享口令提取
 │   ├── social.py            # 小红书笔记趁鲜预取、b23.tv/抖音短链解析与追踪参数清洗
 │   ├── reader.py            # 可选本机轻量阅读器、官方内嵌播放器与 Telegram Mini App 服务

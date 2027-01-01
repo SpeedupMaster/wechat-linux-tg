@@ -146,22 +146,22 @@ DEFAULT_BYPASS_CIDRS: tuple[str, ...] = (
 
 DEFAULT_PULSE_SINK = "wx_spk"
 DEFAULT_PULSE_SOURCE = "wx_mic"
-DEFAULT_PULSE_VOIP_OUT_SINK = "wx_voip_out"
+DEFAULT_PULSE_OUT_SINK = "wx_out"
 
 
 def build_pulseaudio_setup_commands(
     *,
     sink_name: str = DEFAULT_PULSE_SINK,
     source_name: str = DEFAULT_PULSE_SOURCE,
-    output_sink_name: str = DEFAULT_PULSE_VOIP_OUT_SINK,
+    output_sink_name: str = DEFAULT_PULSE_OUT_SINK,
 ) -> list[list[str]]:
-    """Build user-space pactl commands for isolated full-duplex virtual mic and speaker.
+    """Build user-space pactl commands for isolated virtual mic and silent playback sink.
 
     - `<sink_name>` (`wx_spk`) feeds `<source_name>` (`wx_mic`) via `module-remap-source`
       so Qt/WeChat 4.1.13+ sees a real non-monitor microphone (`device.class != monitor`)
-      for both hold-to-talk voice notes and live VoIP uplink.
-    - `<output_sink_name>` (`wx_voip_out`) receives WeChat's `PULSE_SINK` playback so live
-      VoIP downlink capture (`<output_sink_name>.monitor`) never loops back into `<source_name>`.
+      for hold-to-talk native voice notes.
+    - `<output_sink_name>` (`wx_out`) receives WeChat's `PULSE_SINK` playback so WeChat
+      notification chimes never loop back into `<source_name>`.
     """
     cmds: list[list[str]] = [
         [
@@ -598,8 +598,7 @@ class SupervisorConfig:
     enable_virtual_mic: bool = True
     pulse_sink_name: str = DEFAULT_PULSE_SINK
     pulse_source_name: str = DEFAULT_PULSE_SOURCE
-    pulse_output_sink_name: str = DEFAULT_PULSE_VOIP_OUT_SINK
-    v4l2_device: str = ""
+    pulse_output_sink_name: str = DEFAULT_PULSE_OUT_SINK
 
 
 def build_xvnc_cmd(config: SupervisorConfig) -> list[str]:
@@ -1031,27 +1030,6 @@ class ProcessSupervisor:
     @property
     def virtual_mic_ready(self) -> bool:
         return self._virtual_mic_ready
-
-    @property
-    def virtual_spk_ready(self) -> bool:
-        return self._virtual_mic_ready
-
-    @property
-    def resolved_v4l2_device(self) -> str:
-        explicit = (self.config.v4l2_device or "").strip()
-        candidates = (explicit,) if explicit else ("/dev/video0",)
-        for cand in candidates:
-            if not cand:
-                continue
-            p = Path(cand)
-            with contextlib.suppress(OSError):
-                if p.exists() and p.is_char_device() and os.access(p, os.W_OK):
-                    return cand
-        return ""
-
-    @property
-    def virtual_cam_ready(self) -> bool:
-        return bool(self.resolved_v4l2_device)
 
     @property
     def wechat_pid(self) -> int | None:

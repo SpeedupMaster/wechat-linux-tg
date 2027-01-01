@@ -39,7 +39,6 @@ services:
     volumes:
       - ./wechat_home:/var/lib/wechat
       - wxbridge_run:/run/wxbridge
-      - wxbridge_shm:/run/wxbridge/shm
       - ./config.toml:/etc/wxbridge/config.toml:ro
     mem_limit: 2048m
     shm_size: 1024m
@@ -54,12 +53,9 @@ services:
       - NET_ADMIN
     devices:
       - /dev/net/tun:/dev/net/tun
-      # 可选：宿主机加载 v4l2loopback 后取消注释（并在 .env 填入 WECHAT_V4L2_DEVICE=/dev/video0）开启视频通话双向摄像头上行
-      # - /dev/video0:/dev/video0
     environment:
       NOVNC_HOST: "${NOVNC_HOST:-0.0.0.0}"
       WECHAT_PROXY: ${WECHAT_PROXY:-}
-      WECHAT_V4L2_DEVICE: ${WECHAT_V4L2_DEVICE:-}
       WECHAT_DAT_AES_KEY: ${WECHAT_DAT_AES_KEY:-}
       TZ: ${TZ:-Asia/Shanghai}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
@@ -93,7 +89,6 @@ services:
     volumes:
       - ./bridge_data:/app/data
       - wxbridge_run:/run/wxbridge
-      - wxbridge_shm:/run/wxbridge/shm
       - ./config.toml:/etc/wxbridge/config.toml:ro
     mem_limit: 768m
     init: true
@@ -107,7 +102,6 @@ services:
       TG_API_HASH: ${TG_API_HASH:?TG_API_HASH is required}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
       TG_PROXY: ${TG_PROXY:-}
-      CALL_RELAY_ENABLED: ${CALL_RELAY_ENABLED:-0}
       CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
       CF_API_TOKEN: ${CF_API_TOKEN:-}
       NOVNC_PORT: ${NOVNC_PORT:-6080}
@@ -150,9 +144,3 @@ networks:
 
 volumes:
   wxbridge_run:
-  wxbridge_shm:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "size=128m,mode=0700"

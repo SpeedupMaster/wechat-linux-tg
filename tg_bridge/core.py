@@ -15,7 +15,7 @@ from telethon.errors import FloodWaitError
 from telethon.tl import functions, types
 
 from .actions import ActionsMixin
-from .calls import CallBridgeManager, TgP2PCallDriver
+from .calls import CallBridgeManager
 from .client import WeChatdClient
 from .commands import GROUP_BOT_COMMANDS, PRIVATE_BOT_COMMANDS, CommandRouter
 from .config import BridgeConfig, load_config, parse_dotenv, parse_proxy_url
@@ -25,7 +25,6 @@ from .inbound.albums import InboundAlbumMixin, _AlbumBuffer
 from .inbound.dispatcher import SSEDispatcher
 from .inbound.handlers import InboundHandlersMixin
 from .login import (
-    RELAY_NUMPAD_PREFIX,
     WX_AUTH_CALLBACK_PREFIX,
     PairingGuard,
     TelegramLoginFlow,
@@ -133,10 +132,7 @@ class BridgeCore(
         bot: Any,
         user: Any | None = None,
         *,
-        relay: Any | None = None,
         user_authorized: bool | None = None,
-        relay_authorized: bool | None = None,
-        call_driver: TgP2PCallDriver | None = None,
         voice_send_hook: VoiceSendHook | None = None,
         pilk_module: Any = None,
         ffmpeg_bin: str = "ffmpeg",
@@ -149,9 +145,7 @@ class BridgeCore(
         self.wechat = wechat
         self.bot = bot
         self.user = user
-        self.relay = relay
         self.user_authorized: bool | None = user_authorized
-        self.relay_authorized: bool | None = relay_authorized
         self.voice_send_hook = voice_send_hook
         self.pilk_module = pilk_module
         self.ffmpeg_bin = ffmpeg_bin
@@ -173,24 +167,7 @@ class BridgeCore(
             done_buttons_provider=self._tg_login_done_buttons,
             owner_id_provider=lambda: self.store.owner,
         )
-        self.calls = CallBridgeManager(
-            self,
-            driver=call_driver,
-            ring_timeout_sec=config.call_ring_timeout_sec,
-            video_quality=config.voip_video_quality,
-            auto_orientation=config.voip_auto_orientation,
-        )
-        self.relay_login = TelegramLoginFlow(
-            relay,
-            bot,
-            prefix=RELAY_NUMPAD_PREFIX,
-            account_title="辅助通话 Telegram 小号",
-            account_purpose="用于向你的主人账号拨打或接听原生单聊音视频电话",
-            qr_retry_cmd="/login relay qr",
-            on_authorized=self._mark_relay_authorized,
-            validate_authorized=self.calls.validate_relay_not_owner,
-            owner_id_provider=lambda: self.store.owner,
-        )
+        self.calls = CallBridgeManager(self)
         self.commands = CommandRouter(self)
         self.moments = MomentsService(self)
         self.forwards = ForwardAggregator(self)
@@ -342,12 +319,6 @@ class BridgeCore(
 
         return [[Button.inline("📱 下一步：扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")]]
 
-    def _mark_relay_authorized(self) -> None:
-        if not self.relay_enabled:
-            return
-        self.relay_authorized = True
-        self._spawn_bg_task(self.calls.ensure_driver_ready(), name="relay-driver-ready")
-
     def start_pairing(self, *, bot_username: str = "") -> str:
         """Arm the one-time pairing guard when no owner is bound yet."""
         return self.pairing.start(
@@ -392,21 +363,6 @@ class BridgeCore(
         if self.user_authorized is not None:
             return bool(self.user_authorized)
         fn = getattr(self.user, "is_connected", None)
-        return bool(fn()) if callable(fn) else True
-
-    @property
-    def relay_enabled(self) -> bool:
-        return bool(getattr(self.config, "call_relay_enabled", True))
-
-    @property
-    def relay_ready(self) -> bool:
-        if not self.relay_enabled or self.relay is None:
-            return False
-        if self.relay_login.session.stage == "done":
-            return True
-        if self.relay_authorized is not None:
-            return bool(self.relay_authorized)
-        fn = getattr(self.relay, "is_connected", None)
         return bool(fn()) if callable(fn) else True
 
     def is_skipped_thread(self, thread_id: str) -> bool:
@@ -868,7 +824,6 @@ class BridgeCore(
     async def stop(self) -> None:
         self._stop_event.set()
         await self.tg_login.stop()
-        await self.relay_login.stop()
         await self.wx_login.stop()
         await self.calls.stop()
         await self._dispatcher.cancel_all()

@@ -34,7 +34,6 @@ from wechat_box.protocols import AtspiBackend, AudioPlayerBackend, X11Backend
 from wechat_box.ui.atspi_driver import (
     async_click_node,
     async_get_chat_workspace_root,
-    async_get_voip_window_root,
     async_get_wechat_root,
 )
 from wechat_box.ui.locators_chat import (
@@ -101,7 +100,6 @@ from wechat_box.ui.locators_moments import (
     find_moments_submit_button,
     find_moments_window,
 )
-from wechat_box.ui.locators_voip import find_voip_dial_button, inspect_voip_window
 from wechat_box.ui.models import AtspiNode, titles_match
 from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
@@ -112,7 +110,6 @@ from wechat_box.ui.pillow_fallback import (
     find_payment_modal_button_pillow,
     find_voice_button_pillow,
     find_voice_recording_bar_pillow,
-    find_voip_action_buttons_pillow,
     has_composer_recording_bar_changed_pillow,
     is_valid_login_card_crop,
     match_template_pillow,
@@ -126,20 +123,17 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "bad_request": 400,
     "invalid_moment_post": 400,
     "group_payment_unsupported": 400,
-    "group_call_unsupported": 400,
     "recall_window_expired": 400,
     "not_eligible": 400,
     "replace_not_text": 400,
     "unauthorized": 401,
     "not_found": 404,
-    "call_not_found": 404,
     "target_not_found": 404,
     "media_not_found": 404,
     "moment_not_found": 404,
     "friend_request_not_found": 404,
     "target_mismatch": 409,
     "wechat_exit_prompt": 409,
-    "call_busy": 409,
     "needs_review": 409,
     "revoke_ui_failed": 422,
     "forward_out_of_view": 422,
@@ -149,7 +143,6 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "pat_out_of_view": 422,
     "pat_ui_failed": 422,
     "friend_accept_ui_failed": 422,
-    "voip_ui_failed": 422,
     "moments_privacy_unsupported": 422,
     "voice_unavailable": 501,
     "moments_unsupported": 501,
@@ -324,97 +317,6 @@ def _stage_moment_batch_files(files: Sequence[Path]) -> Path:
     return batch_dir
 
 
-def is_point_occluded(
-    point: tuple[int, int],
-    occluder_bounds: tuple[int, int, int, int] | None,
-    *,
-    margin: int = 6,
-) -> bool:
-    """Return True if `(x, y)` lies inside `occluder_bounds` expanded by `margin` pixels."""
-    if occluder_bounds is None:
-        return False
-    ox, oy, ow, oh = (
-        int(occluder_bounds[0]),
-        int(occluder_bounds[1]),
-        int(occluder_bounds[2]),
-        int(occluder_bounds[3]),
-    )
-    if ow <= 0 or oh <= 0:
-        return False
-    px, py = int(point[0]), int(point[1])
-    pad = max(0, int(margin))
-    return (ox - pad) <= px < (ox + ow + pad) and (oy - pad) <= py < (oy + oh + pad)
-
-
-def pick_unoccluded_click_point(
-    target_bounds: tuple[int, int, int, int],
-    occluder_bounds: tuple[int, int, int, int] | None,
-    *,
-    margin: int = 6,
-    min_safe_y: int = 36,
-) -> tuple[int, int] | None:
-    """Pick a click point inside `target_bounds` outside `occluder_bounds`, or `None` if 100% covered."""
-    tx, ty, tw, th = (
-        int(target_bounds[0]),
-        int(target_bounds[1]),
-        int(target_bounds[2]),
-        int(target_bounds[3]),
-    )
-    if tw <= 0 or th <= 0:
-        return None
-    cx, cy = tx + (tw // 2), ty + (th // 2)
-    if not is_point_occluded((cx, cy), occluder_bounds, margin=margin):
-        return (cx, cy)
-
-    assert occluder_bounds is not None
-    ox, oy, ow, oh = (
-        int(occluder_bounds[0]),
-        int(occluder_bounds[1]),
-        int(occluder_bounds[2]),
-        int(occluder_bounds[3]),
-    )
-    pad = max(0, int(margin))
-    occ_l, occ_t, occ_r, occ_b = ox - pad, oy - pad, ox + ow + pad, oy + oh + pad
-
-    inset_x = min(14, max(2, tw // 6)) if tw >= 12 else 0
-    inset_y = min(10, max(2, th // 6)) if th >= 12 else 0
-    x0, x1 = tx + inset_x, tx + tw - inset_x
-    y0, y1 = ty + inset_y, ty + th - inset_y
-    if y0 < min_safe_y and y1 >= (min_safe_y + 4):
-        y0 = min_safe_y
-    if x1 <= x0 or y1 <= y0:
-        x0, x1 = tx, tx + tw
-        y0 = max(ty, min_safe_y) if (ty + th) > min_safe_y else ty
-        y1 = ty + th
-
-    candidates = (
-        (x0, y0, min(x1, occ_l), y1),  # Left strip
-        (max(x0, occ_r), y0, x1, y1),  # Right strip
-        (x0, max(y0, occ_b), x1, y1),  # Bottom strip
-        (x0, y0, x1, min(y1, occ_t)),  # Top strip
-    )
-    best_rect: tuple[int, int, int, int] | None = None
-    best_area = 0
-    for min_dim in (6, 1):
-        for rx0, ry0, rx1, ry1 in candidates:
-            rw, rh = rx1 - rx0, ry1 - ry0
-            if rw >= min_dim and rh >= min_dim:
-                area = rw * rh
-                if area > best_area:
-                    best_area = area
-                    best_rect = (rx0, ry0, rx1, ry1)
-        if best_rect is not None:
-            break
-
-    if best_rect is None:
-        return None
-    bx0, by0, bx1, by1 = best_rect
-    pt = ((bx0 + bx1) // 2, (by0 + by1) // 2)
-    if is_point_occluded(pt, occluder_bounds, margin=0):
-        return None
-    return pt
-
-
 def serialized_ui_op[T](
     fn: Callable[..., Coroutine[Any, Any, T]] | None = None,
     *,
@@ -480,7 +382,6 @@ class UIQueue:
         moments_long_press_sec: float = 0.85,
         moments_refresh_settle_sec: float = 0.60,
         wechat_running_fn: Callable[[], bool] | None = None,
-        voip_active_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._atspi = atspi
         self._x11 = x11
@@ -501,8 +402,6 @@ class UIQueue:
         self._moments_refresh_settle_sec = max(0.0, float(moments_refresh_settle_sec))
         self._last_moments_refresh_at: float = 0.0
         self._wechat_running_fn = wechat_running_fn or (lambda: True)
-        self._voip_active_fn = voip_active_fn or (lambda: False)
-        self._voip_manager: Any | None = None
 
         self._lock = asyncio.Lock()
         self._queued_count = 0
@@ -612,10 +511,6 @@ class UIQueue:
             self._last_root_at = time.monotonic()
         return root
 
-    async def _get_voip_root(self) -> AtspiNode | None:
-        """Fetch shallow VoIP candidate window tree without traversing 15,000+ chat history nodes."""
-        return await async_get_voip_window_root(self._atspi)
-
     async def _get_workspace_root(
         self,
         *,
@@ -671,14 +566,9 @@ class UIQueue:
             return True
         return False
 
-    async def _click_node_or_coords(
-        self,
-        node: AtspiNode,
-        *,
-        avoid_voip: bool = True,
-    ) -> bool:
+    async def _click_node_or_coords(self, node: AtspiNode) -> bool:
         first_line = node.display_text.splitlines()[0].strip() if node.display_text else ""
-        if self._is_forbidden_window_control(node, allow_top_band=not avoid_voip):
+        if self._is_forbidden_window_control(node):
             logger.warning(
                 "Blocked UI click in top window-control exclusion zone: role=%s label=%r bounds=%s",
                 node.role,
@@ -695,7 +585,7 @@ class UIQueue:
             )
             return True
         if node.has_bounds:
-            cx, cy = (await self._resolve_safe_bounds_click(node.bounds)) if avoid_voip else node.center
+            cx, cy = node.center
             logger.info(
                 "UI click via X11 coords: role=%s label=%r coords=(%d, %d)",
                 node.role,
@@ -706,105 +596,6 @@ class UIQueue:
             await self._x11.click(cx, cy)
             return True
         return False
-
-    async def _get_active_voip_bounds(self) -> tuple[int, int, int, int] | None:
-        """Return live `(x, y, w, h)` of an active standalone VoIP window, or `None` when idle."""
-        mgr = self._voip_manager
-        if mgr is not None:
-            get_bounds = getattr(mgr, "get_active_window_bounds", None)
-            if callable(get_bounds):
-                wb = get_bounds()
-                if wb is not None and wb[2] >= 64 and wb[3] >= 64:
-                    return wb
-            if not bool(getattr(mgr, "has_active_call", False)) and not self._voip_active_fn():
-                return None
-        elif not self._voip_active_fn():
-            if self._last_root is not None:
-                snap_cached = inspect_voip_window(self._last_root)
-                if (
-                    snap_cached.state != "idle"
-                    and snap_cached.window_bounds[2] >= 64
-                    and snap_cached.window_bounds[3] >= 64
-                ):
-                    return snap_cached.window_bounds
-            return None
-
-        voip_root = await self._get_voip_root()
-        snap = inspect_voip_window(voip_root)
-        if snap.state != "idle" and snap.window_bounds[2] >= 64 and snap.window_bounds[3] >= 64:
-            return snap.window_bounds
-        return None
-
-    async def _relocate_voip_away_from(
-        self,
-        voip_bounds: tuple[int, int, int, int],
-        target_bounds: tuple[int, int, int, int],
-    ) -> tuple[int, int, int, int]:
-        """Slide the Always-On-Top VoIP window away from `target_bounds` without lowering it."""
-        vp = getattr(self._x11, "viewport", (1280, 800))
-        vp_w = int(vp[0]) if isinstance(vp, tuple) and len(vp) >= 2 and int(vp[0]) > 64 else 1280
-        vp_h = int(vp[1]) if isinstance(vp, tuple) and len(vp) >= 2 and int(vp[1]) > 64 else 800
-        if voip_bounds[2] >= (vp_w - 24) and voip_bounds[3] >= (vp_h - 24):
-            cfg_fn = getattr(self._x11, "configure_voip_window", None)
-            if callable(cfg_fn):
-                with contextlib.suppress(Exception):
-                    docked = await cfg_fn(voip_bounds, min(vp_w, 360), min(vp_h, 640))
-                    if isinstance(docked, tuple) and len(docked) == 4 and docked[2] >= 64 and docked[3] >= 64:
-                        voip_bounds = docked
-                        if self._voip_manager is not None:
-                            notify_fn = getattr(self._voip_manager, "notify_window_relocated", None)
-                            if callable(notify_fn):
-                                notify_fn(docked)
-                        if pick_unoccluded_click_point(target_bounds, voip_bounds) is not None:
-                            return voip_bounds
-
-        reloc_fn = getattr(self._x11, "relocate_voip_window", None)
-        if callable(reloc_fn):
-            with contextlib.suppress(Exception):
-                moved = await reloc_fn(voip_bounds, target_bounds)
-                if isinstance(moved, tuple) and len(moved) == 4 and moved[2] >= 64 and moved[3] >= 64:
-                    if self._voip_manager is not None:
-                        notify_fn = getattr(self._voip_manager, "notify_window_relocated", None)
-                        if callable(notify_fn):
-                            notify_fn(moved)
-                    return moved
-        return voip_bounds
-
-    async def _resolve_safe_bounds_click(
-        self,
-        target_bounds: tuple[int, int, int, int],
-    ) -> tuple[int, int]:
-        """Resolve an X11 click coordinate inside `target_bounds` that never hits an active VoIP window."""
-        cx = int(target_bounds[0]) + (int(target_bounds[2]) // 2)
-        cy = int(target_bounds[1]) + (int(target_bounds[3]) // 2)
-        voip_bounds = await self._get_active_voip_bounds()
-        if voip_bounds is None:
-            return (cx, cy)
-        pt = pick_unoccluded_click_point(target_bounds, voip_bounds)
-        if pt is not None:
-            return pt
-        voip_bounds = await self._relocate_voip_away_from(voip_bounds, target_bounds)
-        pt = pick_unoccluded_click_point(target_bounds, voip_bounds)
-        return pt if pt is not None else (cx, cy)
-
-    async def _resolve_safe_node_or_point_coords(
-        self,
-        node: AtspiNode | None,
-        fallback_coords: tuple[int, int] | None,
-    ) -> tuple[int, int] | None:
-        """Resolve VoIP-safe click coordinates for a bubble/avatar node or Pillow fallback coordinate."""
-        if node is not None and node.has_bounds:
-            return await self._resolve_safe_bounds_click(node.bounds)
-        if fallback_coords is not None:
-            voip_bounds = await self._get_active_voip_bounds()
-            if voip_bounds is not None and is_point_occluded(fallback_coords, voip_bounds):
-                px, py = int(fallback_coords[0]), int(fallback_coords[1])
-                await self._relocate_voip_away_from(
-                    voip_bounds,
-                    (max(0, px - 24), max(0, py - 20), 48, 40),
-                )
-            return fallback_coords
-        return None
 
     def _pick_search_candidate(
         self,
@@ -1106,19 +897,6 @@ class UIQueue:
                     )
 
         if not switched_via_session:
-            voip_bounds = await self._get_active_voip_bounds()
-            if voip_bounds is not None:
-                # Transfer X11 InputFocus from the Always-On-Top VoIP window to the main chat window
-                # before pressing Ctrl+F so hotkeys never leak into the VoIP window.
-                pre_focus_node = (
-                    find_search_input(root)
-                    or find_chat_input_box(root)
-                    or find_chats_nav_button(root)
-                )
-                if pre_focus_node is not None and pre_focus_node.has_bounds:
-                    fx, fy = await self._resolve_safe_bounds_click(pre_focus_node.bounds)
-                    await self._x11.click(fx, fy)
-
             raw_terms = target.get("search_terms")
             if not is_temp and isinstance(raw_terms, (list, tuple)) and raw_terms:
                 search_terms = [str(t).strip() for t in raw_terms if str(t).strip()]
@@ -1143,7 +921,7 @@ class UIQueue:
                 root = await self._require_workspace_root(include_messages=False, include_chats_list=False)
                 search_box = find_search_input(root)
                 if search_box is not None and search_box.has_bounds:
-                    sx, sy = await self._resolve_safe_bounds_click(search_box.bounds)
+                    sx, sy = search_box.center
                     await self._x11.click(sx, sy)
 
                 await self._x11.set_clipboard_text(cur_term)
@@ -1240,7 +1018,7 @@ class UIQueue:
                         exact_unique_only=False,
                     )
                     if still_cand is not None and still_cand.has_bounds:
-                        cx2, cy2 = await self._resolve_safe_bounds_click(still_cand.bounds)
+                        cx2, cy2 = still_cand.center
                         await self._x11.click(cx2, cy2, clicks=2)
                         if self._switch_settle_sec > 0:
                             root, _, matched_search = await self._poll_header_match(
@@ -1329,7 +1107,7 @@ class UIQueue:
                 "target_mismatch",
                 "Active chat composer input box is unavailable or has zero bounds; aborting paste",
             )
-        ix, iy = await self._resolve_safe_bounds_click(input_box.bounds)
+        ix, iy = input_box.center
         await self._x11.click(ix, iy)
 
     async def _trigger_send_key(self, root: AtspiNode) -> None:
@@ -1550,55 +1328,53 @@ class UIQueue:
                 "未能在当前聊天可视区定位到目标自发消息气泡，请在手机微信撤回",
             )
 
-        coords = await self._resolve_safe_node_or_point_coords(bubble_node, coords)
+        if bubble_node is not None and bubble_node.has_bounds:
+            coords = bubble_node.center
         assert coords is not None
-        try:
-            await self._x11.click(coords[0], coords[1], button=3)
-            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+        await self._x11.click(coords[0], coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
 
-            menu_root = await self._get_root()
-            revoke_item = find_context_menu_revoke_item(menu_root)
-            if revoke_item is None:
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_revoke_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
+        menu_root = await self._get_root()
+        revoke_item = find_context_menu_revoke_item(menu_root)
+        if revoke_item is None:
+            with contextlib.suppress(Exception):
+                await self._dismiss_overlay_escape(
+                    reason="close_revoke_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
+            raise UIQueueError(
+                "recall_window_expired",
+                "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
+            )
+
+        if not await self._click_node_or_coords(revoke_item):
+            with contextlib.suppress(Exception):
+                await self._dismiss_overlay_escape(
+                    reason="close_revoke_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
+            raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
+
+        await self._settle(self._switch_settle_sec)
+
+        wait_fn = getattr(self._watcher, "wait_for_revoke_confirm", None)
+        if callable(wait_fn):
+            confirmed = await wait_fn(
+                clean_tid,
+                target_local_id,
+                before_local_id,
+                svr_id=resolved_svr,
+                timeout=min(self._db_confirm_timeout, 5.0),
+            )
+            if confirmed is None:
                 raise UIQueueError(
-                    "recall_window_expired",
-                    "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
+                    "db_confirm_timeout",
+                    f"Timed out waiting for WCDB recall confirmation on {clean_tid}",
                 )
 
-            if not await self._click_node_or_coords(revoke_item):
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_revoke_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
-                raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
-
-            await self._settle(self._switch_settle_sec)
-
-            wait_fn = getattr(self._watcher, "wait_for_revoke_confirm", None)
-            if callable(wait_fn):
-                confirmed = await wait_fn(
-                    clean_tid,
-                    target_local_id,
-                    before_local_id,
-                    svr_id=resolved_svr,
-                    timeout=min(self._db_confirm_timeout, 5.0),
-                )
-                if confirmed is None:
-                    raise UIQueueError(
-                        "db_confirm_timeout",
-                        f"Timed out waiting for WCDB recall confirmation on {clean_tid}",
-                    )
-
-            return target, target_local_id, resolved_svr, before_local_id
-        finally:
-            await self._park_cursor_if_voip_active()
+        return target, target_local_id, resolved_svr, before_local_id
 
     @serialized_ui_op
     async def capture_screen(self) -> bytes:
@@ -1950,22 +1726,6 @@ class UIQueue:
         if coords is None:
             return False
 
-        pane_w = max(200, vp[2] - vp[0])
-        narrow_bubble = bubble if (bubble is not None and bubble.has_bounds and bubble.width < int(pane_w * 0.72)) else None
-        voip_bounds = await self._get_active_voip_bounds()
-        if voip_bounds is not None:
-            if narrow_bubble is not None and narrow_bubble.has_bounds:
-                safe_pt = pick_unoccluded_click_point(narrow_bubble.bounds, voip_bounds)
-            elif not is_point_occluded(coords, voip_bounds):
-                safe_pt = coords
-            else:
-                safe_pt = None
-            if safe_pt is None:
-                # Target bubble is beneath the Always-On-Top VoIP window: degrade cleanly to quote_prefix
-                # without moving the VoIP window or disturbing x11grab video capture.
-                return False
-            coords = safe_pt
-
         await self._x11.click(coords[0], coords[1], button=3)
         await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
 
@@ -1979,16 +1739,6 @@ class UIQueue:
                     root=menu_root,
                 )
             return False
-
-        if voip_bounds is not None and not quote_item.actions and quote_item.has_bounds:
-            if pick_unoccluded_click_point(quote_item.bounds, voip_bounds) is None:
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_occluded_quote_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
-                return False
 
         if not await self._click_node_or_coords(quote_item):
             with contextlib.suppress(Exception):
@@ -2188,7 +1938,6 @@ class UIQueue:
             await self._x11.hotkey("ctrl", "v")
 
         await self._trigger_send_key(root)
-        await self._park_cursor_if_voip_active()
         return await self._watcher.wait_for_outbound_message(
             thread_id,
             before_local_id,
@@ -2253,7 +2002,6 @@ class UIQueue:
             await self._x11.set_clipboard_files(chunk)
             await self._x11.hotkey("ctrl", "v")
             await self._trigger_send_key(root)
-            await self._park_cursor_if_voip_active()
 
             chunk_timeout = max(self._db_confirm_timeout, 4.0 + 1.5 * len(chunk))
             chunk_hits = await self._wait_outbound_n(
@@ -2388,7 +2136,6 @@ class UIQueue:
 
         await self._x11.hotkey("ctrl", "v")
         await self._trigger_send_key(root)
-        await self._park_cursor_if_voip_active()
 
         confirmed = await self._watcher.wait_for_outbound_message(
             thread_id,
@@ -2466,12 +2213,6 @@ class UIQueue:
         mode: str,
         template_png: bytes | None = None,
     ) -> dict[str, Any]:
-        if self._voip_active_fn():
-            raise UIQueueError(
-                "voice_unavailable",
-                "1-on-1 VoIP call is currently active; falling back to audio file",
-            )
-
         target = self._watcher.resolve_contact_target(thread_id)
         if target is None:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
@@ -2525,7 +2266,7 @@ class UIQueue:
             if can_node is not None and await self._click_node_or_coords(can_node):
                 return True
             if bar_pts is not None:
-                safe_cancel = await self._resolve_safe_node_or_point_coords(None, bar_pts["cancel"])
+                safe_cancel = bar_pts["cancel"]
                 if safe_cancel is not None:
                     await self._x11.click(safe_cancel[0], safe_cancel[1])
                     return True
@@ -2576,7 +2317,7 @@ class UIQueue:
                     pre_screen = await capture_fn() if voice_btn is None else None
 
             if voice_btn is not None and voice_btn.has_bounds:
-                btn_coords = await self._resolve_safe_bounds_click(voice_btn.bounds)
+                btn_coords = voice_btn.center
             elif template_png is not None:
                 if pre_screen is None and callable(capture_fn):
                     pre_screen = await capture_fn()
@@ -2597,7 +2338,7 @@ class UIQueue:
                         window_bounds=main_win.bounds if main_win.has_bounds else None,
                     )
                     if raw_pt is not None:
-                        btn_coords = await self._resolve_safe_node_or_point_coords(None, raw_pt)
+                        btn_coords = raw_pt
 
             if btn_coords is None:
                 raise UIQueueError(
@@ -2638,7 +2379,7 @@ class UIQueue:
             if bar_pts is not None:
                 self._voice_click_to_record_learned = True
                 await _play_wav_with_rolls()
-                safe_send = await self._resolve_safe_node_or_point_coords(None, bar_pts["send"])
+                safe_send = bar_pts["send"]
                 if safe_send is not None:
                     await self._x11.click(safe_send[0], safe_send[1])
                     return True
@@ -2664,7 +2405,7 @@ class UIQueue:
                     if end_fin is not None and await self._click_node_or_coords(end_fin):
                         return True
                     if end_bar_pts is not None:
-                        safe_send = await self._resolve_safe_node_or_point_coords(None, end_bar_pts["send"])
+                        safe_send = end_bar_pts["send"]
                         if safe_send is not None:
                             await self._x11.click(safe_send[0], safe_send[1])
                             return True
@@ -2858,11 +2599,11 @@ class UIQueue:
             if bubble_node is not None:
                 clicked = await self._click_node_or_coords(bubble_node)
                 if not clicked and bubble_coords is not None:
-                    safe_bc = await self._resolve_safe_node_or_point_coords(None, bubble_coords)
+                    safe_bc = bubble_coords
                     assert safe_bc is not None
                     await self._x11.click(safe_bc[0], safe_bc[1])
             elif bubble_coords is not None:
-                safe_bc = await self._resolve_safe_node_or_point_coords(None, bubble_coords)
+                safe_bc = bubble_coords
                 assert safe_bc is not None
                 await self._x11.click(safe_bc[0], safe_bc[1])
 
@@ -2912,7 +2653,7 @@ class UIQueue:
             if action_btn is not None:
                 await self._click_node_or_coords(action_btn)
             elif action_coords is not None:
-                safe_ac = await self._resolve_safe_node_or_point_coords(None, action_coords)
+                safe_ac = action_coords
                 assert safe_ac is not None
                 await self._x11.click(safe_ac[0], safe_ac[1])
 
@@ -2953,7 +2694,6 @@ class UIQueue:
                     allowed_contexts=frozenset({"modal_dialog", "media_preview_window"}),
                     refresh_root=True,
                 )
-            await self._park_cursor_if_voip_active()
 
     async def revoke_message(
         self,
@@ -2993,213 +2733,6 @@ class UIQueue:
             "local_id": target_local_id,
             "svr_id": resolved_svr,
         }
-
-    def set_voip_active_fn(self, fn: Callable[[], bool]) -> None:
-        """Bind VoipManager active-call predicate so hold-to-talk avoids mic contention."""
-        self._voip_active_fn = fn
-
-    def set_voip_manager(self, manager: Any | None) -> None:
-        """Bind VoipManager instance for live VoIP window bounds & relocation updates."""
-        self._voip_manager = manager
-
-    async def dial_voip_call(self, thread_id: str, *, media: str = "voice") -> dict[str, Any]:
-        """Switch to a 1-on-1 direct chat (with strict title verification) and trigger VoIP call."""
-        clean_tid = (thread_id or "").strip()
-        if not clean_tid:
-            raise UIQueueError("bad_request", "thread_id is required")
-        if clean_tid.endswith(("@chatroom", "@im.chatroom")):
-            raise UIQueueError("group_call_unsupported", "仅支持单聊好友音视频通话（不支持微信群通话）")
-        if clean_tid.startswith("gh_") or clean_tid in {"weixin", "filehelper"}:
-            raise UIQueueError("not_eligible", "公众号或系统账号不支持发起音视频通话")
-
-        norm_media = "video" if (media or "").strip().lower() == "video" else "voice"
-        return await self._dial_voip_call_locked(clean_tid, norm_media=norm_media)
-
-    async def _park_cursor_outside_voip(self) -> None:
-        """Park the X11 mouse pointer on a safe margin outside the active VoIP window so Qt hides hover HUD."""
-        move_fn = getattr(self._x11, "move_mouse", None)
-        if not callable(move_fn):
-            return
-        px, py = 2, 400
-        voip_bounds = await self._get_active_voip_bounds()
-        if voip_bounds is not None and is_point_occluded((px, py), voip_bounds, margin=12):
-            vp = getattr(self._x11, "viewport", (1280, 800))
-            vp_w = int(vp[0]) if isinstance(vp, tuple) and len(vp) >= 2 and int(vp[0]) > 64 else 1280
-            alt_x = vp_w - 4
-            if not is_point_occluded((alt_x, py), voip_bounds, margin=12):
-                px = alt_x
-        with contextlib.suppress(Exception):
-            await move_fn(px, py)
-
-    async def _park_cursor_if_voip_active(self) -> None:
-        if await self._get_active_voip_bounds() is not None:
-            await self._park_cursor_outside_voip()
-
-    @serialized_ui_op(urgent=True)
-    async def _dial_voip_call_locked(self, clean_tid: str, *, norm_media: str) -> dict[str, Any]:
-        target = self._watcher.resolve_contact_target(clean_tid)
-        if target is None:
-            raise UIQueueError("target_not_found", f"Unknown contact: {clean_tid}")
-        if bool(target.get("is_group")):
-            raise UIQueueError("group_call_unsupported", "仅支持单聊好友音视频通话（不支持微信群通话）")
-
-        root = await self._ensure_active_chat(target)
-        dial_btn = find_voip_dial_button(root, media=norm_media)
-        if dial_btn is None:
-            label = "视频聊天" if norm_media == "video" else "语音聊天"
-            raise UIQueueError(
-                "voip_ui_failed",
-                f"未在当前单聊窗口找到「{label}」按钮",
-            )
-
-        clicked = await self._click_node_or_coords(dial_btn)
-        if not clicked:
-            raise UIQueueError("voip_ui_failed", "未能点击单聊通话发起按钮")
-
-        await self._park_cursor_outside_voip()
-        await self._settle(self._switch_settle_sec)
-        after_root = await self._get_voip_root()
-        snap = inspect_voip_window(after_root)
-        if snap.state == "idle" and self._switch_settle_sec > 0:
-            deadline = time.monotonic() + min(0.45, self._switch_settle_sec * 2.0)
-            while time.monotonic() < deadline:
-                await asyncio.sleep(0.075)
-                after_root = await self._get_voip_root()
-                snap = inspect_voip_window(after_root)
-                if snap.state != "idle":
-                    break
-        expected_titles = [str(t) for t in target.get("expected_titles", []) if str(t).strip()]
-        peer_name = snap.peer_name or (expected_titles[0] if expected_titles else clean_tid)
-        out_bounds = list(snap.window_bounds) if snap.state != "idle" else [0, 0, 0, 0]
-        out_content = list(snap.content_bounds) if snap.state != "idle" else [0, 0, 0, 0]
-        return {
-            "ok": True,
-            "thread_id": clean_tid,
-            "media": norm_media,
-            "peer_name": peer_name,
-            "window_state": snap.state,
-            "window_bounds": out_bounds,
-            "content_bounds": out_content,
-        }
-
-    async def click_voip_control(self, action: str) -> dict[str, Any]:
-        """Click an active/ringing WeChat VoIP window button under the global UI lock."""
-        norm_action = (action or "").strip().lower()
-        if norm_action not in {"answer", "reject", "hangup", "mute", "camera", "switch_voice"}:
-            raise UIQueueError("bad_request", f"Unsupported VoIP action: {action!r}")
-        return await self._click_voip_control_locked(norm_action)
-
-    @serialized_ui_op(urgent=True)
-    async def _click_voip_control_locked(self, norm_action: str) -> dict[str, Any]:
-        if not self._wechat_running_fn():
-            raise UIQueueError("wechat_offline", "WeChat process is not running")
-        root = await self._get_voip_root()
-        if root is None:
-            ws_root = await self._get_workspace_root(include_messages=False, include_chats_list=False)
-            if ws_root is None:
-                raise UIQueueError("wechat_offline", "WeChat AT-SPI2 accessibility tree is unavailable")
-        snap = inspect_voip_window(root)
-
-        x11_bounds: tuple[int, int, int, int] | None = None
-        raise_fn = getattr(self._x11, "raise_voip_window", None)
-        if callable(raise_fn):
-            hint_bounds = snap.window_bounds if snap.state != "idle" else (0, 0, 0, 0)
-            with contextlib.suppress(Exception):
-                raised = await raise_fn(hint_bounds)
-                if isinstance(raised, tuple) and len(raised) == 4 and raised[2] >= 64 and raised[3] >= 64:
-                    x11_bounds = raised
-
-        eff_bounds: tuple[int, int, int, int] | None = x11_bounds
-        if eff_bounds is None and snap.state != "idle" and snap.window_bounds[2] > 0 and snap.window_bounds[3] > 0:
-            eff_bounds = snap.window_bounds
-
-        async def _locate_pillow_action_pt() -> tuple[int, int] | None:
-            capture_fn = getattr(self._x11, "capture_screen_png", None)
-            if not callable(capture_fn):
-                return None
-            if eff_bounds is not None and self._switch_settle_sec > 0:
-                move_fn = getattr(self._x11, "move_mouse", None)
-                if callable(move_fn):
-                    with contextlib.suppress(Exception):
-                        await move_fn(
-                            eff_bounds[0] + eff_bounds[2] // 2,
-                            eff_bounds[1] + eff_bounds[3] // 2,
-                        )
-                        await asyncio.sleep(min(0.04, self._switch_settle_sec))
-            screen_png = await capture_fn()
-            pts = await asyncio.to_thread(find_voip_action_buttons_pillow, screen_png, bounds=eff_bounds)
-            key = "accept" if norm_action == "answer" else "hangup"
-            pt = pts[key]
-            if pt is None and eff_bounds is not None:
-                pts_full = await asyncio.to_thread(find_voip_action_buttons_pillow, screen_png, bounds=None)
-                pt = pts_full[key]
-            return pt
-
-        async def _reinforce_answer_click_if_still_ringing(fallback_pt: tuple[int, int] | None) -> None:
-            """Follow up with up to 2 real X11 clicks if Qt6 QML AT-SPI `press` was a no-op or unfocused."""
-            for _attempt in range(2):
-                await self._settle(min(max(self._switch_settle_sec, 0.04), 0.12))
-                after_root = await self._get_voip_root()
-                after_snap = inspect_voip_window(after_root)
-                if after_snap.state != "ringing_in":
-                    return
-                pt = await _locate_pillow_action_pt()
-                if pt is None:
-                    if after_snap.answer_button is not None and after_snap.answer_button.has_bounds:
-                        pt = after_snap.answer_button.center
-                    else:
-                        pt = fallback_pt
-                if pt is None:
-                    return
-                await self._x11.click(pt[0], pt[1])
-
-        node_map = {
-            "answer": snap.answer_button,
-            "reject": snap.reject_button or snap.hangup_button,
-            "hangup": snap.hangup_button or snap.reject_button,
-            "mute": snap.mute_button,
-            "camera": snap.camera_button,
-            "switch_voice": snap.switch_voice_button or snap.camera_button,
-        }
-        btn_node = node_map.get(norm_action)
-        clicked_via = ""
-        if btn_node is not None and await self._click_node_or_coords(btn_node, avoid_voip=False):
-            clicked_via = "atspi"
-            if norm_action == "answer" and self._switch_settle_sec > 0:
-                await _reinforce_answer_click_if_still_ringing(
-                    btn_node.center if btn_node.has_bounds else None,
-                )
-            elif norm_action in {"reject", "hangup"} and self._switch_settle_sec > 0:
-                await self._settle(min(max(self._switch_settle_sec, 0.04), 0.12))
-                after_snap = inspect_voip_window(await self._get_voip_root())
-                if after_snap.state != "idle":
-                    pt = await _locate_pillow_action_pt()
-                    if pt is None and btn_node.has_bounds:
-                        pt = btn_node.center
-                    if pt is not None:
-                        await self._x11.click(pt[0], pt[1])
-        elif norm_action in {"answer", "reject", "hangup"}:
-            if norm_action in {"hangup", "reject"} and snap.state == "idle" and eff_bounds is None:
-                return {"ok": True, "action": norm_action, "via": "already_idle"}
-            pt = await _locate_pillow_action_pt()
-            if pt is not None:
-                await self._x11.click(pt[0], pt[1])
-                clicked_via = "pillow"
-                if norm_action == "answer" and self._switch_settle_sec > 0:
-                    await _reinforce_answer_click_if_still_ringing(pt)
-
-        if not clicked_via:
-            if norm_action in {"hangup", "reject"} and snap.state == "idle":
-                return {"ok": True, "action": norm_action, "via": "already_idle"}
-            raise UIQueueError(
-                "voip_ui_failed",
-                f"未在微信通话窗口找到可执行「{norm_action}」操作的按钮",
-            )
-
-        if norm_action in {"answer", "mute", "camera", "switch_voice"}:
-            await self._park_cursor_outside_voip()
-        await self._settle(min(self._switch_settle_sec, 0.15))
-        return {"ok": True, "action": norm_action, "via": clicked_via}
 
     # ------------------------------------------------------------------
     # WeChat Moments (朋友圈) refresh & publishing
@@ -3279,7 +2812,7 @@ class UIQueue:
             mwin = find_moments_window(root)
             if mwin is not None and mwin.has_bounds:
                 raw_pt = (mwin.center[0], max(mwin.y + 80, mwin.center[1] - 120))
-                safe_pt = await self._resolve_safe_node_or_point_coords(None, raw_pt)
+                safe_pt = raw_pt
                 assert safe_pt is not None
                 await self._x11.click(safe_pt[0], safe_pt[1])
             await self._x11.key_press("Home")
@@ -3293,7 +2826,6 @@ class UIQueue:
                 await poll_fn()
 
         await self._restore_chats_tab()
-        await self._park_cursor_if_voip_active()
         return {"ok": True, "refreshed": True, "cached": False}
 
     async def _verify_file_chooser_safe(self) -> None:
@@ -3470,7 +3002,7 @@ class UIQueue:
                 cam_coords = cam_node.center
 
             if not files:
-                cam_coords = await self._resolve_safe_node_or_point_coords(cam_node, cam_coords)
+                cam_coords = cam_node.center if (cam_node is not None and cam_node.has_bounds) else cam_coords
                 if cam_coords is None:
                     raise UIQueueError(
                         "moments_ui_unavailable",
@@ -3488,7 +3020,7 @@ class UIQueue:
                 if cam_node is not None:
                     clicked = await self._click_node_or_coords(cam_node)
                 if not clicked:
-                    cam_coords = await self._resolve_safe_node_or_point_coords(cam_node, cam_coords)
+                    cam_coords = cam_node.center if (cam_node is not None and cam_node.has_bounds) else cam_coords
                     if cam_coords is None:
                         raise UIQueueError(
                             "moments_ui_unavailable",
@@ -3539,7 +3071,7 @@ class UIQueue:
             if body_text:
                 input_node = find_moments_composer_input(comp_root)
                 if input_node is not None and input_node.has_bounds:
-                    mx, my = await self._resolve_safe_bounds_click(input_node.bounds)
+                    mx, my = input_node.center
                     await self._x11.click(mx, my)
                 await self._x11.set_clipboard_text(body_text)
                 await self._jitter_sleep()
@@ -3578,7 +3110,6 @@ class UIQueue:
 
             self._last_moments_refresh_at = time.monotonic()
             await self._restore_chats_tab()
-            await self._park_cursor_if_voip_active()
 
             if confirmed is not None and confirmed.get("id"):
                 return {
@@ -3720,7 +3251,7 @@ class UIQueue:
             remark_box = dlg.get("remark_input")
             if clean_remark and remark_box is not None:
                 if remark_box.has_bounds:
-                    rx, ry = await self._resolve_safe_bounds_click(remark_box.bounds)
+                    rx, ry = remark_box.center
                     await self._x11.click(rx, ry)
                 await self._x11.set_clipboard_text(clean_remark)
                 await self._jitter_sleep()
@@ -3733,7 +3264,6 @@ class UIQueue:
                 await self._settle(self._switch_settle_sec)
         finally:
             await self._restore_chats_tab()
-            await self._park_cursor_if_voip_active()
 
         wait_fn = getattr(self._watcher, "wait_for_new_contact", None)
         confirmed: dict[str, Any] | None = None
@@ -3880,7 +3410,7 @@ class UIQueue:
             if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
             else None
         )
-        coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
+        coords = narrow_bubble.center if (narrow_bubble is not None and narrow_bubble.has_bounds) else coords
         assert coords is not None
         logger.info(
             "Media download target located: local_id=%d msg_type=%s locator=%s viewport=%s bubble_bounds=%s click_coords=%s side_offset=%d total_offset=%d baseline_size=%d baseline_quality=%s",
@@ -4020,39 +3550,36 @@ class UIQueue:
                 await self._settle(min(max(self._switch_settle_sec, 0.10), 0.16))
             return False
 
-        try:
-            if msg_type == "image":
-                # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
+        if msg_type == "image":
+            # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
+            await _open_preview_and_click_original()
+            if not button_clicked:
+                post_preview_hit = await _probe_media_landed(force_original=True)
+                orig_already_landed = bool(post_preview_hit and post_preview_hit.get("is_original", False))
+                if not orig_already_landed:
+                    if preview_opened and self._switch_settle_sec > 0:
+                        await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
+                    await _try_context_menu_download(
+                        (
+                            "查看原图",
+                            "查看原圖",
+                            "原图",
+                            "下载",
+                            "view full image",
+                            "full image",
+                            "view original image",
+                            "view original",
+                            "original image",
+                            "download",
+                        ),
+                        settle_after_dismiss=False,
+                    )
+        else:
+            if not await _try_context_menu_download(
+                ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
+                settle_after_dismiss=True,
+            ):
                 await _open_preview_and_click_original()
-                if not button_clicked:
-                    post_preview_hit = await _probe_media_landed(force_original=True)
-                    orig_already_landed = bool(post_preview_hit and post_preview_hit.get("is_original", False))
-                    if not orig_already_landed:
-                        if preview_opened and self._switch_settle_sec > 0:
-                            await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
-                        await _try_context_menu_download(
-                            (
-                                "查看原图",
-                                "查看原圖",
-                                "原图",
-                                "下载",
-                                "view full image",
-                                "full image",
-                                "view original image",
-                                "view original",
-                                "original image",
-                                "download",
-                            ),
-                            settle_after_dismiss=False,
-                        )
-            else:
-                if not await _try_context_menu_download(
-                    ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
-                    settle_after_dismiss=True,
-                ):
-                    await _open_preview_and_click_original()
-        finally:
-            await self._park_cursor_if_voip_active()
 
         after_size = baseline_size
         immediate_file_changed = False
@@ -4274,7 +3801,7 @@ class UIQueue:
         vp_l, vp_t, vp_r, vp_b = viewport
         cx = (vp_l + vp_r) // 2
         cy = (vp_t + vp_b) // 2
-        pt = await self._resolve_safe_node_or_point_coords(None, (cx, cy))
+        pt = (cx, cy)
         if pt is None:
             return
         with contextlib.suppress(Exception):
@@ -4475,16 +4002,12 @@ class UIQueue:
         if not clean_tid or (not clean_uid and not clean_svr):
             return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
-        if not self._wechat_running_fn() or self._voip_active_fn():
+        if not self._wechat_running_fn():
             logger.info(
-                "Skipping Channels UI decode_key recovery for %s: wechat_running=%s voip_active=%s",
+                "Skipping Channels UI decode_key recovery for %s: wechat_running=%s",
                 clean_uid or clean_svr,
                 self._wechat_running_fn(),
-                self._voip_active_fn(),
             )
-            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
-        if await self._get_active_voip_bounds() is not None:
-            logger.info("Skipping Channels UI decode_key recovery for %s: VoIP window active", clean_uid or clean_svr)
             return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
@@ -4588,9 +4111,7 @@ class UIQueue:
             if found:
                 return found
 
-        if not self._wechat_running_fn() or self._voip_active_fn():
-            return None
-        if await self._get_active_voip_bounds() is not None:
+        if not self._wechat_running_fn():
             return None
 
         root_check = await self._get_root()
@@ -4694,7 +4215,7 @@ class UIQueue:
                 if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
                 else None
             )
-            coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
+            coords = narrow_bubble.center if (narrow_bubble is not None and narrow_bubble.has_bounds) else coords
             if coords is None:
                 return None
 
@@ -4777,7 +4298,11 @@ class UIQueue:
                             if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
                             else None
                         )
-                        resolved_retry = await self._resolve_safe_node_or_point_coords(narrow_bubble, retry_coords)
+                        resolved_retry = (
+                            narrow_bubble.center
+                            if (narrow_bubble is not None and narrow_bubble.has_bounds)
+                            else retry_coords
+                        )
                         if resolved_retry is None:
                             break
                         coords = resolved_retry
@@ -4837,9 +4362,7 @@ class UIQueue:
                     and (coords[1] - 42) >= max(40, viewport[1] + 20)
                 ):
                     tried_upper_click = True
-                    upper_pt = await self._resolve_safe_node_or_point_coords(
-                        None, (coords[0], coords[1] - 42)
-                    )
+                    upper_pt = (coords[0], coords[1] - 42)
                     if upper_pt is not None:
                         await self._x11.click(upper_pt[0], upper_pt[1], button=1)
                         upper_clicked_at = time.monotonic()
@@ -4891,7 +4414,6 @@ class UIQueue:
                 await self._close_channels_viewer_windows(before_wins)
             if callable(suppress_fn):
                 suppress_fn(clean_tid, duration_sec=8.0)
-            await self._park_cursor_if_voip_active()
 
     async def recover_moment_channels_decode_key(
         self,
@@ -4936,16 +4458,12 @@ class UIQueue:
                 return found
 
         clean_mid = str(moment_id or "").strip()
-        if not self._wechat_running_fn() or self._voip_active_fn():
+        if not self._wechat_running_fn():
             logger.info(
-                "Skipping Moments Channels UI decode_key recovery for %s: wechat_running=%s voip_active=%s",
+                "Skipping Moments Channels UI decode_key recovery for %s: wechat_running=%s",
                 clean_mid,
                 self._wechat_running_fn(),
-                self._voip_active_fn(),
             )
-            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
-        if await self._get_active_voip_bounds() is not None:
-            logger.info("Skipping Moments Channels UI decode_key recovery for %s: VoIP window active", clean_mid)
             return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
 
         enqueued_at = time.monotonic()
@@ -5016,9 +4534,7 @@ class UIQueue:
             if found:
                 return found
 
-        if not self._wechat_running_fn() or self._voip_active_fn():
-            return None
-        if await self._get_active_voip_bounds() is not None:
+        if not self._wechat_running_fn():
             return None
 
         root_check = await self._get_root()
@@ -5080,7 +4596,7 @@ class UIQueue:
                 mwin = find_moments_window(root)
                 if mwin is None or not mwin.has_bounds:
                     break
-                scroll_pt = await self._resolve_safe_node_or_point_coords(None, mwin.center)
+                scroll_pt = mwin.center
                 if scroll_pt is None:
                     break
                 await self._x11.click(scroll_pt[0], scroll_pt[1], button=5, clicks=6)
@@ -5121,7 +4637,7 @@ class UIQueue:
                         mwin = find_moments_window(root)
                         if mwin is None or not mwin.has_bounds:
                             break
-                        scroll_pt = await self._resolve_safe_node_or_point_coords(None, mwin.center)
+                        scroll_pt = mwin.center
                         if scroll_pt is None:
                             break
                         await self._x11.click(scroll_pt[0], scroll_pt[1], button=5, clicks=6)
@@ -5156,7 +4672,7 @@ class UIQueue:
                 if (card_node is not None and card_node.has_bounds and card_node.width < 320)
                 else None
             )
-            coords = await self._resolve_safe_node_or_point_coords(narrow_node, coords)
+            coords = narrow_node.center if (narrow_node is not None and narrow_node.has_bounds) else coords
             if coords is None:
                 return None
 
@@ -5237,7 +4753,7 @@ class UIQueue:
                     and (coords[1] - 40) >= max(40, vp_top + 20)
                 ):
                     tried_offset_click = True
-                    alt_pt = await self._resolve_safe_node_or_point_coords(None, (coords[0], coords[1] - 40))
+                    alt_pt = (coords[0], coords[1] - 40)
                     if alt_pt is not None:
                         await self._x11.click(alt_pt[0], alt_pt[1], button=1)
                         offset_clicked_at = time.monotonic()
@@ -5268,7 +4784,6 @@ class UIQueue:
                 await self._close_channels_viewer_windows(before_wins)
             if opened_moments:
                 await self._restore_chats_tab()
-            await self._park_cursor_if_voip_active()
 
     async def _close_chat_history_viewer_windows(
         self,
@@ -5301,9 +4816,7 @@ class UIQueue:
         if not clean_tid or (not clean_uid and not clean_svr):
             return None
 
-        if not self._wechat_running_fn() or self._voip_active_fn():
-            return None
-        if await self._get_active_voip_bounds() is not None:
+        if not self._wechat_running_fn():
             return None
 
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
@@ -5341,9 +4854,7 @@ class UIQueue:
         if already is not None:
             return already
 
-        if not self._wechat_running_fn() or self._voip_active_fn():
-            return None
-        if await self._get_active_voip_bounds() is not None:
+        if not self._wechat_running_fn():
             return None
 
         root_check = await self._get_root()
@@ -5425,7 +4936,7 @@ class UIQueue:
                 if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
                 else None
             )
-            coords = await self._resolve_safe_node_or_point_coords(narrow_bubble, coords)
+            coords = narrow_bubble.center if (narrow_bubble is not None and narrow_bubble.has_bounds) else coords
             if coords is None:
                 return None
 
@@ -5461,7 +4972,6 @@ class UIQueue:
                 await self._close_chat_history_viewer_windows(before_wins)
             if callable(suppress_fn):
                 suppress_fn(clean_tid, duration_sec=6.0)
-            await self._park_cursor_if_voip_active()
 
     async def pat_message(
         self,
@@ -5542,35 +5052,32 @@ class UIQueue:
         if av_coords is None:
             raise UIQueueError("pat_ui_failed", "未能在当前可视区定位到该消息对应的头像位置")
 
-        av_coords = await self._resolve_safe_node_or_point_coords(_av_node, av_coords)
+        av_coords = _av_node.center if (_av_node is not None and _av_node.has_bounds) else av_coords
         assert av_coords is not None
-        try:
-            await self._x11.click(av_coords[0], av_coords[1], button=3)
-            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+        await self._x11.click(av_coords[0], av_coords[1], button=3)
+        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
 
-            menu_root = await self._get_root()
-            pat_item = find_context_menu_item(menu_root, ("拍一拍", "tickle", "pat", "nudge"))
-            if pat_item is None:
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_pat_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
-                raise UIQueueError("pat_ui_failed", "右键头像菜单未找到「拍一拍」选项")
+        menu_root = await self._get_root()
+        pat_item = find_context_menu_item(menu_root, ("拍一拍", "tickle", "pat", "nudge"))
+        if pat_item is None:
+            with contextlib.suppress(Exception):
+                await self._dismiss_overlay_escape(
+                    reason="close_pat_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
+            raise UIQueueError("pat_ui_failed", "右键头像菜单未找到「拍一拍」选项")
 
-            if not await self._click_node_or_coords(pat_item):
-                with contextlib.suppress(Exception):
-                    await self._dismiss_overlay_escape(
-                        reason="close_pat_context_menu",
-                        allowed_contexts=frozenset({"context_menu"}),
-                        root=menu_root,
-                    )
-                raise UIQueueError("pat_ui_failed", "未能点击右键菜单「拍一拍」项")
+        if not await self._click_node_or_coords(pat_item):
+            with contextlib.suppress(Exception):
+                await self._dismiss_overlay_escape(
+                    reason="close_pat_context_menu",
+                    allowed_contexts=frozenset({"context_menu"}),
+                    root=menu_root,
+                )
+            raise UIQueueError("pat_ui_failed", "未能点击右键菜单「拍一拍」项")
 
-            await self._settle(self._switch_settle_sec)
-        finally:
-            await self._park_cursor_if_voip_active()
+        await self._settle(self._switch_settle_sec)
 
         wait_pat_fn = getattr(self._watcher, "wait_for_pat_confirm", None)
         confirmed: dict[str, Any] | None = None
@@ -5784,7 +5291,7 @@ class UIQueue:
             if picker["dialog"] is not None:
                 cancel_btn = picker["cancel_button"]
                 if cancel_btn is not None and cancel_btn.has_bounds:
-                    cx, cy = await self._resolve_safe_bounds_click(cancel_btn.bounds)
+                    cx, cy = cancel_btn.center
                     await self._x11.click(cx, cy)
                 elif cancel_btn is not None:
                     await self._click_node_or_coords(cancel_btn)
@@ -5939,11 +5446,10 @@ class UIQueue:
         picker_closed = False
         for _send_try in range(2):
             if send_btn.has_bounds:
-                cx, cy = await self._resolve_safe_bounds_click(send_btn.bounds)
+                cx, cy = send_btn.center
                 await self._x11.click(cx, cy)
             else:
                 await self._click_node_or_coords(send_btn)
-            await self._park_cursor_if_voip_active()
 
             close_deadline = time.monotonic() + (0.6 if self._switch_settle_sec > 0 else 0.05)
             while True:
@@ -6117,10 +5623,6 @@ class UIQueue:
             if coords is None:
                 raise UIQueueError("forward_out_of_view", f"Could not locate anchor message in {src_thread_id}")
 
-            voip_bounds = await self._get_active_voip_bounds()
-            if voip_bounds is not None and is_point_occluded(coords, voip_bounds):
-                raise UIQueueError("forward_ui_failed", "Anchor message bubble is occluded by active VoIP window")
-
             # 2. Right-click anchor -> open context menu (for row-based anchors, retry opposite horizontal side once)
             click_candidates: list[tuple[int, int]] = [coords]
             if anchor_row is not None and anchor_row.has_bounds:
@@ -6130,7 +5632,7 @@ class UIQueue:
                     is_group=src_is_group,
                     pane_bounds=viewport,
                 )
-                if alt_pt != coords and (voip_bounds is None or not is_point_occluded(alt_pt, voip_bounds)):
+                if alt_pt != coords:
                     click_candidates.append(alt_pt)
 
             want_labels = self._NATIVE_FWD_MENU_SINGLE_LABELS if mode == "single" else self._NATIVE_FWD_MENU_SELECT_LABELS
@@ -6176,10 +5678,6 @@ class UIQueue:
                         if not is_node_checked(pre_node):
                             continue
                         un_pt = (min(pre_node.right - 10, pre_node.x + 24), pre_node.center[1])
-                        if voip_bounds is not None and is_point_occluded(un_pt, voip_bounds):
-                            alt_un = pick_unoccluded_click_point(pre_node.bounds, voip_bounds)
-                            if alt_un is not None:
-                                un_pt = alt_un
                         await self._x11.click(un_pt[0], un_pt[1], button=1)
                         await self._settle(min(self._switch_settle_sec, 0.08))
 
@@ -6233,11 +5731,6 @@ class UIQueue:
                     for lid, row_node in unchecked_here:
                         # Click left checkbox area inside row
                         click_pt = (min(row_node.right - 10, row_node.x + 24), row_node.center[1])
-                        if voip_bounds is not None and is_point_occluded(click_pt, voip_bounds):
-                            alt_pt = pick_unoccluded_click_point(row_node.bounds, voip_bounds)
-                            if alt_pt is None:
-                                raise UIQueueError("forward_ui_failed", "Target checkbox row is occluded by VoIP")
-                            click_pt = alt_pt
 
                         row_verified = False
                         for _chk_try in range(2):
@@ -6337,7 +5830,5 @@ __all__ = [
     "UIQueueError",
     "_crop_png_region",
     "_is_static_image_to_png",
-    "is_point_occluded",
-    "pick_unoccluded_click_point",
     "serialized_ui_op",
 ]

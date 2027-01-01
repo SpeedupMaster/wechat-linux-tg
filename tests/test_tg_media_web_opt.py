@@ -5,7 +5,6 @@ import asyncio
 import gzip
 import io
 import json
-import logging
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -83,30 +82,11 @@ class _CountingByteStream(httpx.AsyncByteStream):
 # ---------------------------------------------------------------------------
 
 
-def test_cards_font_cache_maxsize_and_voip_constants() -> None:
+def test_cards_font_cache_maxsize_and_notification_only_calls() -> None:
     assert cards_mod._load_font.cache_info().maxsize == 64
     assert not hasattr(calls_mod, "_reclaim_call_memory")
-    assert calls_mod.VOIP_KIND_AUDIO == 1
-    assert calls_mod.VOIP_KIND_VIDEO == 2
-    assert calls_mod.VOIP_KIND_VIDEO_SHM == 3
-
-
-@pytest.mark.asyncio
-async def test_calls_sync_mutual_contacts_logs_errors_instead_of_swallowing(caplog: pytest.LogCaptureFixture) -> None:
-    class _FailingRelay:
-        async def get_me(self) -> Any:
-            raise RuntimeError("relay rpc down")
-
-        async def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
-            raise RuntimeError("relay call failed")
-
-    core = SimpleNamespace(relay=_FailingRelay(), relay_ready=True, user=None, user_ready=False)
-    mgr = calls_mod.CallBridgeManager(core)  # type: ignore[arg-type]
-
-    with caplog.at_level(logging.DEBUG, logger="tg_bridge.calls"):
-        await mgr.sync_mutual_call_contacts()
-
-    assert any("Failed to sync mutual call contacts" in rec.getMessage() for rec in caplog.records)
+    assert not hasattr(calls_mod, "PyTgCallsP2PDriver")
+    assert not hasattr(calls_mod, "VOIP_KIND_AUDIO")
 
 
 # ---------------------------------------------------------------------------

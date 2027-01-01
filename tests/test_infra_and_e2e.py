@@ -63,8 +63,6 @@ def test_env_and_config_examples() -> None:
         "WECHAT_PROXY",
         "NOVNC_PORT",
         "WECHAT_HOSTNAME",
-        "WECHAT_V4L2_DEVICE",
-        "CALL_RELAY_ENABLED",
         "WECHAT_DAT_AES_KEY",
         "TZ",
         "WECHAT_DEB_URL",
@@ -101,7 +99,7 @@ def test_env_and_config_examples() -> None:
     assert cfg["bridge"]["mode"] == "groups"
     assert cfg["bridge"]["voice_stt_auto"] == "non_muted"
     assert cfg["bridge"]["auto_relogin"] is False
-    assert cfg["media"]["voip_video_quality"] == "360p"
+    assert "voip_video_quality" not in cfg["media"]
     assert cfg["media"]["native_voice_out"] is True
     assert cfg["logging"]["level"] == "INFO"
 
@@ -114,8 +112,8 @@ def test_env_and_config_examples() -> None:
     assert dcfg.jitter_min_ms < dcfg.jitter_max_ms
     assert dcfg.start_from_high_watermark is True
     assert len(dcfg.wait_backoff_s) >= 3
-    assert dcfg.voip_video_quality == "360p"
-    assert dcfg.voip_auto_orientation is True
+    assert not hasattr(dcfg, "voip_video_quality")
+    assert not hasattr(dcfg, "v4l2_device")
 
     bcfg = load_config(
         env={"TG_API_ID": "123", "TG_API_HASH": "hash", "TG_BOT_TOKEN": "1:tok"},
@@ -123,8 +121,8 @@ def test_env_and_config_examples() -> None:
         toml_path=REPO_ROOT / "config.example.toml",
     )
     assert not hasattr(bcfg, "article_proxy")
-    assert bcfg.call_relay_enabled is False
-    assert bcfg.call_ring_timeout_sec == 55
+    assert not hasattr(bcfg, "call_relay_enabled")
+    assert not hasattr(bcfg, "voip_video_quality")
     assert bcfg.tg_album_window_sec == pytest.approx(0.7)
     assert bcfg.auto_relogin is False
     assert bcfg.auto_relogin_delay_min_sec < bcfg.auto_relogin_delay_max_sec
@@ -179,22 +177,22 @@ def test_compose_topology_security_and_memory_budget() -> None:
     assert "wx_net" in compose_text
     assert "NET_ADMIN" in compose_text
     assert "/dev/net/tun:/dev/net/tun" in compose_text
-    assert "# - /dev/video0:/dev/video0" in compose_text
-    assert "\n      - /dev/video0:/dev/video0" not in compose_text
+    assert "/dev/video0" not in compose_text
+    assert "WECHAT_V4L2_DEVICE" not in compose_text
+    assert "CALL_RELAY_ENABLED" not in compose_text
     assert "LD_PRELOAD=" not in compose_text
     assert "proxychains" not in compose_text.lower()
 
-    # Volume mounts (host dirs for persistent data, named/tmpfs volumes for runtime IPC) & tg-bridge entrypoint
+    # Volume mounts (host dirs for persistent data, named volume for runtime IPC) & tg-bridge entrypoint
     assert "./wechat_home:/var/lib/wechat" in compose_text
     assert "./bridge_data:/app/data" in compose_text
     assert compose_text.count("wxbridge_run:/run/wxbridge") == 3
-    assert compose_text.count("wxbridge_shm:/run/wxbridge/shm") == 2
+    assert "wxbridge_shm" not in compose_text
     assert compose_text.count("./config.toml:/etc/wxbridge/config.toml:ro") == 2
     assert '["python", "-m", "tg_bridge"]' in compose_text
 
     # Multi-arch compose: must not hardcode a single platform so amd64 & arm64 hosts pull natively
     assert "platform: linux/amd64" not in compose_text
-    assert "CALL_RELAY_ENABLED: ${CALL_RELAY_ENABLED:-0}" in compose_text
 
     # Compose must not inject env defaults that shadow config.toml settings or removed ARTICLE_PROXY
     assert "ARTICLE_PROXY" not in compose_text
@@ -231,14 +229,14 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     df_lower = df_text.lower()
     stages = _split_dockerfile_stages(df_text)
 
-    assert len(stages) == 3, f"Expected 3-stage Dockerfile.wechat (ffmpeg-builder, venv-builder, runtime), got {len(stages)}"
-    ffmpeg_stage, venv_stage, runtime_stage = stages
-    ffmpeg_stage_lower = ffmpeg_stage.lower()
+    assert len(stages) == 3, f"Expected 3-stage Dockerfile.wechat (novnc-fetcher, venv-builder, runtime), got {len(stages)}"
+    novnc_stage, venv_stage, runtime_stage = stages
+    novnc_stage_lower = novnc_stage.lower()
     venv_stage_lower = venv_stage.lower()
     runtime_stage_lower = runtime_stage.lower()
 
     # Keep Debian 12 Bookworm ABI across all stages for official WeChat .deb compatibility
-    assert "from python:3.12-slim-bookworm as ffmpeg-builder" in ffmpeg_stage_lower
+    assert "from python:3.12-slim-bookworm as novnc-fetcher" in novnc_stage_lower
     assert "from python:3.12-slim-bookworm as venv-builder" in venv_stage_lower
     assert runtime_stage_lower.splitlines()[0].strip() == "from python:3.12-slim-bookworm"
     assert "--platform=linux/amd64" not in df_lower
@@ -251,36 +249,14 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     assert "hev-socks5-tunnel-linux-x86_64" in runtime_stage
     assert "hev-socks5-tunnel-linux-arm64" in runtime_stage
 
-    # Stage 1 (ffmpeg-builder): minimal purpose-built VoIP ffmpeg + standalone noVNC web assets
-    # Note: Debian `apt-get install --no-install-recommends gcc` omits `libc6-dev` (a Recommends),
-    # which causes `./configure` C compiler test to fail without explicit `libc6-dev`.
+    # Stage 1 (novnc-fetcher): standalone noVNC web assets only (no VoIP ffmpeg compile)
     for token in (
-        "libc6-dev",
-        "https://ffmpeg.org/releases/ffmpeg-",
-        "--enable-static",
-        "--disable-shared",
-        "--disable-everything",
-        "--disable-doc",
-        "--disable-network",
-        "--disable-ffplay",
-        "--disable-ffprobe",
-        "--disable-swresample",
-        "--disable-postproc",
-        "--enable-small",
-        "--enable-indev=xcbgrab,v4l2",
-        "--enable-outdev=v4l2",
-        "--enable-protocol=pipe,file",
-        "--enable-demuxer=rawvideo",
-        "--enable-muxer=rawvideo",
-        "--enable-decoder=rawvideo",
-        "--enable-encoder=rawvideo",
-        "--enable-filter=buffer,buffersink,scale,crop,pad,transpose,hflip,vflip,format,null",
-        "strip --strip-unneeded",
         "https://github.com/novnc/noVNC/archive/refs/tags/v",
         "/out/novnc/vnc.html",
     ):
-        assert token in ffmpeg_stage, f"Missing {token!r} in Dockerfile.wechat ffmpeg-builder stage"
-    assert "dpkg-deb" not in ffmpeg_stage_lower
+        assert token in novnc_stage, f"Missing {token!r} in Dockerfile.wechat novnc-fetcher stage"
+    assert "ffmpeg" not in novnc_stage_lower
+    assert "dpkg-deb" not in novnc_stage_lower
 
     # Stage 2 (venv-builder): uses image's Python 3.12 (never uv python install) with --no-cache,
     # installs websockify with --no-deps (zero numpy/OpenBLAS), strips ELF debug info, extracts
@@ -312,8 +288,7 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     # Stage 3 (runtime): copies artifacts cleanly, single apt+wechat+purge layer, official WeChat untouched
     for token in (
         "COPY --from=venv-builder /out/alsa-pulse/ /",
-        "COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg",
-        "COPY --from=ffmpeg-builder /out/novnc /usr/share/novnc",
+        "COPY --from=novnc-fetcher /out/novnc /usr/share/novnc",
         "COPY --from=venv-builder /opt/venv /opt/venv",
         "--mount=type=bind,from=venv-builder,source=/out/fonts-noto-cjk-shim.deb,target=/tmp/fonts-noto-cjk-shim.deb",
         "dpkg -i /tmp/fonts-noto-cjk-shim.deb",
@@ -361,8 +336,8 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     for pkg in required_runtime_packages:
         assert pkg in runtime_stage, f"Missing required runtime component {pkg!r} in Dockerfile.wechat"
 
-    # Build-time self-check covers noVNC, Pulse ALSA module, openbox, Xtigervnc, websockify,
-    # zstandard, ffmpeg devices + filtergraph smoke test, Atspi, SQLCipher 4, and WeChat ELF/dlopen stubs
+    # Build-time self-check covers noVNC, Pulse ALSA module, openbox, Xtigervnc,
+    # zstandard, Atspi, SQLCipher 4, and WeChat ELF/dlopen stubs
     for check_token in (
         "test -f /usr/share/novnc/vnc.html",
         "! ldd /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so | grep -q \"not found\"",
@@ -371,19 +346,13 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "! ldd /usr/bin/Xtigervnc | grep -q \"not found\"",
         "wechat_box.novnc",
         "zstandard.ZstdDecompressor()",
-        'grep -E "x11grab|xcbgrab"',
-        "grep -q v4l2",
-        "transpose=1,scale=32:32:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=32:32:(ow-iw)/2:(oh-ih)/2,crop=32:32,hflip,vflip",
-        "1536",
         "gi.require_version('Atspi', '2.0')",
         "PRAGMA cipher_version",
         "isaac64_self_test()",
         "verify_wechat_runtime_deps()",
     ):
         assert check_token in runtime_stage, f"Missing runtime self-check {check_token!r} in Dockerfile.wechat"
-    # Single-frame rawvideo stdin smoke test must NOT set `-fflags nobuffer` (which causes
-    # `avformat_find_stream_info` in FFmpeg 7.x to unref/discard the lone probe packet).
-    assert "'-fflags', 'nobuffer'" not in runtime_stage
+    assert "ffmpeg" not in runtime_stage_lower
 
     # Anti-bloat & zero-modification invariants on final runtime stage (strip comment lines first)
     runtime_non_comment = "\n".join(
@@ -542,7 +511,6 @@ def test_dockerfile_bridge_requirements() -> None:
         "uv pip install --no-cache --python /opt/venv/bin/python",
         "pilk",
         "telethon",
-        "py-tgcalls",
         "cryptg",
         "rlottie-python",
         "curl_cffi",
@@ -551,6 +519,9 @@ def test_dockerfile_bridge_requirements() -> None:
         'find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} +',
     ):
         assert token in builder_stage, f"Missing {token!r} in Dockerfile.bridge builder stage"
+    assert "py-tgcalls" not in df_text.lower()
+    assert "pytgcalls" not in df_text.lower()
+    assert "ntgcalls" not in df_text.lower()
 
     # Stage 3 (runtime): custom FFmpeg + fonts-wqy-microhei + live FFmpeg & C-ext self-checks
     for token in (

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import html as _html
 import logging
 import re
 import secrets
@@ -391,24 +390,6 @@ class ContactsWebController:
         moments_page_url = ""
 
         can_message = bool(relation != "non_contact" and not is_self)
-        relay_enabled = bool(getattr(self.core, "relay_enabled", True))
-        relay_ready = bool(getattr(self.core, "relay_ready", False))
-        call_eligible = bool(
-            relation != "non_contact"
-            and not is_self
-            and not is_oa
-            and wx_id not in _SYSTEM_IDS
-        )
-        can_call = bool(call_eligible and relay_enabled and relay_ready)
-        call_disabled = bool(call_eligible and not can_call)
-        call_disabled_reason = (
-            ""
-            if can_call
-            else ("未开启音视频通话" if not relay_enabled else "未登录辅助通话号")
-            if call_disabled
-            else ""
-        )
-        can_video_call = bool(can_call)
 
         avatar_url = f"{self.prefix}/contact/{quote(eid)}/avatar/{quote(wx_id, safe='')}?ticket={quote(ticket, safe='')}"
 
@@ -448,12 +429,6 @@ class ContactsWebController:
                 "canEditChatSettings": False,
                 "canEditPrivacy": False,
                 "canMessage": can_message,
-                "canCall": can_call,
-                "showCallButton": call_eligible,
-                "callDisabled": call_disabled,
-                "callDisabledReason": call_disabled_reason,
-                "canVideoCall": can_video_call,
-                "nativeVoipCall": relay_ready,
                 "canAddFriend": False,
                 "privacy": privacy_out,
                 "privacyVersion": "",
@@ -533,40 +508,6 @@ class ContactsWebController:
             msg = "正在打开 Telegram 会话…" if chat_url else "已创建 Telegram 会话，请在聊天列表中打开"
             return web.json_response(
                 {"ticket": ticket, "ok": True, "chatUrl": chat_url, "message": msg},
-                headers={"Cache-Control": "no-store"},
-            )
-
-        if action == "start_call":
-            call_type = "video" if str(payload.get("callType") or "voice").strip().lower() == "video" else "voice"
-            owner = int(self.core.store.owner or 0)
-            peer_name = str(payload.get("name") or "").strip() or self.core.contact_display_name(wx_id, fallback=wx_id)
-            calls_mgr = getattr(self.core, "calls", None)
-            if calls_mgr is None:
-                return web.json_response(
-                    {"error": "当前实例未启用音视频通话模块"},
-                    status=400,
-                    headers={"Cache-Control": "no-store"},
-                )
-            call_res = await calls_mgr.start_outbound_call(
-                thread_id=wx_id,
-                peer_name=peer_name,
-                media=call_type,
-                notify_chat_id=owner,
-            )
-            if not call_res.get("ok"):
-                err_txt = _html.unescape(re.sub(r"<[^>]+>", "", str(call_res.get("message") or "发起通话失败"))).strip()
-                return web.json_response(
-                    {"error": err_txt},
-                    status=400,
-                    headers={"Cache-Control": "no-store"},
-                )
-            return web.json_response(
-                {
-                    "ticket": ticket,
-                    "ok": True,
-                    "nativeVoip": True,
-                    "message": "正在呼叫你的 Telegram，请接听原生电话",
-                },
                 headers={"Cache-Control": "no-store"},
             )
 

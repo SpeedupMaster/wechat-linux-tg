@@ -688,7 +688,7 @@ async def test_channels_ui_recovery_skips_during_voip_logs_warning_and_protects_
         watcher=watcher,
         jitter=JitterConfig(enabled=False),
         switch_settle_sec=0.0,
-        voip_active_fn=lambda: True,
+        wechat_running_fn=lambda: False,
     )
 
     try:

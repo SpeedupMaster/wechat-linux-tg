@@ -124,21 +124,12 @@ class AtspiNode:
 
 @dataclass
 class VoipWindowSnapshot:
-    """Structured snapshot of an active or ringing WeChat 4.x VoIP window."""
+    """Structured read-only snapshot of an incoming WeChat 4.x call banner/window."""
 
-    state: str = "idle"  # idle | ringing_in | dialing_out | connected
+    state: str = "idle"  # idle | ringing_in
     media: str = "voice"  # voice | video
     is_group_call: bool = False
     peer_name: str = ""
-    duration_text: str = ""
-    window_bounds: tuple[int, int, int, int] = (0, 0, 1280, 800)
-    content_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
-    answer_button: AtspiNode | None = None
-    reject_button: AtspiNode | None = None
-    hangup_button: AtspiNode | None = None
-    mute_button: AtspiNode | None = None
-    camera_button: AtspiNode | None = None
-    switch_voice_button: AtspiNode | None = None
 
 
 def extract_group_title_count(raw_title: str | None) -> int | None:

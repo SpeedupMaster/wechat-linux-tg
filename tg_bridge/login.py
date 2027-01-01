@@ -23,7 +23,6 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 NUMPAD_PREFIX = "tglogin:"
-RELAY_NUMPAD_PREFIX = "tgrelay:"
 WX_AUTH_CALLBACK_PREFIX = "wxauth:"
 AUTO_RELOGIN_LAST_TS_KEY = "auto_relogin_last_ts"
 MAX_PAIRING_FAILURES = 10

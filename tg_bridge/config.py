@@ -111,10 +111,6 @@ class BridgeConfig:
     web_app_url: str = ""
     web_app_name: str = ""
     web_app_listen: str = "127.0.0.1:8780"
-    call_relay_enabled: bool = False
-    call_ring_timeout_sec: int = 55
-    voip_video_quality: str = "360p"
-    voip_auto_orientation: bool = True
     auto_relogin: bool = False
     auto_relogin_delay_min_sec: float = 45.0
     auto_relogin_delay_max_sec: float = 180.0
@@ -150,10 +146,6 @@ class BridgeConfig:
     @property
     def user_session_path(self) -> Path:
         return self.data_dir / "user"
-
-    @property
-    def relay_session_path(self) -> Path:
-        return self.data_dir / "relay"
 
     @property
     def transfer_part_size_bytes(self) -> int:
@@ -416,36 +408,6 @@ def load_config(
             ).strip()
             or "127.0.0.1:8780"
         ),
-        call_relay_enabled=merged_env.get("CALL_RELAY_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"),
-        call_ring_timeout_sec=int(
-            _get(
-                "CALL_RING_TIMEOUT_SEC",
-                _first_val(br_sec.get("call_ring_timeout_s"), br_sec.get("call_ring_timeout_sec")),
-                "55",
-            )
-        ),
-        voip_video_quality=(
-            _get(
-                "VOIP_VIDEO_QUALITY",
-                _first_val(
-                    media_sec.get("voip_video_quality"),
-                    br_sec.get("voip_video_quality"),
-                    wxb_sec.get("voip_video_quality"),
-                ),
-                "360p",
-            ).strip()
-            or "360p"
-        ),
-        voip_auto_orientation=_get(
-            "VOIP_VIDEO_AUTO_ORIENTATION",
-            _first_val(
-                media_sec.get("voip_video_auto_orientation"),
-                br_sec.get("voip_video_auto_orientation"),
-                wxb_sec.get("voip_video_auto_orientation"),
-            ),
-            "1",
-        ).lower()
-        in ("1", "true", "yes", "on"),
         auto_relogin=_get("AUTO_RELOGIN", br_sec.get("auto_relogin"), "0").lower()
         in ("1", "true", "yes", "on"),
         auto_relogin_delay_min_sec=float(

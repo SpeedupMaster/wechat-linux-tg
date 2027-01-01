@@ -671,11 +671,6 @@ async def test_server_status_unhealthy_503_orphan_sweeps_and_path_traversal_guar
         p.mkdir(parents=True)
         (p / "junk.bin").write_bytes(b"junk")
 
-    shm_dir = tmp_path / "shm"
-    shm_dir.mkdir()
-    orphan_shm = shm_dir / "voip_deadcall_1234.shm"
-    orphan_shm.write_bytes(b"orphan")
-
     token_file = tmp_path / "token"
     token_file.write_text("secret-tok", encoding="utf-8")
 
@@ -685,8 +680,6 @@ async def test_server_status_unhealthy_503_orphan_sweeps_and_path_traversal_guar
         wechat_pid=1234,
         is_wechat_running=True,
         virtual_mic_ready=True,
-        virtual_spk_ready=True,
-        virtual_cam_ready=False,
         vnc_listen="127.0.0.1:6080",
         proxy_mode="direct",
         uptime_sec=10.0,
@@ -720,10 +713,8 @@ async def test_server_status_unhealthy_503_orphan_sweeps_and_path_traversal_guar
 
     voip = VoipManager(
         atspi=fake_atspi,  # type: ignore[arg-type]
-        ui_queue=_FakeUI(),  # type: ignore[arg-type]
         watcher=fake_watcher,
         supervisor=fake_sup,
-        shm_dir=shm_dir,
     )
     server = WeChatdServer(
         token="secret-tok",
@@ -731,7 +722,6 @@ async def test_server_status_unhealthy_503_orphan_sweeps_and_path_traversal_guar
         ui_queue=_FakeUI(),  # type: ignore[arg-type]
         atspi=fake_atspi,  # type: ignore[arg-type]
         supervisor=fake_sup,
-        voip=voip,
         host="127.0.0.1",
         port=0,
         staging_dir=staging,
@@ -741,9 +731,8 @@ async def test_server_status_unhealthy_503_orphan_sweeps_and_path_traversal_guar
     await voip.start()
     await server.start()
     try:
-        # Orphan staging dirs & orphan SHM files were swept on startup
+        # Orphan staging dirs were swept on startup
         assert list(staging.iterdir()) == []
-        assert not orphan_shm.exists()
 
         base_url = f"http://127.0.0.1:{server.bound_port}"
         headers = {"Authorization": "Bearer secret-tok"}

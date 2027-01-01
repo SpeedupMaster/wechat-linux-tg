@@ -1131,23 +1131,11 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
         and not ctx.thread_id.endswith(("@chatroom", "@im.chatroom"))
         and not ctx.thread_id.startswith("gh_")
     )
-    media = "video" if str(call_info.get("media") or "") == "video" else "voice"
     peer = (
         _resolve_direct_call_peer_name(core, ctx)
         if is_direct_peer
         else (ctx.sender_name or core.contact_display_name(ctx.thread_id))
     )
-
-    dial_buttons: list[list[Any]] | None = None
-    if is_direct_peer and core.relay_ready:
-        cb = core.calls.register_dial_callback(
-            thread_id=ctx.thread_id,
-            peer_name=peer,
-            media=media,
-            topic_id=ctx.tg_topic,
-        )
-        btn_label = "📹 回拨视频" if media == "video" else "📞 回拨语音"
-        dial_buttons = [[Button.inline(btn_label, cb)]]
 
     if is_direct_peer:
         base_card_html = core.calls.render_call_record_card(
@@ -1164,33 +1152,21 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
         if ctx.quote and not ctx.quote_mapped:
             card_html = f"{format_quote_blockquote(ctx.quote)}{card_html}"
         silent = bool(ctx.send_kw.get("silent", False))
+        send_kw_u: dict[str, Any] = {"parse_mode": "html", "link_preview": False, "silent": silent}
+        if ctx.reply_to is not None:
+            send_kw_u["reply_to"] = ctx.reply_to
         sent_user: Any | None = None
-        inline_ok = False
-        if dial_buttons:
-            inline_ok, sent_user = await core._send_user_inline_card(
+        try:
+            sent_user = await core._send_as_user_guarded(
                 ctx.tg_chat,
-                card_png=None,
-                caption_html=card_html,
-                buttons=dial_buttons,
-                title="微信视频通话" if media == "video" else "微信语音通话",
-                reply_to=ctx.reply_to,
-                silent=silent,
+                lambda: core.user.send_message(ctx.tg_chat, card_html, **send_kw_u),
+                has_media=False,
+                html_text=card_html,
             )
-        if not inline_ok:
-            send_kw_u: dict[str, Any] = {"parse_mode": "html", "link_preview": False, "silent": silent}
-            if ctx.reply_to is not None:
-                send_kw_u["reply_to"] = ctx.reply_to
-            try:
-                sent_user = await core._send_as_user_guarded(
-                    ctx.tg_chat,
-                    lambda: core.user.send_message(ctx.tg_chat, card_html, **send_kw_u),
-                    has_media=False,
-                    html_text=card_html,
-                )
-            except Exception as exc:
-                log.debug("Could not send outgoing call record via user client (%s); falling back to bot", exc)
-                sent_user = None
-        if inline_ok or sent_user is not None:
+        except Exception as exc:
+            log.debug("Could not send outgoing call record via user client (%s); falling back to bot", exc)
+            sent_user = None
+        if sent_user is not None:
             core._record_user_card_msg(
                 sent_user,
                 tg_chat=ctx.tg_chat,
@@ -1220,8 +1196,6 @@ async def _handle_call(core: BridgeCore, ctx: InboundMessageContext) -> None:
             mentioned_me=ctx.mentioned_me,
         )
 
-    if dial_buttons:
-        ctx.send_kw["buttons"] = dial_buttons
     sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
     core._record_tg_msg(
         sent,

@@ -701,22 +701,23 @@ def test_english_ui_locators_for_payments_voip_exit_and_moments() -> None:
     )
     assert detect_exit_confirm_dialog(exit_dlg) is True
 
-    # 3. VoIP English boilerplate must NOT be mis-extracted as peer_name
+    # 3. Incoming English call boilerplate must NOT be mis-extracted as peer_name
     voip_root = AtspiNode(
         role="frame",
         name="Voice Call",
         bounds=(900, 8, 360, 520),
         children=[
             AtspiNode(role="push button", name="Minimize", bounds=(1180, 12, 24, 24)),
-            AtspiNode(role="push button", name="Mute", bounds=(950, 420, 56, 56)),
-            AtspiNode(role="push button", name="Speaker", bounds=(1050, 420, 56, 56)),
-            AtspiNode(role="push button", name="Hang Up", bounds=(1150, 420, 56, 56)),
-            AtspiNode(role="label", name="00:15", bounds=(1040, 350, 80, 24)),
+            AtspiNode(role="push button", name="Decline", bounds=(950, 420, 56, 56)),
+            AtspiNode(role="push button", name="Accept", bounds=(1150, 420, 56, 56)),
+            AtspiNode(role="label", name="Voice Call", bounds=(1040, 320, 100, 24)),
             AtspiNode(role="label", name="Alice", bounds=(1040, 260, 80, 28)),
+            AtspiNode(role="label", name="Incoming voice call", bounds=(1000, 290, 160, 24)),
         ],
     )
     snap = inspect_voip_window(voip_root)
-    assert snap.state == "connected"
+    assert snap.state == "ringing_in"
+    assert snap.media == "voice"
     assert snap.peer_name == "Alice"
 
     # 4. Moments nav restore button recognizes 'Weixin'

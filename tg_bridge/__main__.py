@@ -11,7 +11,6 @@ from typing import Any
 from telethon import TelegramClient, events
 from telethon.tl import types
 
-from .calls import CALL_CALLBACK_PREFIX
 from .client import WeChatdClient
 from .commands import UI_CALLBACK_PREFIX
 from .core import (
@@ -25,7 +24,7 @@ from .core import (
     load_config,
     parse_proxy_url,
 )
-from .login import NUMPAD_PREFIX, RELAY_NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
+from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .store import Store
 from .tgtransfer import download_file_fast
 from .utils.tg_helpers import extract_topic_and_reply
@@ -63,15 +62,6 @@ async def run_bridge(config: BridgeConfig) -> None:
         proxy=proxy,
         entity_cache_limit=1000,
     )
-    relay: TelegramClient | None = None
-    if config.call_relay_enabled:
-        relay = TelegramClient(
-            str(config.relay_session_path),
-            config.tg_api_id,
-            config.tg_api_hash,
-            proxy=proxy,
-            entity_cache_limit=1000,
-        )
 
     wechat = WeChatdClient(
         uds_path=config.wechatd_sock if not config.wechatd_url else None,
@@ -85,12 +75,6 @@ async def run_bridge(config: BridgeConfig) -> None:
     bot_me = await bot.get_me()
     await user.connect()
     user_authorized = bool(await user.is_user_authorized())
-    relay_authorized = False
-    if relay is not None:
-        await relay.connect()
-        relay_authorized = bool(await relay.is_user_authorized())
-    else:
-        log.info("TG relay call bridge disabled via CALL_RELAY_ENABLED=0; skipping relay session connect")
 
     core = BridgeCore(
         config=config,
@@ -98,9 +82,7 @@ async def run_bridge(config: BridgeConfig) -> None:
         wechat=wechat,
         bot=bot,
         user=user,
-        relay=relay,
         user_authorized=user_authorized,
-        relay_authorized=relay_authorized,
     )
 
     # Arm one-time security pairing code when no owner is bound yet
@@ -110,12 +92,6 @@ async def run_bridge(config: BridgeConfig) -> None:
         log.warning(
             "Telegram user session is not authorized yet. Send `/login tg` or `/login tg qr` to your bot in private chat."
         )
-
-    if relay_authorized:
-        try:
-            await core.calls.ensure_driver_ready()
-        except Exception as exc:
-            log.warning("Relay call driver warmup failed on startup: %s", exc)
 
     # Register scoped `/` command menus for private chat & groups/forums (best-effort)
     try:
@@ -177,42 +153,6 @@ async def run_bridge(config: BridgeConfig) -> None:
         finally:
             await _answer_callback(event, toast)
         await _deliver_login_callback_update(core.tg_login, event, text, buttons)
-
-    @bot.on(events.CallbackQuery(pattern=rf"^{RELAY_NUMPAD_PREFIX}"))
-    async def _on_relay_login_numpad(event: events.CallbackQuery.Event) -> None:
-        if not core.relay_enabled:
-            await _answer_callback(event, "⚠️ TG 小号通话已关闭（CALL_RELAY_ENABLED=0）", alert=True)
-            return
-        toast = ""
-        text: str | None = None
-        buttons: Any = None
-        try:
-            text, buttons = await core.relay_login.handle_callback(event.data, sender_id=event.sender_id)
-            if core.relay_login.session.stage == "done":
-                core.relay_authorized = True
-        except Exception as exc:
-            log.exception("Relay login numpad callback failed")
-            toast = f"⚠️ 辅助号登录失败：{str(exc)[:40]}"
-        finally:
-            await _answer_callback(event, toast)
-        await _deliver_login_callback_update(core.relay_login, event, text, buttons)
-
-    @bot.on(events.CallbackQuery(pattern=rf"^{CALL_CALLBACK_PREFIX}"))
-    async def _on_call_control(event: events.CallbackQuery.Event) -> None:
-        toast, alert = "", False
-        try:
-            res = await core.calls.handle_callback(
-                event.data,
-                sender_id=event.sender_id,
-                chat_id=int(event.chat_id),
-                msg_id=int(event.message_id),
-            )
-            toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
-        except Exception as exc:
-            log.exception("Call control callback failed")
-            toast, alert = f"⚠️ 通话控制失败：{str(exc)[:40]}", True
-        finally:
-            await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{PAY_CALLBACK_PREFIX}"))
     async def _on_pay_claim(event: events.CallbackQuery.Event) -> None:
@@ -400,19 +340,6 @@ async def run_bridge(config: BridgeConfig) -> None:
             sent = await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
             if core.tg_login.active:
                 core.tg_login.session.prompt_msg_id = getattr(sent, "id", None)
-            return
-
-        if event.is_private and core.relay_login.session.stage == "password" and raw_text and not raw_text.startswith("/"):
-            reply_text, buttons = await core.relay_login.handle_password_message(
-                raw_text,
-                sender_id=event.sender_id,
-                delete_message=event.delete,
-            )
-            if core.relay_login.session.stage == "done":
-                core.relay_authorized = True
-            sent = await bot.send_message(event.chat_id, reply_text, buttons=buttons, parse_mode="html")
-            if core.relay_login.active:
-                core.relay_login.session.prompt_msg_id = getattr(sent, "id", None)
             return
 
         if event.is_private and raw_text and not raw_text.startswith("/"):
@@ -616,9 +543,6 @@ async def run_bridge(config: BridgeConfig) -> None:
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         await wechat.close()
-        if relay is not None:
-            with contextlib.suppress(Exception):
-                await relay.disconnect()
         with contextlib.suppress(Exception):
             await user.disconnect()
         with contextlib.suppress(Exception):

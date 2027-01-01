@@ -28,7 +28,7 @@ from wechat_box.mem import maybe_trim_memory_async, schedule_trim_memory
 from wechat_box.process import ProcessSupervisor, SupervisorConfig
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
-from wechat_box.voip import VoipManager, resolve_effective_vnc_geometry, resolve_voip_shm_dir
+from wechat_box.voip import VoipManager
 from wechat_box.x11_input import (
     JitterConfig,
     LinuxX11Backend,
@@ -47,15 +47,10 @@ class WeChatBoxDaemon:
         self._stop_event = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[None]] = []
 
-        eff_geometry = resolve_effective_vnc_geometry(
-            config.vnc_geometry,
-            config.voip_video_quality,
-            auto_orientation=config.voip_auto_orientation,
-        )
         self.supervisor = ProcessSupervisor(
             SupervisorConfig(
                 display=config.display,
-                vnc_geometry=eff_geometry,
+                vnc_geometry=config.vnc_geometry,
                 vnc_depth=config.vnc_depth,
                 novnc_host=config.novnc_host,
                 novnc_port=config.novnc_port,
@@ -63,7 +58,6 @@ class WeChatBoxDaemon:
                 wechat_home=config.wechat_home,
                 wechat_proxy=config.wechat_proxy,
                 bypass_cidrs=config.bypass_cidrs,
-                v4l2_device=config.v4l2_device,
             )
         )
         self.atspi = LinuxAtspiBackend()
@@ -71,7 +65,7 @@ class WeChatBoxDaemon:
         self.x11 = LinuxX11Backend(
             display=config.display,
             jitter=self.jitter,
-            viewport=parse_geometry_viewport(eff_geometry),
+            viewport=parse_geometry_viewport(config.vnc_geometry),
         )
         self.audio_player = PulseAudioPlayer(
             sink_name=self.supervisor.config.pulse_sink_name,
@@ -106,17 +100,10 @@ class WeChatBoxDaemon:
         )
         self.voip = VoipManager(
             atspi=self.atspi,
-            ui_queue=self.ui_queue,
             watcher=self._watcher,
             supervisor=self.supervisor,
             poll_interval=config.voip_poll_interval,
-            video_quality=config.voip_video_quality,
-            auto_orientation=config.voip_auto_orientation,
-            uplink_fit=config.voip_uplink_fit,
-            uplink_orientation=config.voip_uplink_orientation,
-            shm_dir=resolve_voip_shm_dir(config.sock_path),
         )
-        self.ui_queue.set_voip_active_fn(lambda: self.voip.has_active_call)
 
         token = resolve_bearer_token(config)
         self.server = WeChatdServer(
@@ -125,7 +112,6 @@ class WeChatBoxDaemon:
             ui_queue=self.ui_queue,
             atspi=self.atspi,
             supervisor=self.supervisor,
-            voip=self.voip,
             sock_path=config.sock_path,
             host=config.tcp_host,
             port=config.tcp_port,
@@ -262,11 +248,6 @@ class WeChatBoxDaemon:
         last_unkeyed_sigs: dict[str, tuple[int, int]] = {}
 
         while not self._stop_event.is_set():
-            if self.voip.has_active_call:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=base_interval)
-                continue
-
             try:
                 pid = self.supervisor.wechat_pid
                 db_dir = await asyncio.to_thread(discover_db_storage_dir, self.config.wechat_home)
@@ -346,7 +327,7 @@ class WeChatBoxDaemon:
     async def _auth_poll_loop(self) -> None:
         last_signature: tuple[str, str, str, str] | None = None
         while not self._stop_event.is_set():
-            if not self.voip.has_active_call and self.ui_queue.queue_depth == 0:
+            if self.ui_queue.queue_depth == 0:
                 try:
                     running = self.supervisor.is_wechat_running
                     root = (
@@ -392,8 +373,6 @@ class WeChatBoxDaemon:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
             if self._stop_event.is_set():
                 break
-            if self.voip.has_active_call:
-                continue
             try:
                 if self._pool is not None and hasattr(self._pool, "shrink_memory"):
                     await asyncio.to_thread(self._pool.shrink_memory, idle_close_sec=300.0)
