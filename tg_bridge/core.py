@@ -62,6 +62,9 @@ from .utils.tg_helpers import (
     chunk_text_utf16 as _chunk_text_utf16,
 )
 from .utils.tg_helpers import (
+    is_basic_group_peer_error as _is_basic_group_peer_error,
+)
+from .utils.tg_helpers import (
     is_topic_deleted_error as _is_topic_deleted_error,
 )
 from .utils.tg_helpers import (
@@ -696,6 +699,26 @@ class BridgeCore(
                     reply_to=new_reply_to,
                     quote_mapped=quote_mapped,
                 )
+            elif tg_topic == 0 and _is_basic_group_peer_error(exc):
+                migrated_chat = await self._try_recover_migrated_basic_group(tg_chat)
+                if migrated_chat is not None and migrated_chat != tg_chat:
+                    log.info(
+                        "Recovered offline basic-group migration %s -> %s for %s; retrying delivery",
+                        tg_chat,
+                        migrated_chat,
+                        thread_id,
+                    )
+                    tg_chat = migrated_chat
+                    await self._deliver_single_message(
+                        data=data,
+                        thread_id=thread_id,
+                        tg_chat=tg_chat,
+                        tg_topic=tg_topic,
+                        reply_to=reply_to,
+                        quote_mapped=quote_mapped,
+                    )
+                else:
+                    raise
             else:
                 raise
 

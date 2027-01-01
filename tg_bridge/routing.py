@@ -45,6 +45,30 @@ def _unnamed_group_poll_interval(age_sec: float) -> float | None:
     return None
 
 
+def _build_create_forum_topic_request(forum_chat: int, *, title: str, icon_color: int) -> Any:
+    """Build Telethon CreateForumTopicRequest compatible with both 1.46+ (`messages.*`) and legacy (`channels.*`)."""
+    req_cls = getattr(functions.messages, "CreateForumTopicRequest", None)
+    if req_cls is not None:
+        return req_cls(peer=forum_chat, title=title, icon_color=icon_color)
+    return functions.channels.CreateForumTopicRequest(
+        channel=forum_chat,
+        title=title,
+        icon_color=icon_color,
+    )
+
+
+def _build_edit_forum_topic_request(chat_id: int, *, topic_id: int, title: str) -> Any:
+    """Build Telethon EditForumTopicRequest compatible with both 1.46+ (`messages.*`) and legacy (`channels.*`)."""
+    req_cls = getattr(functions.messages, "EditForumTopicRequest", None)
+    if req_cls is not None:
+        return req_cls(peer=chat_id, topic_id=topic_id, title=title)
+    return functions.channels.EditForumTopicRequest(
+        channel=chat_id,
+        topic_id=topic_id,
+        title=title,
+    )
+
+
 class RoutingMixin:
     """Routing, contact lookup, group/topic creation, avatar hashing, and `/sync` for `BridgeCore`."""
 
@@ -171,6 +195,39 @@ class RoutingMixin:
         log.info("Migrated upgraded Telegram group %s -> %s", old_chat, new_chat)
         return True
 
+    async def _try_recover_migrated_basic_group(self, tg_chat: int) -> int | None:
+        """Inspect a Basic Group ID for offline migration to a Supergroup (`Chat.migrated_to`) and migrate DB state."""
+        cid = int(tg_chat)
+        if cid >= 0 or str(cid).startswith("-100"):
+            return None
+        raw_cid = abs(cid)
+
+        clients: list[Any] = []
+        if self.user is not None and getattr(self, "user_ready", True):
+            clients.append(self.user)
+        if self.bot is not None:
+            clients.append(self.bot)
+
+        for client in clients:
+            ent: Any = None
+            getter = getattr(client, "get_entity", None)
+            if callable(getter):
+                with contextlib.suppress(Exception):
+                    ent = await getter(cid)
+            migrated_to = getattr(ent, "migrated_to", None) if ent is not None else None
+            if migrated_to is None and callable(client):
+                with contextlib.suppress(Exception):
+                    res = await client(functions.messages.GetChatsRequest(id=[raw_cid]))
+                    chats = getattr(res, "chats", None) or []
+                    if chats:
+                        migrated_to = getattr(chats[0], "migrated_to", None)
+            chan_id = getattr(migrated_to, "channel_id", None) if migrated_to is not None else None
+            if chan_id:
+                new_chat = int(f"-100{abs(int(chan_id))}")
+                self.handle_chat_migration(cid, new_chat)
+                return new_chat
+        return None
+
     def resolve_existing_target(self, thread_id: str, *, is_official_account: bool = False) -> tuple[int, int] | None:
         """Non-creating lookup of existing `(tg_chat, tg_topic)` binding for fallback notices."""
         is_oa = is_official_account or thread_id.startswith("gh_")
@@ -279,8 +336,8 @@ class RoutingMixin:
             return int(getattr(res, "id", getattr(res, "top_message", 1)))
 
         updates = await self.bot(
-            functions.channels.CreateForumTopicRequest(
-                channel=forum_chat,
+            _build_create_forum_topic_request(
+                forum_chat,
                 title=clean_title,
                 icon_color=icon_color,
             )
@@ -345,17 +402,28 @@ class RoutingMixin:
                         )
                     )
                     basic_chat = self._extract_created_chat(created_basic)
+                    missing_basic = list(getattr(created_basic, "missing_invitees", None) or [])
                     if basic_chat is not None and getattr(basic_chat, "id", None):
                         raw_cid = abs(int(basic_chat.id))
-                        chat_id = -raw_cid
-                        with contextlib.suppress(Exception):
-                            await self.user(
-                                functions.messages.EditChatAdminRequest(
-                                    chat_id=raw_cid,
-                                    user_id=bot_input,
-                                    is_admin=True,
-                                )
+                        if missing_basic:
+                            log.warning(
+                                "CreateChatRequest for %s left bot in missing_invitees (chat -%s); "
+                                "deleting unusable basic group and falling back to supergroup",
+                                thread_id,
+                                raw_cid,
                             )
+                            with contextlib.suppress(Exception):
+                                await self.user(functions.messages.DeleteChatRequest(chat_id=raw_cid))
+                        else:
+                            chat_id = -raw_cid
+                            with contextlib.suppress(Exception):
+                                await self.user(
+                                    functions.messages.EditChatAdminRequest(
+                                        chat_id=raw_cid,
+                                        user_id=bot_input,
+                                        is_admin=True,
+                                    )
+                                )
                 except Exception:
                     log.debug("CreateChatRequest failed for %s; falling back to supergroup", thread_id, exc_info=True)
 
@@ -368,8 +436,16 @@ class RoutingMixin:
                         )
                     )
                     channel = self._extract_created_chat(created)
+                    invited = await self.user(functions.channels.InviteToChannelRequest(channel=channel, users=[bot_input]))
+                    missing_channel = list(getattr(invited, "missing_invitees", None) or [])
+                    if missing_channel:
+                        with contextlib.suppress(Exception):
+                            await self.user(functions.channels.DeleteChannelRequest(channel=channel))
+                        raise RuntimeError(
+                            f"Failed to invite bridge bot into Telegram group for {thread_id} "
+                            f"(missing_invitees={len(missing_channel)}); check BotFather /setjoingroups."
+                        )
                     chat_id = int(f"-100{channel.id}")
-                    await self.user(functions.channels.InviteToChannelRequest(channel=channel, users=[bot_input]))
                     with contextlib.suppress(Exception):
                         await self.user(
                             functions.channels.EditAdminRequest(
@@ -551,8 +627,8 @@ class RoutingMixin:
                 await helper(chat_id, topic_id, clean_title)
                 return
             await self.bot(
-                functions.channels.EditForumTopicRequest(
-                    channel=chat_id,
+                _build_edit_forum_topic_request(
+                    chat_id,
                     topic_id=topic_id,
                     title=clean_title,
                 )

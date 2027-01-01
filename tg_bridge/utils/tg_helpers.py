@@ -317,6 +317,15 @@ def is_topic_deleted_error(exc: BaseException) -> bool:
     return isinstance(exc, RPCError) and getattr(exc, "code", 0) == 400 and "TOPIC" in msg and "DELETED" in msg
 
 
+def is_basic_group_peer_error(exc: BaseException) -> bool:
+    """Return True when Telegram rejects sending to a Basic Group peer (e.g. offline supergroup migration)."""
+    cls_name = type(exc).__name__
+    if cls_name in {"PeerIdInvalidError", "ChatWriteForbiddenError"}:
+        return True
+    msg = str(getattr(exc, "message", "") or str(exc) or "").upper()
+    return any(tok in msg for tok in ("PEER_ID_INVALID", "CHAT_WRITE_FORBIDDEN"))
+
+
 def is_safe_public_url(url: str) -> bool:
     """Block non-HTTP(S) schemes and private/loopback/link-local SSRF targets."""
     raw = (url or "").strip()
