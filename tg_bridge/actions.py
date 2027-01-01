@@ -966,9 +966,12 @@ class ActionsMixin:
                     )
             return
 
-        chat_id = self.store.chat_for_thread(thread_id)
-        if chat_id is None and topic_hit is not None and topic_hit[1] == 0:
+        if self.mode == "topics" and topic_hit is not None and topic_hit[1] == 0:
             chat_id = topic_hit[0]
+        else:
+            chat_id = self.store.chat_for_thread(thread_id)
+            if chat_id is None and topic_hit is not None and topic_hit[1] == 0:
+                chat_id = topic_hit[0]
         if chat_id is None:
             return
 

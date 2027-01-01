@@ -39,6 +39,8 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("screen", "实时截取 Linux 微信虚拟桌面 PNG 排障"),
     ("vnc", "查看 noVNC 本地 SSH 隧道安全访问命令"),
     ("mode", "查看或切换 groups / topics 路由模式"),
+    ("togroup", "topics 模式下将指定会话拆出为独立群组"),
+    ("totopic", "topics 模式下将独立群会话迁回话题"),
     ("sync", "批量同步所有已绑定会话的微信备注/群名与头像"),
     ("addsticker", "回复表情/图片收藏到专属 Telegram 贴纸包"),
     ("help", "查看完整命令帮助"),
@@ -57,6 +59,8 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("avatar", "重新拉取微信头像同步为当前独立群头像"),
     ("link", "绑定或交互式选择要绑定的微信会话"),
     ("unlink", "解除当前群或话题的微信绑定"),
+    ("togroup", "topics 模式下将当前或指定会话拆出为独立群组"),
+    ("totopic", "topics 模式下将当前或指定独立群迁回话题"),
     ("forum", "将当前开启话题的超级群设为默认 Topics 总群"),
     ("oaforum", "将当前话题超级群设为公众号 (gh_*) 聚合群"),
     ("help", "查看命令帮助"),
@@ -75,8 +79,10 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • /members [关键词] — 在微信群内列出群成员，点击复制 <code>@昵称</code>（别名 /at）
 
 <b>🔗 绑定、外观与特色</b>
-• /link [关键词|wxid] — 在群/话题内交互式点选或直接绑定微信会话
+• /link [关键词|wxid] — 在群/话题内交互式点选或直接绑定微信会话（topics 模式下在独立群内绑定会自动同步头像并关闭旧话题）
 • /unlink — 解除当前群组或话题绑定
+• /togroup [关键词|wxid] — topics 模式下按需将当前话题或指定会话自动创建为独立群组（关闭原话题保留历史）
+• /totopic [关键词|wxid] — topics 模式下将独立群会话迁回默认话题群（公众号回 oaforum）
 • /rename — 刷新当前群/话题标题为最新微信备注或群名（别名 /title）
 • /avatar — 刷新当前独立群的微信头像
 • /sync — 批量同步全部已绑定会话的标题与头像
@@ -253,6 +259,8 @@ class CommandRouter:
             "/oaforum": self._cmd_oaforum,
             "/link": self._cmd_link,
             "/unlink": self._cmd_unlink,
+            "/togroup": self._cmd_togroup,
+            "/totopic": self._cmd_totopic,
             "/recall": self._cmd_recall_private_hint,
             "/revoke": self._cmd_recall_private_hint,
             "/sync": self._cmd_sync,
@@ -313,6 +321,34 @@ class CommandRouter:
             bound_text = await self._bind_chat_or_topic(wxid=wxid, chat_id=target_chat, topic_id=target_topic)
             await self._edit_or_send(chat_id, msg_id, bound_text)
             return {"status": "linked", "toast": "✅ 绑定成功", "wxid": wxid}
+
+        if action == "togroup":
+            wxid = str(payload.get("wxid") or "").strip()
+            invoke_chat = int(payload.get("chat_id") or chat_id)
+            invoke_topic = int(payload.get("topic_id") or 0)
+            self._ui_tokens.pop(tok, None)
+            text, buttons, close_after = await self._execute_togroup(
+                wxid,
+                invoke_chat_id=invoke_chat,
+                invoke_topic_id=invoke_topic,
+            )
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)
+            if close_after is not None:
+                await self.core._close_forum_topic(close_after[0], close_after[1])
+            return {"status": "togroup", "toast": "✅ 已拆出独立群", "wxid": wxid}
+
+        if action == "totopic":
+            wxid = str(payload.get("wxid") or "").strip()
+            invoke_chat = int(payload.get("chat_id") or chat_id)
+            invoke_topic = int(payload.get("topic_id") or 0)
+            self._ui_tokens.pop(tok, None)
+            text, buttons = await self._execute_totopic(
+                wxid,
+                invoke_chat_id=invoke_chat,
+                invoke_topic_id=invoke_topic,
+            )
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)
+            return {"status": "totopic", "toast": "✅ 已迁回话题", "wxid": wxid}
 
         return {"status": "unknown", "toast": ""}
 
@@ -491,7 +527,9 @@ class CommandRouter:
 
         store = self.core.store
         threads_n = len(store.list_threads())
-        topics_n = len(store.list_all_topics())
+        all_topics = store.list_all_topics()
+        topic_groups_n = sum(1 for _w, _c, tid, _t, _ts in all_topics if tid == 0)
+        topics_n = len(all_topics) - topic_groups_n
         outbox_n = store.outbox_count()
         drop_stats = store.get_outbox_drop_stats()
         drop_line = ""
@@ -507,13 +545,18 @@ class CommandRouter:
             if (self.core.config.cf_account_id.strip() and self.core.config.cf_api_token.strip())
             else "未配置"
         )
+        bindings_line = (
+            f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code> | 独立群（topics）：<code>{topic_groups_n}</code>\n"
+            if (topic_groups_n > 0 or self.core.mode == "topics")
+            else f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
+        )
         text = (
             "📊 <b>wechat-linux-tg 状态</b>\n"
             f"{wx_block}\n"
             f"• 路由模式：<code>{self.core.mode}</code>\n"
             f"• TG 个人号：{tg_user_ok}\n"
             f"• Forum 群：<code>{store.forum_chat or '-'}</code> | OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
-            f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
+            f"{bindings_line}"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
             f"• 语音转文字 (CF Whisper)：<code>{stt_status}</code>\n"
             f"• Outbox 待重试：<code>{outbox_n}</code> | Cursor：<code>{store.get_wechatd_cursor()}</code>"
@@ -536,6 +579,10 @@ class CommandRouter:
 
     def _existing_destination(self, wxid: str) -> tuple[int, int] | None:
         store = self.core.store
+        if self.core.mode == "topics":
+            hit = store.topic_for_thread(wxid)
+            if hit and hit[1] == 0:
+                return hit
         is_oa = wxid.startswith("gh_")
         if is_oa and store.oa_forum_chat:
             hit = store.topic_for_thread(wxid)
@@ -1009,11 +1056,32 @@ class CommandRouter:
             topic_id=topic_id,
         )
 
+    async def _notify_and_close_old_topic(
+        self,
+        old_chat: int,
+        old_topic: int,
+        *,
+        wxid: str,
+        title: str,
+        new_chat: int,
+        jump_url: str | None,
+    ) -> None:
+        notice = (
+            f"📦 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已迁出至独立群组 "
+            f"<code>{new_chat}</code>，后续收发请在新群组进行（本话题已自动关闭以保留历史记录）。"
+        )
+        buttons = [[Button.url("↗️ 打开独立群组", jump_url)]] if jump_url else None
+        with contextlib.suppress(Exception):
+            await self._reply(old_chat, notice, topic_id=old_topic, buttons=buttons)
+        await self.core._close_forum_topic(old_chat, old_topic)
+
     async def _bind_chat_or_topic(self, *, wxid: str, chat_id: int, topic_id: int) -> str:
         c = self.core._contacts.get(wxid) or {}
         is_group = bool(c.get("is_group")) or wxid.endswith("@chatroom")
         title = self.core.format_chat_title(wxid, is_group=is_group) if is_group else self.core.contact_display_name(wxid)
         store = self.core.store
+        old_topic_to_close: tuple[int, int] | None = None
+        sync_standalone_avatar = False
         lock = self.core._acquire_route_lock(wxid)
         try:
             async with lock:
@@ -1047,16 +1115,39 @@ class CommandRouter:
                 if prev_thread and prev_thread != wxid:
                     self.core._discard_pending_unnamed_group(prev_thread)
                 if self.core.mode == "topics":
+                    existing_topic = store.topic_for_thread(wxid)
+                    if existing_topic is not None and existing_topic[1] > 0 and existing_topic[0] != chat_id:
+                        old_topic_to_close = existing_topic
                     store.link_topic_group(wxid, chat_id, stored_title)
+                    sync_standalone_avatar = True
                 else:
                     store.link(wxid, chat_id, stored_title)
                 self.core.on_binding_updated(wxid)
-                return (
+                reply_text = (
                     f"✅ 已将当前群组 (<code>{chat_id}</code>) 绑定到 "
                     f"<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)。"
                 )
         finally:
             self.core._release_route_lock(wxid, lock)
+
+        if sync_standalone_avatar:
+            with contextlib.suppress(Exception):
+                await self.core._sync_chat_avatar(chat_id, wxid, force=False)
+        if old_topic_to_close is not None:
+            jump_url = None
+            resolver = getattr(self.core, "resolve_chat_jump_url", None)
+            if callable(resolver):
+                with contextlib.suppress(Exception):
+                    jump_url = await resolver(chat_id, 0, wx_thread=wxid)
+            await self._notify_and_close_old_topic(
+                old_topic_to_close[0],
+                old_topic_to_close[1],
+                wxid=wxid,
+                title=title,
+                new_chat=chat_id,
+                jump_url=jump_url,
+            )
+        return reply_text
 
     async def _cmd_link(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:
@@ -1118,9 +1209,10 @@ class CommandRouter:
         if wx_thread:
             store.unlink_topic(wx_thread)
             self.core._discard_pending_unnamed_group(wx_thread)
+            kind_label = "话题" if topic_id > 0 else "独立群"
             return await self._reply(
                 chat_id,
-                f"✅ 已解除话题绑定：<code>{escape_html(wx_thread)}</code>",
+                f"✅ 已解除{kind_label}绑定：<code>{escape_html(wx_thread)}</code>",
                 topic_id=topic_id,
             )
         wx_thread = store.thread_for_chat(chat_id)
@@ -1133,6 +1225,375 @@ class CommandRouter:
                 topic_id=topic_id,
             )
         return await self._reply(chat_id, "当前群组/话题尚未绑定任何微信会话。", topic_id=topic_id)
+
+    async def _execute_togroup(
+        self,
+        wxid: str,
+        *,
+        invoke_chat_id: int,
+        invoke_topic_id: int = 0,
+    ) -> tuple[str, list[list[Any]] | None, tuple[int, int] | None]:
+        contact = self.core._contacts.get(wxid)
+        if contact is None:
+            refreshed = await self._load_searchable_contacts()
+            contact = next((c for c in refreshed if str(c.get("wxid") or "") == wxid), None)
+
+        is_group = bool(contact.get("is_group")) if contact else wxid.endswith("@chatroom")
+        name = self.core.contact_display_name(wxid, fallback=wxid)
+
+        try:
+            res = await self.core.promote_thread_to_standalone_group(
+                wxid,
+                is_group=is_group,
+                fallback_name=name,
+            )
+        except Exception as exc:
+            return f"❌ 拆出独立群组失败：<code>{escape_html(str(exc))}</code>", None, None
+
+        new_chat = int(res["tg_chat"])
+        title = str(res["title"] or name)
+        jump = res.get("jump_url")
+        buttons = [[Button.url("↗️ 打开独立群组", jump)]] if jump else None
+
+        if res.get("status") == "already_group":
+            return (
+                f"ℹ️ <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已绑定在独立群组 "
+                f"<code>{new_chat}</code> 中。",
+                buttons,
+                None,
+            )
+
+        with contextlib.suppress(Exception):
+            await self._reply(
+                new_chat,
+                f"📌 <b>已拆出为独立群组</b>（topics 模式按需绑定）\n"
+                f"• 会话：<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)\n"
+                "• 如需迁回话题总群，可在本群发送 <code>/totopic</code>。",
+            )
+
+        old_topic = res.get("old_topic")
+        close_after: tuple[int, int] | None = None
+        if old_topic is not None:
+            old_chat, old_tid = int(old_topic[0]), int(old_topic[1])
+            if invoke_chat_id == old_chat and invoke_topic_id == old_tid:
+                close_after = (old_chat, old_tid)
+                return (
+                    f"📦 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已拆出为独立群组 "
+                    f"<code>{new_chat}</code>，后续收发请在新群组进行（本话题将自动关闭以保留历史记录）。",
+                    buttons,
+                    close_after,
+                )
+            await self._notify_and_close_old_topic(
+                old_chat,
+                old_tid,
+                wxid=wxid,
+                title=title,
+                new_chat=new_chat,
+                jump_url=jump,
+            )
+
+        return (
+            f"✅ <b>已拆出独立群组</b>：{escape_html(title)} (<code>{escape_html(wxid)}</code>)\n"
+            f"绑定位置：独立群 <code>{new_chat}</code>",
+            buttons,
+            close_after,
+        )
+
+    async def _cmd_togroup(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        if self.core.mode != "topics":
+            return await self._reply(
+                chat_id,
+                "ℹ️ 当前为 <code>groups</code> 模式，所有会话默认已是独立群组；仅在 <code>topics</code> 模式下需要按需拆出独立群。",
+                topic_id=topic_id,
+            )
+
+        kw = arg.strip()
+        if not kw:
+            if not is_private and chat_id < 0:
+                thread_id = self.core.resolve_thread_for_tg(chat_id, topic_id)
+                if not thread_id:
+                    return await self._reply(
+                        chat_id,
+                        "当前群组/话题尚未绑定微信会话，发送 <code>/togroup 关键词</code> 或先 <code>/link</code> 绑定。",
+                        topic_id=topic_id,
+                    )
+                text, buttons, close_after = await self._execute_togroup(
+                    thread_id,
+                    invoke_chat_id=chat_id,
+                    invoke_topic_id=topic_id,
+                )
+                reply = await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+                if close_after is not None:
+                    await self.core._close_forum_topic(close_after[0], close_after[1])
+                return reply
+            return await self._reply(
+                chat_id,
+                "用法：<code>/togroup 关键词或wxid</code>（或在已绑定话题内直接发送 <code>/togroup</code> 拆出为独立群）",
+                topic_id=topic_id,
+            )
+
+        contacts = await self._load_searchable_contacts()
+        exact = next((c for c in contacts if str(c.get("wxid") or "").lower() == kw.lower()), None)
+        if exact is not None:
+            text, buttons, close_after = await self._execute_togroup(
+                str(exact["wxid"]),
+                invoke_chat_id=chat_id,
+                invoke_topic_id=topic_id,
+            )
+            reply = await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+            if close_after is not None:
+                await self.core._close_forum_topic(close_after[0], close_after[1])
+            return reply
+
+        matches = search_contacts_ranked(contacts, kw, limit=8)
+        if not matches:
+            if _looks_like_raw_wxid(kw):
+                text, buttons, close_after = await self._execute_togroup(
+                    kw,
+                    invoke_chat_id=chat_id,
+                    invoke_topic_id=topic_id,
+                )
+                reply = await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+                if close_after is not None:
+                    await self.core._close_forum_topic(close_after[0], close_after[1])
+                return reply
+            return await self._reply(
+                chat_id,
+                f"未找到匹配 <code>{escape_html(kw)}</code> 的联系人或群聊。",
+                topic_id=topic_id,
+            )
+
+        if len(matches) == 1:
+            text, buttons, close_after = await self._execute_togroup(
+                str(matches[0]["wxid"]),
+                invoke_chat_id=chat_id,
+                invoke_topic_id=topic_id,
+            )
+            reply = await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+            if close_after is not None:
+                await self.core._close_forum_topic(close_after[0], close_after[1])
+            return reply
+
+        rows: list[list[Any]] = []
+        for c in matches:
+            c_wxid = str(c.get("wxid") or "")
+            name = str(c.get("remark") or c.get("nickname") or c_wxid)
+            badge = _contact_badge(c)
+            dest = self._existing_destination(c_wxid)
+            suffix = "（已独立群）" if (dest is not None and dest[1] == 0) else ("（话题）" if dest else "")
+            cb = self._register_ui_token(
+                {"action": "togroup", "wxid": c_wxid, "chat_id": chat_id, "topic_id": topic_id}
+            )
+            rows.append([Button.inline(f"📦 {badge} {name[:24]}{suffix}", cb)])
+        rows.append([Button.inline("✖️ 取消", self._register_ui_token({"action": "cancel"}))])
+        return await self._reply(
+            chat_id,
+            f"🔍 找到 {len(matches)} 个匹配 <code>{escape_html(kw)}</code> 的会话，请点击要拆出为独立群的项：",
+            topic_id=topic_id,
+            buttons=rows,
+        )
+
+    async def _execute_totopic(
+        self,
+        wxid: str,
+        *,
+        invoke_chat_id: int,
+        invoke_topic_id: int = 0,
+    ) -> tuple[str, list[list[Any]] | None]:
+        contact = self.core._contacts.get(wxid)
+        if contact is None:
+            refreshed = await self._load_searchable_contacts()
+            contact = next((c for c in refreshed if str(c.get("wxid") or "") == wxid), None)
+
+        is_group = bool(contact.get("is_group")) if contact else wxid.endswith("@chatroom")
+        is_oa = bool(contact.get("is_official_account")) if contact else wxid.startswith("gh_")
+        name = self.core.contact_display_name(wxid, fallback=wxid)
+
+        try:
+            res = await self.core.demote_thread_to_topic(
+                wxid,
+                is_group=is_group,
+                is_official_account=is_oa,
+                fallback_name=name,
+            )
+        except Exception as exc:
+            return f"❌ 迁回话题失败：<code>{escape_html(str(exc))}</code>", None
+
+        t_chat = int(res["tg_chat"])
+        t_tid = int(res["tg_topic"])
+        title = str(res["title"] or name)
+        jump = res.get("jump_url")
+        buttons = [[Button.url("↗️ 打开话题", jump)]] if jump else None
+
+        if res.get("status") == "already_topic":
+            return (
+                f"ℹ️ <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已在话题 "
+                f"<code>{t_chat}:{t_tid}</code> 中。",
+                buttons,
+            )
+
+        with contextlib.suppress(Exception):
+            await self._reply(
+                t_chat,
+                f"📌 <b>已迁回话题</b>\n"
+                f"• 会话：<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)\n"
+                "• 如需再次拆出独立群，可在本话题发送 <code>/togroup</code>。",
+                topic_id=t_tid,
+            )
+
+        old_binding = res.get("old_binding")
+        if old_binding is not None:
+            old_chat, old_tid = int(old_binding[0]), int(old_binding[1])
+            if (old_chat, old_tid) != (invoke_chat_id, invoke_topic_id):
+                notice = (
+                    f"📦 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已迁回话题 "
+                    f"<code>{t_chat}:{t_tid}</code>，后续收发请前往对应话题进行。"
+                )
+                with contextlib.suppress(Exception):
+                    await self._reply(old_chat, notice, topic_id=old_tid, buttons=buttons)
+                if old_tid > 0:
+                    await self.core._close_forum_topic(old_chat, old_tid)
+
+        return (
+            f"✅ <b>已迁回话题</b>：{escape_html(title)} (<code>{escape_html(wxid)}</code>)\n"
+            f"绑定位置：话题 <code>{t_chat}:{t_tid}</code>",
+            buttons,
+        )
+
+    async def _cmd_totopic(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        if self.core.mode != "topics":
+            return await self._reply(
+                chat_id,
+                "ℹ️ 当前为 <code>groups</code> 模式，仅在 <code>topics</code> 模式下可将独立群迁回话题（切换请用 <code>/mode topics</code>）。",
+                topic_id=topic_id,
+            )
+
+        kw = arg.strip()
+        if not kw:
+            if not is_private and chat_id < 0:
+                if topic_id > 0:
+                    return await self._reply(chat_id, "ℹ️ 当前会话已经在话题内了。", topic_id=topic_id)
+                thread_id = self.core.resolve_thread_for_tg(chat_id, 0)
+                if not thread_id:
+                    return await self._reply(chat_id, "当前群组尚未绑定微信会话。", topic_id=0)
+                text, buttons = await self._execute_totopic(
+                    thread_id,
+                    invoke_chat_id=chat_id,
+                    invoke_topic_id=0,
+                )
+                return await self._reply(chat_id, text, topic_id=0, buttons=buttons)
+
+            # In private chat with no args, list currently standalone-bound topic groups for one-tap migration
+            standalone = self.core.store.list_topic_groups()
+            if not standalone:
+                return await self._reply(
+                    chat_id,
+                    "当前没有拆出为独立群的会话。可在话题内发 <code>/togroup</code> 或私聊发 <code>/togroup 关键词</code> 拆出。",
+                    topic_id=topic_id,
+                )
+            rows: list[list[Any]] = []
+            for wx_t, _tg_c, title, _ts in standalone[:8]:
+                c = self.core._contacts.get(wx_t) or {"wxid": wx_t, "nickname": title}
+                badge = _contact_badge(c)
+                disp = title or self.core.contact_display_name(wx_t)
+                cb = self._register_ui_token(
+                    {"action": "totopic", "wxid": wx_t, "chat_id": chat_id, "topic_id": topic_id}
+                )
+                rows.append([Button.inline(f"↩️ {badge} {disp[:26]}", cb)])
+            rows.append([Button.inline("✖️ 取消", self._register_ui_token({"action": "cancel"}))])
+            return await self._reply(
+                chat_id,
+                f"📂 当前有 {len(standalone)} 个独立群绑定会话，请点击要迁回话题的项：",
+                topic_id=topic_id,
+                buttons=rows,
+            )
+
+        # Match against standalone topic-groups first, then full contacts list
+        standalone = self.core.store.list_topic_groups()
+        standalone_contacts: list[dict[str, Any]] = []
+        for wx_t, _tg_c, title, _ts in standalone:
+            base = dict(self.core._contacts.get(wx_t) or {"wxid": wx_t, "nickname": title})
+            base.setdefault("wxid", wx_t)
+            if title and not base.get("remark") and not base.get("nickname"):
+                base["nickname"] = title
+            standalone_contacts.append(base)
+
+        exact = next((c for c in standalone_contacts if str(c.get("wxid") or "").lower() == kw.lower()), None)
+        if exact is not None:
+            text, buttons = await self._execute_totopic(
+                str(exact["wxid"]),
+                invoke_chat_id=chat_id,
+                invoke_topic_id=topic_id,
+            )
+            return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+
+        matches = search_contacts_ranked(standalone_contacts, kw, limit=8)
+        if not matches:
+            contacts = await self._load_searchable_contacts()
+            exact_all = next((c for c in contacts if str(c.get("wxid") or "").lower() == kw.lower()), None)
+            if exact_all is not None:
+                text, buttons = await self._execute_totopic(
+                    str(exact_all["wxid"]),
+                    invoke_chat_id=chat_id,
+                    invoke_topic_id=topic_id,
+                )
+                return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+            matches = search_contacts_ranked(contacts, kw, limit=8)
+
+        if not matches:
+            if _looks_like_raw_wxid(kw):
+                text, buttons = await self._execute_totopic(
+                    kw,
+                    invoke_chat_id=chat_id,
+                    invoke_topic_id=topic_id,
+                )
+                return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+            return await self._reply(
+                chat_id,
+                f"未找到匹配 <code>{escape_html(kw)}</code> 的会话。",
+                topic_id=topic_id,
+            )
+
+        if len(matches) == 1:
+            text, buttons = await self._execute_totopic(
+                str(matches[0]["wxid"]),
+                invoke_chat_id=chat_id,
+                invoke_topic_id=topic_id,
+            )
+            return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)
+
+        rows = []
+        for c in matches:
+            c_wxid = str(c.get("wxid") or "")
+            name = str(c.get("remark") or c.get("nickname") or c_wxid)
+            badge = _contact_badge(c)
+            cb = self._register_ui_token(
+                {"action": "totopic", "wxid": c_wxid, "chat_id": chat_id, "topic_id": topic_id}
+            )
+            rows.append([Button.inline(f"↩️ {badge} {name[:26]}", cb)])
+        rows.append([Button.inline("✖️ 取消", self._register_ui_token({"action": "cancel"}))])
+        return await self._reply(
+            chat_id,
+            f"🔍 找到 {len(matches)} 个匹配 <code>{escape_html(kw)}</code> 的会话，请点击要迁回话题的项：",
+            topic_id=topic_id,
+            buttons=rows,
+        )
 
     async def _cmd_sync(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         stats = await self.core.sync_bindings()

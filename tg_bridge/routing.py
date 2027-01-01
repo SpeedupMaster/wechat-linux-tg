@@ -64,15 +64,25 @@ def _build_create_forum_topic_request(forum_chat: int, *, title: str, icon_color
     )
 
 
-def _build_edit_forum_topic_request(chat_id: int, *, topic_id: int, title: str) -> Any:
+def _build_edit_forum_topic_request(
+    chat_id: int,
+    *,
+    topic_id: int,
+    title: str | None = None,
+    closed: bool | None = None,
+) -> Any:
     """Build Telethon EditForumTopicRequest compatible with both 1.46+ (`messages.*`) and legacy (`channels.*`)."""
+    kw: dict[str, Any] = {"topic_id": topic_id}
+    if title is not None:
+        kw["title"] = title
+    if closed is not None:
+        kw["closed"] = closed
     req_cls = getattr(functions.messages, "EditForumTopicRequest", None)
     if req_cls is not None:
-        return req_cls(peer=chat_id, topic_id=topic_id, title=title)
+        return req_cls(peer=chat_id, **kw)
     return functions.channels.EditForumTopicRequest(
         channel=chat_id,
-        topic_id=topic_id,
-        title=title,
+        **kw,
     )
 
 
@@ -240,6 +250,10 @@ class RoutingMixin:
 
     def resolve_existing_target(self, thread_id: str, *, is_official_account: bool = False) -> tuple[int, int] | None:
         """Non-creating lookup of existing `(tg_chat, tg_topic)` binding for fallback notices."""
+        if self.mode == "topics":
+            existing_standalone = self.store.topic_for_thread(thread_id)
+            if existing_standalone and existing_standalone[1] == 0:
+                return existing_standalone
         is_oa = is_official_account or thread_id.startswith("gh_")
         oa_forum = self.store.oa_forum_chat if self.config.oa_forum_enabled else None
         if is_oa and oa_forum:
@@ -376,6 +390,8 @@ class RoutingMixin:
         """Resolve `(tg_chat, tg_topic)` for a WeChat `thread_id`, creating group/topic as needed.
 
         Priority:
+        0. If `mode == "topics"` and an explicit standalone group `(tg_chat, 0)` exists in `topics` -> return it
+           (takes priority over both `forum_chat` and `oa_forum_chat`).
         1. If `is_official_account` and `oa_forum_enabled` and `oa_forum_chat` is configured -> topic in `oa_forum_chat`
            (EVEN WHEN `mode == "groups"`!).
         2. If `mode == "topics"` -> existing topic/standalone group in `topics`, or create topic in `forum_chat`.
@@ -386,6 +402,12 @@ class RoutingMixin:
             async with lock:
                 is_oa = is_official_account or thread_id.startswith("gh_")
                 title = self.format_chat_title(thread_id, is_group=is_group, fallback=fallback_name)
+
+                # 0. Explicit standalone group override in topics mode
+                if self.mode == "topics":
+                    existing_standalone = self.store.topic_for_thread(thread_id)
+                    if existing_standalone and existing_standalone[1] == 0:
+                        return existing_standalone
 
                 # 1. Official Account diversion to oa_forum_chat (active in BOTH groups & topics modes when enabled!)
                 oa_forum = self.store.oa_forum_chat if self.config.oa_forum_enabled else None
@@ -469,6 +491,148 @@ class RoutingMixin:
         if top_id:
             return int(top_id)
         raise RuntimeError(f"Could not determine created topic id in forum {forum_chat}")
+
+    async def _close_forum_topic(self, chat_id: int, topic_id: int) -> bool:
+        """Best-effort close a Telegram Forum Topic (preserves history while preventing accidental sends)."""
+        if int(topic_id) <= 0:
+            return False
+        helper = getattr(self.bot, "close_forum_topic", None)
+        if callable(helper):
+            try:
+                await helper(int(chat_id), int(topic_id))
+                return True
+            except Exception as exc:
+                log.debug("Failed to close forum topic %s:%s via helper: %s", chat_id, topic_id, exc)
+                return False
+        if not callable(self.bot):
+            return False
+        try:
+            await self.bot(
+                _build_edit_forum_topic_request(
+                    int(chat_id),
+                    topic_id=int(topic_id),
+                    closed=True,
+                )
+            )
+            return True
+        except Exception as exc:
+            log.debug("Failed to close forum topic %s:%s: %s", chat_id, topic_id, exc)
+            return False
+
+    async def promote_thread_to_standalone_group(
+        self,
+        thread_id: str,
+        *,
+        is_group: bool = False,
+        fallback_name: str = "",
+    ) -> dict[str, Any]:
+        """In `topics` mode, create a standalone Telegram group and bind `thread_id` to `(tg_chat, 0)`."""
+        clean_id = (thread_id or "").strip()
+        if not clean_id:
+            raise ValueError("thread_id is required")
+        lock = self._acquire_route_lock(clean_id)
+        try:
+            async with lock:
+                existing = self.store.topic_for_thread(clean_id)
+                forums = {c for c in (self.store.forum_chat, self.store.oa_forum_chat) if c is not None}
+                if existing is not None and existing[1] == 0 and existing[0] not in forums:
+                    jump = await self.resolve_chat_jump_url(existing[0], 0, wx_thread=clean_id)
+                    stored_title = self.store.topic_title(clean_id) or self.format_chat_title(
+                        clean_id,
+                        is_group=is_group,
+                        fallback=fallback_name,
+                    )
+                    return {
+                        "status": "already_group",
+                        "tg_chat": existing[0],
+                        "tg_topic": 0,
+                        "old_topic": None,
+                        "title": stored_title,
+                        "jump_url": jump,
+                    }
+
+                if self.user is None or not self.user_ready:
+                    raise RuntimeError(
+                        "自动创建独立群需要已登录 Telegram 个人号（请先私聊发送 /login tg），"
+                        "或者你也可以手动新建群组拉入机器人后在群内发送 /link 绑定。"
+                    )
+
+                old_topic = existing if (existing is not None and existing[1] > 0) else None
+                title = self.format_chat_title(clean_id, is_group=is_group, fallback=fallback_name)
+                chat_id = await self._create_bridge_group(clean_id, title)
+                self.store.link_topic_group(clean_id, chat_id, title)
+                self.on_binding_updated(clean_id)
+                if _is_unnamed_placeholder_title(clean_id, title):
+                    self._register_pending_unnamed_group(clean_id)
+                jump = await self.resolve_chat_jump_url(chat_id, 0, wx_thread=clean_id)
+                return {
+                    "status": "promoted",
+                    "tg_chat": chat_id,
+                    "tg_topic": 0,
+                    "old_topic": old_topic,
+                    "title": title,
+                    "jump_url": jump,
+                }
+        finally:
+            self._release_route_lock(clean_id, lock)
+
+    async def demote_thread_to_topic(
+        self,
+        thread_id: str,
+        *,
+        is_group: bool = False,
+        is_official_account: bool = False,
+        fallback_name: str = "",
+    ) -> dict[str, Any]:
+        """In `topics` mode, move `thread_id` (e.g. from a standalone group) back into a forum topic."""
+        clean_id = (thread_id or "").strip()
+        if not clean_id:
+            raise ValueError("thread_id is required")
+        lock = self._acquire_route_lock(clean_id)
+        try:
+            async with lock:
+                is_oa = is_official_account or clean_id.startswith("gh_")
+                oa_forum = self.store.oa_forum_chat if self.config.oa_forum_enabled else None
+                target_forum = oa_forum if (is_oa and oa_forum) else self.store.forum_chat
+                if not target_forum:
+                    raise RuntimeError("尚未配置默认话题总群，请先在目标话题超级群执行 /forum。")
+
+                existing = self.store.topic_for_thread(clean_id)
+                if existing is not None and existing[0] == target_forum and existing[1] > 0:
+                    jump = await self.resolve_chat_jump_url(existing[0], existing[1], wx_thread=clean_id)
+                    stored_title = self.store.topic_title(clean_id) or self.format_chat_title(
+                        clean_id,
+                        is_group=is_group,
+                        fallback=fallback_name,
+                    )
+                    return {
+                        "status": "already_topic",
+                        "tg_chat": existing[0],
+                        "tg_topic": existing[1],
+                        "old_binding": None,
+                        "title": stored_title,
+                        "jump_url": jump,
+                    }
+
+                old_binding = existing
+                title = self.format_chat_title(clean_id, is_group=is_group, fallback=fallback_name)
+                color = TOPIC_COLOR_OFFICIAL if is_oa else (TOPIC_COLOR_GROUP if is_group else TOPIC_COLOR_DIRECT)
+                new_tid = await self._create_forum_topic(target_forum, title, icon_color=color)
+                self.store.link_topic(clean_id, target_forum, new_tid, title)
+                self.on_binding_updated(clean_id)
+                if _is_unnamed_placeholder_title(clean_id, title):
+                    self._register_pending_unnamed_group(clean_id)
+                jump = await self.resolve_chat_jump_url(target_forum, new_tid, wx_thread=clean_id)
+                return {
+                    "status": "demoted",
+                    "tg_chat": target_forum,
+                    "tg_topic": new_tid,
+                    "old_binding": old_binding,
+                    "title": title,
+                    "jump_url": jump,
+                }
+        finally:
+            self._release_route_lock(clean_id, lock)
 
     async def _ensure_bot_identity(self) -> Any:
         if self._bot_entity is None:
