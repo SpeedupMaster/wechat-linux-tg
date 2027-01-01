@@ -31,9 +31,15 @@ def _load_inspect_atspi():
 
 
 def test_pyproject_metadata_and_tooling() -> None:
+    import tg_bridge
+    import wechat_box
+
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = data["project"]
     assert project["requires-python"] == ">=3.12"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", project["version"])
+    assert tg_bridge.__version__ == project["version"]
+    assert wechat_box.__version__ == project["version"]
 
     deps_joined = "\n".join(project["dependencies"])
     for pkg in ("aiohttp", "httpx[socks]", "telethon", "cryptography", "zstandard", "Pillow", "segno"):
@@ -637,11 +643,20 @@ def test_open_source_license_and_github_ghcr_workflow() -> None:
         "linux/amd64",
         "linux/arm64",
         "ubuntu-24.04-arm",
+        "provenance: false",
+        "sbom: false",
+        "type=semver,pattern={{version}}",
         "docker buildx imagetools create",
+        "Prune obsolete GHCR package versions",
         "uv run ruff check .",
         "uv run pytest -v",
     ):
         assert token in wf_text, f"Missing {token!r} in .github/workflows/image.yml"
+    # Keep only latest and semver version tags (no sha-* tags) and only amd64/arm64 platforms
+    assert "type=sha" not in wf_text
+    assert "linux/386" not in wf_text
+    assert "linux/arm/v7" not in wf_text
+    assert (REPO_ROOT / "CHANGELOG.md").is_file()
 
 
 def test_setup_script_migration_verifier() -> None:

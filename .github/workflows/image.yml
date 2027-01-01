@@ -83,9 +83,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image_name }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
             type=semver,pattern={{version}}
-            type=sha,prefix=sha-
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
@@ -101,6 +100,8 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
           labels: ${{ steps.meta.outputs.labels }}
           outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true,compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true', steps.repo.outputs.name) || '' }}
           cache-from: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }}
@@ -157,9 +158,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image_name }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
             type=semver,pattern={{version}}
-            type=sha,prefix=sha-
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
@@ -190,3 +190,86 @@ jobs:
         run: |
           first_tag="$(jq -r '.tags[0]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")"
           docker buildx imagetools inspect "${first_tag}"
+      - name: Prune obsolete GHCR package versions (keep only latest & semver release tags)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          sleep 3
+          owner_raw="${{ github.repository_owner }}"
+          owner="$(echo "${owner_raw}" | tr '[:upper:]' '[:lower:]')"
+          pkg="${{ matrix.image_name }}"
+          image="ghcr.io/${owner}/${pkg}"
+
+          owner_type="$(gh api "users/${owner_raw}" --jq '.type' 2>/dev/null || echo "User")"
+          if [ "${owner_type}" = "Organization" ]; then
+            api_base="orgs/${owner_raw}/packages/container/${pkg}/versions"
+          else
+            api_base="users/${owner_raw}/packages/container/${pkg}/versions"
+          fi
+
+          versions_json="$(gh api --paginate --slurp "${api_base}?per_page=100" | jq 'add // []')"
+          total_count="$(jq 'length' <<< "${versions_json}")"
+          echo "Found ${total_count} GHCR package version(s) for ${pkg}"
+
+          declare -A keep_digests=()
+          for digest_file in /tmp/digests/*; do
+            keep_digests["sha256:$(basename "${digest_file}")"]=1
+          done
+
+          mapfile -t published_tags < <(jq -r '.tags[]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")
+          for ptag in "${published_tags[@]}"; do
+            pdig="$(docker buildx imagetools inspect "${ptag}" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
+            if [ -n "${pdig}" ]; then
+              keep_digests["${pdig}"]=1
+            fi
+          done
+
+          mapfile -t kept_index_digests < <(
+            jq -r '
+              .[] | select(
+                (.metadata.container.tags // []) | any(. == "latest" or test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              ) | .name
+            ' <<< "${versions_json}"
+          )
+
+          if [ "${#kept_index_digests[@]}" -eq 0 ]; then
+            echo "Refusing to prune GHCR versions: no kept latest/semver tag found!" >&2
+            exit 1
+          fi
+
+          for idx_digest in "${kept_index_digests[@]}"; do
+            keep_digests["${idx_digest}"]=1
+            raw_manifest="$(docker buildx imagetools inspect --raw "${image}@${idx_digest}" 2>/dev/null || true)"
+            if [ -n "${raw_manifest}" ]; then
+              mapfile -t child_digests < <(jq -r '.manifests[]?.digest // empty' <<< "${raw_manifest}" 2>/dev/null || true)
+              for cd in "${child_digests[@]}"; do
+                if [ -n "${cd}" ]; then
+                  keep_digests["${cd}"]=1
+                fi
+              done
+            fi
+          done
+
+          echo "Protecting ${#keep_digests[@]} digest(s) (latest + semver indexes and their amd64/arm64 child manifests)"
+
+          deleted=0
+          while IFS=$'\t' read -r vid vdigest vtags; do
+            [ -n "${vid}" ] || continue
+            if [ -n "${keep_digests[${vdigest}]:-}" ]; then
+              echo "KEEP   id=${vid} digest=${vdigest} tags=${vtags}"
+              continue
+            fi
+            echo "DELETE id=${vid} digest=${vdigest} tags=${vtags}"
+            if gh api -X DELETE "${api_base}/${vid}" >/dev/null 2>&1; then
+              deleted=$((deleted + 1))
+            else
+              echo "WARN   Could not delete version id=${vid} (${vdigest})" >&2
+            fi
+          done < <(
+            jq -r '
+              .[] | [(.id | tostring), .name, ((.metadata.container.tags // []) | join(","))] | @tsv
+            ' <<< "${versions_json}"
+          )
+          echo "Pruned ${deleted} obsolete GHCR package version(s) for ${pkg}"
