@@ -310,8 +310,160 @@ def find_moments_clickable_by_labels(
     return None
 
 
+def find_moment_channels_card(
+    root: AtspiNode | None,
+    *,
+    author_name: str = "",
+    post_text: str = "",
+    channels_author: str = "",
+    channels_title: str = "",
+) -> tuple[AtspiNode | None, tuple[int, int] | None, tuple[int, int, int, int] | None]:
+    """Locate a WeChat Channels (`视频号`) card inside the Moments (`朋友圈`) window.
+
+    Returns `(matched_node, click_coords, viewport_bounds)`.
+    """
+    mwin = find_moments_window(root)
+    if mwin is None:
+        return None, None, None
+
+    if mwin.has_bounds:
+        vp = (mwin.x, mwin.y + 64, mwin.right, mwin.bottom)
+    else:
+        vp = (0, 64, 1280, 1000)
+
+    def _clean_hint(s: str) -> str:
+        collapsed = " ".join((s or "").split()).strip().lower()
+        return collapsed
+
+    ch_title_l = _clean_hint(channels_title)
+    ch_author_l = _clean_hint(channels_author)
+    post_text_l = _clean_hint(post_text)
+    author_l = _clean_hint(author_name)
+
+    def _token_hits(haystack: str, needle: str) -> bool:
+        if not haystack or not needle:
+            return False
+        if needle in haystack:
+            return True
+        if len(needle) > 12 and needle[:12] in haystack:
+            return True
+        return False
+
+    def _node_aggregate_text(n: AtspiNode) -> str:
+        parts: list[str] = []
+        for sub in n.iter_descendants():
+            if not sub.is_visible:
+                continue
+            dt = (sub.display_text or "").strip()
+            if dt:
+                parts.append(dt)
+            if len(parts) >= 24:
+                break
+        return " ".join(parts).lower()
+
+    scored: list[tuple[int, int, AtspiNode]] = []
+    for node in mwin.iter_descendants():
+        if node is mwin or not node.is_visible or not node.has_bounds:
+            continue
+        if node.role in {"frame", "window", "dialog", "application", "scroll bar", "menu bar", "title bar"}:
+            continue
+        if node.bottom <= vp[1] + 24 or node.y >= vp[3] - 12:
+            continue
+        if node.width < 80 or node.height < 64:
+            continue
+        # Skip the entire timeline container list itself
+        if node.role in {"list", "scroll pane", "table", "tree"}:
+            continue
+
+        agg = _node_aggregate_text(node)
+        if not agg:
+            continue
+
+        score = 0
+        matched_identity = False
+        if _token_hits(agg, ch_title_l):
+            score += 110
+            matched_identity = True
+        if _token_hits(agg, ch_author_l):
+            score += 80
+            matched_identity = True
+        if _token_hits(agg, post_text_l):
+            score += 65
+            matched_identity = True
+        has_author = _token_hits(agg, author_l)
+        has_ch_marker = ("视频号" in agg) or ("channels" in agg)
+        if has_author:
+            score += 40
+        if has_ch_marker:
+            score += 35
+        if has_author and has_ch_marker:
+            matched_identity = True
+        if not matched_identity:
+            continue
+
+        # Prefer focused media cards over full-width outer wrappers when scores tie
+        if node.role in {"list item", "panel", "push button", "button", "image", "icon"}:
+            score += 10
+        area = node.width * node.height
+        scored.append((score, -area, node))
+
+    if not scored:
+        return None, None, vp
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_node = scored[0][2]
+
+    # If the best match is a full-width Moments post row, look for a dedicated media card child inside it
+    click_node = best_node
+    if best_node.width >= 300:
+        card_children: list[tuple[int, AtspiNode]] = []
+        for sub in best_node.iter_descendants():
+            if sub is best_node or not sub.is_visible or not sub.has_bounds:
+                continue
+            if sub.width < 80 or sub.height < 80:
+                continue
+            if sub.width >= best_node.width - 16 and sub.height >= best_node.height - 16:
+                continue
+            vis_top = max(sub.y, vp[1])
+            vis_bot = min(sub.bottom, vp[3])
+            if (vis_bot - vis_top) < 40:
+                continue
+            sub_txt = _node_aggregate_text(sub)
+            c_score = 20
+            if _token_hits(sub_txt, ch_title_l):
+                c_score += 80
+            if _token_hits(sub_txt, ch_author_l):
+                c_score += 60
+            if "视频号" in sub_txt or "channels" in sub_txt:
+                c_score += 40
+            if sub.role in {"panel", "push button", "button", "image", "icon"}:
+                c_score += 15
+            card_children.append((c_score, sub))
+        if card_children:
+            card_children.sort(key=lambda item: item[0], reverse=True)
+            click_node = card_children[0][1]
+
+    vis_top = max(click_node.y, vp[1] + 4)
+    vis_bot = min(click_node.bottom, vp[3] - 4)
+    vis_left = max(click_node.x, vp[0] + 4)
+    vis_right = min(click_node.right, vp[2] - 4)
+    if vis_bot <= vis_top or vis_right <= vis_left:
+        return None, None, vp
+
+    if click_node is best_node and click_node.width >= 320:
+        # Full-width Moments row without separate media child: target the left-aligned video card cover
+        cx = min(vis_right - 24, max(vis_left + 72, click_node.x + max(96, min(200, int(click_node.width * 0.34)))))
+        cy = vis_top + max(24, int((vis_bot - vis_top) * 0.56))
+    else:
+        cx = (vis_left + vis_right) // 2
+        cy = (vis_top + vis_bot) // 2
+
+    return click_node, (cx, cy), vp
+
+
 __all__ = [
     "find_chats_nav_button",
+    "find_moment_channels_card",
     "find_moments_camera_button",
     "find_moments_clickable_by_labels",
     "find_moments_composer_input",

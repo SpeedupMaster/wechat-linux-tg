@@ -92,6 +92,7 @@ from wechat_box.ui.locators_chat import (
 )
 from wechat_box.ui.locators_moments import (
     find_chats_nav_button,
+    find_moment_channels_card,
     find_moments_camera_button,
     find_moments_clickable_by_labels,
     find_moments_composer_input,
@@ -4890,6 +4891,383 @@ class UIQueue:
                 await self._close_channels_viewer_windows(before_wins)
             if callable(suppress_fn):
                 suppress_fn(clean_tid, duration_sec=8.0)
+            await self._park_cursor_if_voip_active()
+
+    async def recover_moment_channels_decode_key(
+        self,
+        moment_id: str,
+        *,
+        meta: dict[str, Any] | None = None,
+        scan_fn: Callable[..., Any],
+        timeout_sec: float = 22.0,
+        poll_interval_sec: float = 0.35,
+        skip_initial_scan: bool = False,
+    ) -> Any:
+        """Zero-injection UI fallback: open Moments, click the target Channels card, scan `/proc`, and close viewer."""
+
+        def _invoke_scan(
+            include_primary: bool,
+            *,
+            max_duration_sec: float | None = None,
+            abort_on_urgent: bool = False,
+            post_click: bool = False,
+        ) -> Any:
+            abort_fn = (lambda: self._urgent_waiters > 0) if abort_on_urgent else None
+            try:
+                return scan_fn(
+                    include_primary_wechat=include_primary,
+                    max_duration_sec=max_duration_sec,
+                    should_abort=abort_fn,
+                    post_click=post_click,
+                )
+            except TypeError:
+                try:
+                    return scan_fn(
+                        include_primary_wechat=include_primary,
+                        max_duration_sec=max_duration_sec,
+                        should_abort=abort_fn,
+                    )
+                except TypeError:
+                    return scan_fn()
+
+        if not skip_initial_scan:
+            found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=2.5)
+            if found:
+                return found
+
+        clean_mid = str(moment_id or "").strip()
+        if not self._wechat_running_fn() or self._voip_active_fn():
+            logger.info(
+                "Skipping Moments Channels UI decode_key recovery for %s: wechat_running=%s voip_active=%s",
+                clean_mid,
+                self._wechat_running_fn(),
+                self._voip_active_fn(),
+            )
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
+        if await self._get_active_voip_bounds() is not None:
+            logger.info("Skipping Moments Channels UI decode_key recovery for %s: VoIP window active", clean_mid)
+            return await asyncio.to_thread(_invoke_scan, True, max_duration_sec=5.0)
+
+        enqueued_at = time.monotonic()
+        found = await self._recover_moment_channels_decode_key_locked(
+            clean_mid,
+            meta=meta or {},
+            scan_fn=scan_fn,
+            timeout_sec=max(0.2, float(timeout_sec)),
+            poll_interval_sec=max(0.05, float(poll_interval_sec)),
+            enqueued_at=enqueued_at,
+        )
+        if found:
+            return found
+
+        found = await asyncio.to_thread(_invoke_scan, True, max_duration_sec=6.0, post_click=True)
+        if found:
+            logger.info(
+                "Moments Channels post-unlock primary scan recovered key for %s (stats=%s)",
+                clean_mid,
+                getattr(scan_fn, "last_stats", None),
+            )
+        else:
+            logger.warning(
+                "Moments Channels post-unlock primary scan finished without decode_key for %s (stats=%s)",
+                clean_mid,
+                getattr(scan_fn, "last_stats", None),
+            )
+        return found
+
+    @serialized_ui_op
+    async def _recover_moment_channels_decode_key_locked(
+        self,
+        clean_mid: str,
+        *,
+        meta: dict[str, Any],
+        scan_fn: Callable[..., Any],
+        timeout_sec: float,
+        poll_interval_sec: float,
+        enqueued_at: float,
+    ) -> Any:
+        def _invoke_scan(
+            include_primary: bool,
+            *,
+            max_duration_sec: float | None = None,
+            abort_on_urgent: bool = False,
+            post_click: bool = False,
+        ) -> Any:
+            abort_fn = (lambda: self._urgent_waiters > 0) if abort_on_urgent else None
+            try:
+                return scan_fn(
+                    include_primary_wechat=include_primary,
+                    max_duration_sec=max_duration_sec,
+                    should_abort=abort_fn,
+                    post_click=post_click,
+                )
+            except TypeError:
+                try:
+                    return scan_fn(
+                        include_primary_wechat=include_primary,
+                        max_duration_sec=max_duration_sec,
+                        should_abort=abort_fn,
+                    )
+                except TypeError:
+                    return scan_fn()
+
+        if (time.monotonic() - enqueued_at) >= 0.25:
+            found = await asyncio.to_thread(_invoke_scan, False, max_duration_sec=1.5)
+            if found:
+                return found
+
+        if not self._wechat_running_fn() or self._voip_active_fn():
+            return None
+        if await self._get_active_voip_bounds() is not None:
+            return None
+
+        root_check = await self._get_root()
+        if root_check is None:
+            return None
+        self._guard_no_exit_confirm(root_check)
+        if detect_login_state(root_check, self._wechat_running_fn()) != "online":
+            return None
+
+        author_name = str(meta.get("author_name") or "").strip()
+        post_text = str(meta.get("post_text") or "").strip()
+        channels_author = str(meta.get("channels_author") or "").strip()
+        channels_title = str(meta.get("title") or "").strip()
+
+        def _is_wrong_popup(title: str) -> bool:
+            tl = (title or "").strip().lower()
+            if not tl or "视频号" in tl or "channels" in tl or "朋友圈" in tl or "moments" in tl:
+                return False
+            return any(
+                tok in tl
+                for tok in (
+                    "聊天记录",
+                    "chat history",
+                    "图片查看",
+                    "image viewer",
+                    "photo viewer",
+                    "图片预览",
+                )
+            )
+
+        before_wins = await self._list_visible_x11_windows()
+        initial_helper_pids = set((getattr(scan_fn, "last_stats", None) or {}).get("pids") or ())
+        clicked_card = False
+        opened_moments = False
+        try:
+            root = await self._open_moments_window()
+            opened_moments = True
+            self._guard_no_exit_confirm(root)
+            after_open_wins = await self._list_visible_x11_windows()
+            # Keep Moments window in `before_wins` so `_close_channels_viewer_windows` only closes Channels popups
+            for wid, win_info in after_open_wins.items():
+                title_l = str(win_info[0] if isinstance(win_info, tuple) and win_info else "").strip().lower()
+                if "朋友圈" in title_l or "moments" in title_l:
+                    before_wins[wid] = win_info
+
+            card_node, coords, mwin_vp = find_moment_channels_card(
+                root,
+                author_name=author_name,
+                post_text=post_text,
+                channels_author=channels_author,
+                channels_title=channels_title,
+            )
+
+            # Scroll down through the Moments feed if the target Channels post isn't in the initial viewport
+            scroll_steps = 0
+            while coords is None and scroll_steps < 6:
+                if self._urgent_waiters > 0:
+                    return None
+                mwin = find_moments_window(root)
+                if mwin is None or not mwin.has_bounds:
+                    break
+                scroll_pt = await self._resolve_safe_node_or_point_coords(None, mwin.center)
+                if scroll_pt is None:
+                    break
+                await self._x11.click(scroll_pt[0], scroll_pt[1], button=5, clicks=6)
+                scroll_steps += 1
+                if self._switch_settle_sec > 0:
+                    await self._settle(min(0.22, max(0.08, self._switch_settle_sec)))
+                next_root = await self._get_root()
+                if next_root is None:
+                    break
+                self._guard_no_exit_confirm(next_root)
+                root = next_root
+                card_node, coords, mwin_vp = find_moment_channels_card(
+                    root,
+                    author_name=author_name,
+                    post_text=post_text,
+                    channels_author=channels_author,
+                    channels_title=channels_title,
+                )
+
+            # If still not found (e.g. Moments was previously scrolled far down), jump to Home and scan from top
+            if coords is None and self._urgent_waiters == 0:
+                await self._x11.key_press("Home")
+                if self._switch_settle_sec > 0:
+                    await self._settle(min(0.25, max(0.08, self._switch_settle_sec)))
+                home_root = await self._get_root()
+                if home_root is not None:
+                    self._guard_no_exit_confirm(home_root)
+                    root = home_root
+                    card_node, coords, mwin_vp = find_moment_channels_card(
+                        root,
+                        author_name=author_name,
+                        post_text=post_text,
+                        channels_author=channels_author,
+                        channels_title=channels_title,
+                    )
+                    top_scrolls = 0
+                    while coords is None and top_scrolls < 3 and self._urgent_waiters == 0:
+                        mwin = find_moments_window(root)
+                        if mwin is None or not mwin.has_bounds:
+                            break
+                        scroll_pt = await self._resolve_safe_node_or_point_coords(None, mwin.center)
+                        if scroll_pt is None:
+                            break
+                        await self._x11.click(scroll_pt[0], scroll_pt[1], button=5, clicks=6)
+                        top_scrolls += 1
+                        if self._switch_settle_sec > 0:
+                            await self._settle(min(0.22, max(0.08, self._switch_settle_sec)))
+                        next_root = await self._get_root()
+                        if next_root is None:
+                            break
+                        self._guard_no_exit_confirm(next_root)
+                        root = next_root
+                        card_node, coords, mwin_vp = find_moment_channels_card(
+                            root,
+                            author_name=author_name,
+                            post_text=post_text,
+                            channels_author=channels_author,
+                            channels_title=channels_title,
+                        )
+
+            if coords is None:
+                logger.warning(
+                    "Moments Channels UI decode_key locate failed for %s (author=%r, ch_author=%r, title=%r)",
+                    clean_mid,
+                    author_name,
+                    channels_author,
+                    channels_title[:40],
+                )
+                return None
+
+            narrow_node = (
+                card_node
+                if (card_node is not None and card_node.has_bounds and card_node.width < 320)
+                else None
+            )
+            coords = await self._resolve_safe_node_or_point_coords(narrow_node, coords)
+            if coords is None:
+                return None
+
+            clicked_card = True
+            await self._x11.click(coords[0], coords[1], button=1)
+            click_t0 = time.monotonic()
+            deadline = click_t0 + timeout_sec
+            max_deadline = click_t0 + max(timeout_sec, 24.0 if timeout_sec >= 12.0 else 11.5)
+            no_viewer_cutoff = 3.0 if (timeout_sec >= 4.0 and self._switch_settle_sec > 0) else None
+            if self._switch_settle_sec > 0:
+                await self._settle(min(0.45, max(0.18, self._switch_settle_sec * 2.0)))
+
+            tried_offset_click = False
+            offset_clicked_at: float | None = None
+            viewer_opened_at: float | None = None
+            close_fn = getattr(self._x11, "close_window", None)
+            vp_top = mwin_vp[1] if mwin_vp else 64
+
+            while True:
+                cur_wins = await self._list_visible_x11_windows()
+                new_wids = [wid for wid in cur_wins if wid not in before_wins]
+                if new_wids:
+                    new_titles = [
+                        str(cur_wins[wid][0] if isinstance(cur_wins[wid], tuple) and cur_wins[wid] else "").strip()
+                        for wid in new_wids
+                    ]
+                    if all(_is_wrong_popup(t) for t in new_titles):
+                        if callable(close_fn):
+                            for wid in new_wids:
+                                with contextlib.suppress(Exception):
+                                    await close_fn(wid)
+                        break
+                    if viewer_opened_at is None:
+                        viewer_opened_at = time.monotonic()
+                        if timeout_sec >= 4.0:
+                            deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
+
+                rem_before_scan = deadline - time.monotonic()
+                per_scan_cap = 2.2 if viewer_opened_at is not None else 0.85
+                scan_rem = max(0.25, min(per_scan_cap, rem_before_scan))
+                found = await asyncio.to_thread(
+                    _invoke_scan,
+                    False,
+                    max_duration_sec=scan_rem,
+                    abort_on_urgent=True,
+                    post_click=True,
+                )
+                if found:
+                    logger.info(
+                        "Moments Channels UI open-scan-close recovered key for %s (coords=%s, stats=%s)",
+                        clean_mid,
+                        coords,
+                        getattr(scan_fn, "last_stats", None),
+                    )
+                    return found
+
+                cur_helper_pids = set((getattr(scan_fn, "last_stats", None) or {}).get("pids") or ())
+                if viewer_opened_at is None and bool(cur_helper_pids - initial_helper_pids):
+                    viewer_opened_at = time.monotonic()
+                    if timeout_sec >= 4.0:
+                        deadline = min(max_deadline, max(deadline, viewer_opened_at + 5.0))
+
+                if self._urgent_waiters > 0:
+                    logger.info(
+                        "Moments Channels UI recovery yielding lock after %.1fs for %d queued user UI op(s) on %s",
+                        time.monotonic() - click_t0,
+                        self._urgent_waiters,
+                        clean_mid,
+                    )
+                    break
+
+                now = time.monotonic()
+                if (
+                    viewer_opened_at is None
+                    and not tried_offset_click
+                    and self._switch_settle_sec > 0
+                    and (now - click_t0) >= 0.9
+                    and (coords[1] - 40) >= max(40, vp_top + 20)
+                ):
+                    tried_offset_click = True
+                    alt_pt = await self._resolve_safe_node_or_point_coords(None, (coords[0], coords[1] - 40))
+                    if alt_pt is not None:
+                        await self._x11.click(alt_pt[0], alt_pt[1], button=1)
+                        offset_clicked_at = time.monotonic()
+                        if self._switch_settle_sec > 0:
+                            await self._settle(min(0.25, max(0.12, self._switch_settle_sec)))
+                        continue
+
+                if (
+                    viewer_opened_at is None
+                    and tried_offset_click
+                    and no_viewer_cutoff is not None
+                    and (now - click_t0) >= no_viewer_cutoff
+                    and (offset_clicked_at is None or (now - offset_clicked_at) >= 0.75)
+                ):
+                    break
+
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                await asyncio.sleep(min(poll_interval_sec, rem))
+
+            return None
+        except UIQueueError as exc:
+            logger.warning("Moments Channels UI decode_key recovery aborted for %s: %s", clean_mid, exc)
+            return None
+        finally:
+            if clicked_card:
+                await self._close_channels_viewer_windows(before_wins)
+            if opened_moments:
+                await self._restore_chats_tab()
             await self._park_cursor_if_voip_active()
 
     async def _close_chat_history_viewer_windows(

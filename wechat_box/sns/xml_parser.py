@@ -17,6 +17,13 @@ _SNS_ID_SHIFT = 23
 _IMG_SIZE_SUFFIX_RE = re.compile(r"/(?:150|200|480)(?=$|\?)")
 _ENC_TAG_KEY_RE = re.compile(r"<enc\b[^>]*\bkey=['\"](\d+)['\"]", re.IGNORECASE)
 _XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_URL_MD5_PARAM_RE = re.compile(r"(?:^|[?&])(?:m|md5)=([0-9a-fA-F]{32})(?:&|$)")
+_FINDER_UPGRADE_PLACEHOLDER_HINTS: tuple[str, ...] = (
+    "当前微信版本不支持",
+    "请升级至最新版本",
+    "current wechat version does not support",
+    "current weixin version does not support",
+)
 
 _ALLOWED_SNS_CDN_SUFFIXES: tuple[str, ...] = (
     ".qpic.cn",
@@ -58,11 +65,18 @@ def sns_id_to_seconds(tid: int | str) -> int:
     return 0
 
 
+def _is_finder_upgrade_placeholder(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return bool(low) and any(h in low for h in _FINDER_UPGRADE_PLACEHOLDER_HINTS)
+
+
 def _is_video_cdn_url(url: str) -> bool:
     low = (url or "").lower()
-    if "vweixinthumb" in low:
+    if any(tok in low for tok in ("vweixinthumb", "/20304/", "/20350/", "picformat=", "wxampicformat=")):
         return False
-    return any(tok in low for tok in ("snsvideodownload", "finder.video", "wxsnsdy", ".mp4", "video.qq.com"))
+    return any(
+        tok in low for tok in ("snsvideodownload", "/20302/", "finder.video", "wxsnsdy", ".mp4", "video.qq.com")
+    )
 
 
 def is_allowed_sns_cdn_url(url: str, *, allow_test_hosts: bool = False) -> bool:
@@ -123,7 +137,10 @@ def build_sns_media_url(
         else:
             existing_keys = {k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)}
             if "token" not in existing_keys:
-                tok_qs = urlencode([("token", clean_tok), ("idx", "1")])
+                tok_pairs = [("token", clean_tok)]
+                if "idx" not in existing_keys:
+                    tok_pairs.append(("idx", "1"))
+                tok_qs = urlencode(tok_pairs)
                 if is_video:
                     query = f"{tok_qs}&{query}" if query else tok_qs
                 else:
@@ -278,54 +295,193 @@ def _parse_share_object(
     ff = co.find("finderFeed")
     if ff is not None:
         nick = _el_text(ff, "nickname")
-        f_desc = _el_text(ff, "desc") or title or desc
+        raw_f_desc = _el_text(ff, "desc")
+        if raw_f_desc:
+            f_desc = raw_f_desc
+        else:
+            fb_title = "" if _is_finder_upgrade_placeholder(title) else title
+            fb_desc = "" if _is_finder_upgrade_placeholder(desc) else desc
+            f_desc = fb_title or fb_desc
         obj_id = _el_text(ff, "objectId")
-        cover_url = ""
-        video_url = ""
-        width = 0
-        height = 0
-        dur = 0.0
+        obj_nonce_id = _el_text(ff, "objectNonceId")
+        feed_type = _int_val(_el_text(ff, "feedType"))
+        feed_decode_key = _clean_meta_attr(
+            _el_text(ff, "decodeKey"),
+            _el_text(ff, "decode_key"),
+            _el_text(ff, "videoDecodeKey"),
+            _el_text(ff, "encKey"),
+        )
+
+        parsed_ff_media: list[dict[str, Any]] = []
         for fm in ff.findall(".//media"):
-            c_u = _el_text(fm, "thumbUrl") or _el_text(fm, "coverUrl")
-            v_u = _el_text(fm, "url")
-            if c_u and not cover_url:
-                cover_url = c_u
-                width = _int_val(_el_text(fm, "width"))
-                height = _int_val(_el_text(fm, "height"))
-            if v_u and not video_url:
-                video_url = v_u
-            if dur <= 0:
-                dur = _float_val(_el_text(fm, "videoPlayDuration") or _el_text(fm, "videoDuration"))
-        if video_url and not media_items:
-            ch_media: dict[str, Any] = {
-                "index": 0,
-                "kind": "video",
-                "full": True,
-                "_cdn": {
-                    "full_url": video_url,
-                    "thumb_url": cover_url or video_url,
-                    "full_token": "",
-                    "thumb_token": "",
-                    "full_key": "",
-                    "thumb_key": "",
-                    "full_enc": False,
-                    "thumb_enc": False,
-                    "is_video": True,
-                },
-            }
-            if width > 0:
-                ch_media["width"] = width
-            if height > 0:
-                ch_media["height"] = height
-            if dur > 0:
-                ch_media["durationSeconds"] = int(dur)
-            media_items.append(ch_media)
+            m_type_num = _int_val(_el_text(fm, "mediaType"))
+            v_u = _el_text(fm, "url") or _el_text(fm, "fullUrl")
+            v_tok = _clean_meta_attr(_el_text(fm, "urlToken"), _el_text(fm, "fullUrlToken"))
+            c_u = (
+                _el_text(fm, "thumbUrl")
+                or _el_text(fm, "coverUrl")
+                or _el_text(fm, "fullCoverUrl")
+                or _el_text(fm, "fullThumbUrl")
+            )
+            c_tok = _clean_meta_attr(
+                _el_text(fm, "thumbUrlToken"),
+                _el_text(fm, "coverUrlToken"),
+                _el_text(fm, "fullCoverUrlToken"),
+                _el_text(fm, "fullThumbUrlToken"),
+            )
+            m_key = _clean_meta_attr(
+                _el_text(fm, "decodeKey"),
+                _el_text(fm, "decode_key"),
+                _el_text(fm, "videoDecodeKey"),
+                _el_text(fm, "encKey"),
+                feed_decode_key,
+            )
+            m_md5 = (_el_text(fm, "md5sum") or _el_text(fm, "md5")).strip().lower()
+            if not m_md5 and v_u:
+                m_md5_hit = _URL_MD5_PARAM_RE.search(v_u)
+                if m_md5_hit:
+                    m_md5 = m_md5_hit.group(1).lower()
+            m_w = _int_val(_el_text(fm, "width"))
+            m_h = _int_val(_el_text(fm, "height"))
+            m_dur = _float_val(
+                _el_text(fm, "videoPlayLen")
+                or _el_text(fm, "videoPlayDuration")
+                or _el_text(fm, "videoDuration")
+            )
+            m_size = _int_val(_el_text(fm, "fileSize") or _el_text(fm, "fullFileSize"))
+            is_vid = m_type_num in (4, 9) or (
+                m_type_num == 0
+                and (feed_type in (4, 9) or m_dur > 0 or _is_video_cdn_url(v_u))
+            )
+            if v_u or c_u or (is_vid and obj_id):
+                parsed_ff_media.append(
+                    {
+                        "is_video": is_vid,
+                        "url": v_u,
+                        "url_token": v_tok,
+                        "cover_url": c_u,
+                        "cover_token": c_tok,
+                        "decode_key": m_key,
+                        "md5": m_md5,
+                        "width": m_w,
+                        "height": m_h,
+                        "duration": m_dur,
+                        "file_size": m_size,
+                    }
+                )
+
+        vid_entry = next((m for m in parsed_ff_media if m["is_video"]), None)
+        primary_cover = (
+            (vid_entry["cover_url"] if vid_entry and vid_entry["cover_url"] else "")
+            or next((m["cover_url"] for m in parsed_ff_media if m["cover_url"]), "")
+        )
+        primary_cover_tok = (
+            (vid_entry["cover_token"] if vid_entry and vid_entry["cover_url"] else "")
+            or next((m["cover_token"] for m in parsed_ff_media if m["cover_url"]), "")
+        )
+
+        if vid_entry is not None or (feed_type in (4, 9) and obj_id):
+            if not any(m["kind"] == "video" for m in media_items):
+                ve = vid_entry or {
+                    "url": "",
+                    "url_token": "",
+                    "cover_url": primary_cover,
+                    "cover_token": primary_cover_tok,
+                    "decode_key": feed_decode_key,
+                    "md5": "",
+                    "width": 0,
+                    "height": 0,
+                    "duration": 0.0,
+                    "file_size": 0,
+                }
+                v_url = str(ve["url"] or "")
+                c_url = str(ve["cover_url"] or primary_cover or "")
+                c_tok = str(ve["cover_token"] or primary_cover_tok or "")
+                v_key = str(ve["decode_key"] or "")
+                ch_media: dict[str, Any] = {
+                    "index": 0,
+                    "kind": "video",
+                    "full": True,
+                    "_cdn": {
+                        "full_url": v_url,
+                        "thumb_url": c_url or v_url,
+                        "full_token": str(ve["url_token"] or ""),
+                        "thumb_token": c_tok if c_url else str(ve["url_token"] or ""),
+                        "full_key": v_key,
+                        "thumb_key": "",
+                        "full_enc": bool(v_key),
+                        "thumb_enc": False,
+                        "is_video": True,
+                        "is_channels": True,
+                        "object_id": obj_id,
+                        "object_nonce_id": obj_nonce_id,
+                        "md5": str(ve["md5"] or ""),
+                        "file_size": int(ve["file_size"] or 0),
+                        "title": f_desc,
+                        "author": nick,
+                        "width": int(ve["width"] or 0),
+                        "height": int(ve["height"] or 0),
+                        "duration_sec": float(ve["duration"] or 0.0),
+                    },
+                }
+                if int(ve["width"] or 0) > 0:
+                    ch_media["width"] = int(ve["width"])
+                if int(ve["height"] or 0) > 0:
+                    ch_media["height"] = int(ve["height"])
+                if float(ve["duration"] or 0.0) > 0:
+                    dur_v = float(ve["duration"])
+                    ch_media["durationSeconds"] = round(dur_v, 2) if dur_v % 1 else int(dur_v)
+                media_items.clear()
+                media_items.append(ch_media)
+        elif not media_items and parsed_ff_media:
+            for fm_item in parsed_ff_media:
+                img_full = str(fm_item["url"] or fm_item["cover_url"] or "")
+                img_thumb = str(fm_item["cover_url"] or fm_item["url"] or "")
+                if not img_full and not img_thumb:
+                    continue
+                img_full_tok = str(fm_item["url_token"] or fm_item["cover_token"] or "")
+                img_thumb_tok = str(fm_item["cover_token"] or fm_item["url_token"] or "")
+                img_key = str(fm_item["decode_key"] or "")
+                img_media: dict[str, Any] = {
+                    "index": len(media_items),
+                    "kind": "image",
+                    "full": bool(img_full),
+                    "_cdn": {
+                        "full_url": img_full or img_thumb,
+                        "thumb_url": img_thumb or img_full,
+                        "full_token": img_full_tok,
+                        "thumb_token": img_thumb_tok,
+                        "full_key": img_key,
+                        "thumb_key": "",
+                        "full_enc": bool(img_key),
+                        "thumb_enc": False,
+                        "is_video": False,
+                        "is_channels": True,
+                        "object_id": obj_id,
+                        "object_nonce_id": obj_nonce_id,
+                        "md5": str(fm_item["md5"] or ""),
+                        "file_size": int(fm_item["file_size"] or 0),
+                        "title": f_desc,
+                        "author": nick,
+                    },
+                }
+                if int(fm_item["width"] or 0) > 0:
+                    img_media["width"] = int(fm_item["width"])
+                if int(fm_item["height"] or 0) > 0:
+                    img_media["height"] = int(fm_item["height"])
+                media_items.append(img_media)
+
+        share_cover = (
+            build_sns_media_url(primary_cover, token=primary_cover_tok, is_video=False, variant="full")
+            if (primary_cover and primary_cover_tok)
+            else primary_cover
+        )
         share: dict[str, Any] = {
             "kind": "channels",
             "title": f_desc or (f"{nick}的视频号动态" if nick else "视频号动态"),
             "subtitle": f"@{nick}" if nick and f_desc else "",
             "source": nick or src_nick,
-            "coverUrl": cover_url,
+            "coverUrl": share_cover,
             "itemId": obj_id,
         }
         return share, "channels"

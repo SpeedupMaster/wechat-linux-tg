@@ -63,6 +63,7 @@ from wechat_box.ui.locators_chat import (
 )
 from wechat_box.ui.locators_moments import (
     find_chats_nav_button,
+    find_moment_channels_card,
     find_moments_camera_button,
     find_moments_clickable_by_labels,
     find_moments_composer_input,
@@ -146,6 +147,7 @@ __all__ = [
     "find_media_preview_window",
     "find_mention_popup_candidates",
     "find_message_avatar_coords",
+    "find_moment_channels_card",
     "find_moments_camera_button",
     "find_moments_clickable_by_labels",
     "find_moments_composer_input",

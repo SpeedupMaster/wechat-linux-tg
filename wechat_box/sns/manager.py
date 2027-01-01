@@ -88,6 +88,11 @@ class SnsManager:
         allow_test_hosts: bool = False,
         max_cache_items: int = _SNS_MEDIA_DISK_CACHE_MAX_ITEMS,
         max_cache_bytes: int = _SNS_MEDIA_DISK_CACHE_MAX_BYTES,
+        channels_key_provider_factory: Callable[
+            [dict[str, Any]],
+            Callable[[bytes], Awaitable[str | bytes | ResolvedCdnMediaOverride | None]] | None,
+        ]
+        | None = None,
     ) -> None:
         self.pool = pool
         self._self_wxid_fn = self_wxid_fn or (lambda: "")
@@ -97,6 +102,7 @@ class SnsManager:
         self.allow_test_hosts = allow_test_hosts
         self._max_cache_items = max(1, int(max_cache_items))
         self._max_cache_bytes = max(1024, int(max_cache_bytes))
+        self._channels_key_provider_factory = channels_key_provider_factory
 
         base_tmp = (
             Path(staging_dir)
@@ -814,7 +820,7 @@ class SnsManager:
         if is_video:
             headers["Accept-Encoding"] = "identity"
         host_low = (urlsplit(req_url).hostname or "").lower()
-        if host_low.endswith(".video.qq.com") or host_low == "wxapp.tc.qq.com":
+        if host_low.endswith(".video.qq.com") or host_low == "wxapp.tc.qq.com" or "finder" in host_low:
             headers["Referer"] = "https://channels.weixin.qq.com/"
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -923,7 +929,7 @@ class SnsManager:
             "Range": f"bytes=0-{target - 1}",
         }
         host_low = (urlsplit(req_url).hostname or "").lower()
-        if host_low.endswith(".video.qq.com") or host_low == "wxapp.tc.qq.com":
+        if host_low.endswith(".video.qq.com") or host_low == "wxapp.tc.qq.com" or "finder" in host_low:
             headers["Referer"] = "https://channels.weixin.qq.com/"
         client = self._get_http_client()
         chunks: list[bytes] = []
@@ -1098,6 +1104,34 @@ class SnsManager:
             is_video = bool(cdn.get("is_video"))
             enc_hint = bool(cdn.get("full_enc"))
 
+        key_provider: Callable[[bytes], Awaitable[str | bytes | ResolvedCdnMediaOverride | None]] | None = None
+        is_channels = bool(cdn.get("is_channels")) or str(post.get("kind") or "") == "channels"
+        if is_channels and is_video and callable(self._channels_key_provider_factory):
+            share_obj = post.get("share") if isinstance(post.get("share"), dict) else {}
+            key_provider = self._channels_key_provider_factory(
+                {
+                    "moment_id": str(moment_id),
+                    "index": int(index),
+                    "variant": norm_var,
+                    "author": str(post.get("author") or ""),
+                    "author_name": str(post.get("authorName") or ""),
+                    "post_text": str(post.get("text") or ""),
+                    "raw_url": raw_url,
+                    "token": token,
+                    "key": key,
+                    "is_video": is_video,
+                    "object_id": str(cdn.get("object_id") or share_obj.get("itemId") or ""),
+                    "object_nonce_id": str(cdn.get("object_nonce_id") or ""),
+                    "md5": str(cdn.get("md5") or ""),
+                    "file_size": int(cdn.get("file_size") or 0),
+                    "title": str(cdn.get("title") or share_obj.get("title") or ""),
+                    "channels_author": str(cdn.get("author") or share_obj.get("source") or ""),
+                    "width": int(cdn.get("width") or target_item.get("width") or 0),
+                    "height": int(cdn.get("height") or target_item.get("height") or 0),
+                    "duration_sec": float(cdn.get("duration_sec") or target_item.get("durationSeconds") or 0.0),
+                }
+            )
+
         return await self.resolve_cdn_media_file(
             cache_id=f"{moment_id}:{index}",
             raw_url=raw_url,
@@ -1106,6 +1140,7 @@ class SnsManager:
             is_video=is_video,
             variant=norm_var,
             encrypted_hint=enc_hint,
+            key_provider=key_provider,
         )
 
     # ------------------------------------------------------------------

@@ -20,6 +20,7 @@ import aiohttp
 import httpx
 import pytest
 import zstandard
+from aiohttp import web
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from PIL import Image
 
@@ -51,6 +52,7 @@ from wechat_box.sns import (
     sns_id_to_seconds,
     tid_to_u64,
     u64_to_signed64,
+    xor_keystream,
 )
 from wechat_box.sqlcipher_pool import SQLCipherPool
 from wechat_box.ui_queue import UIQueue, UIQueueError
@@ -1222,3 +1224,567 @@ async def test_e2e_moments_miniapp_routes_notices_ttl_commands_and_publish(tmp_p
         await watcher.stop()
         pool.close()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Moments WeChat Channels (`finderFeed`) video parsing & ISAAC-64 recovery
+# ---------------------------------------------------------------------------
+
+
+def _write_fake_proc_channels_pid(
+    proc_root: Path,
+    pid: int,
+    *,
+    cmdline: list[str],
+    comm: str,
+    mem_payload: bytes,
+    base_addr: int = 0x20000,
+) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(b"\x00".join(s.encode("utf-8") for s in cmdline) + b"\x00")
+    end_addr = base_addr + max(4096, ((len(mem_payload) + 4095) // 4096) * 4096)
+    (pdir / "maps").write_text(f"{base_addr:x}-{end_addr:x} rw-p 00000000 00:00 0 [anon:v8-heap]\n", encoding="utf-8")
+    with (pdir / "mem").open("wb") as fh:
+        fh.seek(base_addr)
+        fh.write(mem_payload)
+        if fh.tell() < end_addr:
+            fh.seek(end_addr - 1)
+            fh.write(b"\x00")
+
+
+def test_parse_moments_finder_feed_wechat4_tokens_keys_fullcover_and_url_classifier() -> None:
+    from wechat_box.sns.xml_parser import _is_video_cdn_url
+
+    # 1) URL classifier must distinguish Channels video (20302) vs cover thumbs (20304 / 20350)
+    assert _is_video_cdn_url("http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=abc&m=123") is True
+    assert _is_video_cdn_url("https://finder.video.qq.com/251/20302/stodownload?encfilekey=abc") is True
+    assert _is_video_cdn_url("https://finder.video.qq.com/251/20304/stodownload?encfilekey=cov") is False
+    assert _is_video_cdn_url("https://finder.video.qq.com/251/20350/stodownload?encfilekey=cov") is False
+    assert _is_video_cdn_url("http://wxapp.tc.qq.com/251/20304/stodownload?encfilekey=cov") is False
+
+    # 2) Real WeChat 4.x Moments `<finderFeed>` with urlToken, empty thumbUrl + fullCoverUrl + fullCoverUrlToken,
+    #    float dimensions, videoPlayLen, objectNonceId, and upgrade placeholder in `<ContentObject><title>`
+    real_sns_ch_xml = """<TimelineObject>
+      <id>14528971234567891001</id>
+      <username>wxid_friend_ch</username>
+      <createTime>1760600100</createTime>
+      <contentDesc>太治愈了</contentDesc>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <title>当前微信版本不支持展示该内容，请升级至最新版本。</title>
+        <finderFeed>
+          <objectId>14264358459626428566</objectId>
+          <objectNonceId>8046877030770906689_0_0_0_0_0</objectNonceId>
+          <feedType>4</feedType>
+          <nickname>小一二爱布布</nickname>
+          <desc></desc>
+          <mediaList>
+            <media>
+              <mediaType>4</mediaType>
+              <url><![CDATA[http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=efk_vid1&hy=SZ&idx=1&m=2a63ca79a820b0b573eb9b134f900cdd]]></url>
+              <urlToken><![CDATA[&token=vid_tok_1]]></urlToken>
+              <thumbUrl />
+              <fullCoverUrl><![CDATA[http://wxapp.tc.qq.com/251/20304/stodownload?encfilekey=efk_cov1&m=7522250b4d15e5df866bf23da9f117d6]]></fullCoverUrl>
+              <fullCoverUrlToken><![CDATA[&token=cov_tok_1]]></fullCoverUrlToken>
+              <width>720.0</width>
+              <height>1280.0</height>
+              <videoPlayLen>19</videoPlayLen>
+              <fileSize>2048000</fileSize>
+            </media>
+          </mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+    p = parse_timeline_xml(real_sns_ch_xml)
+    assert p is not None
+    assert p["kind"] == "channels"
+    assert p["share"]["kind"] == "channels"
+    assert p["share"]["source"] == "小一二爱布布"
+    assert "升级至最新版本" not in p["share"]["title"]
+    assert len(p["media"]) == 1
+    m0 = p["media"][0]
+    assert m0["kind"] == "video"
+    assert m0["width"] == 720
+    assert m0["height"] == 1280
+    assert m0["durationSeconds"] == 19
+    cdn = m0["_cdn"]
+    assert cdn["is_channels"] is True
+    assert cdn["full_token"] == "&token=vid_tok_1"
+    assert cdn["thumb_url"].startswith("http://wxapp.tc.qq.com/251/20304/stodownload")
+    assert cdn["thumb_token"] == "&token=cov_tok_1"
+    assert cdn["object_id"] == "14264358459626428566"
+    assert cdn["object_nonce_id"] == "8046877030770906689_0_0_0_0_0"
+    assert cdn["md5"] == "2a63ca79a820b0b573eb9b134f900cdd"
+    assert cdn["file_size"] == 2048000
+
+    # 3) Explicit `<decodeKey>` inside `<finderFeed><mediaList><media>` must be parsed into `full_key`
+    keyed_xml = """<TimelineObject>
+      <id>14528971234567891002</id>
+      <username>wxid_friend_ch</username>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <finderFeed>
+          <objectId>998877665544332211</objectId>
+          <nickname>风光摄影</nickname>
+          <desc>日出云海</desc>
+          <mediaList><media>
+            <mediaType>4</mediaType>
+            <fullUrl>https://finder.video.qq.com/251/20302/stodownload?encfilekey=efk2</fullUrl>
+            <fullUrlToken>bare_tok_2</fullUrlToken>
+            <decodeKey>1234567890123</decodeKey>
+            <coverUrl>https://finder.video.qq.com/251/20304/stodownload?encfilekey=cov2</coverUrl>
+            <coverUrlToken>cov_tok_2</coverUrlToken>
+          </media></mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+    p_keyed = parse_timeline_xml(keyed_xml)
+    assert p_keyed is not None
+    cdn2 = p_keyed["media"][0]["_cdn"]
+    assert cdn2["full_key"] == "1234567890123"
+    assert cdn2["full_enc"] is True
+    assert cdn2["full_token"] == "bare_tok_2"
+    assert cdn2["thumb_token"] == "cov_tok_2"
+
+    # 4) Channels video with omitted `<url>` but valid `<objectId>` + `<fullCoverUrl>` still emits video media
+    no_url_xml = """<TimelineObject>
+      <id>14528971234567891003</id>
+      <username>wxid_friend_ch</username>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <finderFeed>
+          <objectId>14264358459626429999</objectId>
+          <feedType>4</feedType>
+          <nickname>旅拍日记</nickname>
+          <desc>海边日落</desc>
+          <mediaList><media>
+            <mediaType>4</mediaType>
+            <url />
+            <fullCoverUrl>http://wxapp.tc.qq.com/251/20304/stodownload?encfilekey=cov3</fullCoverUrl>
+            <videoPlayDuration>24</videoPlayDuration>
+          </media></mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+    p_no_url = parse_timeline_xml(no_url_xml)
+    assert p_no_url is not None
+    assert len(p_no_url["media"]) == 1
+    assert p_no_url["media"][0]["kind"] == "video"
+    assert p_no_url["media"][0]["full"] is True
+    assert p_no_url["media"][0]["_cdn"]["is_channels"] is True
+    assert p_no_url["media"][0]["_cdn"]["object_id"] == "14264358459626429999"
+
+    # 5) Channels photo post (`mediaType=2`, `feedType=2`) must NOT be misclassified as video
+    photo_ch_xml = """<TimelineObject>
+      <id>14528971234567891004</id>
+      <username>wxid_friend_ch</username>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <finderFeed>
+          <objectId>14264358459626428888</objectId>
+          <feedType>2</feedType>
+          <nickname>图文频道</nickname>
+          <desc>今日摄影集</desc>
+          <mediaList><media>
+            <mediaType>2</mediaType>
+            <url>http://wxapp.tc.qq.com/251/20304/stodownload?encfilekey=img1</url>
+            <thumbUrl>http://wxapp.tc.qq.com/251/20304/stodownload?encfilekey=img1_t</thumbUrl>
+          </media></mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+    p_photo = parse_timeline_xml(photo_ch_xml)
+    assert p_photo is not None
+    assert p_photo["media"][0]["kind"] == "image"
+    assert p_photo["media"][0]["_cdn"]["is_video"] is False
+
+
+@pytest.mark.asyncio
+async def test_moments_channels_video_recovers_missing_decode_key_and_expired_stream_from_proc_mem(
+    tmp_path: Path,
+) -> None:
+    raw_key = bytes.fromhex("55" * 32)
+    tid_enc = ((1760610000 * 1000) << 23) | 11
+    tid_exp = ((1760610100 * 1000) << 23) | 22
+
+    seed_v1 = 2136343393
+    plain_v1 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free" + (b"\x61" * 160_000)
+    enc_v1 = xor_keystream(plain_v1, Isaac64(seed_v1).keystream(131072))
+    md5_v1 = "2a63ca79a820b0b573eb9b134f900cdd"
+    cover_jpg = _make_jpeg_bytes((40, 140, 220), size=(90, 160))
+
+    seed_v2 = 2222222222
+    plain_v2 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free" + (b"\x72" * 150_000)
+    enc_v2 = xor_keystream(plain_v2, Isaac64(seed_v2).keystream(131072))
+    oid_v2 = 14264358459626428566
+    signed_oid_v2 = str(oid_v2 - (1 << 64))
+
+    async def _serve_cdn(req: web.Request) -> web.Response:
+        efk = req.query.get("encfilekey", "")
+        tok = req.query.get("token", "")
+        if efk == "COV1" and tok == "cov_tok_1":
+            return web.Response(body=cover_jpg, headers={"Content-Type": "image/jpeg"})
+        if efk == "VID1" and tok == "vid_tok_1":
+            payload = enc_v1
+        elif efk == "EXPIRED_MOMENT_EFK":
+            return web.Response(status=403, text="expired")
+        elif efk == "FRESH_MOMENT_EFK" and tok == "fresh_tok_2":
+            payload = enc_v2
+        else:
+            return web.Response(status=403, text="forbidden")
+
+        rng = req.headers.get("Range", "")
+        if rng.startswith("bytes=0-"):
+            end_i = int(rng.removeprefix("bytes=0-").strip())
+            sl = payload[: end_i + 1]
+            return web.Response(
+                status=206,
+                body=sl,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": f"bytes 0-{len(sl) - 1}/{len(payload)}",
+                    "X-encflag": "1",
+                },
+            )
+        return web.Response(body=payload, headers={"Content-Type": "video/mp4", "X-encflag": "1"})
+
+    cdn_app = web.Application()
+    cdn_app.router.add_get("/251/20302/stodownload", _serve_cdn)
+    cdn_app.router.add_get("/251/20304/stodownload", _serve_cdn)
+    runner = web.AppRunner(cdn_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    xml_v1 = f"""<TimelineObject>
+      <id>{tid_enc}</id>
+      <username>wxid_alice</username>
+      <createTime>1760610000</createTime>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <finderFeed>
+          <objectId>14264358459626421111</objectId>
+          <feedType>4</feedType>
+          <nickname>小一二爱布布</nickname>
+          <desc>朋友圈视频号加密测试</desc>
+          <mediaList><media>
+            <mediaType>4</mediaType>
+            <url><![CDATA[http://127.0.0.1:{port}/251/20302/stodownload?encfilekey=VID1&m={md5_v1}]]></url>
+            <urlToken><![CDATA[&token=vid_tok_1]]></urlToken>
+            <thumbUrl />
+            <fullCoverUrl><![CDATA[http://127.0.0.1:{port}/251/20304/stodownload?encfilekey=COV1]]></fullCoverUrl>
+            <fullCoverUrlToken><![CDATA[&token=cov_tok_1]]></fullCoverUrlToken>
+            <width>720.0</width>
+            <height>1280.0</height>
+            <videoPlayDuration>12</videoPlayDuration>
+          </media></mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+
+    xml_v2 = f"""<TimelineObject>
+      <id>{tid_exp}</id>
+      <username>wxid_bob</username>
+      <createTime>1760610100</createTime>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <finderFeed>
+          <objectId>{oid_v2}</objectId>
+          <feedType>4</feedType>
+          <nickname>航拍频道</nickname>
+          <desc>过期链接内存恢复测试</desc>
+          <mediaList><media>
+            <mediaType>4</mediaType>
+            <url><![CDATA[http://127.0.0.1:{port}/251/20302/stodownload?encfilekey=EXPIRED_MOMENT_EFK&token=old]]></url>
+            <fullCoverUrl><![CDATA[http://127.0.0.1:{port}/251/20304/stodownload?encfilekey=COV1]]></fullCoverUrl>
+            <fullCoverUrlToken><![CDATA[&token=cov_tok_1]]></fullCoverUrlToken>
+            <videoPlayDuration>20</videoPlayDuration>
+          </media></mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+
+    def _populate_sns(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+        conn.execute("INSERT INTO SnsTimeLine VALUES (?, 'wxid_alice', ?)", (u64_to_signed64(tid_enc), xml_v1))
+        conn.execute("INSERT INTO SnsTimeLine VALUES (?, 'wxid_bob', ?)", (u64_to_signed64(tid_exp), xml_v2))
+
+    _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _populate_sns)
+
+    proc_root = tmp_path / "fake_proc"
+    mem_v1 = (
+        f'{{"err_msg":"H5ExtTransfer:ok","resp_json":{{"media":[{{"md5sum":"{md5_v1}","decode_key":"{seed_v1}"}}]}}}}'
+    ).encode("utf-16le")
+    mem_v2 = (
+        '{"err_msg":"H5ExtTransfer:ok","resp_json":"{\\"data\\":{\\"object\\":{'
+        f'\\"id\\":\\"{signed_oid_v2}\\",\\"description\\":\\"过期链接内存恢复测试\\",'
+        '\\"object_desc\\":{\\"media\\":[{\\"url\\":\\"http:\\\\/\\\\/127.0.0.1:'
+        f'{port}\\\\/251\\\\/20302\\\\/stodownload?encfilekey=FRESH_MOMENT_EFK\\\\u0026web=1\\",'
+        '\\"url_token\\":\\"\\\\u0026token=fresh_tok_2\\",'
+        f'\\"decode_key\\":\\"{seed_v2}\\"}}]}}}}"}}'
+    ).encode("utf-16le")
+    _write_fake_proc_channels_pid(
+        proc_root,
+        5102,
+        cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx", "--type=renderer", "--crashpad-handler-pid=12"],
+        comm="WeChatAppEx",
+        mem_payload=(b"\x00" * 512) + mem_v1 + (b"\x00" * 1024) + mem_v2 + (b"\x00" * 512),
+        base_addr=0x20000,
+    )
+
+    pool = SQLCipherPool(tmp_path / "db_storage", {"sns/sns.db": raw_key.hex()})
+    watcher = DBWatcher(pool, tmp_path / "events.db", self_wxid="wxid_self", proc_root=proc_root)
+    watcher.sns.allow_test_hosts = True
+
+    try:
+        # 1) Cover thumbnail resolves via fullCoverUrl + fullCoverUrlToken
+        cov_path, cov_mime = await watcher.sns.resolve_moment_media_file(str(tid_enc), 0, variant="thumb")
+        assert cov_mime == "image/jpeg"
+        assert cov_path.read_bytes() == cover_jpg
+
+        # 2) Encrypted Moments Channels video recovers decode_key from WeChatAppEx memory and decrypts cleanly
+        v1_path, v1_mime = await watcher.sns.resolve_moment_media_file(str(tid_enc), 0, variant="full")
+        assert v1_mime == "video/mp4"
+        assert v1_path.read_bytes() == plain_v1
+        assert watcher._channels_decode_keys.get(f"md5:{md5_v1}") == str(seed_v1)
+
+        # 3) Expired Moments Channels URL (403) recovers fresh (url, url_token, decode_key) pair from memory
+        v2_path, v2_mime = await watcher.sns.resolve_moment_media_file(str(tid_exp), 0, variant="full")
+        assert v2_mime == "video/mp4"
+        assert v2_path.read_bytes() == plain_v2
+    finally:
+        await watcher.sns.close()
+        await watcher.stop()
+        pool.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_moments_channels_video_ui_click_fallback_in_moments_window(tmp_path: Path) -> None:
+    raw_key = bytes.fromhex("66" * 32)
+    tid_ui = ((1760620000 * 1000) << 23) | 33
+    seed_ui = 1987654321
+    oid_ui = 14264358459626427777
+    plain_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free" + (b"\x6d" * 155_000)
+    enc_mp4 = xor_keystream(plain_mp4, Isaac64(seed_ui).keystream(131072))
+
+    async def _serve_cdn(req: web.Request) -> web.Response:
+        efk = req.query.get("encfilekey", "")
+        tok = req.query.get("token", "")
+        if efk == "UI_FRESH_EFK" and tok == "ui_tok":
+            payload = enc_mp4
+        else:
+            return web.Response(status=403, text="expired")
+        rng = req.headers.get("Range", "")
+        if rng.startswith("bytes=0-"):
+            end_i = int(rng.removeprefix("bytes=0-").strip())
+            sl = payload[: end_i + 1]
+            return web.Response(
+                status=206,
+                body=sl,
+                headers={"Content-Type": "video/mp4", "Content-Range": f"bytes 0-{len(sl) - 1}/{len(payload)}"},
+            )
+        return web.Response(body=payload, headers={"Content-Type": "video/mp4", "X-encflag": "1"})
+
+    cdn_app = web.Application()
+    cdn_app.router.add_get("/251/20302/stodownload", _serve_cdn)
+    runner = web.AppRunner(cdn_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    xml_ui = f"""<TimelineObject>
+      <id>{tid_ui}</id>
+      <username>wxid_carol</username>
+      <createTime>1760620000</createTime>
+      <contentDesc>周末去滑雪</contentDesc>
+      <ContentObject>
+        <contentStyle>28</contentStyle>
+        <finderFeed>
+          <objectId>{oid_ui}</objectId>
+          <feedType>4</feedType>
+          <nickname>滑雪日记</nickname>
+          <desc>长白山粉雪实拍</desc>
+          <mediaList><media>
+            <mediaType>4</mediaType>
+            <url><![CDATA[http://127.0.0.1:{port}/251/20302/stodownload?encfilekey=OLD_EXPIRED&token=old]]></url>
+            <videoPlayDuration>18</videoPlayDuration>
+          </media></mediaList>
+        </finderFeed>
+      </ContentObject>
+    </TimelineObject>"""
+
+    def _populate_sns(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+        conn.execute("INSERT INTO SnsTimeLine VALUES (?, 'wxid_carol', ?)", (u64_to_signed64(tid_ui), xml_ui))
+
+    def _populate_contact(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE contact (username TEXT PRIMARY KEY, remark TEXT, nick_name TEXT)")
+        conn.execute("INSERT INTO contact VALUES ('wxid_carol', '小红', 'Carol')")
+
+    _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _populate_sns)
+    _build_encrypted_sqlcipher4_db(tmp_path, "contact/contact.db", raw_key, _populate_contact)
+
+    proc_root = tmp_path / "proc_ui"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    # Initially WeChatAppEx memory does NOT have the video's stream/key yet
+
+    class _MomentChannelsAtspi:
+        def __init__(self) -> None:
+            self.moments_open = False
+            self.scrolled = False
+
+        def get_wechat_root(self) -> AtspiNode:
+            main_win = AtspiNode(
+                role="frame",
+                name="Weixin",
+                bounds=(0, 0, 960, 720),
+                children=[
+                    AtspiNode(role="push button", name="聊天", bounds=(16, 80, 44, 44), actions=["click"]),
+                    AtspiNode(role="push button", name="朋友圈", bounds=(16, 200, 44, 44), actions=["click"]),
+                    AtspiNode(role="entry", name="搜索", bounds=(80, 20, 200, 30)),
+                    AtspiNode(role="list", name="会话", bounds=(70, 60, 240, 620)),
+                ],
+            )
+            wins = [main_win]
+            if self.moments_open:
+                feed_items = [
+                    AtspiNode(
+                        role="list item",
+                        name="张三 今天天气真好",
+                        bounds=(140, 120, 520, 180),
+                    ),
+                ]
+                if self.scrolled:
+                    feed_items.append(
+                        AtspiNode(
+                            role="list item",
+                            name="小红 周末去滑雪 视频号 滑雪日记 长白山粉雪实拍",
+                            bounds=(140, 320, 520, 300),
+                            children=[
+                                AtspiNode(
+                                    role="panel",
+                                    name="视频号 滑雪日记 长白山粉雪实拍",
+                                    bounds=(210, 410, 220, 180),
+                                ),
+                            ],
+                        )
+                    )
+                wins.append(
+                    AtspiNode(
+                        role="frame",
+                        name="朋友圈",
+                        bounds=(120, 40, 560, 680),
+                        children=[
+                            AtspiNode(role="push button", name="刷新", bounds=(150, 56, 36, 32)),
+                            AtspiNode(role="list", name="朋友圈", bounds=(130, 100, 540, 600), children=feed_items),
+                        ],
+                    )
+                )
+            return AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 760), children=wins)
+
+        def click_node(self, node: AtspiNode) -> bool:
+            if node.name == "朋友圈":
+                self.moments_open = True
+                return True
+            if node.name == "聊天":
+                self.moments_open = False
+                return True
+            return False
+
+    class _MomentChannelsX11:
+        def __init__(self, atspi_be: _MomentChannelsAtspi) -> None:
+            self.atspi_be = atspi_be
+            self.visible_windows: dict[str, tuple[str, tuple[int, int, int, int]]] = {
+                "0x100": ("Weixin", (0, 0, 960, 720)),
+            }
+            self.closed_wids: list[str] = []
+            self.clicks: list[tuple[int, int, int]] = []
+
+        async def list_visible_windows(self) -> dict[str, tuple[str, tuple[int, int, int, int]]]:
+            out = dict(self.visible_windows)
+            if self.atspi_be.moments_open:
+                out["0x200"] = ("朋友圈", (120, 40, 560, 680))
+            return out
+
+        async def close_window(self, wid: str) -> None:
+            self.closed_wids.append(wid)
+            self.visible_windows.pop(wid, None)
+
+        async def click(self, x: int, y: int, button: int = 1, clicks: int = 1) -> None:
+            self.clicks.append((x, y, button))
+            if button == 5 and self.atspi_be.moments_open:
+                self.atspi_be.scrolled = True
+                return
+            if button == 1 and self.atspi_be.moments_open and self.atspi_be.scrolled and 200 <= x <= 440 and 400 <= y <= 600:
+                # Clicking the Channels card opens WeChatAppEx viewer & writes fresh stream + decode_key to memory!
+                self.visible_windows["0x999"] = ("视频号", (300, 100, 480, 640))
+                payload_u16 = (
+                    '{"err_msg":"H5ExtTransfer:ok","resp_json":"{\\"data\\":{\\"object\\":{'
+                    f'\\"id\\":\\"{oid_ui}\\",\\"description\\":\\"长白山粉雪实拍\\",'
+                    '\\"object_desc\\":{\\"media\\":[{\\"url\\":\\"http:\\\\/\\\\/127.0.0.1:'
+                    f'{port}\\\\/251\\\\/20302\\\\/stodownload?encfilekey=UI_FRESH_EFK\\\\u0026web=1\\",'
+                    '\\"url_token\\":\\"\\\\u0026token=ui_tok\\",'
+                    f'\\"decode_key\\":\\"{seed_ui}\\"}}]}}}}"}}'
+                ).encode("utf-16le")
+                _write_fake_proc_channels_pid(
+                    proc_root,
+                    5901,
+                    cmdline=["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx", "--type=renderer"],
+                    comm="WeChatAppEx",
+                    mem_payload=(b"\x00" * 512) + payload_u16 + (b"\x00" * 512),
+                    base_addr=0x20000,
+                )
+
+        async def key_press(self, key: str) -> None:
+            return None
+
+    atspi = _MomentChannelsAtspi()
+    x11 = _MomentChannelsX11(atspi)
+    pool = SQLCipherPool(
+        tmp_path / "db_storage",
+        {"sns/sns.db": raw_key.hex(), "contact/contact.db": raw_key.hex()},
+    )
+    watcher = DBWatcher(pool, tmp_path / "events.db", self_wxid="wxid_self", proc_root=proc_root)
+    watcher.sns.allow_test_hosts = True
+    ui = UIQueue(
+        atspi,  # type: ignore[arg-type]
+        x11,  # type: ignore[arg-type]
+        watcher,
+        switch_settle_sec=0.0,
+        moments_refresh_settle_sec=0.0,
+    )
+    server = WeChatdServer(
+        token="moment-ch-secret",
+        watcher=watcher,
+        ui_queue=ui,
+        atspi=atspi,  # type: ignore[arg-type]
+        staging_dir=tmp_path / "staging",
+        host="127.0.0.1",
+        port=0,
+    )
+    await server.start()
+    assert server.bound_port is not None
+
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(
+                f"http://127.0.0.1:{server.bound_port}/v1/moments/{tid_ui}/media/0?variant=full",
+                headers={"Authorization": "Bearer moment-ch-secret"},
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Type"].startswith("video/mp4")
+                body = await resp.read()
+                assert body == plain_mp4
+        assert "0x999" in x11.closed_wids, "Opened Channels viewer window must be closed after recovery"
+        assert "0x100" not in x11.closed_wids, "Main WeChat window must never be closed"
+    finally:
+        await server.stop()
+        await watcher.sns.close()
+        await watcher.stop()
+        pool.close()
+        await runner.cleanup()

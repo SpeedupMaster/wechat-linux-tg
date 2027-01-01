@@ -228,8 +228,17 @@ class WeChatdServer:
                 if getattr(self._watcher, "_channels_ui_key_recover_fn", None) is None
                 else None
             )
-            if pid_hook is not None or ui_hook is not None:
-                set_ch_hooks(wechat_pid_fn=pid_hook, ui_recover_fn=ui_hook)
+            moments_ui_hook = (
+                getattr(self._ui_queue, "recover_moment_channels_decode_key", None)
+                if getattr(self._watcher, "_moments_channels_ui_key_recover_fn", None) is None
+                else None
+            )
+            if pid_hook is not None or ui_hook is not None or moments_ui_hook is not None:
+                set_ch_hooks(
+                    wechat_pid_fn=pid_hook,
+                    ui_recover_fn=ui_hook,
+                    moments_ui_recover_fn=moments_ui_hook,
+                )
         self.sock_path = Path(sock_path) if sock_path is not None else None
         if voip is None:
             from wechat_box.voip import VoipManager, resolve_voip_shm_dir

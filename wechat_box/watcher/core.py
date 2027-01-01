@@ -159,6 +159,7 @@ class DBWatcher:
         proc_root: Path = Path("/proc"),
         wechat_pid_fn: Callable[[], int | None] | None = None,
         channels_ui_key_recover_fn: Callable[..., Awaitable[str | None]] | None = None,
+        moments_channels_ui_key_recover_fn: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.pool = pool
         self.event_db_path = Path(event_db_path)
@@ -188,6 +189,7 @@ class DBWatcher:
         self._proc_root = Path(proc_root)
         self._wechat_pid_fn = wechat_pid_fn
         self._channels_ui_key_recover_fn = channels_ui_key_recover_fn
+        self._moments_channels_ui_key_recover_fn = moments_channels_ui_key_recover_fn
         self._channels_decode_keys: OrderedDict[str, str] = OrderedDict()
 
         self.is_ready: bool = False
@@ -234,6 +236,7 @@ class DBWatcher:
             staging_dir=self.event_db_path.parent / "sns",
             self_wxid_fn=lambda: self.self_wxid,
             contact_name_fn=self._resolve_sender_name,
+            channels_key_provider_factory=self._make_moment_channels_key_provider,
         )
 
     # ------------------------------------------------------------------
@@ -274,6 +277,7 @@ class DBWatcher:
         *,
         wechat_pid_fn: Callable[[], int | None] | None = None,
         ui_recover_fn: Callable[..., Awaitable[str | None]] | None = None,
+        moments_ui_recover_fn: Callable[..., Awaitable[Any]] | None = None,
         proc_root: Path | None = None,
     ) -> None:
         """Configure zero-injection `/proc/<pid>/mem` and `UIQueue` hooks for missing Channels `decode_key`."""
@@ -281,6 +285,8 @@ class DBWatcher:
             self._wechat_pid_fn = wechat_pid_fn
         if ui_recover_fn is not None:
             self._channels_ui_key_recover_fn = ui_recover_fn
+        if moments_ui_recover_fn is not None:
+            self._moments_channels_ui_key_recover_fn = moments_ui_recover_fn
         if proc_root is not None:
             self._proc_root = Path(proc_root)
 
@@ -2278,74 +2284,25 @@ class DBWatcher:
             "aes_key": self.dat_aes_key,
         }
 
-    async def resolve_channels_media(
+    def _build_channels_key_provider(
         self,
-        msg_uid: str,
-        index: int = 0,
         *,
-        tier: str = "full",
-    ) -> dict[str, Any] | None:
-        """Resolve, download, and ISAAC-64-decrypt a `49/51` Video Channels media item."""
-        uid_s = (msg_uid or "").strip()
-        thread_id, sep, local_s = uid_s.rpartition(":")
-        if not sep or not thread_id or not local_s.isdigit():
-            return None
-
-        msg_item = self.get_message_item(thread_id, msg_uid=uid_s)
-        if not isinstance(msg_item, dict) or msg_item.get("msg_type") != "channels":
-            return None
-
-        ch = msg_item.get("channels")
-        if not isinstance(ch, dict):
-            return None
-        media_items = ch.get("media_items")
-        if not isinstance(media_items, list) or not (0 <= int(index) < len(media_items)):
-            return None
-
-        target = media_items[int(index)]
-        if not isinstance(target, dict):
-            return None
-
-        norm_tier = "thumb" if tier == "thumb" else "full"
-        is_video = str(target.get("kind") or "") == "video" and norm_tier == "full"
-        if norm_tier == "thumb":
-            raw_url = str(target.get("thumb_url") or target.get("url") or "").strip()
-            token = str(target.get("thumb_token") or target.get("url_token") or "").strip()
-            key = str(target.get("decode_key") or "").strip()
-        else:
-            raw_url = str(target.get("url") or target.get("thumb_url") or "").strip()
-            token = str(target.get("url_token") or target.get("thumb_token") or "").strip()
-            key = str(target.get("decode_key") or "").strip()
-
-        if not raw_url:
-            return None
-
-        item_md5 = str(target.get("md5") or "").strip().lower()
-        object_id = str(ch.get("object_id") or "").strip()
-        object_nonce_id = str(ch.get("object_nonce_id") or "").strip()
-        ch_title = str(ch.get("title") or "").strip()
-        ch_author = str(ch.get("author") or "").strip()
-        file_size = int(target.get("size") or 0)
-        width = int(target.get("width") or 0)
-        height = int(target.get("height") or 0)
-        duration_sec = float(target.get("duration_sec") or ch.get("duration_sec") or 0.0)
-        svr_id = str(msg_item.get("svr_id") or "").strip()
-        cache_keys = [
-            ck
-            for ck in (
-                f"md5:{item_md5}" if item_md5 else "",
-                f"uid:{uid_s}:{int(index)}:{norm_tier}",
-            )
-            if ck
-        ]
-
-        if not key:
-            for ck in cache_keys:
-                cached_k = self._channels_decode_keys.get(ck)
-                if cached_k:
-                    self._channels_decode_keys.move_to_end(ck)
-                    key = cached_k
-                    break
+        cache_keys: Sequence[str],
+        raw_url: str,
+        item_md5: str = "",
+        object_id: str = "",
+        object_nonce_id: str = "",
+        title: str = "",
+        author: str = "",
+        is_video: bool = True,
+        file_size: int = 0,
+        width: int = 0,
+        height: int = 0,
+        duration_sec: float = 0.0,
+        ui_recover_coro: Callable[[Callable[..., Any]], Awaitable[Any]] | None = None,
+        log_label: str = "",
+    ) -> Callable[[bytes], Awaitable[str | bytes | ResolvedCdnMediaOverride | None]]:
+        """Build an async `key_provider(enc_head)` shared by chat `49/51` and Moments `finderFeed` Channels videos."""
 
         def _remember_key(recovered_key: str) -> None:
             for ck in cache_keys:
@@ -2354,9 +2311,8 @@ class DBWatcher:
             while len(self._channels_decode_keys) > 256:
                 self._channels_decode_keys.popitem(last=False)
 
-        running_loop = asyncio.get_running_loop()
-
         async def _provide_key(enc_head: bytes) -> str | bytes | ResolvedCdnMediaOverride | None:
+            running_loop = asyncio.get_running_loop()
             if enc_head:
                 for ck in cache_keys:
                     cached_k = self._channels_decode_keys.get(ck)
@@ -2368,7 +2324,9 @@ class DBWatcher:
             probed_stream_heads: dict[str, bytes | None] = {}
             pre_click_unanchored_urls: set[str] = set()
 
-            def _make_stream_verifier(*, post_click: bool) -> Callable[[ChannelsStreamCandidate, tuple[int, ...]], ResolvedCdnMediaOverride | None]:
+            def _make_stream_verifier(
+                *, post_click: bool
+            ) -> Callable[[ChannelsStreamCandidate, tuple[int, ...]], ResolvedCdnMediaOverride | None]:
                 def _verify_candidate(
                     cand: ChannelsStreamCandidate,
                     shared_tagged_seeds: tuple[int, ...],
@@ -2444,8 +2402,8 @@ class DBWatcher:
                     md5=item_md5,
                     object_id=object_id,
                     object_nonce_id=object_nonce_id,
-                    title=ch_title,
-                    author=ch_author,
+                    title=title,
+                    author=author,
                     is_video=is_video,
                     file_size=file_size,
                     width=width,
@@ -2458,27 +2416,20 @@ class DBWatcher:
                 )
 
             _scan_once.last_stats = last_scan_stats  # type: ignore[attr-defined]
-            has_ui_recover = bool(norm_tier == "full" and callable(self._channels_ui_key_recover_fn))
+            has_ui_recover = ui_recover_coro is not None
             found = await asyncio.to_thread(
                 _scan_once,
                 include_primary_wechat=not has_ui_recover,
                 max_duration_sec=2.5 if has_ui_recover else 5.0,
                 post_click=False,
             )
-            if not found and has_ui_recover and callable(self._channels_ui_key_recover_fn):
+            if not found and ui_recover_coro is not None:
                 try:
-                    found = await self._channels_ui_key_recover_fn(
-                        thread_id,
-                        msg_uid=uid_s,
-                        svr_id=svr_id,
-                        scan_fn=_scan_once,
-                        skip_initial_scan=True,
-                    )
+                    found = await ui_recover_coro(_scan_once)
                 except Exception as exc:
                     logger.warning(
-                        "Channels UI decode_key recovery failed for %s[%s]: %s",
-                        uid_s,
-                        index,
+                        "Channels UI decode_key recovery failed for %s: %s",
+                        log_label or object_id or raw_url[:64],
                         exc,
                     )
             if isinstance(found, ResolvedCdnMediaOverride):
@@ -2490,6 +2441,168 @@ class DBWatcher:
                 return found
             return None
 
+        return _provide_key
+
+    def _make_moment_channels_key_provider(
+        self,
+        meta: dict[str, Any],
+    ) -> Callable[[bytes], Awaitable[str | bytes | ResolvedCdnMediaOverride | None]] | None:
+        moment_id = str(meta.get("moment_id") or "").strip()
+        index = int(meta.get("index") or 0)
+        variant = str(meta.get("variant") or "full")
+        raw_url = str(meta.get("raw_url") or "").strip()
+        item_md5 = str(meta.get("md5") or "").strip().lower()
+        object_id = str(meta.get("object_id") or "").strip()
+        object_nonce_id = str(meta.get("object_nonce_id") or "").strip()
+        title = str(meta.get("title") or "").strip()
+        ch_author = str(meta.get("channels_author") or "").strip()
+        is_video = bool(meta.get("is_video", True))
+        file_size = int(meta.get("file_size") or 0)
+        width = int(meta.get("width") or 0)
+        height = int(meta.get("height") or 0)
+        duration_sec = float(meta.get("duration_sec") or 0.0)
+        cache_keys = [
+            ck
+            for ck in (
+                f"md5:{item_md5}" if item_md5 else "",
+                f"oid:{object_id}:{index}" if object_id else "",
+                f"moment:{moment_id}:{index}:{variant}" if moment_id else "",
+            )
+            if ck
+        ]
+        ui_recover_coro: Callable[[Callable[..., Any]], Awaitable[Any]] | None = None
+        if variant == "full" and callable(self._moments_channels_ui_key_recover_fn):
+            recover_fn = self._moments_channels_ui_key_recover_fn
+
+            async def _ui_recover(scan_once: Callable[..., Any]) -> Any:
+                return await recover_fn(
+                    moment_id,
+                    meta=meta,
+                    scan_fn=scan_once,
+                    skip_initial_scan=True,
+                )
+
+            ui_recover_coro = _ui_recover
+
+        return self._build_channels_key_provider(
+            cache_keys=cache_keys,
+            raw_url=raw_url,
+            item_md5=item_md5,
+            object_id=object_id,
+            object_nonce_id=object_nonce_id,
+            title=title,
+            author=ch_author,
+            is_video=is_video,
+            file_size=file_size,
+            width=width,
+            height=height,
+            duration_sec=duration_sec,
+            ui_recover_coro=ui_recover_coro,
+            log_label=f"moment:{moment_id}[{index}]",
+        )
+
+    async def resolve_channels_media(
+        self,
+        msg_uid: str,
+        index: int = 0,
+        *,
+        tier: str = "full",
+    ) -> dict[str, Any] | None:
+        """Resolve, download, and ISAAC-64-decrypt a `49/51` Video Channels media item."""
+        uid_s = (msg_uid or "").strip()
+        thread_id, sep, local_s = uid_s.rpartition(":")
+        if not sep or not thread_id or not local_s.isdigit():
+            return None
+
+        msg_item = self.get_message_item(thread_id, msg_uid=uid_s)
+        if not isinstance(msg_item, dict) or msg_item.get("msg_type") != "channels":
+            return None
+
+        ch = msg_item.get("channels")
+        if not isinstance(ch, dict):
+            return None
+        media_items = ch.get("media_items")
+        if not isinstance(media_items, list) or not (0 <= int(index) < len(media_items)):
+            return None
+
+        target = media_items[int(index)]
+        if not isinstance(target, dict):
+            return None
+
+        norm_tier = "thumb" if tier == "thumb" else "full"
+        is_video = str(target.get("kind") or "") == "video" and norm_tier == "full"
+        if norm_tier == "thumb":
+            raw_url = str(target.get("thumb_url") or target.get("url") or "").strip()
+            token = str(target.get("thumb_token") or target.get("url_token") or "").strip()
+            key = str(target.get("decode_key") or "").strip()
+        else:
+            raw_url = str(target.get("url") or target.get("thumb_url") or "").strip()
+            token = str(target.get("url_token") or target.get("thumb_token") or "").strip()
+            key = str(target.get("decode_key") or "").strip()
+
+        if not raw_url:
+            return None
+
+        item_md5 = str(target.get("md5") or "").strip().lower()
+        object_id = str(ch.get("object_id") or "").strip()
+        object_nonce_id = str(ch.get("object_nonce_id") or "").strip()
+        ch_title = str(ch.get("title") or "").strip()
+        ch_author = str(ch.get("author") or "").strip()
+        file_size = int(target.get("size") or 0)
+        width = int(target.get("width") or 0)
+        height = int(target.get("height") or 0)
+        duration_sec = float(target.get("duration_sec") or ch.get("duration_sec") or 0.0)
+        svr_id = str(msg_item.get("svr_id") or "").strip()
+        cache_keys = [
+            ck
+            for ck in (
+                f"md5:{item_md5}" if item_md5 else "",
+                f"oid:{object_id}:{int(index)}" if object_id else "",
+                f"uid:{uid_s}:{int(index)}:{norm_tier}",
+            )
+            if ck
+        ]
+
+        if not key:
+            for ck in cache_keys:
+                cached_k = self._channels_decode_keys.get(ck)
+                if cached_k:
+                    self._channels_decode_keys.move_to_end(ck)
+                    key = cached_k
+                    break
+
+        ui_recover_coro: Callable[[Callable[..., Any]], Awaitable[Any]] | None = None
+        if norm_tier == "full" and callable(self._channels_ui_key_recover_fn):
+            recover_fn = self._channels_ui_key_recover_fn
+
+            async def _ui_recover(scan_once: Callable[..., Any]) -> Any:
+                return await recover_fn(
+                    thread_id,
+                    msg_uid=uid_s,
+                    svr_id=svr_id,
+                    scan_fn=scan_once,
+                    skip_initial_scan=True,
+                )
+
+            ui_recover_coro = _ui_recover
+
+        _provide_key = self._build_channels_key_provider(
+            cache_keys=cache_keys,
+            raw_url=raw_url,
+            item_md5=item_md5,
+            object_id=object_id,
+            object_nonce_id=object_nonce_id,
+            title=ch_title,
+            author=ch_author,
+            is_video=is_video,
+            file_size=file_size,
+            width=width,
+            height=height,
+            duration_sec=duration_sec,
+            ui_recover_coro=ui_recover_coro,
+            log_label=f"{uid_s}[{index}]",
+        )
+
         try:
             path, mime = await self.sns.resolve_cdn_media_file(
                 cache_id=f"ch:{uid_s}:{int(index)}",
@@ -2499,7 +2612,7 @@ class DBWatcher:
                 is_video=is_video,
                 variant=norm_tier,
                 encrypted_hint=bool(key),
-                key_provider=_provide_key if not key else None,
+                key_provider=_provide_key,
             )
         except SnsError as exc:
             logger.warning(
