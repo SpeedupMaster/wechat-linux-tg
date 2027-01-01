@@ -221,8 +221,11 @@ class BridgeCore(
 
         # Right-aligned user-owned card self-echo suppression & Bot Inline Mode state
         self._self_sent_user_msgs: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._self_edited_user_msgs: OrderedDict[tuple[int, int], float] = OrderedDict()
         self._pending_self_user_sends: dict[int, list[dict[str, Any]]] = {}
         self._inline_cards: dict[str, dict[str, Any]] = {}
+        self._inline_card_targets: dict[str, tuple[str, float]] = {}
+        self._captured_inline_msgs: dict[str, tuple[str, float]] = {}
         self._inline_disabled_logged: bool = False
 
         # Incoming WeChat media album aggregation buffers (thread_id -> _AlbumBuffer) & per-thread flush locks
@@ -481,6 +484,8 @@ class BridgeCore(
                 )
             elif ev_type == "message.revoked":
                 await self._handle_message_revoked(data)
+            elif ev_type == "message.updated":
+                await self._handle_message_updated(data)
             elif ev_type == "contact.updated":
                 wxid = str(data.get("wxid") or "").strip()
                 if wxid:

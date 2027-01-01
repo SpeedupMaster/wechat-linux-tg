@@ -317,7 +317,7 @@ class Store:
         limit = max(0, int(max_entries))
         keys_to_delete: list[str] = []
 
-        for prefix in ("pay:", "freq:"):
+        for prefix in ("pay:", "freq:", "paycard:"):
             rows = self.db.execute(
                 "SELECT key, value FROM kv WHERE key LIKE ? ORDER BY rowid DESC",
                 (f"{prefix}%",),
@@ -1663,5 +1663,146 @@ class Store:
             (cutoff,),
         ).fetchall()
         return [rec for r in rows if (rec := self._moment_notice_row(r)) is not None]
+
+    # --- payment cards (`paycard:*` in `kv`, schema-compatible with legacy bridge.db) ---
+    @staticmethod
+    def _parse_pay_card_row(key: str, raw_val: str | None) -> dict[str, Any] | None:
+        if not raw_val:
+            return None
+        try:
+            obj = json.loads(raw_val)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        obj.setdefault("card_id", key[len("paycard:") :] if key.startswith("paycard:") else key)
+        return obj
+
+    def save_pay_card(self, record: dict[str, Any]) -> str:
+        """Persist a bridged transfer / red-packet card record for passive in-place status updates."""
+        card_id = str(record.get("card_id") or "").strip()
+        if not card_id:
+            basis = "|".join(
+                str(record.get(k) or "").strip()
+                for k in ("kind", "thread_id", "svr_id", "msg_uid", "tg_chat", "tg_msg_id")
+            )
+            card_id = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:20]
+        rec = dict(record)
+        rec["card_id"] = card_id
+        rec.setdefault("created_at", time.time())
+        rec["updated_at"] = time.time()
+        self.set(f"paycard:{card_id}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+        self._maybe_prune()
+        return card_id
+
+    def get_pay_card(self, card_id: str) -> dict[str, Any] | None:
+        cid = str(card_id or "").strip()
+        if not cid:
+            return None
+        return self._parse_pay_card_row(f"paycard:{cid}", self.get(f"paycard:{cid}"))
+
+    def update_pay_card(self, card_id: str, **updates: Any) -> dict[str, Any] | None:
+        rec = self.get_pay_card(card_id)
+        if rec is None:
+            return None
+        rec.update(updates)
+        rec["updated_at"] = time.time()
+        self.set(f"paycard:{rec['card_id']}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+        return rec
+
+    def find_pay_card(
+        self,
+        *,
+        thread_id: str = "",
+        kind: str = "",
+        svr_id: str = "",
+        second_svr_id: str = "",
+        msg_uid: str = "",
+        send_id: str = "",
+        transfer_id: str = "",
+        is_sender: bool | None = None,
+        allow_fallback: bool = True,
+        recent_settled_sec: float = 0.0,
+    ) -> dict[str, Any] | None:
+        """Locate a tracked payment card by exact `svr_id`/`msg_uid` -> exact `send_id`/`transfer_id` -> thread fallback."""
+        rows = self.db.execute(
+            "SELECT key, value FROM kv WHERE key LIKE 'paycard:%' ORDER BY rowid DESC"
+        ).fetchall()
+        cards: list[dict[str, Any]] = []
+        for k, v in rows:
+            parsed = self._parse_pay_card_row(str(k), str(v))
+            if parsed is not None:
+                cards.append(parsed)
+        if not cards:
+            return None
+
+        clean_tid = (thread_id or "").strip()
+        clean_kind = (kind or "").strip().lower()
+        clean_svr = (svr_id or "").strip()
+        clean_svr2 = (second_svr_id or "").strip()
+        clean_uid = (msg_uid or "").strip()
+        clean_send_id = (send_id or "").strip()
+        clean_tx_id = (transfer_id or "").strip()
+
+        unsettled = frozenset({"", "pending", "pending_delayed", "unopened"})
+
+        def _kind_ok(c: dict[str, Any]) -> bool:
+            return not clean_kind or str(c.get("kind") or "").strip().lower() == clean_kind
+
+        def _thread_ok(c: dict[str, Any]) -> bool:
+            return not clean_tid or str(c.get("thread_id") or "").strip() == clean_tid
+
+        # 1) Exact svr_id / msg_uid match
+        target_svrs = {s for s in (clean_svr, clean_svr2) if s and s != "0"}
+        if target_svrs or clean_uid:
+            for c in cards:
+                if not _kind_ok(c) or not _thread_ok(c):
+                    continue
+                c_svr = str(c.get("svr_id") or "").strip()
+                c_uid = str(c.get("msg_uid") or "").strip()
+                if (target_svrs and c_svr in target_svrs) or (clean_uid and c_uid == clean_uid):
+                    return c
+
+        # 2) Exact send_id (red packet) or transfer_id (transfer), preferring unsettled original card
+        if clean_send_id or clean_tx_id:
+            matched: list[dict[str, Any]] = []
+            for c in cards:
+                if not _kind_ok(c) or not _thread_ok(c):
+                    continue
+                if clean_send_id and str(c.get("send_id") or "").strip() == clean_send_id:
+                    matched.append(c)
+                elif clean_tx_id and str(c.get("transfer_id") or "").strip() == clean_tx_id:
+                    matched.append(c)
+            for c in matched:
+                if str(c.get("status") or "").strip().lower() in unsettled:
+                    return c
+            if matched:
+                return matched[0]
+            if not allow_fallback:
+                return None
+
+        # 3) Fallback when notice carries no IDs: latest unsettled card in the same thread & kind
+        if allow_fallback and clean_tid and clean_kind and not target_svrs and not clean_send_id and not clean_tx_id:
+            for c in cards:
+                if not _kind_ok(c) or not _thread_ok(c):
+                    continue
+                if str(c.get("status") or "").strip().lower() not in unsettled:
+                    continue
+                if is_sender is not None and bool(c.get("is_sender")) != bool(is_sender):
+                    continue
+                return c
+            if recent_settled_sec > 0:
+                cutoff = time.time() - float(recent_settled_sec)
+                for c in cards:
+                    if not _kind_ok(c) or not _thread_ok(c):
+                        continue
+                    if str(c.get("status") or "").strip().lower() in unsettled:
+                        continue
+                    if is_sender is not None and bool(c.get("is_sender")) != bool(is_sender):
+                        continue
+                    if float(c.get("updated_at") or 0.0) >= cutoff:
+                        return c
+
+        return None
 
 

@@ -261,11 +261,23 @@ def parse_wx_system_text(
     if not text:
         return None
 
+    if text.startswith("<?xml"):
+        xml_idx = text.find("<sysmsg")
+        if xml_idx > 0:
+            text = text[xml_idx:]
+
     if text.startswith("<sysmsg"):
         root = safe_parse_xml(text)
         if root is None or root.tag != "sysmsg":
             return None
-        stype = (root.attrib.get("type") or "").strip()
+        stype = (root.attrib.get("type") or "").strip().lower()
+        if stype == "paymsg":
+            raw_notice = _xml_text(root, "content") or _xml_text(root, "paymsg/content")
+            if not raw_notice:
+                return None
+            cleaned = _WX_SYS_INLINE_TAG_RE.sub(r"\2", raw_notice)
+            cleaned = html.unescape(_HTML_TAG_RE.sub("", cleaned)).strip()
+            return cleaned or None
         if stype != "sysmsgtemplate":
             return None
 
@@ -430,6 +442,7 @@ def _base_payload(
     location: dict[str, Any] | None = None,
     chat_history: dict[str, Any] | None = None,
     payment: dict[str, Any] | None = None,
+    payment_notice: dict[str, Any] | None = None,
     call: dict[str, Any] | None = None,
     channels: dict[str, Any] | None = None,
     note: dict[str, Any] | None = None,
@@ -456,6 +469,8 @@ def _base_payload(
         "chat_history": chat_history,
         "payment": payment,
     }
+    if payment_notice is not None:
+        out["payment_notice"] = payment_notice
     if call is not None:
         out["call"] = call
     if channels is not None:

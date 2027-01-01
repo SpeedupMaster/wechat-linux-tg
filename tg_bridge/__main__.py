@@ -124,6 +124,10 @@ async def run_bridge(config: BridgeConfig) -> None:
     async def _on_bot_inline_query(event: events.InlineQuery.Event) -> None:
         await core.on_bot_inline_query(event)
 
+    @bot.on(events.Raw(types.UpdateBotInlineSend))
+    async def _on_bot_inline_send(event: types.UpdateBotInlineSend) -> None:
+        await core.on_bot_inline_send(event)
+
     async def _deliver_login_callback_update(
         flow: Any,
         event: events.CallbackQuery.Event,

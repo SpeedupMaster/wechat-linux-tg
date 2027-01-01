@@ -221,6 +221,9 @@ class DBWatcher:
         self._started_at_unix: int = int(time.time()) if started_at_unix is None else int(started_at_unix)
         self._initial_watermark_done: bool = bool(self.bootstrap_from_zero)
         self._fmsg_initial_watermark_done: bool = bool(self.bootstrap_from_zero)
+        self._pay_initial_watermark_done: bool = bool(self.bootstrap_from_zero)
+        self._transfer_status_snapshot: dict[str, str] = {}
+        self._red_packet_status_snapshot: dict[str, str] = {}
         self._pending_svr_ids: set[tuple[str, str]] = set()
 
         self._running = False
@@ -308,6 +311,9 @@ class DBWatcher:
                 self._started_at_unix = int(time.time())
                 self._initial_watermark_done = bool(self.bootstrap_from_zero)
                 self._fmsg_initial_watermark_done = bool(self.bootstrap_from_zero)
+                self._pay_initial_watermark_done = bool(self.bootstrap_from_zero)
+                self._transfer_status_snapshot.clear()
+                self._red_packet_status_snapshot.clear()
                 self._channels_decode_keys.clear()
                 self._media_chat_id_cache.clear()
                 shutil.rmtree(self._voice_cache_dir, ignore_errors=True)
@@ -999,6 +1005,10 @@ class DBWatcher:
 
             emitted += self._poll_fmessage_table(force=force)
 
+            pay_emitted, pay_readable = self._poll_payment_updates(force=force)
+            emitted += pay_emitted
+            any_db_readable = any_db_readable or pay_readable
+
             sess_emitted, sess_readable = self._contacts.poll_session_updates(
                 incoming_ts_by_thread,
                 force=force,
@@ -1027,6 +1037,151 @@ class DBWatcher:
 
     def list_friend_requests(self, *, limit: int = 100) -> list[dict[str, Any]]:
         return self._event_store.list_friend_requests(limit=limit)
+
+    def _find_general_db(self) -> str | None:
+        for db in self.pool.list_databases():
+            if Path(db).name.lower() == "general.db":
+                return db
+        return None
+
+    @staticmethod
+    def _map_general_transfer_status(pay_sub_type: int) -> str:
+        return {
+            2: "expired",
+            3: "accepted",
+            4: "rejected",
+            5: "accepted_delayed",
+        }.get(int(pay_sub_type), "")
+
+    @staticmethod
+    def _map_general_red_packet_status(
+        hb_status: int,
+        receive_status: int,
+        *,
+        is_group: bool,
+    ) -> str:
+        received = int(receive_status) == 2
+        st = int(hb_status)
+        if st == 6 or (st == 5 and not received):
+            return "expired"
+        if st in (3, 5) and received:
+            return "opened"
+        if st == 4:
+            return "opened" if (received or not is_group) else "all_opened"
+        return ""
+
+    def _poll_payment_updates(self, *, force: bool = False) -> tuple[int, bool]:
+        """Poll Linux WeChat 4.x `general.db` (`transferTable` & `redEnvelopeTable`) for payment status transitions."""
+        general_db = self._find_general_db()
+        if not general_db:
+            return 0, False
+        sig_key = f"__pay__:{general_db}"
+        curr_sig = self._db_file_signature(general_db)
+        if not force and curr_sig is not None and self._db_sigs.get(sig_key) == curr_sig:
+            return 0, True
+
+        try:
+            tables = {
+                str(r["name"])
+                for r in self.pool.query(general_db, "SELECT name FROM sqlite_master WHERE type='table'")
+                if r.get("name")
+            }
+        except Exception as exc:
+            logger.debug("Skipping unreadable general.db %s: %s", general_db, exc)
+            return 0, False
+
+        is_initial = not self._pay_initial_watermark_done
+        emitted = 0
+
+        if "transferTable" in tables:
+            try:
+                t_rows = self.pool.query(
+                    general_db,
+                    "SELECT transfer_id, message_server_id, second_message_server_id, "
+                    "session_name, pay_sub_type, pay_payer FROM transferTable",
+                )
+            except Exception as exc:
+                logger.debug("transferTable poll skipped on %s: %s", general_db, exc)
+                t_rows = []
+            for row in t_rows:
+                tid = str(row.get("transfer_id") or "").strip()
+                if not tid:
+                    continue
+                sub = int(row.get("pay_sub_type") or 0)
+                status = self._map_general_transfer_status(sub)
+                prev = self._transfer_status_snapshot.get(tid, "")
+                self._transfer_status_snapshot[tid] = status
+                if is_initial or not status or status == prev:
+                    continue
+                session = str(row.get("session_name") or "").strip()
+                if not session:
+                    continue
+                svr_raw = int(row.get("message_server_id") or 0)
+                svr2_raw = int(row.get("second_message_server_id") or 0)
+                payer = str(row.get("pay_payer") or "").strip()
+                self.emit_event(
+                    "message.updated",
+                    {
+                        "change": "payment_status_changed",
+                        "kind": "transfer",
+                        "thread_id": session,
+                        "transfer_id": tid,
+                        "svr_id": str(svr_raw) if svr_raw > 0 else "",
+                        "second_svr_id": str(svr2_raw) if svr2_raw > 0 else "",
+                        "status": status,
+                        "is_sender": bool(self.self_wxid and payer == self.self_wxid),
+                    },
+                )
+                emitted += 1
+
+        if "redEnvelopeTable" in tables:
+            try:
+                r_rows = self.pool.query(
+                    general_db,
+                    "SELECT message_server_id, session_name, sender_user_name, send_id, "
+                    "hb_status, receive_status FROM redEnvelopeTable",
+                )
+            except Exception as exc:
+                logger.debug("redEnvelopeTable poll skipped on %s: %s", general_db, exc)
+                r_rows = []
+            for row in r_rows:
+                svr_raw = int(row.get("message_server_id") or 0)
+                if svr_raw <= 0:
+                    continue
+                svr_str = str(svr_raw)
+                session = str(row.get("session_name") or "").strip()
+                is_group = session.endswith(("@chatroom", "@im.chatroom"))
+                status = self._map_general_red_packet_status(
+                    int(row.get("hb_status") or 0),
+                    int(row.get("receive_status") or 0),
+                    is_group=is_group,
+                )
+                prev = self._red_packet_status_snapshot.get(svr_str, "")
+                self._red_packet_status_snapshot[svr_str] = status
+                if is_initial or not status or status == prev:
+                    continue
+                if not session:
+                    continue
+                sender = str(row.get("sender_user_name") or "").strip()
+                send_id = str(row.get("send_id") or "").strip()
+                self.emit_event(
+                    "message.updated",
+                    {
+                        "change": "payment_status_changed",
+                        "kind": "red_packet",
+                        "thread_id": session,
+                        "svr_id": svr_str,
+                        "send_id": send_id,
+                        "status": status,
+                        "is_sender": bool(self.self_wxid and sender == self.self_wxid),
+                    },
+                )
+                emitted += 1
+
+        self._pay_initial_watermark_done = True
+        if curr_sig is not None:
+            self._db_sigs[sig_key] = curr_sig
+        return emitted, True
 
     def _poll_fmessage_table(self, *, force: bool = False) -> int:
         contact_db = self._contacts.find_contact_db()

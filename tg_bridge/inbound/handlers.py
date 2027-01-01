@@ -800,6 +800,29 @@ async def _handle_pat(core: BridgeCore, ctx: InboundMessageContext) -> None:
     core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
 
 
+def _first_sent_tg_msg_id(sent: Any) -> int:
+    primary = sent[0] if isinstance(sent, list) and sent else sent
+    mid = getattr(primary, "id", None)
+    return int(mid) if isinstance(mid, int) and mid > 0 else 0
+
+
+def _stable_pay_card_id(
+    kind: str,
+    thread_id: str,
+    svr_id: str,
+    msg_uid: str,
+    tg_chat: int = 0,
+    tg_msg_id: int = 0,
+) -> str:
+    import hashlib
+
+    anchor = (svr_id or "").strip() if (svr_id or "").strip() not in ("", "0") else (msg_uid or "").strip()
+    if not anchor and tg_chat and tg_msg_id:
+        anchor = f"{tg_chat}:{tg_msg_id}"
+    basis = f"{kind}|{thread_id}|{anchor}"
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:20]
+
+
 async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None:
     import tg_bridge.core as _core_mod
 
@@ -820,13 +843,17 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
     amount_text = str(payment.get("feedesc") or payment.get("amount") or "").strip()
     raw_memo = convert_wechat_emojis(str(payment.get("memo") or payment.get("pay_memo") or ctx.text or "").strip())
     memo_text = "" if raw_memo in ("[转账]", "[微信转账]", amount_text) else raw_memo
-    pay_status = str(payment.get("status") or "pending").strip()
+    pay_status = str(payment.get("status") or "pending").strip().lower()
+    transfer_id = str(payment.get("transfer_id") or "").strip()
     short_hdr = format_sender_header(
         ctx.sender_name, is_group=ctx.is_group, is_sender=ctx.is_sender, mentioned_me=ctx.mentioned_me
     ).rstrip("\n") or None
 
     sent = None
     sent_by_user = False
+    sent_as_image_card = False
+    claim_tok = ""
+    saved_hdr_caption = ""
     card_png: bytes | None = None
     if core.config.render_image_cards:
         card_png = await asyncio.to_thread(
@@ -857,6 +884,8 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
                 html_text=u_cap,
             )
             sent_by_user = True
+            sent_as_image_card = True
+            saved_hdr_caption = u_cap
         except Exception as exc:
             log.debug("Could not send outgoing transfer card via user client (%s); falling back to bot", exc)
 
@@ -869,8 +898,9 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
             quote=ctx.quote,
             quote_mapped=ctx.quote_mapped,
         )
+        saved_hdr_caption = hdr_caption or ""
         if claimable:
-            tok = core._register_pay_claim_token(
+            claim_tok = core._register_pay_claim_token(
                 thread_id=ctx.thread_id,
                 kind="transfer",
                 svr_id=ctx.svr_id,
@@ -885,7 +915,7 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
                     "header_html": hdr_caption or "",
                 },
             )
-            ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+            ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{claim_tok}")]]
         buf = io.BytesIO(card_png)
         buf.name = "transfer_card.png"
         sent = await send_media_with_safe_caption(
@@ -896,6 +926,7 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
             short_header=short_hdr,
             **ctx.send_kw,
         )
+        sent_as_image_card = True
 
     if sent is None and not sent_by_user:
         if ctx.is_sender and not claimable and core._can_send_as_user(need_file=False):
@@ -925,7 +956,7 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
                 log.debug("Could not send outgoing transfer text via user client (%s); falling back to bot", exc)
         if sent is None and not sent_by_user:
             if claimable:
-                tok = core._register_pay_claim_token(
+                claim_tok = core._register_pay_claim_token(
                     thread_id=ctx.thread_id,
                     kind="transfer",
                     svr_id=ctx.svr_id,
@@ -933,7 +964,7 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
                     hint_texts=hints,
                     base_html=rendered,
                 )
-                ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+                ctx.send_kw["buttons"] = [[Button.inline("💸 确认收款", f"{_core_mod.PAY_CALLBACK_PREFIX}{claim_tok}")]]
             sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
 
     if sent_by_user:
@@ -948,6 +979,46 @@ async def _handle_transfer(core: BridgeCore, ctx: InboundMessageContext) -> None
         )
     else:
         core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
+
+    sent_msg_id = _first_sent_tg_msg_id(sent)
+    if pay_status in ("", "pending", "pending_delayed") and sent_msg_id > 0:
+        cid = _stable_pay_card_id("transfer", ctx.thread_id, ctx.svr_id, ctx.msg_uid, ctx.tg_chat, sent_msg_id)
+        core.store.save_pay_card(
+            {
+                "card_id": cid,
+                "kind": "transfer",
+                "thread_id": ctx.thread_id,
+                "tg_chat": ctx.tg_chat,
+                "tg_msg_id": sent_msg_id,
+                "side": "user" if sent_by_user else "bot",
+                "via_inline": False,
+                "inline_msg_json": "",
+                "svr_id": ctx.svr_id,
+                "msg_uid": ctx.msg_uid,
+                "transfer_id": transfer_id,
+                "send_id": "",
+                "is_sender": ctx.is_sender,
+                "is_group": ctx.is_group,
+                "is_image_card": sent_as_image_card,
+                "status": pay_status or "pending",
+                "claim_tok": claim_tok,
+                "card_meta": {
+                    "amount_text": amount_text,
+                    "memo": memo_text,
+                    "outgoing": ctx.is_sender,
+                    "header_html": saved_hdr_caption,
+                    "raw_text": ctx.text,
+                    "sender_name": ctx.sender_name,
+                },
+            }
+        )
+    elif pay_status in ("accepted", "accepted_delayed", "rejected", "expired") and transfer_id:
+        await core.sync_bridged_payment_card(
+            kind="transfer",
+            status=pay_status,
+            thread_id=ctx.thread_id,
+            transfer_id=transfer_id,
+        )
 
 
 async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> None:
@@ -965,13 +1036,19 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
     hints = [str(x) for x in (payment.get("title"), ctx.text) if str(x or "").strip()]
     raw_rp_title = convert_wechat_emojis(str(payment.get("title") or payment.get("wishing") or ctx.text or "").strip())
     rp_title = "" if raw_rp_title in ("[红包]", "[微信红包]") else raw_rp_title
-    rp_status = str(payment.get("status") or "unopened").strip()
+    rp_status = str(payment.get("status") or "unopened").strip().lower()
+    send_id = str(payment.get("send_id") or "").strip()
     short_hdr = format_sender_header(
         ctx.sender_name, is_group=ctx.is_group, is_sender=ctx.is_sender, mentioned_me=ctx.mentioned_me
     ).rstrip("\n") or None
 
+    pre_card_id = _stable_pay_card_id("red_packet", ctx.thread_id, ctx.svr_id, ctx.msg_uid)
     sent = None
     sent_by_user = False
+    sent_via_inline = False
+    sent_as_image_card = False
+    claim_tok = ""
+    saved_hdr_caption = ""
     card_png: bytes | None = None
     if core.config.render_image_cards:
         card_png = await asyncio.to_thread(
@@ -985,7 +1062,7 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
         u_cap = format_quote_blockquote(ctx.quote).rstrip("\n") if (ctx.quote and not ctx.quote_mapped) else ""
         silent = bool(ctx.send_kw.get("silent", False))
         if claimable:
-            tok = core._register_pay_claim_token(
+            claim_tok = core._register_pay_claim_token(
                 thread_id=ctx.thread_id,
                 kind="red_packet",
                 svr_id=ctx.svr_id,
@@ -999,7 +1076,7 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                     "header_html": u_cap,
                 },
             )
-            rp_btns = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+            rp_btns = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{claim_tok}")]]
             inline_ok, inline_msg = await core._send_user_inline_card(
                 ctx.tg_chat,
                 card_png=card_png,
@@ -1009,10 +1086,14 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                 reply_to=ctx.reply_to,
                 silent=silent,
                 file_name="red_packet_card.png",
+                pay_card_id=pre_card_id,
             )
             if inline_ok:
                 sent = inline_msg
                 sent_by_user = True
+                sent_via_inline = True
+                sent_as_image_card = True
+                saved_hdr_caption = u_cap
         else:
             buf = io.BytesIO(card_png)
             buf.name = "red_packet_card.png"
@@ -1032,6 +1113,8 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                     html_text=u_cap,
                 )
                 sent_by_user = True
+                sent_as_image_card = True
+                saved_hdr_caption = u_cap
             except Exception as exc:
                 log.debug("Could not send outgoing red-packet card via user client (%s); falling back to bot", exc)
 
@@ -1044,8 +1127,9 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
             quote=ctx.quote,
             quote_mapped=ctx.quote_mapped,
         )
+        saved_hdr_caption = hdr_caption or ""
         if claimable:
-            tok = core._register_pay_claim_token(
+            claim_tok = core._register_pay_claim_token(
                 thread_id=ctx.thread_id,
                 kind="red_packet",
                 svr_id=ctx.svr_id,
@@ -1059,7 +1143,7 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                     "header_html": hdr_caption or "",
                 },
             )
-            ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+            ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{claim_tok}")]]
         buf = io.BytesIO(card_png)
         buf.name = "red_packet_card.png"
         sent = await send_media_with_safe_caption(
@@ -1070,6 +1154,7 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
             short_header=short_hdr,
             **ctx.send_kw,
         )
+        sent_as_image_card = True
 
     if sent is None and not sent_by_user:
         if ctx.is_sender and not claimable and core._can_send_as_user(need_file=False):
@@ -1099,7 +1184,7 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                 log.debug("Could not send outgoing red-packet text via user client (%s); falling back to bot", exc)
         if sent is None and not sent_by_user:
             if claimable:
-                tok = core._register_pay_claim_token(
+                claim_tok = core._register_pay_claim_token(
                     thread_id=ctx.thread_id,
                     kind="red_packet",
                     svr_id=ctx.svr_id,
@@ -1107,7 +1192,7 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
                     hint_texts=hints,
                     base_html=rendered,
                 )
-                ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{tok}")]]
+                ctx.send_kw["buttons"] = [[Button.inline("🧧 拆开红包", f"{_core_mod.PAY_CALLBACK_PREFIX}{claim_tok}")]]
             sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
 
     if sent_by_user:
@@ -1122,6 +1207,41 @@ async def _handle_red_packet(core: BridgeCore, ctx: InboundMessageContext) -> No
         )
     else:
         core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
+
+    sent_msg_id = _first_sent_tg_msg_id(sent)
+    if sent_msg_id > 0 or sent_via_inline:
+        cid = pre_card_id if (ctx.svr_id or ctx.msg_uid) else _stable_pay_card_id(
+            "red_packet", ctx.thread_id, ctx.svr_id, ctx.msg_uid, ctx.tg_chat, sent_msg_id
+        )
+        inline_json = core._consume_captured_inline_msg(cid) if sent_via_inline else ""
+        core.store.save_pay_card(
+            {
+                "card_id": cid,
+                "kind": "red_packet",
+                "thread_id": ctx.thread_id,
+                "tg_chat": ctx.tg_chat,
+                "tg_msg_id": sent_msg_id,
+                "side": "user" if sent_by_user else "bot",
+                "via_inline": sent_via_inline,
+                "inline_msg_json": inline_json,
+                "svr_id": ctx.svr_id,
+                "msg_uid": ctx.msg_uid,
+                "transfer_id": "",
+                "send_id": send_id,
+                "is_sender": ctx.is_sender,
+                "is_group": ctx.is_group,
+                "is_image_card": sent_as_image_card,
+                "status": rp_status or "unopened",
+                "claim_tok": claim_tok,
+                "card_meta": {
+                    "title": rp_title,
+                    "is_group": ctx.is_group,
+                    "header_html": saved_hdr_caption,
+                    "raw_text": ctx.text,
+                    "sender_name": ctx.sender_name,
+                },
+            }
+        )
 
 
 def _resolve_direct_call_peer_name(core: BridgeCore, ctx: InboundMessageContext) -> str:
@@ -1567,6 +1687,30 @@ async def _handle_location_sharing(core: BridgeCore, ctx: InboundMessageContext)
 
 
 async def _handle_system(core: BridgeCore, ctx: InboundMessageContext) -> None:
+    pay_notice = ctx.data.get("payment_notice")
+    if isinstance(pay_notice, dict):
+        kind = str(pay_notice.get("kind") or "").strip().lower()
+        status = str(pay_notice.get("status") or "").strip().lower()
+        if kind in ("red_packet", "transfer") and status:
+            is_own = pay_notice.get("is_own_packet")
+            claimed_by_self = bool(pay_notice.get("claimed_by_self"))
+            sender_filter: bool | None = None
+            if is_own is True:
+                sender_filter = True
+            elif claimed_by_self and not ctx.is_group:
+                sender_filter = False
+            handled = await core.sync_bridged_payment_card(
+                kind=kind,
+                status=status,
+                thread_id=ctx.thread_id,
+                send_id=str(pay_notice.get("send_id") or "").strip(),
+                transfer_id=str(pay_notice.get("transfer_id") or "").strip(),
+                is_sender=sender_filter,
+                treat_already_settled_as_handled=True,
+            )
+            if handled:
+                return
+
     sent = await send_html_chunked(core.bot, ctx.tg_chat, format_system(ctx.text), **ctx.send_kw)
     core._record_tg_msg(sent, tg_chat=ctx.tg_chat, thread_id=ctx.thread_id, msg_uid=ctx.msg_uid, svr_id=ctx.svr_id)
 

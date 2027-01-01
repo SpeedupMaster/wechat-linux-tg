@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from telethon import Button
+from telethon import errors as tg_errors
 from telethon.tl import functions
 
 from .cards import render_red_packet_card, render_transfer_card
 from .client import TargetMismatchError, WeChatdError
-from .formatting import escape_html, fetch_link_cover_photo, format_pat
+from .formatting import escape_html, fetch_link_cover_photo, format_pat, format_red_packet, format_transfer
 from .forwards import extract_tg_fwd_info
 from .inbound.handlers import STREAM_MEDIA_THRESHOLD_BYTES
 from .media import (
@@ -33,10 +34,12 @@ from .media import (
 )
 from .sticker_packs import StickerPackError, parse_addsticker_args
 from .tgtransfer import upload_file_fast
+from .user_cards import deserialize_inline_msg_id
 from .utils.tg_helpers import (
     chunk_text_utf16,
     extract_topic_and_reply,
     is_photo_rejected_error,
+    is_transient_error,
     utf16_len_of_html,
 )
 from .whisper import CloudflareWhisperClient, WhisperError, prepare_audio_for_whisper
@@ -491,21 +494,25 @@ class ActionsMixin:
         self.store.set(f"pay:{tok}", json.dumps(record, ensure_ascii=False, separators=(",", ":")))
         return tok
 
-    async def _render_settled_pay_card(self, kind: str, card_meta: dict[str, Any]) -> io.BytesIO | None:
+    async def _render_settled_pay_card(
+        self, kind: str, card_meta: dict[str, Any], *, status: str = ""
+    ) -> io.BytesIO | None:
         if kind == "transfer":
+            eff_status = (status or "accepted").strip().lower()
             png = await asyncio.to_thread(
                 render_transfer_card,
                 amount_text=str(card_meta.get("amount_text") or "") or None,
-                status="accepted",
+                status=eff_status,
                 outgoing=bool(card_meta.get("outgoing")),
                 memo=str(card_meta.get("memo") or "") or None,
             )
             fname = "transfer_settled.png"
         else:
+            eff_status = (status or "opened").strip().lower()
             png = await asyncio.to_thread(
                 render_red_packet_card,
                 title=str(card_meta.get("title") or "") or None,
-                status="opened",
+                status=eff_status,
                 is_group=bool(card_meta.get("is_group")),
             )
             fname = "red_packet_settled.png"
@@ -514,6 +521,247 @@ class ActionsMixin:
         buf = io.BytesIO(png)
         buf.name = fname
         return buf
+
+    async def _handle_message_updated(self, data: dict[str, Any]) -> None:
+        """Handle passive `message.updated` events (e.g. `payment_status_changed` from `general.db`)."""
+        change = str(data.get("change") or "").strip()
+        if change != "payment_status_changed":
+            return
+        kind = str(data.get("kind") or "").strip().lower()
+        status = str(data.get("status") or "").strip().lower()
+        if kind not in ("red_packet", "transfer") or not status:
+            return
+        await self.sync_bridged_payment_card(
+            kind=kind,
+            status=status,
+            thread_id=str(data.get("thread_id") or "").strip(),
+            svr_id=str(data.get("svr_id") or "").strip(),
+            second_svr_id=str(data.get("second_svr_id") or "").strip(),
+            msg_uid=str(data.get("msg_uid") or "").strip(),
+            send_id=str(data.get("send_id") or "").strip(),
+            transfer_id=str(data.get("transfer_id") or "").strip(),
+            is_sender=data.get("is_sender") if isinstance(data.get("is_sender"), bool) else None,
+            raise_transient=True,
+        )
+
+    @staticmethod
+    def _is_payment_status_transition_allowed(kind: str, current_status: str, target_status: str) -> bool:
+        cur = (current_status or "").strip().lower()
+        tgt = (target_status or "").strip().lower()
+        if not tgt or cur == tgt:
+            return False
+        settled_tr = {"accepted", "accepted_delayed", "rejected", "expired", "claimed"}
+        settled_rp = {"opened", "all_opened", "expired", "claimed", "settled"}
+        valid_targets = settled_tr if kind == "transfer" else settled_rp
+        if tgt not in valid_targets:
+            return False
+        unsettled = {"", "pending", "pending_delayed", "unopened"}
+        if cur in unsettled:
+            return True
+        if kind == "red_packet" and cur in ("opened", "claimed", "settled") and tgt == "all_opened":
+            return True
+        return False
+
+    async def sync_bridged_payment_card(
+        self,
+        *,
+        kind: str,
+        status: str,
+        thread_id: str = "",
+        svr_id: str = "",
+        second_svr_id: str = "",
+        msg_uid: str = "",
+        send_id: str = "",
+        transfer_id: str = "",
+        is_sender: bool | None = None,
+        raise_transient: bool = False,
+        treat_already_settled_as_handled: bool = False,
+    ) -> bool:
+        """Refresh a bridged Telegram red-packet or transfer message in place across all 3 delivery paths.
+
+        Paths:
+        1. `via @bot` right-aligned inline card (`EditInlineBotMessageRequest` + `UploadMediaRequest`)
+        2. Direct `user`-sent right-aligned card (`self.user.edit_message` with self-edit echo guard)
+        3. `bot`-sent left-aligned card (`self.bot.edit_message`, removing claim buttons, with text fallback)
+        """
+        norm_kind = (kind or "").strip().lower()
+        norm_status = (status or "").strip().lower()
+        if norm_kind not in ("red_packet", "transfer") or not norm_status:
+            return False
+
+        card = self.store.find_pay_card(
+            thread_id=thread_id,
+            kind=norm_kind,
+            svr_id=svr_id,
+            second_svr_id=second_svr_id,
+            msg_uid=msg_uid,
+            send_id=send_id,
+            transfer_id=transfer_id,
+            is_sender=is_sender,
+            recent_settled_sec=60.0 if treat_already_settled_as_handled else 0.0,
+        )
+        if card is None:
+            return False
+
+        cur_status = str(card.get("status") or "").strip().lower()
+        if treat_already_settled_as_handled and (
+            cur_status == norm_status
+            or (norm_kind == "red_packet" and cur_status == "all_opened" and norm_status == "opened")
+        ):
+            return True
+        if not self._is_payment_status_transition_allowed(norm_kind, cur_status, norm_status):
+            return False
+
+        card_id = str(card.get("card_id") or "")
+        tg_chat = int(card.get("tg_chat") or 0)
+        tg_msg_id = int(card.get("tg_msg_id") or 0)
+        side = str(card.get("side") or "bot").strip().lower()
+        via_inline = bool(card.get("via_inline"))
+        is_image_card = bool(card.get("is_image_card"))
+        card_meta = card.get("card_meta") if isinstance(card.get("card_meta"), dict) else {}
+        hdr_html = str(card_meta.get("header_html") or "").strip()
+
+        def _render_plain_html() -> str:
+            raw_txt = str(card_meta.get("raw_text") or "")
+            sender_nm = "" if side == "user" else str(card_meta.get("sender_name") or "")
+            grp = False if side == "user" else bool(card.get("is_group"))
+            snd = False if side == "user" else bool(card.get("is_sender"))
+            if norm_kind == "transfer":
+                return format_transfer(
+                    raw_txt,
+                    sender_name=sender_nm,
+                    is_group=grp,
+                    is_sender=snd,
+                    payment={"status": norm_status},
+                )
+            return format_red_packet(
+                raw_txt,
+                sender_name=sender_nm,
+                is_group=grp,
+                is_sender=snd,
+                payment={"status": norm_status},
+            )
+
+        settled_buf: io.BytesIO | None = None
+        if is_image_card:
+            settled_buf = await self._render_settled_pay_card(norm_kind, card_meta, status=norm_status)
+
+        edited_ok = False
+        inline_raw = str(card.get("inline_msg_json") or "").strip()
+        if not inline_raw and card_id:
+            inline_raw = self._consume_captured_inline_msg(card_id)
+            if inline_raw:
+                self.store.update_pay_card(card_id, inline_msg_json=inline_raw)
+        inline_msg_id = deserialize_inline_msg_id(inline_raw) if inline_raw else None
+
+        # Path 1: Right-aligned `via @bot` inline card
+        if via_inline and inline_msg_id is not None:
+            png_bytes = settled_buf.getvalue() if settled_buf is not None else None
+            cap = hdr_html if png_bytes is not None else _render_plain_html()
+            fname = "transfer_settled.png" if norm_kind == "transfer" else "red_packet_settled.png"
+            edited_ok = await self._edit_inline_card_msg(
+                inline_msg_id,
+                card_png=png_bytes,
+                caption_html=cap,
+                buttons=None,
+                chat_hint=tg_chat,
+                file_name=fname,
+                raise_transient=raise_transient,
+            )
+
+        # Path 2: Direct `user`-sent right-aligned card
+        if not edited_ok and side == "user" and tg_chat and tg_msg_id:
+            user_client = getattr(self, "user", None)
+            if getattr(self, "user_ready", False) and user_client is not None and hasattr(user_client, "edit_message"):
+                self._remember_self_edited_user_msg(tg_chat, tg_msg_id)
+                try:
+                    if settled_buf is not None:
+                        settled_buf.seek(0)
+                        await user_client.edit_message(
+                            tg_chat,
+                            tg_msg_id,
+                            hdr_html or None,
+                            file=settled_buf,
+                            parse_mode="html",
+                            link_preview=False,
+                        )
+                    else:
+                        await user_client.edit_message(
+                            tg_chat,
+                            tg_msg_id,
+                            _render_plain_html(),
+                            parse_mode="html",
+                            link_preview=False,
+                        )
+                    edited_ok = True
+                except tg_errors.MessageNotModifiedError:
+                    edited_ok = True
+                except Exception as exc:
+                    if raise_transient and is_transient_error(exc):
+                        raise
+                    log.debug("Could not edit user-sent payment card %s/%s: %s", tg_chat, tg_msg_id, exc)
+
+        # Path 3: `bot`-sent left-aligned card (image with button removal, or plain text fallback)
+        if not edited_ok and side != "user" and tg_chat and tg_msg_id:
+            edit_fn = getattr(self.bot, "edit_message", None)
+            if callable(edit_fn):
+                if settled_buf is not None:
+                    try:
+                        settled_buf.seek(0)
+                        await edit_fn(
+                            tg_chat,
+                            tg_msg_id,
+                            hdr_html or None,
+                            file=settled_buf,
+                            parse_mode="html",
+                            buttons=None,
+                        )
+                        edited_ok = True
+                    except tg_errors.MessageNotModifiedError:
+                        edited_ok = True
+                    except Exception as exc:
+                        if raise_transient and is_transient_error(exc):
+                            raise
+                        log.debug(
+                            "Could not edit bot payment card photo %s/%s (%s); falling back to text edit",
+                            tg_chat,
+                            tg_msg_id,
+                            exc,
+                        )
+                if not edited_ok:
+                    try:
+                        await edit_fn(
+                            tg_chat,
+                            tg_msg_id,
+                            _render_plain_html(),
+                            parse_mode="html",
+                            link_preview=False,
+                            buttons=None,
+                        )
+                        edited_ok = True
+                    except tg_errors.MessageNotModifiedError:
+                        edited_ok = True
+                    except Exception as exc:
+                        if raise_transient and is_transient_error(exc):
+                            raise
+                        log.debug("Could not edit bot payment card text %s/%s: %s", tg_chat, tg_msg_id, exc)
+
+        if edited_ok:
+            if card_id:
+                self.store.update_pay_card(card_id, status=norm_status)
+            claim_tok = str(card.get("claim_tok") or "").strip()
+            if claim_tok:
+                raw_claim = self.store.get(f"pay:{claim_tok}")
+                if raw_claim:
+                    with contextlib.suppress(ValueError):
+                        crec = json.loads(raw_claim)
+                        if isinstance(crec, dict) and not crec.get("claimed"):
+                            crec["claimed"] = True
+                            self.store.set(
+                                f"pay:{claim_tok}",
+                                json.dumps(crec, ensure_ascii=False, separators=(",", ":")),
+                            )
+        return edited_ok
 
     async def handle_pay_callback(
         self,
@@ -568,6 +816,15 @@ class ActionsMixin:
             if status == "claimed":
                 rec["claimed"] = True
                 self.store.set(f"pay:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+                settled_st = "accepted" if kind == "transfer" else "opened"
+                if pc := self.store.find_pay_card(
+                    thread_id=str(rec.get("thread_id") or ""),
+                    kind=kind,
+                    svr_id=str(rec.get("svr_id") or ""),
+                    msg_uid=str(rec.get("msg_uid") or ""),
+                    allow_fallback=False,
+                ):
+                    self.store.update_pay_card(str(pc["card_id"]), status=settled_st)
                 summary = escape_html(str(res.get("summary") or res.get("message") or "已成功领取"))
                 edit_fn = getattr(self.bot, "edit_message", None)
                 if callable(edit_fn):
@@ -589,6 +846,15 @@ class ActionsMixin:
             if status == "already_processed":
                 rec["claimed"] = True
                 self.store.set(f"pay:{tok}", json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+                settled_st = "accepted" if kind == "transfer" else "opened"
+                if pc := self.store.find_pay_card(
+                    thread_id=str(rec.get("thread_id") or ""),
+                    kind=kind,
+                    svr_id=str(rec.get("svr_id") or ""),
+                    msg_uid=str(rec.get("msg_uid") or ""),
+                    allow_fallback=False,
+                ):
+                    self.store.update_pay_card(str(pc["card_id"]), status=settled_st)
                 note = escape_html(str(res.get("message") or "该笔款项已被处理"))
                 edit_fn = getattr(self.bot, "edit_message", None)
                 if callable(edit_fn):
@@ -1868,6 +2134,8 @@ class ActionsMixin:
         msg = event.message
         tg_chat = int(event.chat_id)
         tg_msg_id = int(msg.id)
+        if self._consume_self_edited_user_msg(tg_chat, tg_msg_id):
+            return {"status": "ignored"}
         await self._ensure_bot_identity()
         sender_id = getattr(msg, "sender_id", None) or getattr(event, "sender_id", None)
         if self._bot_id is not None and sender_id == self._bot_id:

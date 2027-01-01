@@ -1208,12 +1208,21 @@ def parse_appmsg_message(
         feedesc = _xml_text(pay, "feedesc")
         memo = _xml_text(pay, "pay_memo")
         transfer_id = _xml_text(pay, "transferid") or _xml_text(pay, "transcationid")
-        if paysubtype == 3:
+        if paysubtype == 2:
+            prefix_label = "[转账已过期]"
+            pay_status = "expired"
+        elif paysubtype == 3:
             prefix_label = "[转账已收款]"
             pay_status = "accepted"
         elif paysubtype == 4:
             prefix_label = "[转账已退还]"
             pay_status = "rejected"
+        elif paysubtype == 5:
+            prefix_label = "[转账已收款]"
+            pay_status = "accepted_delayed"
+        elif paysubtype == 7:
+            prefix_label = "[转账]"
+            pay_status = "pending_delayed"
         else:
             prefix_label = "[转账]"
             pay_status = "pending"
@@ -1227,7 +1236,7 @@ def parse_appmsg_message(
             "memo": memo,
             "transfer_id": transfer_id,
             "title": title or des,
-            "claimable": bool(not is_group and not is_sender and paysubtype in (0, 1)),
+            "claimable": bool(not is_group and not is_sender and paysubtype in (0, 1, 7)),
         }
         payload = _base_payload(
             thread_id=thread_id,
@@ -1250,13 +1259,20 @@ def parse_appmsg_message(
         rp_title = _xml_text(pay, "sendertitle") or _xml_text(pay, "receivertitle") or title or des
         native_url = _xml_text(pay, "nativeurl") or _xml_text(appmsg, "url")
         scene_id = _xml_text(pay, "sceneid")
+        send_id = _xml_text(pay, "sendid")
+        if not send_id and native_url:
+            m_sid = re.search(r"(?:^|[?&])sendid=([^&#\s]+)", html.unescape(native_url), re.IGNORECASE)
+            if m_sid:
+                send_id = m_sid.group(1).strip()
         text = f"[红包] {rp_title}".strip()
         payment = {
             "kind": "red_packet",
             "paysubtype": 0,
+            "status": "unopened",
             "feedesc": "",
             "memo": "",
             "transfer_id": "",
+            "send_id": send_id,
             "title": rp_title,
             "native_url": native_url,
             "scene_id": scene_id,

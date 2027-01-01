@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import secrets
 import time
@@ -15,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from telethon import errors, utils
+from telethon.extensions import html as tg_html
 from telethon.tl import functions, types
 
 from .forwards import extract_tg_media_uid, extract_tg_msg_date, strip_html_plain
@@ -47,6 +49,63 @@ def _extract_first_button_url(buttons: Any) -> str:
     return str(getattr(getattr(b0, "type", None), "url", None) or getattr(b0, "url", None) or "")
 
 
+def serialize_inline_msg_id(msg_id: Any) -> str:
+    """Serialize Telethon `InputBotInlineMessageID[64]` to compact JSON, or '' if unsupported."""
+    if isinstance(msg_id, types.InputBotInlineMessageID64):
+        return json.dumps(
+            {
+                "v": 64,
+                "dc_id": int(msg_id.dc_id),
+                "owner_id": int(msg_id.owner_id),
+                "id": int(msg_id.id),
+                "access_hash": int(msg_id.access_hash),
+            },
+            separators=(",", ":"),
+        )
+    if isinstance(msg_id, types.InputBotInlineMessageID):
+        return json.dumps(
+            {
+                "v": 32,
+                "dc_id": int(msg_id.dc_id),
+                "id": int(msg_id.id),
+                "access_hash": int(msg_id.access_hash),
+            },
+            separators=(",", ":"),
+        )
+    return ""
+
+
+def deserialize_inline_msg_id(raw: str | None) -> Any | None:
+    """Deserialize compact JSON back to Telethon `InputBotInlineMessageID[64]`."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    try:
+        ver = int(obj.get("v") or 0)
+        if ver == 64:
+            return types.InputBotInlineMessageID64(
+                dc_id=int(obj["dc_id"]),
+                owner_id=int(obj["owner_id"]),
+                id=int(obj["id"]),
+                access_hash=int(obj["access_hash"]),
+            )
+        if ver == 32:
+            return types.InputBotInlineMessageID(
+                dc_id=int(obj["dc_id"]),
+                id=int(obj["id"]),
+                access_hash=int(obj["access_hash"]),
+            )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
 class UserCardsMixin:
     """Guarded `user` client right-aligned card sending & Bot Inline Mode responder for `BridgeCore`."""
 
@@ -71,6 +130,24 @@ class UserCardsMixin:
         self._self_sent_user_msgs[key] = exp
         self._self_sent_user_msgs.move_to_end(key)
         self._claim_tg_msg(int(chat_id), int(msg_id))
+
+    def _remember_self_edited_user_msg(self: BridgeCore, chat_id: int, msg_id: int) -> None:
+        now = time.monotonic()
+        exp = now + 60.0
+        while self._self_edited_user_msgs:
+            oldest = next(iter(self._self_edited_user_msgs))
+            if self._self_edited_user_msgs[oldest] <= now or len(self._self_edited_user_msgs) >= 500:
+                self._self_edited_user_msgs.pop(oldest, None)
+            else:
+                break
+        key = (int(chat_id), int(msg_id))
+        self._self_edited_user_msgs[key] = exp
+        self._self_edited_user_msgs.move_to_end(key)
+
+    def _consume_self_edited_user_msg(self: BridgeCore, chat_id: int, msg_id: int) -> bool:
+        key = (int(chat_id), int(msg_id))
+        exp = self._self_edited_user_msgs.pop(key, None)
+        return exp is not None and exp > time.monotonic()
 
     def _consume_self_sent_user_msg(self: BridgeCore, chat_id: int, msg: Any) -> bool:
         """Return True if `msg` is a bridge-authored outgoing `user` message that must not loop back to WeChat."""
@@ -359,6 +436,90 @@ class UserCardsMixin:
         except Exception as exc:
             log.warning("Could not answer inline card query: %s", exc)
 
+    async def on_bot_inline_send(self: BridgeCore, update: Any) -> None:
+        """Capture `InputBotInlineMessageID` from `UpdateBotInlineSend` (`/setinlinefeedback`) for in-place edits."""
+        targets = self._inline_card_targets
+        if not targets:
+            return
+        now = time.monotonic()
+        for k in [k for k, v in targets.items() if float(v[1]) < now]:
+            targets.pop(k, None)
+        owner = self.store.owner
+        uid = getattr(update, "user_id", None)
+        if owner and uid is not None and int(uid) != int(owner):
+            return
+        tok = str(getattr(update, "id", "") or getattr(update, "query", "") or "").strip()
+        if not tok:
+            return
+        entry = targets.pop(tok, None)
+        if not entry:
+            return
+        card_id, _ = entry
+        serialized = serialize_inline_msg_id(getattr(update, "msg_id", None))
+        if not serialized or not card_id:
+            return
+        self._captured_inline_msgs[card_id] = (serialized, now + 120.0)
+        self.store.update_pay_card(card_id, inline_msg_json=serialized)
+
+    def _consume_captured_inline_msg(self: BridgeCore, card_id: str) -> str:
+        if not card_id:
+            return ""
+        now = time.monotonic()
+        for k in [k for k, v in self._captured_inline_msgs.items() if float(v[1]) < now]:
+            self._captured_inline_msgs.pop(k, None)
+        entry = self._captured_inline_msgs.pop(card_id, None)
+        return entry[0] if entry else ""
+
+    async def _edit_inline_card_msg(
+        self: BridgeCore,
+        inline_msg_id: Any,
+        *,
+        card_png: bytes | None = None,
+        caption_html: str = "",
+        buttons: Any = None,
+        chat_hint: int = 0,
+        file_name: str = "card.png",
+        raise_transient: bool = False,
+    ) -> bool:
+        """Edit a right-aligned `via @bot` inline card (photo + buttons, or text/buttons) in place."""
+        bot = self.bot
+        if bot is None or inline_msg_id is None or not callable(bot):
+            return False
+        builder = getattr(bot, "build_reply_markup", None)
+        reply_markup = builder(buttons) if (buttons is not None and callable(builder)) else buttons
+        media_tl = None
+        if card_png is not None:
+            input_photo = await self._upload_bot_inline_photo(card_png, chat_hint, file_name=file_name)
+            if input_photo is None:
+                return False
+            media_tl = types.InputMediaPhoto(id=input_photo)
+        msg_text: str | None = None
+        msg_entities = None
+        if card_png is not None or caption_html:
+            plain, ents = tg_html.parse(caption_html or "")
+            msg_text = plain or ""
+            msg_entities = ents or None
+        req = functions.messages.EditInlineBotMessageRequest(
+            id=inline_msg_id,
+            media=media_tl,
+            message=msg_text,
+            entities=msg_entities,
+            reply_markup=reply_markup,
+        )
+        try:
+            await bot(req)
+            return True
+        except errors.MessageNotModifiedError:
+            return True
+        except Exception as exc:
+            if raise_transient:
+                from .utils.tg_helpers import is_transient_error
+
+                if is_transient_error(exc):
+                    raise
+            log.debug("Could not edit inline card message: %s", exc)
+            return False
+
     async def _upload_bot_inline_photo(
         self: BridgeCore,
         card_png: bytes,
@@ -416,6 +577,7 @@ class UserCardsMixin:
         reply_to: int | None,
         silent: bool,
         file_name: str = "card.png",
+        pay_card_id: str = "",
     ) -> tuple[bool, Any | None]:
         """Post a right-aligned user-owned card with inline buttons via Bot Inline Mode (`via @bot`).
 
@@ -444,6 +606,8 @@ class UserCardsMixin:
             "title": title or "微信卡片",
             "expires": time.monotonic() + 60.0,
         }
+        if pay_card_id:
+            self._inline_card_targets[tok] = (pay_card_id, time.monotonic() + 120.0)
         try:
             results = None
             for _attempt in range(2):

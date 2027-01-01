@@ -1233,10 +1233,13 @@ def format_transfer(
     hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
     detail = escape_html(text or "请在微信手机端查看或收款")
     paysubtype = int((payment or {}).get("paysubtype") or 0)
-    if paysubtype == 3:
+    status = str((payment or {}).get("status") or "").strip().lower()
+    if paysubtype in (3, 5) or status in ("accepted", "accepted_delayed", "claimed"):
         return f"{hdr}✅ <b>[微信转账 · 已收款]</b> {detail}"
-    if paysubtype == 4:
+    if paysubtype == 4 or status == "rejected":
         return f"{hdr}↩️ <b>[微信转账 · 已退还]</b> {detail}"
+    if paysubtype == 2 or status == "expired":
+        return f"{hdr}⏰ <b>[微信转账 · 已过期]</b> {detail}"
     return f"{hdr}💸 <b>[微信转账]</b> {detail}"
 
 
@@ -1248,9 +1251,16 @@ def format_red_packet(
     is_sender: bool = False,
     payment: dict[str, Any] | None = None,
 ) -> str:
-    _ = payment
     hdr = format_sender_header(sender_name, is_group=is_group, is_sender=is_sender)
     detail = escape_html(text or "请在微信手机端领取")
+    status = str((payment or {}).get("status") or "").strip().lower()
+    tag = "微信群红包" if is_group else "微信红包"
+    if status in ("opened", "claimed", "settled"):
+        return f"{hdr}🧧 <b>[{tag} · 已领取]</b> {detail}"
+    if status == "all_opened":
+        return f"{hdr}🧧 <b>[{tag} · 已被领完]</b> {detail}"
+    if status == "expired":
+        return f"{hdr}⏰ <b>[{tag} · 已过期]</b> {detail}"
     if is_group:
         return f"{hdr}🧧 <b>[微信群红包]</b> {detail}\n<i>（官方桌面端不支持拆群红包，请在手机微信领取）</i>"
     return f"{hdr}🧧 <b>[微信红包]</b> {detail}"

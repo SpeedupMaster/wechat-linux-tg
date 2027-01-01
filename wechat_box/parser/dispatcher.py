@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -26,6 +27,82 @@ from wechat_box.parser.xml_utils import (
     split_group_sender_prefix,
 )
 from wechat_box.sqlcipher_pool import decompress_wcdb_field
+
+_SYS_SEND_ID_RE = re.compile(r"(?:[?&]sendid=|<sendid>)([A-Za-z0-9_-]{4,128})", re.IGNORECASE)
+_SYS_TRANSFER_ID_RE = re.compile(r"(?:[?&]transferid=|<transferid>)([A-Za-z0-9_-]{4,128})", re.IGNORECASE)
+
+
+def _extract_payment_notice(raw_body: str, clean_text: str, *, is_group: bool) -> dict[str, Any] | None:
+    """Extract structured red-packet/transfer status clues from `10000`/`10002` system messages."""
+    text = (clean_text or "").strip()
+    if not text:
+        return None
+    raw_unesc = html.unescape(raw_body or "")
+    m_sid = _SYS_SEND_ID_RE.search(raw_unesc)
+    send_id = m_sid.group(1).strip() if m_sid else ""
+    m_tid = _SYS_TRANSFER_ID_RE.search(raw_unesc)
+    transfer_id = m_tid.group(1).strip() if m_tid else ""
+    low = text.lower()
+
+    is_rp_hint = bool(send_id) or "红包" in text or "red packet" in low
+    if is_rp_hint:
+        is_all_opened = any(
+            k in low for k in ("已被领完", "已领完", "all claimed", "all been claimed", "all opened")
+        )
+        is_expired = any(k in low for k in ("已过期", "超过24小时", "expired"))
+        claimed_by_self = (
+            text.startswith(("你领取了", "你拆开了"))
+            or low.startswith(("you claimed", "you opened", "you received"))
+        )
+        is_own_packet = any(
+            k in low
+            for k in ("领取了你的红包", "拆开了你的红包", "你的红包", "your red packet")
+        )
+        is_claimed = any(
+            k in low for k in ("领取了", "拆开了", "claimed", "opened", "received")
+        )
+
+        status = ""
+        if is_all_opened:
+            status = "all_opened"
+        elif is_expired:
+            status = "expired"
+        elif is_claimed:
+            if claimed_by_self or not is_group:
+                status = "opened"
+            else:
+                # Group partial claim by someone else: packet is still openable until all_opened
+                return None
+
+        if status:
+            return {
+                "kind": "red_packet",
+                "status": status,
+                "send_id": send_id,
+                "is_own_packet": bool(is_own_packet),
+                "claimed_by_self": bool(claimed_by_self),
+            }
+
+    is_tr_hint = bool(transfer_id) or "转账" in text or "收款" in text or "transfer" in low
+    if is_tr_hint:
+        status = ""
+        if any(k in low for k in ("已过期", "超过24小时未收款", "24小时未收款", "expired")):
+            status = "expired"
+        elif any(k in low for k in ("已退还", "已被退还", "退回", "refunded", "returned", "declined")):
+            status = "rejected"
+        elif any(k in low for k in ("已收款", "已被接收", "received your transfer", "accepted your transfer")):
+            status = "accepted"
+        if status:
+            is_own_tx = any(k in low for k in ("对方", "你的转账", "your transfer"))
+            return {
+                "kind": "transfer",
+                "status": status,
+                "transfer_id": transfer_id,
+                "is_own_packet": bool(is_own_tx),
+                "claimed_by_self": bool(text.startswith("你已收款") or low.startswith("you received")),
+            }
+
+    return None
 
 
 def parse_wcdb_message(
@@ -506,6 +583,7 @@ def parse_wcdb_message(
             )
             return {"event_type": "message.ignored", "data": payload, "media_hints": media_hints}
 
+        pay_notice = _extract_payment_notice(body, clean_sys, is_group=is_group)
         payload = _base_payload(
             thread_id=thread_id,
             local_id=local_id,
@@ -517,6 +595,7 @@ def parse_wcdb_message(
             msg_type="system",
             text=clean_sys,
             mentions=mentions,
+            payment_notice=pay_notice,
         )
         return {"event_type": "message.created", "data": payload, "media_hints": media_hints}
 
