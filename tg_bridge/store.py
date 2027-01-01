@@ -1082,6 +1082,77 @@ class Store:
 
         return []
 
+    def lookup_chat_msg_by_fingerprint(
+        self,
+        tg_chat: int,
+        *,
+        tg_date: int,
+        sender_kind: str = "",
+        media_uid: str = "",
+        text_hash: str = "",
+        wx_thread: str | None = None,
+        side: str | None = None,
+    ) -> tuple[str, str | None, str | None, int] | None:
+        """Resolve `(wx_thread, wx_msg, wx_server, matched_tg_msg)` within `tg_chat` by message fingerprint.
+
+        Used for Telegram Basic Groups (`-1000000000000 < tg_chat < 0`) where `bot` and `user`
+        have independent `tg_msg` ID spaces for the exact same chat message.
+        """
+        if int(tg_date) <= 0 or not (media_uid or text_hash):
+            return None
+        d_int = int(tg_date)
+        base_clauses = ["tg_chat=?"]
+        base_params: list[Any] = [int(tg_chat)]
+        if side:
+            base_clauses.append("side=?")
+            base_params.append(side)
+        if sender_kind in ("bot", "user"):
+            base_clauses.append("sender_kind=?")
+            base_params.append(sender_kind)
+        if wx_thread:
+            base_clauses.append("wx_thread=?")
+            base_params.append(wx_thread)
+        base_where = " AND ".join(base_clauses)
+
+        def _query(extra_where: str, extra_params: tuple[Any, ...]) -> tuple[str, str | None, str | None, int] | None:
+            row = self.db.execute(
+                f"SELECT wx_thread, wx_msg, wx_server, tg_msg FROM tg_fwd_index "
+                f"WHERE {base_where} AND {extra_where} ORDER BY rowid DESC LIMIT 1",
+                (*base_params, *extra_params),
+            ).fetchone()
+            if not row:
+                return None
+            return str(row[0]), row[1], row[2], int(row[3])
+
+        if media_uid and text_hash:
+            hit = _query("tg_date=? AND media_uid=? AND text_hash=?", (d_int, media_uid, text_hash))
+            if hit:
+                return hit
+            hit = _query(
+                "tg_date BETWEEN ? AND ? AND media_uid=? AND text_hash=?",
+                (d_int - 2, d_int + 2, media_uid, text_hash),
+            )
+            if hit:
+                return hit
+
+        if media_uid:
+            hit = _query("tg_date=? AND media_uid=?", (d_int, media_uid))
+            if hit:
+                return hit
+            hit = _query("tg_date BETWEEN ? AND ? AND media_uid=?", (d_int - 2, d_int + 2, media_uid))
+            if hit:
+                return hit
+
+        if text_hash:
+            hit = _query("tg_date=? AND text_hash=?", (d_int, text_hash))
+            if hit:
+                return hit
+            hit = _query("tg_date BETWEEN ? AND ? AND text_hash=?", (d_int - 2, d_int + 2, text_hash))
+            if hit:
+                return hit
+
+        return None
+
     # --- article_cache & articles -----------------------------------------
     def article_id(self, url: str) -> str:
         row = self.db.execute("SELECT id FROM articles WHERE url=?", (url,)).fetchone()

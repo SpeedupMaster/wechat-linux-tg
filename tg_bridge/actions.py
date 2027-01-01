@@ -2072,10 +2072,12 @@ class ActionsMixin:
         quote_prefix = self._build_reply_quote_prefix(
             tg_chat,
             eff_reply_id,
+            thread_id=thread_id,
+            side=side,
             reply_sender_name=eff_reply_sender,
             reply_text=eff_reply_text,
         )
-        r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, eff_reply_id)
+        r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, eff_reply_id, side=side)
         mentions = await self._extract_group_mentions(thread_id, norm_new)
 
         tag = (thread_id, wx_svr)

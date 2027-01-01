@@ -1914,3 +1914,314 @@ async def test_security_and_fallback_mutation_guards(tmp_path: Path) -> None:
         store.close()
 
 
+async def test_basic_group_dual_id_quote_reply_and_no_bot_name_leak(tmp_path: Path) -> None:
+    """Basic Groups have independent bot/user msg_id spaces; replies must resolve native WeChat quote & real sender."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from telethon.tl import types as tl_types
+
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+
+    store = Store(tmp_path / "basic_group_quote.db")
+    store.owner = 10001
+    store.link("wxid_baozi", -5001, "宝子")
+    store.link("room_team@chatroom", -5002, "研发群")
+
+    bot = _Stage3Bot()
+    bot._me_id = 777777  # type: ignore[attr-defined]
+
+    async def _bot_get_me():
+        return SimpleNamespace(id=777777, first_name="WeChat", bot=True)
+
+    bot.get_me = _bot_get_me  # type: ignore[method-assign]
+    user = _Stage3User()
+    wx = _Stage3FakeWeChatClient()
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="hash",
+        tg_bot_token="777777:tok",
+        data_dir=tmp_path,
+        recall_notice_ttl_sec=0.0,
+    )
+    core = BridgeCore(config=cfg, store=store, wechat=wx, bot=bot, user=user, user_authorized=True)
+
+    try:
+        ts1 = 1735689780
+        ts2 = 1735689840
+
+        # Override fake bot.send_message to return Telethon-like messages with `.date` and `.message`
+        orig_send = bot.send_message
+
+        async def _send_with_meta(chat_id: int, text: str, **kwargs):
+            res = await orig_send(chat_id, text, **kwargs)
+            plain = text.replace("<b>", "").replace("</b>", "")
+            return SimpleNamespace(
+                id=res.id,
+                chat_id=chat_id,
+                message=plain,
+                raw_text=plain,
+                date=datetime.fromtimestamp(ts1 if "有时候我妈叫我" in plain else ts2, tz=UTC),
+            )
+
+        bot.send_message = _send_with_meta  # type: ignore[method-assign]
+
+        # 1. Incoming multiline DM from 宝子 in Basic Group -5001 (bot msg_id=1)
+        # Simulate user receiving the incoming bot message BEFORE _record_tg_msg writes (race condition!)
+        msg_text_1 = "有时候我妈叫我\n工作的事情上多多关心我弟啥的"
+        early_user_msg = SimpleNamespace(
+            id=98765,
+            message=msg_text_1,
+            raw_text=msg_text_1,
+            date=datetime.fromtimestamp(ts1, tz=UTC),
+            sender_id=777777,
+        )
+        assert core.mirror_basic_group_message(early_user_msg, tg_chat=-5001, side="user", expected_sender_kind="bot") is False
+
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_baozi:101",
+                    "thread_id": "wxid_baozi",
+                    "local_id": 101,
+                    "svr_id": "99101",
+                    "is_sender": False,
+                    "sender_id": "wxid_baozi",
+                    "sender_name": "宝子",
+                    "msg_type": "text",
+                    "text": msg_text_1,
+                },
+            }
+        )
+        # Pending Basic Group mirror was flushed into msgmap(side="user") and side-scoped snippets!
+        assert store.wx_entry_for_tg(-5001, 98765, side="user") == ("wxid_baozi", "wxid_baozi:101", "99101")
+
+        # 2. Second message WITHOUT real-time mirror AND after RAM snippet cache cleared (simulates restart!)
+        msg_text_2 = "有好的工作也要记得带我弟"
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_baozi:102",
+                    "thread_id": "wxid_baozi",
+                    "local_id": 102,
+                    "svr_id": "99102",
+                    "is_sender": False,
+                    "sender_id": "wxid_baozi",
+                    "sender_name": "宝子",
+                    "msg_type": "text",
+                    "text": msg_text_2,
+                },
+            }
+        )
+        core._msg_snippets.clear()
+        core._msg_snippets_by_side.clear()
+
+        # User replies in Basic Group using user's own msg_id (98766 != bot's msg_id 2)
+        bot_sender_obj = SimpleNamespace(id=777777, first_name="WeChat", bot=True)
+        replied_user_view = SimpleNamespace(
+            id=98766,
+            message=msg_text_2,
+            raw_text=msg_text_2,
+            date=datetime.fromtimestamp(ts2, tz=UTC),
+            sender_id=777777,
+            sender=bot_sender_obj,
+            out=False,
+            entities=[],
+        )
+
+        class _FakeReplyEvent:
+            def __init__(self, chat_id: int, msg_id: int, text: str, reply_to_id: int, replied_msg):
+                self.chat_id = chat_id
+                self.sender_id = 10001
+                self._replied = replied_msg
+                self.message = SimpleNamespace(
+                    id=msg_id,
+                    raw_text=text,
+                    message=text,
+                    sender_id=10001,
+                    date=datetime.fromtimestamp(ts2 + 30, tz=UTC),
+                    reply_to=SimpleNamespace(reply_to_msg_id=reply_to_id, forum_topic=False),
+                    action=None,
+                    fwd_from=None,
+                    grouped_id=None,
+                )
+
+            async def get_reply_message(self):
+                return self._replied
+
+        ev_dm = _FakeReplyEvent(-5001, 98767, "这个咋关心", 98766, replied_user_view)
+        res_dm = await core.handle_telethon_outgoing_event(ev_dm, via_bot=False)
+        assert res_dm is not None
+        last_dm = wx.sent_texts[-1]
+        # On-demand fingerprint lookup resolved native WeChat quote target!
+        assert last_dm["reply_msg_uid"] == "wxid_baozi:102"
+        assert last_dm["reply_svr_id"] == "99102"
+        # Fallback quote prefix uses real contact name "宝子" and NEVER bot's name "WeChat"!
+        assert last_dm["quote_prefix"].startswith("「宝子：有好的工作也要记得带我弟」")
+        assert "WeChat" not in last_dm["quote_prefix"]
+
+        # 3. Unmapped group message delivered by Bot (with bold sender header) -> extracts real sender, never "WeChat"
+        group_replied = SimpleNamespace(
+            id=99001,
+            message="张三\n明早十点评审",
+            raw_text="张三\n明早十点评审",
+            date=datetime.fromtimestamp(ts2 - 3600, tz=UTC),
+            sender_id=777777,
+            sender=bot_sender_obj,
+            out=False,
+            entities=[tl_types.MessageEntityBold(offset=0, length=2)],
+        )
+        ev_grp = _FakeReplyEvent(-5002, 99002, "收到", 99001, group_replied)
+        res_grp = await core.handle_telethon_outgoing_event(ev_grp, via_bot=False)
+        assert res_grp is not None
+        last_grp = wx.sent_texts[-1]
+        assert last_grp["reply_msg_uid"] == ""
+        assert last_grp["quote_prefix"].startswith("「张三：明早十点评审」")
+        assert "WeChat" not in last_grp["quote_prefix"]
+    finally:
+        await core.stop()
+        store.close()
+
+
+async def test_ui_queue_native_quote_full_width_multiline_row() -> None:
+    """WeChat 4.x full-width QListView rows with multiline text activate native '引用' without falling back."""
+    from wechat_box.atspi_tree import AtspiNode
+    from wechat_box.ui_queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    target_text = "有时候我妈叫我\n工作的事情上多多关心我弟啥的"
+
+    class _FullWidthQuoteWatcher:
+        self_nickname = "我"
+
+        def resolve_contact_target(self, thread_id: str):
+            return {"thread_id": thread_id, "search_term": "宝子", "expected_titles": ["宝子"], "is_group": False}
+
+        def get_max_local_id(self, thread_id: str) -> int:
+            return 20
+
+        def inspect_target_message(self, thread_id: str, *, msg_uid: str = "", svr_id: str = ""):
+            return {
+                "local_id": 19,
+                "svr_id": "9019",
+                "msg_uid": f"{thread_id}:19",
+                "msg_type": "text",
+                "is_outbound": False,
+                "sender_id": thread_id,
+                "sender_name": "宝子",
+                "sender_aliases": ["宝子"],
+                "text": target_text,
+                "filename": "",
+                "side_offset": 1,
+                "total_offset": 1,
+            }
+
+        def list_recent_messages_window(self, thread_id: str, *, min_local_id: int, context_before: int = 4, limit: int = 80):
+            return [
+                {
+                    "local_id": 19,
+                    "msg_type": "text",
+                    "is_outbound": False,
+                    "sender_name": "宝子",
+                    "sender_aliases": ["宝子"],
+                    "text": target_text,
+                },
+                {
+                    "local_id": 20,
+                    "msg_type": "text",
+                    "is_outbound": False,
+                    "sender_name": "宝子",
+                    "sender_aliases": ["宝子"],
+                    "text": "有好的工作也要记得带我弟",
+                },
+            ]
+
+        async def wait_for_outbound_message(self, thread_id: str, after_local_id: int, timeout: float = 8.0):
+            return {"local_id": after_local_id + 1, "svr_id": "9021", "msg_uid": f"{thread_id}:{after_local_id + 1}"}
+
+    def _build_full_width_tree(popup_items: list[str] | None = None) -> AtspiNode:
+        msg_list = AtspiNode(
+            role="list",
+            name="消息",
+            bounds=(320, 70, 960, 510),
+            children=[
+                AtspiNode(
+                    role="list item",
+                    name="宝子 有时候我妈叫我 工作的事情上多多关心我弟啥的",
+                    bounds=(320, 320, 960, 72),
+                ),
+                AtspiNode(
+                    role="list item",
+                    name="宝子 有好的工作也要记得带我弟",
+                    bounds=(320, 400, 960, 56),
+                ),
+            ],
+        )
+        frame = AtspiNode(
+            role="frame",
+            name="WeChat",
+            bounds=(0, 0, 1280, 800),
+            children=[
+                AtspiNode(role="label", name="宝子", bounds=(360, 20, 180, 30)),
+                msg_list,
+                AtspiNode(role="text", name="输入", bounds=(360, 620, 840, 120), states=frozenset({"visible", "showing", "editable"})),
+                AtspiNode(role="push button", name="发送(S)", bounds=(1160, 750, 90, 32)),
+            ],
+        )
+        children = [frame]
+        if popup_items:
+            children.append(
+                AtspiNode(
+                    role="popup menu",
+                    name="Menu",
+                    bounds=(430, 350, 130, 32 * len(popup_items)),
+                    children=[
+                        AtspiNode(role="menu item", name=lbl, bounds=(435, 354 + idx * 28, 120, 24))
+                        for idx, lbl in enumerate(popup_items)
+                    ],
+                )
+            )
+        return AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 800), children=children)
+
+    base_tree = _build_full_width_tree()
+    menu_tree = _build_full_width_tree(popup_items=["复制", "引用", "转发"])
+    atspi = _Stage2Atspi(base_tree)
+    right_clicks: list[tuple[int, int]] = []
+
+    def _on_x11(op: str, val: object) -> None:
+        if op == "click" and isinstance(val, tuple) and val[2] == 3:
+            right_clicks.append((val[0], val[1]))
+            # Only open menu when clicking inside row 19's y-range [320, 392]
+            if 320 <= val[1] <= 392:
+                atspi.root = menu_tree
+
+    atspi.on_click = lambda node: setattr(atspi, "root", base_tree) if node.display_text == "引用" else None
+    x11 = _Stage2X11(on_event=_on_x11)
+    ui = UIQueue(
+        atspi=atspi,
+        x11=x11,
+        watcher=_FullWidthQuoteWatcher(),
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.0,
+    )
+
+    res = await ui.send_text(
+        "wxid_baozi",
+        "这个咋关心",
+        quote_prefix="「宝子：有时候我妈叫我 工作的事情上多多关心我弟啥的」\n- - - - - - - - - - - - - - -\n",
+        reply_msg_uid="wxid_baozi:19",
+    )
+    assert res["ok"] is True
+    assert res["native_quote"] is True
+    assert len(right_clicks) == 1
+    assert 320 <= right_clicks[0][1] <= 392
+    assert "引用" in atspi.clicked
+    assert x11.pasted_texts == ["这个咋关心"]
+
+
+

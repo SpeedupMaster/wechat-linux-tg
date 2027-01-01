@@ -400,8 +400,32 @@ async def run_bridge(config: BridgeConfig) -> None:
             tg_chat_id = int(event.chat_id)
             topic_id_chk, _ = extract_topic_and_reply(event.message)
             if core.user_ready and -1000000000000 < tg_chat_id < 0 and topic_id_chk == 0:
+                owner = core.store.owner
+                if owner is not None and event.sender_id is not None and int(event.sender_id) == int(owner):
+                    core.mirror_basic_group_message(
+                        event.message,
+                        tg_chat=tg_chat_id,
+                        side="bot",
+                        expected_sender_kind="user",
+                    )
                 return
             await core.handle_telethon_outgoing_event(event, via_bot=True)
+
+    @user.on(events.NewMessage(incoming=True))
+    async def _on_user_incoming_basic_group(event: events.NewMessage.Event) -> None:
+        if event.is_private:
+            return
+        tg_chat_id = int(event.chat_id)
+        if not (-1000000000000 < tg_chat_id < 0):
+            return
+        await core._ensure_bot_identity()
+        if core._bot_id is not None and event.sender_id is not None and int(event.sender_id) == int(core._bot_id):
+            core.mirror_basic_group_message(
+                event.message,
+                tg_chat=tg_chat_id,
+                side="user",
+                expected_sender_kind="bot",
+            )
 
     @user.on(events.NewMessage(outgoing=True))
     async def _on_user_outgoing(event: events.NewMessage.Event) -> None:

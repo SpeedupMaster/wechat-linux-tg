@@ -1730,41 +1730,161 @@ class UIQueue:
             return False
         meta = inspect_fn(thread_id, msg_uid=clean_uid, svr_id=clean_svr)
         if not isinstance(meta, dict):
+            logger.debug(
+                "Native quote skipped (meta not found): thread=%s uid=%s svr=%s",
+                thread_id,
+                clean_uid,
+                clean_svr,
+            )
             return False
         if str(meta.get("msg_type") or "") in {"system", "pat", "transfer", "red_packet"}:
+            logger.debug(
+                "Native quote skipped (unsupported msg_type=%s): thread=%s uid=%s",
+                meta.get("msg_type"),
+                thread_id,
+                clean_uid,
+            )
             return False
 
         side_offset = int(meta.get("side_offset") or 0)
         total_offset = int(meta.get("total_offset") or 0)
         if total_offset > 15 or side_offset > 12:
+            logger.debug(
+                "Native quote skipped (out of viewport): thread=%s uid=%s total_offset=%d side_offset=%d",
+                thread_id,
+                clean_uid,
+                total_offset,
+                side_offset,
+            )
             return False
 
         is_outbound = bool(meta.get("is_outbound"))
-        hint = str(meta.get("text") or meta.get("filename") or "").strip()
-        bubble, coords, _loc_kind, vp = await self._locate_chat_bubble_with_diag(
-            root,
-            is_outbound=is_outbound,
-            side_offset=side_offset,
-            total_offset=total_offset,
-            hint_text=hint,
-            msg_type=str(meta.get("msg_type") or ""),
-            is_group=thread_id.endswith("@chatroom"),
-        )
-        if coords is None:
+        is_group = thread_id.endswith("@chatroom")
+        hint = str(meta.get("text") or meta.get("channels_title") or meta.get("filename") or "").strip()
+        viewport = detect_messages_viewport_bounds(root)
+        click_candidates: list[tuple[int, int]] = []
+        loc_kind = "none"
+
+        # 1. Primary: exact full-width Qt QListView row match (text + sender + contiguous WCDB window DP)
+        visible_rows = list_chat_message_rows(root)
+        if visible_rows:
+            self_nick = str(getattr(self._watcher, "self_nickname", "") or "")
+            window_messages: list[dict[str, Any]] | None = None
+            target_lid = int(meta.get("local_id") or 0)
+            list_win_fn = getattr(self._watcher, "list_recent_messages_window", None)
+            if callable(list_win_fn) and target_lid > 0:
+                win_res = list_win_fn(
+                    thread_id,
+                    min_local_id=target_lid,
+                    context_before=4,
+                    limit=max(40, total_offset + 20),
+                )
+                if isinstance(win_res, list) and win_res:
+                    window_messages = win_res
+            direct_hit = find_visible_chat_row_for_targets(
+                visible_rows,
+                [meta],
+                self_nickname=self_nick,
+                window_messages=window_messages,
+            )
+            if direct_hit is not None:
+                target_row, _matched_meta = direct_hit
+                capture_fn = getattr(self._x11, "capture_screen_png", None)
+                if callable(capture_fn):
+                    screen = await capture_fn()
+                    if screen:
+                        refined = await asyncio.to_thread(
+                            refine_bubble_point_in_rows_pillow,
+                            screen,
+                            [target_row.bounds],
+                            is_outbound=is_outbound,
+                            side_offset=0,
+                            total_offset=0,
+                            pane_bounds=viewport,
+                        )
+                        if refined is not None:
+                            click_candidates.append(refined[1])
+                            loc_kind = "row_direct_pillow"
+                anchor_pt = compute_row_bubble_anchor(
+                    target_row.bounds,
+                    is_outbound=is_outbound,
+                    is_group=is_group,
+                    pane_bounds=viewport,
+                )
+                if anchor_pt not in click_candidates:
+                    click_candidates.append(anchor_pt)
+                    if loc_kind == "none":
+                        loc_kind = "row_direct_anchor"
+
+        # 2. Fallback: narrow AT-SPI bubble / offset-based row & Pillow locator
+        if not click_candidates:
+            _bubble, coords, loc_kind, viewport = await self._locate_chat_bubble_with_diag(
+                root,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+                total_offset=total_offset,
+                hint_text=hint,
+                msg_type=str(meta.get("msg_type") or ""),
+                is_group=is_group,
+            )
+            if coords is not None:
+                click_candidates.append(coords)
+                if _bubble is not None and _bubble.has_bounds and _bubble.role in {"list item", "table cell", "tree item"}:
+                    alt_pt = compute_row_bubble_anchor(
+                        _bubble.bounds,
+                        is_outbound=is_outbound,
+                        is_group=is_group,
+                        pane_bounds=viewport,
+                    )
+                    if alt_pt not in click_candidates:
+                        click_candidates.append(alt_pt)
+
+        if not click_candidates:
+            logger.info(
+                "Native quote fallback (bubble not located): thread=%s uid=%s svr=%s total_offset=%d side_offset=%d",
+                thread_id,
+                clean_uid,
+                clean_svr,
+                total_offset,
+                side_offset,
+            )
             return False
 
-        await self._x11.click(coords[0], coords[1], button=3)
-        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+        quote_labels = ("引用", "quote", "reply")
+        quote_item: AtspiNode | None = None
+        menu_root: AtspiNode | None = None
+        settle_sec = max(self._switch_settle_sec, 0.08) if self._switch_settle_sec > 0 else 0.0
 
-        menu_root = await self._get_root()
-        quote_item = find_context_menu_item(menu_root, ("引用", "quote"))
-        if quote_item is None:
+        for idx, cand_pt in enumerate(click_candidates):
+            await self._x11.click(cand_pt[0], cand_pt[1], button=3)
+            await self._settle(settle_sec)
+
+            menu_root = await self._get_root()
+            quote_item = find_context_menu_item(menu_root, quote_labels)
+            if quote_item is None and self._switch_settle_sec > 0 and not is_context_menu_open(menu_root):
+                await self._settle(0.08)
+                menu_root = await self._get_root()
+                quote_item = find_context_menu_item(menu_root, quote_labels)
+            if quote_item is not None:
+                break
             with contextlib.suppress(Exception):
                 await self._dismiss_overlay_escape(
                     reason="close_quote_context_menu",
                     allowed_contexts=frozenset({"context_menu"}),
                     root=menu_root,
                 )
+            if idx + 1 < len(click_candidates) and self._switch_settle_sec > 0:
+                await self._settle(min(self._switch_settle_sec, 0.08))
+
+        if quote_item is None:
+            logger.info(
+                "Native quote fallback (context menu item not found): thread=%s uid=%s loc=%s pts=%s menu_open=%s",
+                thread_id,
+                clean_uid,
+                loc_kind,
+                click_candidates,
+                is_context_menu_open(menu_root),
+            )
             return False
 
         if not await self._click_node_or_coords(quote_item):
@@ -1774,9 +1894,16 @@ class UIQueue:
                     allowed_contexts=frozenset({"context_menu"}),
                     root=menu_root,
                 )
+            logger.info(
+                "Native quote fallback (failed clicking quote item): thread=%s uid=%s loc=%s",
+                thread_id,
+                clean_uid,
+                loc_kind,
+            )
             return False
 
         await self._settle(min(self._switch_settle_sec, 0.15))
+        logger.debug("Native quote activated: thread=%s uid=%s loc=%s", thread_id, clean_uid, loc_kind)
         return True
 
     async def send_text(

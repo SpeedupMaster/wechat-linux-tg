@@ -2772,7 +2772,7 @@ def find_outgoing_message_bubble(
     outbound_offset: int = 0,
 ) -> AtspiNode | None:
     """Locate a self-sent (right-aligned) narrow message bubble in the active chat viewport."""
-    clean_hint = (hint_text or "").strip().lower()
+    clean_hint = _norm_ws_lower(hint_text)
     main_win = _resolve_main_workspace_frame(root)
     root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
     root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
@@ -2810,7 +2810,7 @@ def find_outgoing_message_bubble(
 
         cx, _cy = node.center
         is_right = cx >= right_threshold_center or node.right >= right_threshold_edge
-        combined = f"{node.name} {node.text}".strip().lower()
+        combined = _norm_ws_lower(f"{node.name} {node.text}")
 
         if clean_hint and combined and clean_hint in combined:
             text_matches.append((1 if is_right else 0, node.y, node))
@@ -2972,7 +2972,7 @@ def find_chat_message_bubble(
     if is_outbound:
         return find_outgoing_message_bubble(root, hint_text=hint_text, outbound_offset=side_offset)
 
-    clean_hint = (hint_text or "").strip().lower()
+    clean_hint = _norm_ws_lower(hint_text)
     main_win = _resolve_main_workspace_frame(root)
     root_x = main_win.x if main_win.has_bounds else (root.x if root.has_bounds else 0)
     root_w = main_win.width if main_win.has_bounds else (root.width if root.has_bounds else 1280)
@@ -3010,7 +3010,7 @@ def find_chat_message_bubble(
 
         cx, _cy = node.center
         is_left = cx < right_threshold_center and node.right < right_threshold_edge
-        combined = f"{node.name} {node.text}".strip().lower()
+        combined = _norm_ws_lower(f"{node.name} {node.text}")
         if clean_hint and combined and clean_hint in combined:
             text_matches.append((1 if is_left else 0, node.y, node))
         if is_left:

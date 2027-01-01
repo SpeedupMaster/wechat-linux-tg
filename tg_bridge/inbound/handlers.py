@@ -1814,6 +1814,8 @@ class InboundHandlersMixin:
         tg_date = extract_tg_msg_date(sent_msg)
         media_uid = extract_tg_media_uid(sent_msg)
         raw_plain = getattr(sent_msg, "message", None)
+        if not isinstance(raw_plain, str) or not raw_plain:
+            raw_plain = getattr(sent_msg, "raw_text", None)
         text_hash = self.store.normalize_fwd_text_hash(raw_plain) if isinstance(raw_plain, str) else ""
 
         with self.store._tx():
@@ -1835,7 +1837,23 @@ class InboundHandlersMixin:
                 )
 
         if snippet_text or sender_name:
-            self._remember_snippet(tg_chat, mid, sender_name, snippet_text)
+            self._remember_snippet_for_side(tg_chat, "bot", mid, sender_name, snippet_text)
+
+        if tg_date > 0 and (media_uid or text_hash):
+            self._flush_pending_basic_group_mirrors(
+                tg_chat,
+                source_side="bot",
+                source_msg_id=mid,
+                tg_date=tg_date,
+                sender_kind="bot",
+                media_uid=media_uid,
+                text_hash=text_hash,
+                wx_thread=thread_id,
+                wx_msg=msg_uid,
+                wx_server=svr_id,
+                sender_name=sender_name,
+                snippet_text=snippet_text,
+            )
 
     def _remember_snippet(self, tg_chat: int, tg_msg_id: int, sender_name: str, snippet_text: str) -> None:
         trimmed = (snippet_text or "")[:SNIPPET_MAX_CHARS]

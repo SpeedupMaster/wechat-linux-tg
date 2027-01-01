@@ -253,6 +253,8 @@ class OutboundAlbumMixin:
                 quote_prefix = self._build_reply_quote_prefix(
                     buf.tg_chat,
                     e.reply_to_msg_id,
+                    thread_id=buf.thread_id,
+                    side=e.side,
                     reply_sender_name=e.reply_sender_name,
                     reply_text=e.reply_text,
                 )

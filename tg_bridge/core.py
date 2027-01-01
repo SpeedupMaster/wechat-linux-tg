@@ -19,11 +19,11 @@ from .calls import CallBridgeManager
 from .client import WeChatdClient
 from .commands import GROUP_BOT_COMMANDS, PRIVATE_BOT_COMMANDS, CommandRouter
 from .config import BridgeConfig, load_config, parse_dotenv, parse_proxy_url
-from .forwards import ForwardAggregator
+from .forwards import ForwardAggregator, extract_tg_media_uid, extract_tg_msg_date
 from .geocoding import ReverseGeocoder
 from .inbound.albums import InboundAlbumMixin, _AlbumBuffer
 from .inbound.dispatcher import SSEDispatcher
-from .inbound.handlers import InboundHandlersMixin
+from .inbound.handlers import SNIPPET_MAX_CHARS, InboundHandlersMixin
 from .login import (
     WX_AUTH_CALLBACK_PREFIX,
     PairingGuard,
@@ -253,6 +253,14 @@ class BridgeCore(
 
         # Recent text snippets for outgoing reply quote context: (tg_chat, tg_msg) -> (sender_name, text)
         self._msg_snippets: BoundedLRUCache[tuple[int, int], tuple[str, str]] = BoundedLRUCache(max_items=5000)
+        # Side-scoped snippets for Basic Groups where `bot` and `user` have independent tg_msg ID spaces
+        self._msg_snippets_by_side: BoundedLRUCache[tuple[int, str, int], tuple[str, str]] = BoundedLRUCache(
+            max_items=5000
+        )
+        # Short-lived mirror queue when the opposite Basic Group side receives an update before tg_fwd_index writes
+        self._pending_basic_group_mirrors: OrderedDict[
+            tuple[int, str, int], tuple[int, str, str, str, float]
+        ] = OrderedDict()
 
         # Tiny bounded cache of recent sticker bytes for instant `/addsticker`
         self._recent_stickers: BoundedLRUCache[tuple[int, int], tuple[bytes, str]] = BoundedLRUCache(
@@ -478,6 +486,164 @@ class BridgeCore(
         while len(self._basic_group_cross_claims) > 1000:
             self._basic_group_cross_claims.popitem(last=False)
         return True
+
+    @staticmethod
+    def _is_basic_group_chat(tg_chat: int) -> bool:
+        cid = int(tg_chat)
+        return -1000000000000 < cid < 0
+
+    def _remember_snippet_for_side(
+        self,
+        tg_chat: int,
+        side: str,
+        tg_msg_id: int,
+        sender_name: str,
+        snippet_text: str,
+    ) -> None:
+        cid = int(tg_chat)
+        mid = int(tg_msg_id)
+        trimmed = (snippet_text or "")[:SNIPPET_MAX_CHARS]
+        val = (sender_name, trimmed)
+        self._msg_snippets_by_side[(cid, side, mid)] = val
+        if not self._is_basic_group_chat(cid):
+            other_side = "bot" if side == "user" else "user"
+            self._msg_snippets_by_side[(cid, other_side, mid)] = val
+        self._msg_snippets[(cid, mid)] = val
+
+    def _get_msg_snippet(
+        self,
+        tg_chat: int,
+        tg_msg_id: int,
+        *,
+        side: str | None = None,
+        allow_cross_side: bool = True,
+    ) -> tuple[str, str] | None:
+        cid = int(tg_chat)
+        mid = int(tg_msg_id)
+        if side is not None:
+            hit = self._msg_snippets_by_side.get((cid, side, mid))
+            if hit is not None:
+                return hit
+            if self._is_basic_group_chat(cid):
+                if not allow_cross_side:
+                    return None
+                other_side = "bot" if side == "user" else "user"
+                if (cid, other_side, mid) in self._msg_snippets_by_side:
+                    return self._msg_snippets_by_side.get((cid, other_side, mid))
+        return self._msg_snippets.get((cid, mid))
+
+    def _flush_pending_basic_group_mirrors(
+        self,
+        tg_chat: int,
+        *,
+        source_side: str,
+        source_msg_id: int,
+        tg_date: int,
+        sender_kind: str,
+        media_uid: str,
+        text_hash: str,
+        wx_thread: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+        sender_name: str = "",
+        snippet_text: str = "",
+    ) -> None:
+        """Complete any queued Basic Group opposite-side mirror that arrived before `tg_fwd_index` was written."""
+        cid = int(tg_chat)
+        if not self._is_basic_group_chat(cid) or int(tg_date) <= 0 or not (media_uid or text_hash):
+            return
+        target_side = "user" if source_side == "bot" else "bot"
+        now_m = time.monotonic()
+        matched_key: tuple[int, str, int] | None = None
+        for key, (p_date, p_kind, p_media, p_thash, p_ts) in list(self._pending_basic_group_mirrors.items()):
+            if (now_m - p_ts) > 60.0:
+                self._pending_basic_group_mirrors.pop(key, None)
+                continue
+            if key[0] != cid or key[1] != target_side:
+                continue
+            if p_kind and sender_kind and p_kind != sender_kind:
+                continue
+            if abs(int(p_date) - int(tg_date)) > 2:
+                continue
+            if (media_uid and p_media and p_media == media_uid) or (text_hash and p_thash and p_thash == text_hash):
+                matched_key = key
+                break
+        if matched_key is None:
+            return
+        self._pending_basic_group_mirrors.pop(matched_key, None)
+        target_mid = int(matched_key[2])
+        with self.store._tx():
+            self.store.map_message(cid, target_side, target_mid, wx_thread, wx_msg, wx_server)
+        eff_sender = sender_name
+        eff_snippet = snippet_text
+        if not (eff_sender or eff_snippet):
+            src_snip = self._msg_snippets_by_side.get((cid, source_side, int(source_msg_id)))
+            if src_snip is not None:
+                eff_sender, eff_snippet = src_snip
+        if eff_sender or eff_snippet:
+            self._remember_snippet_for_side(cid, target_side, target_mid, eff_sender, eff_snippet)
+
+    def mirror_basic_group_message(
+        self,
+        msg: Any,
+        *,
+        tg_chat: int,
+        side: str,
+        expected_sender_kind: str,
+    ) -> bool:
+        """Map an opposite-side Basic Group message ID into `msgmap` and side-scoped snippets."""
+        cid = int(tg_chat)
+        if not self._is_basic_group_chat(cid):
+            return False
+        thread_id = self.resolve_thread_for_tg(cid, 0)
+        if not thread_id:
+            return False
+        raw_id = getattr(msg, "id", None)
+        if raw_id is None:
+            return False
+        mid = int(raw_id)
+        if self.store.wx_entry_for_tg(cid, mid, side=side) is not None:
+            return True
+
+        tg_date = extract_tg_msg_date(msg)
+        media_uid = extract_tg_media_uid(msg)
+        raw_plain = getattr(msg, "message", None) or getattr(msg, "raw_text", None) or ""
+        text_hash = self.store.normalize_fwd_text_hash(raw_plain) if isinstance(raw_plain, str) else ""
+        if tg_date <= 0 or not (media_uid or text_hash):
+            return False
+
+        other_side = "bot" if side == "user" else "user"
+        hit = self.store.lookup_chat_msg_by_fingerprint(
+            cid,
+            tg_date=tg_date,
+            sender_kind=expected_sender_kind,
+            media_uid=media_uid,
+            text_hash=text_hash,
+            wx_thread=thread_id,
+            side=other_side,
+        )
+        if hit is not None:
+            wx_thread, wx_msg, wx_server, other_mid = hit
+            with self.store._tx():
+                self.store.map_message(cid, side, mid, wx_thread, wx_msg, wx_server)
+            src_snip = self._msg_snippets_by_side.get((cid, other_side, other_mid)) or self._msg_snippets.get(
+                (cid, other_mid)
+            )
+            if src_snip is not None:
+                self._remember_snippet_for_side(cid, side, mid, src_snip[0], src_snip[1])
+            return True
+
+        now_m = time.monotonic()
+        self._pending_basic_group_mirrors[(cid, side, mid)] = (
+            tg_date,
+            expected_sender_kind,
+            media_uid,
+            text_hash,
+            now_m,
+        )
+        while len(self._pending_basic_group_mirrors) > 200:
+            self._pending_basic_group_mirrors.popitem(last=False)
+        return False
 
     # --- SSE event dispatch -----------------------------------------------
     async def handle_event(self, event: dict[str, Any], *, from_outbox: bool = False) -> None:
@@ -782,6 +948,9 @@ class BridgeCore(
         for key, (_side, ts) in list(self._basic_group_cross_claims.items()):
             if (now_m - ts) > 30.0:
                 self._basic_group_cross_claims.pop(key, None)
+        for key, entry in list(self._pending_basic_group_mirrors.items()):
+            if (now_m - entry[4]) > 60.0:
+                self._pending_basic_group_mirrors.pop(key, None)
         for key, exp in list(self._self_sent_user_msgs.items()):
             if now_m >= exp:
                 self._self_sent_user_msgs.pop(key, None)

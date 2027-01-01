@@ -36,7 +36,7 @@ from ..media import (
     tg_voice_to_wav_segments,
 )
 from ..tgtransfer import download_file_fast
-from ..utils.tg_helpers import extract_topic_and_reply
+from ..utils.tg_helpers import extract_topic_and_reply, utf16_len
 from .albums import _TgOutAlbumEntry
 
 log = logging.getLogger(__name__)
@@ -157,18 +157,40 @@ class OutboundSenderMixin:
         tg_chat: int,
         reply_to_msg_id: int | None,
         *,
+        thread_id: str = "",
+        side: str = "user",
         reply_sender_name: str = "",
         reply_text: str = "",
+        allow_cross_side: bool = True,
     ) -> str:
         if not reply_to_msg_id:
             return ""
         if self.store.thread_for_topic(tg_chat, reply_to_msg_id) is not None:
             return ""
-        snippet = self._msg_snippets.get((tg_chat, int(reply_to_msg_id)))
-        mapped = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side="user")
+        snippet = self._get_msg_snippet(
+            tg_chat,
+            int(reply_to_msg_id),
+            side=side,
+            allow_cross_side=allow_cross_side,
+        )
+        mapped = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side=side)
+        if mapped is None and (not self._is_basic_group_chat(tg_chat) or allow_cross_side):
+            alt_side = "bot" if side == "user" else "user"
+            mapped = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side=alt_side)
         if snippet is None and mapped is None and not reply_text:
             return ""
-        who = (snippet[0] if snippet and snippet[0] else reply_sender_name) or "对方"
+        eff_thread = thread_id or (mapped[0] if mapped else "")
+        fallback_thread_who = ""
+        if eff_thread and not eff_thread.endswith("@chatroom"):
+            fallback_thread_who = (
+                self.store.thread_title(eff_thread) or self.store.topic_title(eff_thread) or ""
+            ).strip()
+        who = (
+            (snippet[0] if snippet and snippet[0] else "")
+            or reply_sender_name
+            or fallback_thread_who
+            or "对方"
+        )
         excerpt = (snippet[1] if snippet and snippet[1] else reply_text) or "[消息]"
         return build_wechat_quote_prefix(who, excerpt)
 
@@ -177,15 +199,19 @@ class OutboundSenderMixin:
         tg_chat: int,
         thread_id: str,
         reply_to_msg_id: int | None,
+        *,
+        side: str = "user",
+        allow_cross_side: bool = True,
     ) -> tuple[str, str]:
         """Resolve `(wx_msg_uid, wx_svr_id)` for native WeChat `49/57` quote reply when mapped."""
         if not reply_to_msg_id or not self.config.native_quote_reply:
             return ("", "")
         if self.store.thread_for_topic(tg_chat, int(reply_to_msg_id)) is not None:
             return ("", "")
-        entry = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side="bot") or self.store.wx_entry_for_tg(
-            tg_chat, int(reply_to_msg_id), side="user"
-        )
+        entry = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side=side)
+        if entry is None and (not self._is_basic_group_chat(tg_chat) or allow_cross_side):
+            alt_side = "bot" if side == "user" else "user"
+            entry = self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side=alt_side)
         if not entry or entry[0] != thread_id:
             return ("", "")
         return (str(entry[1] or ""), str(entry[2] or ""))
@@ -260,7 +286,7 @@ class OutboundSenderMixin:
                 other_side = "bot" if side == "user" else "user"
                 self.store.map_message(tg_chat, other_side, tg_msg_id, thread_id, msg_uid or None, svr_id or None)
         if text:
-            self._remember_snippet(tg_chat, tg_msg_id, "我", text)
+            self._remember_snippet_for_side(tg_chat, side, tg_msg_id, "我", text)
 
     async def handle_tg_outgoing(
         self,
@@ -281,6 +307,7 @@ class OutboundSenderMixin:
         side: str = "user",
         grouped_id: str | int | None = None,
         sticker_thumb_fn: Callable[[], Awaitable[bytes | None]] | None = None,
+        _reply_cross_side_allowed: bool = True,
     ) -> dict[str, Any] | None:
         """Forward an outgoing Telegram message to WeChat via `wechatd` with echo dedup guard."""
         if (text or "").lstrip().startswith("//"):
@@ -336,10 +363,19 @@ class OutboundSenderMixin:
                 quote_prefix = self._build_reply_quote_prefix(
                     tg_chat,
                     reply_to_msg_id,
+                    thread_id=thread_id,
+                    side=side,
                     reply_sender_name=reply_sender_name,
                     reply_text=reply_text,
+                    allow_cross_side=_reply_cross_side_allowed,
                 )
-                r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, reply_to_msg_id)
+                r_uid, r_svr = self._resolve_reply_wx_target(
+                    tg_chat,
+                    thread_id,
+                    reply_to_msg_id,
+                    side=side,
+                    allow_cross_side=_reply_cross_side_allowed,
+                )
                 loc_kw: dict[str, Any] = {"quote_prefix": quote_prefix}
                 if r_uid:
                     loc_kw["reply_msg_uid"] = r_uid
@@ -492,10 +528,19 @@ class OutboundSenderMixin:
                 quote_prefix = self._build_reply_quote_prefix(
                     tg_chat,
                     reply_to_msg_id,
+                    thread_id=thread_id,
+                    side=side,
                     reply_sender_name=reply_sender_name,
                     reply_text=reply_text,
+                    allow_cross_side=_reply_cross_side_allowed,
                 )
-                r_uid, r_svr = self._resolve_reply_wx_target(tg_chat, thread_id, reply_to_msg_id)
+                r_uid, r_svr = self._resolve_reply_wx_target(
+                    tg_chat,
+                    thread_id,
+                    reply_to_msg_id,
+                    side=side,
+                    allow_cross_side=_reply_cross_side_allowed,
+                )
                 mentions = await self._extract_group_mentions(thread_id, out_text)
                 txt_kw: dict[str, Any] = {
                     "quote_prefix": quote_prefix,
@@ -656,6 +701,56 @@ class OutboundSenderMixin:
         if full:
             return full
         return str(getattr(sender, "title", "") or getattr(sender, "username", "") or "").strip()
+
+    @staticmethod
+    def _infer_reply_media_placeholder(msg: Any) -> str:
+        if msg is None:
+            return ""
+        if getattr(msg, "geo", None) is not None or getattr(msg, "venue", None) is not None:
+            return "[位置]"
+        if getattr(msg, "voice", None) is not None:
+            return "[语音]"
+        if getattr(msg, "sticker", None) is not None:
+            return "[表情]"
+        if getattr(msg, "photo", None) is not None:
+            return "[图片]"
+        if getattr(msg, "video", None) is not None or getattr(msg, "gif", None) is not None:
+            return "[视频]"
+        if getattr(msg, "document", None) is not None:
+            return "[文件]"
+        return ""
+
+    @classmethod
+    def _extract_bot_reply_sender_and_text(
+        cls,
+        replied: Any,
+        raw_text: str,
+    ) -> tuple[str, str]:
+        """Extract `(sender_name, body_text)` from a bot-delivered Telegram message without using the Bot's name."""
+        text = (raw_text or "").strip()
+        if "\n" in text:
+            first_line, rest = text.split("\n", 1)
+            first_clean = first_line.strip()
+            rest_clean = rest.strip()
+            if first_clean == "我 (手机端)":
+                return ("我", rest_clean)
+            if first_clean.startswith("🔔@我 · "):
+                return (first_clean[len("🔔@我 · ") :].strip(), rest_clean)
+            if first_clean == "🔔@我":
+                return ("", rest_clean)
+            first_u16 = utf16_len(first_line)
+            entities = getattr(replied, "entities", None) or ()
+            for ent in entities:
+                if (
+                    isinstance(ent, types.MessageEntityBold)
+                    and int(getattr(ent, "offset", -1)) == 0
+                    and int(getattr(ent, "length", -1)) == first_u16
+                    and first_clean
+                ):
+                    return (first_clean, rest_clean)
+        if not text:
+            return ("", cls._infer_reply_media_placeholder(replied))
+        return ("", text)
 
     async def flush_tg_forwards(self, tg_chat: int, tg_topic: int = 0) -> dict[str, Any] | None:
         """Flush any buffered native Telegram forward batch for `(tg_chat, tg_topic)` immediately."""
@@ -836,16 +931,84 @@ class OutboundSenderMixin:
 
         reply_sender = ""
         reply_text = ""
+        reply_cross_side_allowed = True
         if reply_to_msg_id:
+            thread_id_hint = self.resolve_thread_for_tg(tg_chat, tg_topic) or ""
             with contextlib.suppress(Exception):
                 replied = await event.get_reply_message()
                 if replied:
-                    reply_text = str(getattr(replied, "raw_text", "") or "")
+                    raw_reply_text = str(getattr(replied, "raw_text", "") or getattr(replied, "message", "") or "")
+                    r_sender_id = getattr(replied, "sender_id", None)
                     sender_obj = getattr(replied, "sender", None)
-                    if sender_obj is None and callable(getattr(replied, "get_sender", None)):
+                    is_replied_bot = bool(
+                        (self._bot_id is not None and r_sender_id is not None and int(r_sender_id) == int(self._bot_id))
+                        or getattr(sender_obj, "bot", False)
+                    )
+                    if not is_replied_bot and sender_obj is None and callable(getattr(replied, "get_sender", None)):
                         with contextlib.suppress(Exception):
                             sender_obj = await replied.get_sender()
-                    reply_sender = self._sender_display_name(sender_obj)
+                        if getattr(sender_obj, "bot", False):
+                            is_replied_bot = True
+                            if r_sender_id is None:
+                                r_sender_id = getattr(sender_obj, "id", None)
+                    owner = self.store.owner
+                    is_replied_owner = not is_replied_bot and (
+                        bool(getattr(replied, "out", False))
+                        or (owner is not None and r_sender_id is not None and int(r_sender_id) == int(owner))
+                    )
+
+                    if self._is_basic_group_chat(tg_chat) and (
+                        self.store.wx_entry_for_tg(tg_chat, int(reply_to_msg_id), side=side) is None
+                    ):
+                        r_date = extract_tg_msg_date(replied)
+                        r_media = extract_tg_media_uid(replied)
+                        r_plain = getattr(replied, "message", None)
+                        if not isinstance(r_plain, str) or not r_plain:
+                            r_plain = raw_reply_text
+                        r_text_hash = self.store.normalize_fwd_text_hash(r_plain)
+                        r_sender_kind = "bot" if is_replied_bot else ("user" if is_replied_owner else "")
+                        other_side = "bot" if side == "user" else "user"
+                        hit = self.store.lookup_chat_msg_by_fingerprint(
+                            tg_chat,
+                            tg_date=r_date,
+                            sender_kind=r_sender_kind,
+                            media_uid=r_media,
+                            text_hash=r_text_hash,
+                            wx_thread=thread_id_hint or None,
+                            side=other_side,
+                        )
+                        if hit is not None:
+                            wx_t, wx_m, wx_s, other_mid = hit
+                            with self.store._tx():
+                                self.store.map_message(tg_chat, side, int(reply_to_msg_id), wx_t, wx_m, wx_s)
+                            other_snip = self._msg_snippets_by_side.get(
+                                (int(tg_chat), other_side, other_mid)
+                            ) or self._msg_snippets.get((int(tg_chat), other_mid))
+                            if other_snip is not None:
+                                self._remember_snippet_for_side(
+                                    tg_chat,
+                                    side,
+                                    int(reply_to_msg_id),
+                                    other_snip[0],
+                                    other_snip[1],
+                                )
+                        else:
+                            reply_cross_side_allowed = False
+
+                    if is_replied_bot:
+                        reply_sender, reply_text = self._extract_bot_reply_sender_and_text(replied, raw_reply_text)
+                        if not reply_sender and thread_id_hint and not thread_id_hint.endswith("@chatroom"):
+                            reply_sender = (
+                                self.store.thread_title(thread_id_hint)
+                                or self.store.topic_title(thread_id_hint)
+                                or ""
+                            ).strip()
+                    elif is_replied_owner:
+                        reply_sender = "我"
+                        reply_text = raw_reply_text.strip() or self._infer_reply_media_placeholder(replied)
+                    else:
+                        reply_text = raw_reply_text.strip() or self._infer_reply_media_placeholder(replied)
+                        reply_sender = self._sender_display_name(sender_obj)
 
         media_kind: str | None = None
         media_data: bytes | Path | None = None
@@ -986,11 +1149,15 @@ class OutboundSenderMixin:
                 location=location,
                 side=side,
                 sticker_thumb_fn=sticker_thumb_fn,
+                _reply_cross_side_allowed=reply_cross_side_allowed,
             )
             if out_res and out_res.get("thread_id"):
                 tg_date = extract_tg_msg_date(msg)
                 media_uid = extract_tg_media_uid(msg)
                 text_hash = self.store.normalize_fwd_text_hash(text)
+                out_thread = str(out_res["thread_id"])
+                out_uid = str(out_res.get("msg_uid") or "") or None
+                out_svr = str(out_res.get("svr_id") or "") or None
                 if tg_date > 0 and (media_uid or text_hash):
                     self.store.index_tg_forward(
                         tg_chat,
@@ -1000,9 +1167,23 @@ class OutboundSenderMixin:
                         sender_kind="user",
                         media_uid=media_uid,
                         text_hash=text_hash,
-                        wx_thread=str(out_res["thread_id"]),
-                        wx_msg=str(out_res.get("msg_uid") or "") or None,
-                        wx_server=str(out_res.get("svr_id") or "") or None,
+                        wx_thread=out_thread,
+                        wx_msg=out_uid,
+                        wx_server=out_svr,
+                    )
+                    self._flush_pending_basic_group_mirrors(
+                        tg_chat,
+                        source_side=side,
+                        source_msg_id=tg_msg_id,
+                        tg_date=tg_date,
+                        sender_kind="user",
+                        media_uid=media_uid,
+                        text_hash=text_hash,
+                        wx_thread=out_thread,
+                        wx_msg=out_uid,
+                        wx_server=out_svr,
+                        sender_name="我",
+                        snippet_text=text,
                     )
             return out_res
         finally:

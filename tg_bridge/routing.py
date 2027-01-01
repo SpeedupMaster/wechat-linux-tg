@@ -192,6 +192,17 @@ class RoutingMixin:
                 self._msg_snippets[(new_chat, mid)] = val
                 self._msg_snippets.pop((cid, mid), None)
 
+        if hasattr(self, "_msg_snippets_by_side"):
+            for (cid, s, mid), val in list(self._msg_snippets_by_side.items()):
+                if cid == old_chat:
+                    self._msg_snippets_by_side[(new_chat, s, mid)] = val
+                    self._msg_snippets_by_side.pop((cid, s, mid), None)
+
+        if hasattr(self, "_pending_basic_group_mirrors"):
+            for key in list(self._pending_basic_group_mirrors):
+                if key[0] == old_chat:
+                    self._pending_basic_group_mirrors.pop(key, None)
+
         for (cid, mid), sval in list(self._recent_stickers.items()):
             if cid == old_chat:
                 self._recent_stickers[(new_chat, mid)] = sval
