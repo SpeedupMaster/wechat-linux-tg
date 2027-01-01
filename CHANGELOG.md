@@ -3,6 +3,18 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2027-01-01
+
+### Changed
+- **In-Place On-Demand Media Fetch Updates**: Clicking `[📥 让微信下载并回传]` now replaces existing Telegram media messages in-place via `edit_message(..., file=...)` instead of sending a second reply message; once the original image is fetched, all caption text and buttons are cleared (in both DM and group chats) so only the clean image remains. Text-only placeholders (e.g. unlanded files or images without thumbnails) send the replacement media and automatically delete the old placeholder.
+- **Compact Contact Cards**: Refined contact card layout and added a copyable WeChat ID caption.
+- **Friend Verification Simplification**: Removed the legacy `/accept` slash command in favor of inline approval buttons and the Contacts Mini App.
+
+### Fixed
+- **WXGF (HEVC) Native Resolution Decoding**: Fixed static WXGF chat, Moments, and chat-history photos being downscaled to sticker `max_edge=384` (e.g. `175×384`) and forced to 32-bit RGBA PNG by decoding static WXGF at native resolution (`max_edge=0`, `rgb24` when opaque).
+- **WXGF Original Quality Detection**: Added header-only `.dat` MIME sniffing (`sniff_dat_mime`) so standard (non-HD) WXGF/HEVC `attach` images are no longer misclassified as incomplete due to smaller HEVC byte size vs. XML JPEG `length`, eliminating spurious preview-window popups and false `未在微信预览窗定位到「查看原图」按钮` warnings.
+- **Avatar & Group Mosaic Fallbacks**: Fall back to HTTP `avatar_url` and synthesize WeChat-style group mosaic avatars when local DB avatars are missing.
+
 ## [1.1.1] - 2027-01-01
 
 ### Fixed
