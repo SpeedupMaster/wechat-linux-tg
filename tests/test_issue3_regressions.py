@@ -1713,7 +1713,7 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
         assert sent_files[0]["raw"] == orig_jpg
         assert not sent_files[0].get("buttons")
 
-        # 2. Manual callback when WeChat still only has 229x500 preview: sends inline Photo (force_document=False),
+        # 2. Manual callback when WeChat still only has 229x500 preview: updates in-place as inline Photo (`force_document=False`),
         #    reports "当前可用版本" + "229×500", and KEEPS retry button!
         core._remember_unlanded_media(
             -100777888,
@@ -1730,8 +1730,9 @@ async def test_bidirectional_original_image_auto_fetch_uncompressed_tg_and_direc
             msg_id=55,
         )
         assert cb_res["status"] == "delivered"
-        assert sent_files[-1]["force_document"] is False
-        assert sent_files[-1]["raw"] == preview_jpg
+        assert edited_msgs[-1]["msg_id"] == 55
+        assert edited_msgs[-1]["force_document"] is False
+        assert edited_msgs[-1]["file"].getvalue() == preview_jpg
         assert "当前可用版本" in edited_msgs[-1]["text"]
         assert "229×500" in edited_msgs[-1]["text"]
         assert edited_msgs[-1].get("buttons") is not None

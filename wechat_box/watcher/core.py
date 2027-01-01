@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from wechat_box.channels_key_scanner import ChannelsStreamCandidate, scan_proc_for_channels_key
-from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime
+from wechat_box.dat_decrypt import V4_MAGIC_V1, V4_MAGIC_V2, detect_media_mime, sniff_dat_mime
 from wechat_box.parser import parse_friend_request_xml, parse_wcdb_message
 from wechat_box.sns import (
     ResolvedCdnMediaOverride,
@@ -1607,6 +1607,18 @@ class DBWatcher:
         except OSError:
             return False
 
+    def _sniff_media_mime(self, path: Path | None) -> str:
+        if path is None:
+            return ""
+        try:
+            if self._is_dat_file(path):
+                self._maybe_ensure_dat_aes_key(path)
+                return sniff_dat_mime(path, xor_key=self.dat_xor_key, aes_key=self.dat_aes_key)
+            with path.open("rb") as fh:
+                return detect_media_mime(fh.read(16))
+        except OSError:
+            return ""
+
     def _record_media_index(
         self,
         data: dict[str, Any],
@@ -1625,11 +1637,13 @@ class DBWatcher:
     ) -> None:
         media = dict(data.get("media") or {})
         msg_type = str(data.get("msg_type") or "")
+        detected_mime = self._sniff_media_mime(full_path) if (full_path is not None and msg_type == "image") else ""
         quality, is_original, declared_size, local_size = evaluate_landed_media_quality(
             full_path,
             thumb_path,
             msg_type=msg_type,
             media_meta=media,
+            detected_mime=detected_mime,
         )
         media["available"] = full_path is not None
         media["has_thumb"] = thumb_path is not None
@@ -1687,6 +1701,7 @@ class DBWatcher:
             thumb_path,
             msg_type="image",
             media_meta=data.get("media") or {},
+            detected_mime=self._sniff_media_mime(full_path),
         )
         return bool(is_original)
 
@@ -1829,11 +1844,17 @@ class DBWatcher:
         meta_dict = json.loads(meta_json) if meta_json else {}
         full_p = Path(full_s) if full_s and Path(full_s).is_file() else None
         thumb_p = Path(thumb_s) if thumb_s and Path(thumb_s).is_file() else None
+        detected_mime = (
+            self._sniff_media_mime(full_p)
+            if (tier != "thumb" and full_p is not None and str(msg_type or "").lower() == "image")
+            else ""
+        )
         quality, is_original, declared_size, local_size = evaluate_landed_media_quality(
             full_p if tier != "thumb" else None,
             thumb_p,
             msg_type=str(msg_type or ""),
             media_meta=meta_dict,
+            detected_mime=detected_mime,
         )
         file_size = path.stat().st_size
         return {

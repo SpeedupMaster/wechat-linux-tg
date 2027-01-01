@@ -2794,6 +2794,8 @@ class InboundHandlersMixin:
                         msg_type=msg_type,
                         filename=orig_fname,
                         base_text=notice,
+                        has_media=False,
+                        delivered_size=0,
                     )
                 return
 
@@ -2884,12 +2886,15 @@ class InboundHandlersMixin:
             )
             sent_id = getattr(sent, "id", None)
             if sent_id is not None and fetch_buttons is not None:
+                delivered_sz = streamed_path.stat().st_size if streamed_path is not None else len(raw or b"")
                 self._remember_unlanded_media(
                     tg_chat,
                     int(sent_id),
                     msg_type=msg_type,
                     filename=orig_fname,
                     base_text=base_caption,
+                    has_media=True,
+                    delivered_size=delivered_sz,
                 )
         finally:
             if tmp_dir is not None:

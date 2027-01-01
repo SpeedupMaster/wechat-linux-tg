@@ -1407,6 +1407,7 @@ def transcode_wxgf_to_png_or_gif(
     data: bytes,
     *,
     ffmpeg_bin: str = "ffmpeg",
+    max_edge: int = 0,
 ) -> tuple[bytes, str] | None:
     """Decode a WeChat `wxgf` image/animation into browser-compatible `(png_bytes, 'image/png')` or `(gif_bytes, 'image/gif')`."""
     import subprocess
@@ -1414,7 +1415,7 @@ def transcode_wxgf_to_png_or_gif(
     ff_resolved = _stickers_mod.find_ffmpeg(ffmpeg_bin)
     if ff_resolved:
         try:
-            return _stickers_mod.wxgf_to_web_image(data, ff_resolved)
+            return _stickers_mod.wxgf_to_web_image(data, ff_resolved, max_edge=max_edge)
         except _stickers_mod.WxgfUnsupportedError:
             return None
         except Exception:

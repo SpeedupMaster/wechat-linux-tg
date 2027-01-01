@@ -717,11 +717,17 @@ class MessageInspector:
             )
             media = dict(data.get("media") or {})
             msg_type = str(data.get("msg_type") or "")
+            detected_mime = (
+                self._w._sniff_media_mime(full_path)
+                if (full_path is not None and msg_type == "image")
+                else ""
+            )
             quality, is_original, declared_size, local_size = evaluate_landed_media_quality(
                 full_path,
                 thumb_path,
                 msg_type=msg_type,
                 media_meta=media,
+                detected_mime=detected_mime,
             )
             media["available"] = full_path is not None
             media["has_thumb"] = thumb_path is not None

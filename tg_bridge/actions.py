@@ -993,12 +993,16 @@ class ActionsMixin:
         msg_type: str,
         filename: str,
         base_text: str,
+        has_media: bool = True,
+        delivered_size: int = 0,
     ) -> None:
         key = (int(tg_chat), int(tg_msg_id))
         self._unlanded_media_meta[key] = {
             "msg_type": msg_type,
             "filename": filename,
             "base_text": base_text,
+            "has_media": bool(has_media),
+            "delivered_size": max(0, int(delivered_size or 0)),
         }
 
     async def handle_media_fetch_callback(
@@ -1041,10 +1045,13 @@ class ActionsMixin:
         base_text = str(meta.get("base_text") or "")
         orig_fname = str(meta.get("filename") or "")
         msg_type = str(meta.get("msg_type") or "file")
+        has_media_flag: bool | None = bool(meta["has_media"]) if "has_media" in meta else None
+        prev_delivered_size = max(0, int(meta.get("delivered_size") or 0))
 
         run_buttons = [[Button.inline("📥 让微信下载并回传", f"{_core_mod.MEDIA_FETCH_CALLBACK_PREFIX}run")]]
         busy_buttons = [[Button.inline("⏳ 微信下载中…", f"{_core_mod.MEDIA_FETCH_CALLBACK_PREFIX}busy")]]
         edit_fn = getattr(self.bot, "edit_message", None)
+        delete_fn = getattr(self.bot, "delete_messages", None)
 
         self._media_fetch_inflight.add(msg_key)
         tmp_dir: str | None = None
@@ -1117,6 +1124,46 @@ class ActionsMixin:
                 else None
             )
 
+            detail_parts: list[str] = []
+            if dims is not None:
+                detail_parts.append(f"{dims[0]}×{dims[1]}")
+            if actual_size > 0:
+                detail_parts.append(format_human_bytes(actual_size))
+            if not is_original and declared_size > actual_size > 0:
+                detail_parts.append(f"声明 {format_human_bytes(declared_size)}")
+            detail_s = " · ".join(detail_parts)
+
+            if not is_original:
+                if untriggered_reason == "original_button_not_found":
+                    reason_prefix = "未在微信预览窗定位到「查看原图」按钮，"
+                elif untriggered_reason == "preview_not_opened":
+                    reason_prefix = "未能打开微信图片预览窗触发「查看原图」，"
+                else:
+                    reason_prefix = ""
+                base_partial = f"已回传当前可用版本（{detail_s}）" if detail_s else "已回传当前可用版本"
+                partial_tag = f"{reason_prefix}{base_partial}"
+                partial_line = (
+                    f"{base_text}\n⚠️ <b>{escape_html(partial_tag)}</b>".strip()
+                    if base_text
+                    else f"⚠️ <b>{escape_html(partial_tag)}</b>"
+                )
+                # When the message already displays this same (or larger) non-original media,
+                # update the status caption in-place without re-uploading or sending a duplicate message.
+                if (
+                    has_media_flag is True
+                    and prev_delivered_size > 0
+                    and actual_size <= prev_delivered_size
+                    and callable(edit_fn)
+                ):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, partial_line, buttons=run_buttons, parse_mode="html")
+                    return {
+                        "status": "delivered",
+                        "is_original": False,
+                        "filename": fname,
+                        "toast": f"⚠️ {partial_tag}"[:64],
+                    }
+
             if streamed_path is not None:
                 file_arg: Any = await upload_file_fast(
                     self.bot,
@@ -1150,59 +1197,126 @@ class ActionsMixin:
             else:
                 force_doc = False
 
-            send_kw: dict[str, Any] = {
-                "reply_to": int(msg_id),
-                "parse_mode": "html",
-                "force_document": force_doc,
-            }
-            if msg_type == "video":
-                send_kw["supports_streaming"] = True
+            media_extra_kw: dict[str, Any] = {"supports_streaming": True} if msg_type == "video" else {}
+            topic_hit = self.store.topic_for_thread(thread_id)
+            topic_reply_to = (
+                int(topic_hit[1])
+                if (topic_hit is not None and int(topic_hit[0]) == int(chat_id) and int(topic_hit[1]) > 0)
+                else None
+            )
 
-            detail_parts: list[str] = []
-            if dims is not None:
-                detail_parts.append(f"{dims[0]}×{dims[1]}")
-            if actual_size > 0:
-                detail_parts.append(format_human_bytes(actual_size))
-            if not is_original and declared_size > actual_size > 0:
-                detail_parts.append(f"声明 {format_human_bytes(declared_size)}")
-            detail_s = " · ".join(detail_parts)
-
-            if is_original:
-                cap_suffix = f"（{detail_s}）" if detail_s else ""
-                file_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
-            else:
-                cap_suffix = f"（当前可用版本：{detail_s}）" if detail_s else "（当前可用版本）"
-                file_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
-
-            try:
-                sent = await self.bot.send_file(
-                    int(chat_id),
-                    file_arg,
-                    caption=file_caption,
-                    **send_kw,
-                )
-            except Exception as exc:
-                if force_doc or not is_photo_rejected_error(exc):
-                    raise
+            def _rewind_file_arg() -> None:
                 if hasattr(file_arg, "seek"):
                     with contextlib.suppress(Exception):
                         file_arg.seek(0)
-                sent = await self.bot.send_file(
-                    int(chat_id),
-                    file_arg,
-                    caption=file_caption,
-                    **{**send_kw, "force_document": True},
-                )
-            self._record_tg_msg(
-                sent,
-                tg_chat=int(chat_id),
-                thread_id=thread_id,
-                msg_uid=effective_uid,
-                svr_id=svr_id,
-                snippet_text=fname,
-            )
+
+            async def _try_edit_media_in_place(text_val: str, *, buttons_val: Any) -> bool:
+                if not callable(edit_fn):
+                    return False
+                _rewind_file_arg()
+                try:
+                    await edit_fn(
+                        int(chat_id),
+                        int(msg_id),
+                        text_val,
+                        file=file_arg,
+                        force_document=force_doc,
+                        buttons=buttons_val,
+                        parse_mode="html",
+                        **media_extra_kw,
+                    )
+                    return True
+                except Exception as exc:
+                    if exc.__class__.__name__ == "MessageNotModifiedError":
+                        return True
+                    if not force_doc and is_photo_rejected_error(exc):
+                        _rewind_file_arg()
+                        try:
+                            await edit_fn(
+                                int(chat_id),
+                                int(msg_id),
+                                text_val,
+                                file=file_arg,
+                                force_document=True,
+                                buttons=buttons_val,
+                                parse_mode="html",
+                                **media_extra_kw,
+                            )
+                            return True
+                        except Exception as retry_exc:
+                            if retry_exc.__class__.__name__ == "MessageNotModifiedError":
+                                return True
+                            log.debug("In-place media edit retry as document failed for %s: %s", msg_key, retry_exc)
+                            return False
+                    log.debug("In-place media edit unavailable for %s; falling back to send+delete: %s", msg_key, exc)
+                    return False
+
+            async def _send_replacement_file(caption_val: str | None, *, buttons_val: Any) -> Any:
+                _rewind_file_arg()
+                send_kw: dict[str, Any] = {
+                    "parse_mode": "html",
+                    "force_document": force_doc,
+                    **media_extra_kw,
+                }
+                if topic_reply_to is not None:
+                    send_kw["reply_to"] = topic_reply_to
+                if buttons_val is not None:
+                    send_kw["buttons"] = buttons_val
+                try:
+                    return await self.bot.send_file(
+                        int(chat_id),
+                        file_arg,
+                        caption=caption_val,
+                        **send_kw,
+                    )
+                except Exception as exc:
+                    if force_doc or not is_photo_rejected_error(exc):
+                        raise
+                    _rewind_file_arg()
+                    return await self.bot.send_file(
+                        int(chat_id),
+                        file_arg,
+                        caption=caption_val,
+                        **{**send_kw, "force_document": True},
+                    )
+
+            async def _delete_placeholder() -> bool:
+                if not callable(delete_fn):
+                    return False
+                try:
+                    await delete_fn(int(chat_id), [int(msg_id)])
+                    return True
+                except Exception as exc:
+                    log.debug("Failed deleting old placeholder message %s: %s", msg_key, exc)
+                    return False
+
             if is_original:
-                if callable(edit_fn):
+                if msg_type == "image":
+                    orig_caption = ""
+                else:
+                    cap_suffix = f"（{detail_s}）" if detail_s else ""
+                    orig_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
+
+                if has_media_flag is not False and await _try_edit_media_in_place(orig_caption, buttons_val=None):
+                    self._unlanded_media_meta.pop(msg_key, None)
+                    return {
+                        "status": "delivered",
+                        "is_original": True,
+                        "filename": fname,
+                        "toast": "✅ 原图已更新" if msg_type == "image" else "✅ 原文件已更新",
+                    }
+
+                sent = await _send_replacement_file(orig_caption or None, buttons_val=None)
+                self._record_tg_msg(
+                    sent,
+                    tg_chat=int(chat_id),
+                    thread_id=thread_id,
+                    msg_uid=effective_uid,
+                    svr_id=svr_id,
+                    snippet_text=fname,
+                )
+                deleted = await _delete_placeholder()
+                if not deleted and callable(edit_fn):
                     done_line = (
                         f"{base_text}\n✅ <b>原文件已下载并回传</b>".strip()
                         if base_text
@@ -1213,22 +1327,49 @@ class ActionsMixin:
                 self._unlanded_media_meta.pop(msg_key, None)
                 return {"status": "delivered", "is_original": True, "filename": fname, "toast": "✅ 原文件已回传"}
 
-            if untriggered_reason == "original_button_not_found":
-                reason_prefix = "未在微信预览窗定位到「查看原图」按钮，"
-            elif untriggered_reason == "preview_not_opened":
-                reason_prefix = "未能打开微信图片预览窗触发「查看原图」，"
-            else:
-                reason_prefix = ""
-            base_partial = f"已回传当前可用版本（{detail_s}）" if detail_s else "已回传当前可用版本"
-            partial_tag = f"{reason_prefix}{base_partial}"
-            if callable(edit_fn):
-                partial_line = (
-                    f"{base_text}\n⚠️ <b>{escape_html(partial_tag)}</b>".strip()
-                    if base_text
-                    else f"⚠️ <b>{escape_html(partial_tag)}</b>"
+            if has_media_flag is not False and await _try_edit_media_in_place(partial_line, buttons_val=run_buttons):
+                self._remember_unlanded_media(
+                    int(chat_id),
+                    int(msg_id),
+                    msg_type=msg_type,
+                    filename=fname,
+                    base_text=base_text,
+                    has_media=True,
+                    delivered_size=actual_size,
                 )
+                return {
+                    "status": "delivered",
+                    "is_original": False,
+                    "filename": fname,
+                    "toast": f"⚠️ {partial_tag}"[:64],
+                }
+
+            sent = await _send_replacement_file(partial_line, buttons_val=run_buttons)
+            self._record_tg_msg(
+                sent,
+                tg_chat=int(chat_id),
+                thread_id=thread_id,
+                msg_uid=effective_uid,
+                svr_id=svr_id,
+                snippet_text=fname,
+            )
+            deleted = await _delete_placeholder()
+            sent_id = getattr(sent, "id", None)
+            if sent_id is not None:
+                self._remember_unlanded_media(
+                    int(chat_id),
+                    int(sent_id),
+                    msg_type=msg_type,
+                    filename=fname,
+                    base_text=base_text,
+                    has_media=True,
+                    delivered_size=actual_size,
+                )
+            if deleted:
+                self._unlanded_media_meta.pop(msg_key, None)
+            elif callable(edit_fn):
                 with contextlib.suppress(Exception):
-                    await edit_fn(chat_id, msg_id, partial_line, buttons=run_buttons, parse_mode="html")
+                    await edit_fn(chat_id, msg_id, partial_line, buttons=None if sent_id is not None else run_buttons, parse_mode="html")
             return {
                 "status": "delivered",
                 "is_original": False,

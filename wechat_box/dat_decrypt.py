@@ -397,6 +397,44 @@ def decrypt_dat_file(
     return decrypt_dat_bytes(Path(path).read_bytes(), xor_key=xor_key, aes_key=aes_key)
 
 
+def sniff_dat_mime(
+    path: Path,
+    *,
+    xor_key: int | None = None,
+    aes_key: bytes | None = None,
+) -> str:
+    """Detect inner media MIME of a plaintext or V3/V4 `.dat` file using header bytes only (zero full-file read)."""
+    try:
+        with Path(path).open("rb") as fh:
+            head = fh.read(V4_HEADER_SIZE + 32)
+    except OSError:
+        return "application/octet-stream"
+    if not head:
+        return "application/octet-stream"
+
+    if len(head) >= V4_HEADER_SIZE and head[:6] in (V4_MAGIC_V1, V4_MAGIC_V2):
+        magic = head[:6]
+        aes_size, _xor_size = struct.unpack_from("<II", head, 6)
+        payload = head[V4_HEADER_SIZE:]
+        if aes_size == 0:
+            return detect_media_mime(payload)
+        if len(payload) < 16:
+            return "application/octet-stream"
+        try:
+            resolved_aes_key = _resolve_v4_aes_key(magic, aes_key)
+        except ValueError:
+            return "application/octet-stream"
+        cipher = Cipher(algorithms.AES(resolved_aes_key), modes.ECB())
+        dec = cipher.decryptor()
+        block0 = dec.update(payload[:16]) + dec.finalize()
+        return detect_media_mime(block0)
+
+    if xor_key is not None:
+        return detect_media_mime(_xor_bytes(head[:32], xor_key))
+    discovered = _discover_v3_xor_key(head[:32])
+    return discovered[1] if discovered is not None else "application/octet-stream"
+
+
 def stream_decrypted_dat(
     path: Path,
     start: int = 0,

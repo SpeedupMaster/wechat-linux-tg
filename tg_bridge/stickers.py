@@ -686,7 +686,11 @@ def wxgf_to_web_image(data: bytes, ffmpeg: str, *, max_edge: int = 384) -> tuple
         else:
             fps = WX_ANIMATION_DEFAULT_FPS
         crop = f"crop='min(iw,{width})':'min(ih,{height})':0:0," if width and height else ""
-        scale = (
+        gif_max_edge = max_edge if max_edge > 0 else 512
+        gif_scale = (
+            f"scale='min(iw,{gif_max_edge})':'min(ih,{gif_max_edge})':force_original_aspect_ratio=decrease:flags=lanczos,"
+        )
+        still_scale = (
             f"scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease:flags=lanczos,"
             if max_edge > 0 else ""
         )
@@ -697,8 +701,8 @@ def wxgf_to_web_image(data: bytes, ffmpeg: str, *, max_edge: int = 384) -> tuple
                 args += ["-framerate", f"{fps:g}", "-f", "hevc", "-i", mask_path]
             return args
 
-        def merge(with_mask: bool) -> str:
-            return "[0:v][1:v]alphamerge," if with_mask else "[0:v]format=rgba,"
+        def merge(with_mask: bool, *, opaque_fmt: str = "rgba") -> str:
+            return "[0:v][1:v]alphamerge," if with_mask else f"[0:v]format={opaque_fmt},"
 
         attempts = (True, False) if mask else (False,)
         for with_mask in attempts:
@@ -707,11 +711,11 @@ def wxgf_to_web_image(data: bytes, ffmpeg: str, *, max_edge: int = 384) -> tuple
                 out_fps = min(fps, 15.0)
                 pal_vf = _gif_palette_vf(
                     256, "diff", "bayer:bayer_scale=5", transparent=with_mask,
-                    width=min(width, max_edge) if width else max_edge,
-                    height=min(height, max_edge) if height else max_edge,
+                    width=min(width, gif_max_edge) if width else gif_max_edge,
+                    height=min(height, gif_max_edge) if height else gif_max_edge,
                     n_frames=len(colour),
                 )
-                graph = f"{merge(with_mask)}{crop}fps={out_fps:g},{scale}format=rgba,{pal_vf}[v]"
+                graph = f"{merge(with_mask)}{crop}fps={out_fps:g},{gif_scale}format=rgba,{pal_vf}[v]"
                 res = subprocess.run(
                     [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                      *inputs(with_mask), "-t", "10", "-filter_complex", graph,
@@ -725,9 +729,10 @@ def wxgf_to_web_image(data: bytes, ffmpeg: str, *, max_edge: int = 384) -> tuple
                 continue
 
             png_path = os.path.join(tmp, "frame.png")
+            out_fmt = "rgba" if with_mask else "rgb24"
             res = subprocess.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                 *inputs(with_mask), "-filter_complex", f"{merge(with_mask)}{crop}{scale}format=rgba[v]",
+                 *inputs(with_mask), "-filter_complex", f"{merge(with_mask, opaque_fmt=out_fmt)}{crop}{still_scale}format={out_fmt}[v]",
                  "-map", "[v]", "-frames:v", "1", png_path],
                 capture_output=True, timeout=30,
             )

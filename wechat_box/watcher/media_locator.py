@@ -140,6 +140,7 @@ def evaluate_landed_media_quality(
     *,
     msg_type: str,
     media_meta: dict[str, object],
+    detected_mime: str = "",
 ) -> tuple[str, bool, int, int]:
     """Compute `(quality, is_original, declared_size, local_size)` preserving declared & local byte sizes."""
     raw_hd = media_meta.get("hd_size")
@@ -162,17 +163,26 @@ def evaluate_landed_media_quality(
     if local_size <= 0:
         return ("thumb" if thumb_path is not None else "none", False, declared_size, 0)
 
+    is_image = (msg_type or "").strip().lower() == "image"
+    is_wxgf = "wxgf" in (detected_mime or "").strip().lower()
     tier = classify_media_candidate(full_path)
     if tier in {"preview", "thumb"}:
         return ("preview", False, declared_size, local_size)
     if tier == "hd":
-        if (msg_type or "").strip().lower() == "image":
+        if is_image:
             target_orig = hd_size or declared_size
-            if target_orig > 0 and local_size < int(target_orig * 0.90):
+            if is_wxgf:
+                if target_orig > 0 and local_size < min(4096, target_orig):
+                    return ("attach", False, declared_size, local_size)
+            elif target_orig > 0 and local_size < int(target_orig * 0.90):
                 return ("attach", False, declared_size, local_size)
         return ("original", True, declared_size, local_size)
 
-    if (msg_type or "").strip().lower() == "image":
+    if is_image:
+        # WeChat 4.x CDN delivers standard (non-HD) images as HEVC-encoded WXGF whose `.dat` size is
+        # legitimately 5-10x smaller than the XML JPEG `length` — never treat it as an unlanded HD image.
+        if is_wxgf and hd_size <= 0:
+            return ("original", True, declared_size, local_size)
         target_orig = hd_size or declared_size
         if target_orig > 0 and local_size < int(target_orig * 0.90):
             return ("attach", False, declared_size, local_size)

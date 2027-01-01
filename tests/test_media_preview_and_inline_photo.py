@@ -552,6 +552,7 @@ async def test_incoming_wechat_images_display_inline_photo_with_long_screenshot_
         return httpx.Response(200, json={"ok": True, "contacts": []})
 
     sent_files: list[dict[str, Any]] = []
+    edited_msgs: list[dict[str, Any]] = []
     reject_photo_once = {"active": False}
 
     class _BotStub:
@@ -570,8 +571,11 @@ async def test_incoming_wechat_images_display_inline_photo_with_long_screenshot_
             sent_files.append({"chat_id": chat_id, "raw": raw, "name": getattr(file, "name", ""), **kw})
             return SimpleNamespace(id=len(sent_files))
 
-        async def edit_message(self, *_a: Any, **_kw: Any) -> Any:
-            return SimpleNamespace(id=1)
+        async def edit_message(self, chat_id: int, msg_id: int, text: str = "", **kw: Any) -> Any:
+            fobj = kw.get("file")
+            raw = fobj.getvalue() if (fobj is not None and hasattr(fobj, "getvalue")) else None
+            edited_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, "raw": raw, **kw})
+            return SimpleNamespace(id=msg_id)
 
     cfg = BridgeConfig(
         tg_api_id=12345,
@@ -669,7 +673,7 @@ async def test_incoming_wechat_images_display_inline_photo_with_long_screenshot_
         )
         assert sent_files[-1]["force_document"] is True
 
-        # 5. Manual `[📥 让微信下载并回传]` callback on image -> also inline Photo (`force_document=False`)
+        # 5. Manual `[📥 让微信下载并回传]` callback on image -> updates in-place as inline Photo (`force_document=False`) with empty caption
         core._remember_unlanded_media(-100555666, 88, msg_type="image", filename="c47ba66.png", base_text="Alice")
         store.map_message(-100555666, "bot", 88, "wxid_alice", "wxid_alice:1", "501")
         cb_res = await core.handle_media_fetch_callback(
@@ -679,7 +683,10 @@ async def test_incoming_wechat_images_display_inline_photo_with_long_screenshot_
             msg_id=88,
         )
         assert cb_res["status"] == "delivered"
-        assert sent_files[-1]["force_document"] is False
+        assert edited_msgs[-1]["msg_id"] == 88
+        assert edited_msgs[-1]["force_document"] is False
+        assert edited_msgs[-1]["text"] == ""
+        assert edited_msgs[-1]["buttons"] is None
 
         # 6. Mixed image + video WeChat album -> single inline visual media album (`force_document=False`, count=2)
         core.config.album_window_sec = 5.0
@@ -936,6 +943,7 @@ async def test_exif_orientation_transposed_across_inline_streamed_album_and_clip
         return httpx.Response(200, json={"ok": True, "contacts": []})
 
     sent_files: list[dict[str, Any]] = []
+    edited_msgs: list[dict[str, Any]] = []
 
     class _BotStub:
         async def get_me(self) -> Any:
@@ -956,8 +964,11 @@ async def test_exif_orientation_transposed_across_inline_streamed_album_and_clip
             sent_files.append({"chat_id": chat_id, "raw": raw, "name": getattr(file, "name", ""), **kw})
             return SimpleNamespace(id=len(sent_files))
 
-        async def edit_message(self, *_a: Any, **_kw: Any) -> Any:
-            return SimpleNamespace(id=1)
+        async def edit_message(self, chat_id: int, msg_id: int, text: str = "", **kw: Any) -> Any:
+            fobj = kw.get("file")
+            raw = fobj.getvalue() if (fobj is not None and hasattr(fobj, "getvalue")) else None
+            edited_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, "raw": raw, **kw})
+            return SimpleNamespace(id=msg_id)
 
     cfg = BridgeConfig(
         tg_api_id=12345,
@@ -1001,7 +1012,7 @@ async def test_exif_orientation_transposed_across_inline_streamed_album_and_clip
         assert sent_files[-1]["force_document"] is False
         _assert_rotated_90cw_pixels_upright(sent_files[-1]["raw"], expected_w=300, expected_h=400)
 
-        # B. Manual `[📥 让微信下载并回传]` streamed (>8 MiB) callback reports 300×400 and delivers upright pixels
+        # B. Manual `[📥 让微信下载并回传]` streamed (>8 MiB) callback updates in-place with upright 300×400 pixels and clears caption
         core._remember_unlanded_media(
             -100777999,
             99,
@@ -1018,9 +1029,11 @@ async def test_exif_orientation_transposed_across_inline_streamed_album_and_clip
         )
         assert cb_res["status"] == "delivered"
         assert cb_res["is_original"] is True
-        assert "300×400" in str(sent_files[-1].get("caption") or "")
-        assert sent_files[-1]["force_document"] is False
-        _assert_rotated_90cw_pixels_upright(sent_files[-1]["raw"], expected_w=300, expected_h=400)
+        assert edited_msgs[-1]["msg_id"] == 99
+        assert edited_msgs[-1]["text"] == ""
+        assert edited_msgs[-1]["buttons"] is None
+        assert edited_msgs[-1]["force_document"] is False
+        _assert_rotated_90cw_pixels_upright(edited_msgs[-1]["raw"], expected_w=300, expected_h=400)
 
         # C. Multi-image album with EXIF Orientation=6 JPEGs
         core.config.album_window_sec = 5.0
@@ -1343,5 +1356,314 @@ async def test_auto_landed_original_on_preview_open_exits_fast_without_context_m
         await core.stop()
         await wx_client.close()
         store.close()
+
+
+def test_transcode_wxgf_preserves_native_resolution_for_static_photos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Static WXGF chat/Moments photos must NOT be downscaled to sticker max_edge=384 (`175x384`)."""
+    from tg_bridge import media as media_mod
+    from tg_bridge import stickers as stickers_mod
+
+    # Minimal WXGF header with 1080x2370 canvas dimensions
+    fake_wxgf = b"wxgf\x0f\x00\x05" + (1080).to_bytes(2, "big") + (2370).to_bytes(2, "big") + b"\x00" * 12
+    captured_cmds: list[list[str]] = []
+
+    png_buf = io.BytesIO()
+    Image.new("RGB", (1080, 2370), (20, 40, 60)).save(png_buf, format="PNG")
+    out_png = png_buf.getvalue()
+
+    def _fake_wxgf_streams(data: bytes) -> tuple[list[bytes], list[bytes]]:
+        assert data == fake_wxgf
+        return [b"\x00\x00\x00\x01\x40\x01"], []
+
+    def _fake_subproc_run(cmd: list[str], **_kw: Any) -> Any:
+        captured_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(out_png)
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(stickers_mod, "find_ffmpeg", lambda _b="ffmpeg": "/usr/bin/ffmpeg")
+    monkeypatch.setattr(stickers_mod, "_wxgf_streams", _fake_wxgf_streams)
+    monkeypatch.setattr(stickers_mod.subprocess, "run", _fake_subproc_run)
+
+    res = media_mod.transcode_wxgf_to_png_or_gif(fake_wxgf)
+    assert res is not None
+    raw_out, mime_out = res
+    assert mime_out == "image/png"
+    assert raw_out == out_png
+    assert len(captured_cmds) == 1
+    fc_idx = captured_cmds[0].index("-filter_complex")
+    filtergraph = captured_cmds[0][fc_idx + 1]
+    assert "scale=" not in filtergraph, f"Static WXGF photo must keep native resolution, got filter: {filtergraph}"
+    assert "format=rgb24" in filtergraph, f"Opaque static WXGF should use rgb24, got filter: {filtergraph}"
+
+
+@pytest.mark.asyncio
+async def test_wxgf_attach_image_without_hd_size_marked_original(tmp_path: Path) -> None:
+    """WXGF (HEVC) attach `.dat` with `hd_size=0` must be marked `is_original=True` despite smaller size than XML JPEG `length`."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    from wechat_box.dat_decrypt import V4_MAGIC_V2, sniff_dat_mime
+    from wechat_box.watcher.media_locator import evaluate_landed_media_quality
+
+    acct_root = tmp_path / "xwechat_files" / "wxid_wxgf_test"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    attach_dir = acct_root / "msg" / "attach" / "aa" / "2027-01" / "Img"
+    attach_dir.mkdir(parents=True)
+
+    # 1. Verify header-only `sniff_dat_mime` on V3 XOR, V4 V2 AES, and plaintext WXGF/JPEG
+    wxgf_plain = b"wxgf\x0f\x00\x05" + (1080).to_bytes(2, "big") + (2370).to_bytes(2, "big") + b"\xab" * 136_239
+    v3_xor_key = 0x5A
+    v3_path = attach_dir / "11111111111111111111111111111111.dat"
+    v3_path.write_bytes(bytes(b ^ v3_xor_key for b in wxgf_plain))
+    assert sniff_dat_mime(v3_path) == "image/wxgf"
+
+    aes_key = b"0123456789abcdef"
+    enc = Cipher(algorithms.AES(aes_key), modes.ECB()).encryptor()
+    aes_body = enc.update(wxgf_plain[:1024]) + enc.finalize()
+    v4_v2_header = V4_MAGIC_V2 + (1024).to_bytes(4, "little") + (0).to_bytes(4, "little") + b"\x00"
+    v4_path = attach_dir / "22222222222222222222222222222222.dat"
+    v4_path.write_bytes(v4_v2_header + aes_body + wxgf_plain[1024:])
+    assert sniff_dat_mime(v4_path, aes_key=aes_key) == "image/wxgf"
+
+    # 2. Direct quality check: WXGF attach with hd_size=0 vs declared_size=1,257,579 -> original!
+    q, is_orig, decl_sz, loc_sz = evaluate_landed_media_quality(
+        v3_path,
+        None,
+        msg_type="image",
+        media_meta={"hd_size": 0, "declared_size": 1_257_579},
+        detected_mime="image/wxgf",
+    )
+    assert q == "original"
+    assert is_orig is True
+    assert decl_sz == 1_257_579
+    assert loc_sz == len(wxgf_plain)
+
+    # 3. WXGF attach when hd_size > 0 still stays `is_original=False` so auto-fetch can look for `_h.dat`
+    q_hd, is_orig_hd, _, _ = evaluate_landed_media_quality(
+        v3_path,
+        None,
+        msg_type="image",
+        media_meta={"hd_size": 1_257_579, "declared_size": 1_257_579},
+        detected_mime="image/wxgf",
+    )
+    assert q_hd == "attach"
+    assert is_orig_hd is False
+
+    # 4. End-to-end DBWatcher emits `is_original=True` for WXGF V4 V2 `.dat` when XML has `length` only (no `hdlength`)
+    tid = "wxid_friend"
+    tname = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+    img_md5 = "22222222222222222222222222222222"
+    img_xml = f'<msg><img md5="{img_md5}" length="1257579" cdnthumbwidth="175" cdnthumbheight="384" /></msg>'
+    conn = sqlite3.connect(db_storage / "message" / "message_0.db")
+    conn.execute(
+        f'CREATE TABLE "{tname}" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, is_sender INTEGER, message_content TEXT)'
+    )
+    conn.execute(f'INSERT INTO "{tname}" VALUES (242, 990242, 3, 0, ?)', (img_xml,))
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        bootstrap_from_zero=True,
+        media_wait_timeout=0.0,
+        dat_aes_key=aes_key,
+    )
+    try:
+        await watcher.poll_once(force=True)
+        events = watcher.get_events_after(0)
+        img_ev = next(e for e in events if e["type"] == "message.created")
+        assert img_ev["data"]["media"]["is_original"] is True
+        assert img_ev["data"]["media"]["quality"] == "original"
+        resolved = watcher.resolve_media(f"{tid}:242", tier="full")
+        assert resolved is not None
+        assert resolved["is_original"] is True
+    finally:
+        await watcher.stop()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_media_fetch_callback_in_place_update_and_clear_caption(tmp_path: Path) -> None:
+    """Clicking `[📥 让微信下载并回传]` must update media messages in-place (clearing all text on original image
+    in both DM and group chats), avoid duplicate messages on partial fallback, and send+delete on text-only placeholders.
+    """
+    small_buf = io.BytesIO()
+    Image.new("RGB", (175, 384), (80, 90, 100)).save(small_buf, format="PNG")
+    small_png = small_buf.getvalue()
+
+    med_buf = io.BytesIO()
+    Image.new("RGB", (540, 1185), (120, 130, 140)).save(med_buf, format="PNG")
+    med_png = med_buf.getvalue()
+
+    orig_buf = io.BytesIO()
+    Image.new("RGB", (1080, 2370), (200, 160, 120)).save(orig_buf, format="PNG")
+    orig_png = orig_buf.getvalue()
+
+    pdf_bytes = b"%PDF-1.4\n%test-pdf-payload\n"
+
+    fetch_scenarios: dict[str, tuple[dict[str, Any], bytes, str]] = {
+        "wxid_alice:1": (
+            {"ok": True, "msg_uid": "wxid_alice:1", "filename": "dm_orig.png", "size": len(orig_png), "declared_size": len(orig_png), "is_original": True},
+            orig_png,
+            "image/png",
+        ),
+        "1001@chatroom:2": (
+            {"ok": True, "msg_uid": "1001@chatroom:2", "filename": "grp_orig.png", "size": len(orig_png), "declared_size": len(orig_png), "is_original": True},
+            orig_png,
+            "image/png",
+        ),
+        "wxid_alice:3": (
+            {"ok": True, "msg_uid": "wxid_alice:3", "filename": "same_partial.png", "size": len(small_png), "declared_size": 1_257_579, "is_original": False, "untriggered_reason": "original_button_not_found"},
+            small_png,
+            "image/png",
+        ),
+        "wxid_alice:4": (
+            {"ok": True, "msg_uid": "wxid_alice:4", "filename": "better_partial.png", "size": len(med_png), "declared_size": 1_257_579, "is_original": False, "untriggered_reason": "original_button_not_found"},
+            med_png,
+            "image/png",
+        ),
+        "wxid_alice:5": (
+            {"ok": True, "msg_uid": "wxid_alice:5", "filename": "report.pdf", "size": len(pdf_bytes), "declared_size": len(pdf_bytes), "is_original": True},
+            pdf_bytes,
+            "application/pdf",
+        ),
+        "wxid_alice:6": (
+            {"ok": True, "msg_uid": "wxid_alice:6", "filename": "no_thumb_orig.png", "size": len(orig_png), "declared_size": len(orig_png), "is_original": True},
+            orig_png,
+            "image/png",
+        ),
+    }
+
+    def _wx_handler(req: httpx.Request) -> httpx.Response:
+        parts = req.url.path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["v1", "media"] and parts[3] == "fetch":
+            uid = parts[2]
+            return httpx.Response(200, json=fetch_scenarios[uid][0])
+        if len(parts) == 3 and parts[:2] == ["v1", "media"]:
+            uid = parts[2]
+            _, payload, mime = fetch_scenarios[uid]
+            return httpx.Response(200, content=payload, headers={"Content-Type": mime})
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    sent_files: list[dict[str, Any]] = []
+    edited_msgs: list[dict[str, Any]] = []
+    deleted_msgs: list[tuple[int, list[int]]] = []
+
+    class _BotStub:
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            raw = file.getvalue() if hasattr(file, "getvalue") else b""
+            sent_files.append({"chat_id": chat_id, "raw": raw, "name": getattr(file, "name", ""), **kw})
+            return SimpleNamespace(id=500 + len(sent_files))
+
+        async def edit_message(self, chat_id: int, msg_id: int, text: str = "", **kw: Any) -> Any:
+            fobj = kw.get("file")
+            raw = fobj.getvalue() if (fobj is not None and hasattr(fobj, "getvalue")) else None
+            edited_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, "raw": raw, **kw})
+            return SimpleNamespace(id=msg_id)
+
+        async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> Any:
+            deleted_msgs.append((chat_id, list(msg_ids)))
+            return True
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="groups",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path / "tg_inplace",
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.link("wxid_alice", -100111, "Alice")
+    store.link("1001@chatroom", -100222, "Group")
+    wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_handler))
+    core = BridgeCore(cfg, store, wechat, _BotStub(), None)
+    try:
+        # 1. DM media placeholder + original image -> in-place edit with file, EMPTY text, NO buttons, ZERO send_file!
+        core._remember_unlanded_media(-100111, 10, msg_type="image", filename="dm_orig.png", base_text="", has_media=True, delivered_size=len(small_png))
+        store.map_message(-100111, "bot", 10, "wxid_alice", "wxid_alice:1", "901")
+        r1 = await core.handle_media_fetch_callback(f"{MEDIA_FETCH_CALLBACK_PREFIX}run", sender_id=42, chat_id=-100111, msg_id=10)
+        assert r1["status"] == "delivered" and r1["is_original"] is True
+        assert len(sent_files) == 0, "Must update in-place instead of sending a second message"
+        assert edited_msgs[-1]["msg_id"] == 10
+        assert edited_msgs[-1]["raw"] == orig_png
+        assert edited_msgs[-1]["text"] == ""
+        assert edited_msgs[-1]["buttons"] is None
+
+        # 2. Group media placeholder (with sender header & quote in base_text) + original image -> ALSO clears all text!
+        core._remember_unlanded_media(
+            -100222,
+            20,
+            msg_type="image",
+            filename="grp_orig.png",
+            base_text="<b>张三</b>\n<blockquote>引用</blockquote>",
+            has_media=True,
+            delivered_size=len(small_png),
+        )
+        store.map_message(-100222, "bot", 20, "1001@chatroom", "1001@chatroom:2", "902")
+        r2 = await core.handle_media_fetch_callback(f"{MEDIA_FETCH_CALLBACK_PREFIX}run", sender_id=42, chat_id=-100222, msg_id=20)
+        assert r2["status"] == "delivered" and r2["is_original"] is True
+        assert len(sent_files) == 0
+        assert edited_msgs[-1]["msg_id"] == 20
+        assert edited_msgs[-1]["raw"] == orig_png
+        assert edited_msgs[-1]["text"] == ""
+        assert edited_msgs[-1]["buttons"] is None
+
+        # 3. Partial fallback with UNCHANGED size -> NO send_file, NO file re-upload, only caption edit + keep retry button
+        edited_msgs.clear()
+        core._remember_unlanded_media(-100111, 30, msg_type="image", filename="same_partial.png", base_text="", has_media=True, delivered_size=len(small_png))
+        store.map_message(-100111, "bot", 30, "wxid_alice", "wxid_alice:3", "903")
+        r3 = await core.handle_media_fetch_callback(f"{MEDIA_FETCH_CALLBACK_PREFIX}run", sender_id=42, chat_id=-100111, msg_id=30)
+        assert r3["status"] == "delivered" and r3["is_original"] is False
+        assert len(sent_files) == 0
+        assert edited_msgs[-1]["raw"] is None
+        assert "查看原图" in edited_msgs[-1]["text"]
+        assert edited_msgs[-1]["buttons"] is not None
+
+        # 4. Partial fallback with IMPROVED larger size -> NO send_file, in-place media edit with better image + keep button
+        edited_msgs.clear()
+        core._remember_unlanded_media(-100111, 40, msg_type="image", filename="better_partial.png", base_text="", has_media=True, delivered_size=len(small_png))
+        store.map_message(-100111, "bot", 40, "wxid_alice", "wxid_alice:4", "904")
+        r4 = await core.handle_media_fetch_callback(f"{MEDIA_FETCH_CALLBACK_PREFIX}run", sender_id=42, chat_id=-100111, msg_id=40)
+        assert r4["status"] == "delivered" and r4["is_original"] is False
+        assert len(sent_files) == 0
+        assert edited_msgs[-1]["raw"] == med_png
+        assert "540×1185" in edited_msgs[-1]["text"]
+        assert edited_msgs[-1]["buttons"] is not None
+
+        # 5. Text-only placeholder (file, has_media=False) -> send_file + delete old text placeholder
+        core._remember_unlanded_media(-100111, 50, msg_type="file", filename="report.pdf", base_text="[文件] report.pdf", has_media=False, delivered_size=0)
+        store.map_message(-100111, "bot", 50, "wxid_alice", "wxid_alice:5", "905")
+        r5 = await core.handle_media_fetch_callback(f"{MEDIA_FETCH_CALLBACK_PREFIX}run", sender_id=42, chat_id=-100111, msg_id=50)
+        assert r5["status"] == "delivered" and r5["is_original"] is True
+        assert len(sent_files) == 1
+        assert sent_files[-1]["raw"] == pdf_bytes
+        assert sent_files[-1]["force_document"] is True
+        assert (-100111, [50]) in deleted_msgs
+
+        # 6. Text-only image placeholder (no thumb, has_media=False) + original -> send_file with NO caption + delete placeholder
+        core._remember_unlanded_media(-100111, 60, msg_type="image", filename="no_thumb_orig.png", base_text="[图片]", has_media=False, delivered_size=0)
+        store.map_message(-100111, "bot", 60, "wxid_alice", "wxid_alice:6", "906")
+        r6 = await core.handle_media_fetch_callback(f"{MEDIA_FETCH_CALLBACK_PREFIX}run", sender_id=42, chat_id=-100111, msg_id=60)
+        assert r6["status"] == "delivered" and r6["is_original"] is True
+        assert len(sent_files) == 2
+        assert sent_files[-1]["raw"] == orig_png
+        assert not sent_files[-1].get("caption")
+        assert (-100111, [60]) in deleted_msgs
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
 
 
