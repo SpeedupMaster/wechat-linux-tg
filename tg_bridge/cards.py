@@ -56,6 +56,7 @@ _LAST_FONT_USE_AT: float | None = None
 
 
 CARD_WIDTH = 800
+CONTACT_CARD_WIDTH = 560
 PAD_X = 34
 PAD_TOP = 30
 PAD_BOTTOM = 26
@@ -1133,6 +1134,27 @@ def render_chat_history_card(
     return out.getvalue()
 
 
+def _normalize_contact_card_kind(
+    card_kind: str | None = None,
+    *,
+    is_official: bool = False,
+    wxid: str | None = None,
+) -> str:
+    raw = (card_kind or "").strip().lower()
+    if raw in ("wecom", "kefu", "channels", "official", "personal"):
+        return raw
+    if raw == "official_account":
+        return "official"
+    clean_wxid = (wxid or "").strip().lower()
+    if clean_wxid.endswith("@openim"):
+        return "wecom"
+    if clean_wxid.endswith("@kf"):
+        return "kefu"
+    if is_official or clean_wxid.startswith("gh_"):
+        return "official"
+    return "personal"
+
+
 def _draw_default_contact_avatar(canvas: Any, box: tuple[int, int, int, int], radius: int, kind: str) -> None:
     _ensure_pil()
     x, y, size = box[0], box[1], box[2] - box[0]
@@ -1140,8 +1162,14 @@ def _draw_default_contact_avatar(canvas: Any, box: tuple[int, int, int, int], ra
     s = size * scale
     layer = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
-    bg = (228, 241, 233, 255) if kind == "official_account" else (232, 237, 244, 255)
-    fg = (7, 193, 96, 255) if kind == "official_account" else (143, 158, 179, 255)
+    palettes: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {
+        "official": ((228, 244, 235, 255), (7, 193, 96, 255)),
+        "wecom": ((230, 240, 252, 255), (46, 134, 222, 255)),
+        "kefu": ((226, 245, 240, 255), (20, 184, 134, 255)),
+        "channels": ((254, 242, 228, 255), (250, 157, 59, 255)),
+        "personal": ((234, 238, 244, 255), (143, 158, 179, 255)),
+    }
+    bg, fg = palettes.get(kind, palettes["personal"])
     d.rounded_rectangle((0, 0, s - 1, s - 1), radius=radius * scale, fill=bg)
     # Person head + shoulders silhouette
     hr = round(s * 0.17)
@@ -1162,17 +1190,61 @@ def _draw_contact_card_badge(canvas: Any, x: int, y: int, size: int, kind: str) 
     s = size * scale
     badge = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(badge)
-    col = (7, 193, 96, 255) if kind == "official_account" else (87, 107, 149, 255)
-    d.rounded_rectangle((0, 0, s - 1, s - 1), radius=round(s * 0.24), fill=col)
+    badge_colors: dict[str, tuple[int, int, int, int]] = {
+        "official": (7, 193, 96, 255),
+        "wecom": (46, 134, 222, 255),
+        "kefu": (20, 184, 134, 255),
+        "channels": (250, 157, 59, 255),
+        "personal": (87, 107, 149, 255),
+    }
+    col = badge_colors.get(kind, badge_colors["personal"])
+    radius = s // 2 if kind in ("official", "channels") else round(s * 0.24)
+    d.rounded_rectangle((0, 0, s - 1, s - 1), radius=radius, fill=col)
     white = (255, 255, 255, 255)
-    hr = round(s * 0.14)
-    d.ellipse((s // 2 - hr, round(s * 0.22), s // 2 + hr, round(s * 0.22) + 2 * hr), fill=white)
-    d.pieslice(
-        (round(s * 0.24), round(s * 0.54), round(s * 0.76), round(s * 0.96)),
-        start=180,
-        end=360,
-        fill=white,
-    )
+    if kind == "wecom":
+        # Clean enterprise building silhouette
+        d.rounded_rectangle(
+            (round(s * 0.26), round(s * 0.22), round(s * 0.74), round(s * 0.78)),
+            radius=round(s * 0.08),
+            fill=white,
+        )
+        win = col
+        for row_y in (0.33, 0.49):
+            for col_x in (0.35, 0.54):
+                d.rectangle(
+                    (round(s * col_x), round(s * row_y), round(s * (col_x + 0.11)), round(s * (row_y + 0.09))),
+                    fill=win,
+                )
+        d.rectangle((round(s * 0.45), round(s * 0.64), round(s * 0.55), round(s * 0.78)), fill=win)
+    elif kind == "channels":
+        # Clean play triangle inside orange circle
+        pts = [
+            (round(s * 0.40), round(s * 0.29)),
+            (round(s * 0.40), round(s * 0.71)),
+            (round(s * 0.73), round(s * 0.50)),
+        ]
+        d.polygon(pts, fill=white)
+    elif kind == "kefu":
+        # Clean headset arc + earcups
+        lw = max(4, round(s * 0.08))
+        d.arc((round(s * 0.24), round(s * 0.22), round(s * 0.76), round(s * 0.72)), start=180, end=360, fill=white, width=lw)
+        d.rounded_rectangle((round(s * 0.20), round(s * 0.46), round(s * 0.34), round(s * 0.74)), radius=round(s * 0.06), fill=white)
+        d.rounded_rectangle((round(s * 0.66), round(s * 0.46), round(s * 0.80), round(s * 0.74)), radius=round(s * 0.06), fill=white)
+    elif kind == "official":
+        # Clean broadcast / OA double-circle glyph
+        lw = max(4, round(s * 0.08))
+        d.ellipse((round(s * 0.22), round(s * 0.28), round(s * 0.58), round(s * 0.64)), outline=white, width=lw)
+        d.ellipse((round(s * 0.44), round(s * 0.36), round(s * 0.78), round(s * 0.70)), outline=white, width=lw)
+    else:
+        # Personal card silhouette
+        hr = round(s * 0.14)
+        d.ellipse((s // 2 - hr, round(s * 0.21), s // 2 + hr, round(s * 0.21) + 2 * hr), fill=white)
+        d.pieslice(
+            (round(s * 0.23), round(s * 0.54), round(s * 0.77), round(s * 0.96)),
+            start=180,
+            end=360,
+            fill=white,
+        )
     resized = badge.resize((size, size), Image.Resampling.LANCZOS)
     canvas.paste(resized, (x, y), resized)
 
@@ -1183,34 +1255,57 @@ def render_contact_card(
     wxid: str | None = None,
     alias: str | None = None,
     is_official: bool = False,
+    card_kind: str | None = None,
+    organization: str | None = None,
+    cert_info: str | None = None,
     signature: str | None = None,
     region: str | None = None,
     avatar_bytes: bytes | None = None,
 ) -> bytes | None:
-    """Render a WeChat-style personal or Official Account business card PNG, or `None` without CJK fonts."""
+    """Render a compact WeChat-style contact card PNG (personal, OA, WeCom, Kefu, Channels), or `None` without CJK fonts."""
     reg_path, bold_path, _, has_cjk = _font_paths()
-    kind = "official_account" if is_official else "personal"
+    kind = _normalize_contact_card_kind(card_kind, is_official=is_official, wxid=wxid)
     name_text = " ".join((nickname or wxid or "").split()) or ("未知联系人" if has_cjk else "Contact")
     clean_alias = " ".join((alias or "").split())
     clean_user = " ".join((wxid or "").split())
+    clean_org = " ".join((organization or "").split())
+    clean_cert = " ".join((cert_info or "").split())
     clean_sig = " ".join((signature or "").split())
     clean_reg = " ".join((region or "").split())
 
-    if has_cjk:
-        footer_label = "公众号名片" if is_official else "个人名片"
-    else:
-        footer_label = "Official Account Card" if is_official else "Contact Card"
+    footer_labels_zh = {
+        "personal": "个人名片",
+        "official": "公众号名片",
+        "wecom": "企业微信名片",
+        "kefu": "微信客服名片",
+        "channels": "视频号名片",
+    }
+    footer_labels_en = {
+        "personal": "Contact Card",
+        "official": "Official Account Card",
+        "wecom": "WeCom Contact Card",
+        "kefu": "Customer Service Card",
+        "channels": "Channels Profile",
+    }
+    footer_label = (footer_labels_zh if has_cjk else footer_labels_en).get(
+        kind, "个人名片" if has_cjk else "Contact Card"
+    )
 
     raw_details: list[tuple[str, tuple[int, int, int]]] = []
-    id_col = (118, 122, 128)
-    sub_col = (146, 150, 156)
+    org_col = (245, 148, 45)
+    id_col = (126, 130, 138)
+    sub_col = (150, 154, 162)
+    if clean_org:
+        raw_details.append((f"@{clean_org}", org_col))
+    if clean_cert and clean_cert != clean_org:
+        raw_details.append((clean_cert, id_col))
     if clean_alias and clean_alias != name_text:
         raw_details.append((f"微信号：{clean_alias}" if has_cjk else f"WeChat ID: {clean_alias}", id_col))
     elif (
         clean_user
         and clean_user != name_text
-        and not clean_user.startswith("wxid_")
-        and not clean_user.endswith(("@stranger", "@finder"))
+        and not clean_user.startswith(("wxid_", "gh_", "v3_"))
+        and "@" not in clean_user
     ):
         raw_details.append((f"账号：{clean_user}" if has_cjk else f"ID: {clean_user}", id_col))
     if clean_reg:
@@ -1223,57 +1318,75 @@ def render_contact_card(
         return None
 
     _ensure_pil()
-    pad_x = 38
+    card_w = CONTACT_CARD_WIDTH
+    pad_x = 34
     pad_top = 34
-    pad_bottom = 24
-    avatar_size = 116
-    avatar_gap = 28
-    name_size = 36
-    name_line_h = 46
-    detail_size = 24
-    detail_line_h = 34
+    pad_bottom = 20
+    avatar_size = 120
+    avatar_gap = 26
+    name_size = 34
+    name_line_h = 42
+    detail_size = 23
+    detail_line_h = 32
+    footer_size = 22
+    footer_badge_size = 24
 
     title_font = _load_font(bold_path, name_size)
     faux_bold = bool(reg_path and bold_path == reg_path)
     detail_font = _load_font(reg_path, detail_size)
-    source_font = _load_font(reg_path, SOURCE_SIZE)
+    source_font = _load_font(reg_path, footer_size)
 
     text_x = pad_x + avatar_size + avatar_gap
-    text_w = CARD_WIDTH - text_x - pad_x
+    text_w = card_w - text_x - pad_x
     name_lines = _wrap_lines(name_text, title_font, name_size, text_w, max_lines=2)
 
+    max_detail_rows = 2 if len(name_lines) >= 2 else 3
     detail_rows: list[tuple[str, tuple[int, int, int]]] = []
     for text_item, col in raw_details:
-        if len(detail_rows) >= 3:
+        if len(detail_rows) >= max_detail_rows:
             break
         for ln in _wrap_lines(text_item, detail_font, detail_size, text_w, max_lines=1):
             detail_rows.append((ln, col))
-            if len(detail_rows) >= 3:
+            if len(detail_rows) >= max_detail_rows:
                 break
 
     name_h = len(name_lines) * name_line_h
     detail_h = len(detail_rows) * detail_line_h
-    gap_nd = 8 if (name_lines and detail_rows) else 0
+    gap_nd = 10 if (name_lines and detail_rows) else 0
     right_h = name_h + gap_nd + detail_h
     body_h = max(avatar_size, right_h)
 
-    divider_gap_top = 24
-    divider_gap_bottom = 14
-    total_h = pad_top + body_h + divider_gap_top + 2 + divider_gap_bottom + BADGE_SIZE + pad_bottom
+    divider_gap_top = 28
+    divider_gap_bottom = 16
+    total_h = pad_top + body_h + divider_gap_top + 2 + divider_gap_bottom + footer_badge_size + pad_bottom
 
-    canvas = Image.new("RGB", (CARD_WIDTH, total_h), BG_COLOR)
+    canvas = Image.new("RGB", (card_w, total_h), BG_COLOR)
     draw = ImageDraw.Draw(canvas)
 
     avatar_y = pad_top + (body_h - avatar_size) // 2
     av_box = (pad_x, avatar_y, pad_x + avatar_size, avatar_y + avatar_size)
-    av_radius = avatar_size // 2 if is_official else 16
+    av_radius = avatar_size // 2 if kind in ("official", "channels") else 14
     thumb = _decode_thumb(avatar_bytes)
     if thumb is not None:
         _draw_rounded_thumb(canvas, thumb, av_box, av_radius)
     else:
         _draw_default_contact_avatar(canvas, av_box, av_radius, kind)
 
-    ty = pad_top + (body_h - right_h) // 2
+    # Optically center the right-hand text block against the avatar (compensate FreeType top ascender padding)
+    optical_shift = 0
+    try:
+        top_b = title_font.getbbox(name_lines[0])
+        bot_font = detail_font if detail_rows else title_font
+        bot_txt = detail_rows[-1][0] if detail_rows else name_lines[-1]
+        bot_b = bot_font.getbbox(bot_txt)
+        bot_line_h = detail_line_h if detail_rows else name_line_h
+        ink_top = top_b[1]
+        ink_bot = right_h - bot_line_h + bot_b[3]
+        optical_shift = round((right_h - (ink_top + ink_bot)) / 2)
+    except Exception:
+        optical_shift = -2
+
+    ty = pad_top + (body_h - right_h) // 2 + optical_shift
     for ln in name_lines:
         _draw_mixed_text(
             canvas,
@@ -1293,17 +1406,23 @@ def render_contact_card(
         ty += detail_line_h
 
     div_y = pad_top + body_h + divider_gap_top
-    draw.line([(pad_x, div_y), (CARD_WIDTH - pad_x, div_y)], fill=(238, 238, 238), width=2)
+    draw.line([(pad_x, div_y), (card_w - pad_x, div_y)], fill=(239, 240, 242), width=2)
     foot_y = div_y + 2 + divider_gap_bottom
-    _draw_contact_card_badge(canvas, pad_x, foot_y, BADGE_SIZE, kind)
+    _draw_contact_card_badge(canvas, pad_x, foot_y, footer_badge_size, kind)
     try:
         bbox = source_font.getbbox(footer_label)
         ink_mid = (bbox[1] + bbox[3]) / 2
-        source_y = round(foot_y + BADGE_SIZE / 2 - ink_mid)
+        source_y = round(foot_y + footer_badge_size / 2 - ink_mid)
     except Exception:
-        source_y = foot_y + max(0, (BADGE_SIZE - SOURCE_SIZE) // 2) - 3
+        source_y = foot_y + max(0, (footer_badge_size - footer_size) // 2) - 2
     _draw_mixed_text(
-        canvas, draw, (pad_x + BADGE_SIZE + 12, source_y), footer_label, source_font, SOURCE_SIZE, SOURCE_COLOR,
+        canvas,
+        draw,
+        (pad_x + footer_badge_size + 10, source_y),
+        footer_label,
+        source_font,
+        footer_size,
+        (142, 146, 152),
     )
 
     out = io.BytesIO()

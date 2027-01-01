@@ -526,6 +526,17 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
         )
 
 
+def _contact_card_copyable_html(card: dict[str, Any]) -> str:
+    """Return a minimal copyable WeChat ID / account caption line if the contact card exposes one."""
+    alias = " ".join(str(card.get("alias") or "").split())
+    if alias:
+        return f"微信号：<code>{escape_html(alias)}</code>"
+    wxid = " ".join(str(card.get("wxid") or card.get("username") or "").split())
+    if wxid and not wxid.startswith(("wxid_", "gh_", "v3_")) and "@" not in wxid:
+        return f"账号：<code>{escape_html(wxid)}</code>"
+    return ""
+
+
 async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
     card = ctx.data.get("card") if isinstance(ctx.data.get("card"), dict) else {}
     short_hdr = format_sender_header(
@@ -537,6 +548,7 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
     card_png: bytes | None = None
     if core.config.render_image_cards:
         card_wxid = str(card.get("wxid") or card.get("username") or "").strip()
+        card_kind = str(card.get("card_kind") or "").strip().lower() or None
         is_oa_card = bool(card.get("is_official")) or card_wxid.startswith("gh_")
         avatar_bytes = await core._fetch_contact_avatar_bytes(
             card_wxid,
@@ -548,11 +560,15 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
             wxid=card_wxid or None,
             alias=str(card.get("alias") or "") or None,
             is_official=is_oa_card,
+            card_kind=card_kind,
+            organization=str(card.get("organization") or "") or None,
+            cert_info=str(card.get("cert_info") or "") or None,
             signature=convert_wechat_emojis(str(card.get("signature") or card.get("desc") or "")) or None,
             region=str(card.get("region") or "") or None,
             avatar_bytes=avatar_bytes,
         )
 
+    copyable_html = _contact_card_copyable_html(card)
     snippet = str(card.get("nickname") or "[名片]")
     if ctx.is_sender and card_png is not None and core._can_send_as_user(need_file=True):
         user_reply_to, user_quote_mapped = core._resolve_user_reply_target(
@@ -570,6 +586,7 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
             mentioned_me=False,
             quote=ctx.quote,
             quote_mapped=user_quote_mapped,
+            extra_html=copyable_html,
         )
         buf = io.BytesIO(card_png)
         buf.name = "contact_card.png"
@@ -605,6 +622,7 @@ async def _handle_card(core: BridgeCore, ctx: InboundMessageContext) -> None:
             mentioned_me=ctx.mentioned_me,
             quote=ctx.quote,
             quote_mapped=ctx.quote_mapped,
+            extra_html=copyable_html,
         )
         buf = io.BytesIO(card_png)
         buf.name = "contact_card.png"

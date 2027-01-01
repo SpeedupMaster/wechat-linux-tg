@@ -20,6 +20,7 @@ from telethon.tl import functions, types
 
 from tg_bridge.cards import (
     CARD_WIDTH,
+    CONTACT_CARD_WIDTH,
     extract_text_link,
     identify_link_source,
     render_chat_history_card,
@@ -2528,7 +2529,7 @@ def test_pillow_wechat_cards_and_fontless_cjk_fallback() -> None:
             assert im.width == CARD_WIDTH
             assert im.height > 180
 
-    # 2. Personal & Official Account contact cards
+    # 2. Compact contact cards across all 5 kinds (personal / OA / WeCom / Kefu / Channels)
     personal_png = render_contact_card(
         nickname="张三",
         wxid="wxid_zhangsan",
@@ -2540,12 +2541,36 @@ def test_pillow_wechat_cards_and_fontless_cjk_fallback() -> None:
     oa_png = render_contact_card(
         nickname="极客公园",
         wxid="gh_geekpark",
+        alias="geekpark",
         is_official=True,
+        cert_info="北京极客公园科技有限公司",
         signature="科技商业观察",
     )
-    assert personal_png is not None and oa_png is not None
-    with Image.open(io.BytesIO(personal_png)) as im:
-        assert im.width == CARD_WIDTH
+    wecom_png = render_contact_card(
+        nickname="张顾问",
+        wxid="7881301234@openim",
+        card_kind="wecom",
+        organization="腾讯云计算",
+        region="广东 深圳",
+        signature="企业架构服务",
+    )
+    channels_png = render_contact_card(
+        nickname="影视飓风",
+        wxid="v2_finder@finder",
+        card_kind="channels",
+        cert_info="知名科技数码创作者",
+    )
+    kefu_png = render_contact_card(
+        nickname="微信支付客服",
+        wxid="kefu_123@kf",
+        card_kind="kefu",
+        signature="7x24小时在线服务",
+    )
+    for png in (personal_png, oa_png, wecom_png, channels_png, kefu_png):
+        assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(io.BytesIO(png)) as im:
+            assert im.width == CONTACT_CARD_WIDTH
+            assert 1.8 <= im.width / im.height <= 2.6
 
     # 3. 49/19 combined chat history card
     hist_png = render_chat_history_card(
@@ -2953,6 +2978,7 @@ async def test_core_visual_cards_text_share_upgrade_and_inplace_payment_dimming(
             }
         )
         assert bot.sent_files[-1]["file"].name == "contact_card.png"
+        assert bot.sent_files[-1]["caption"] == "微信号：<code>bob_wx</code>"
 
         # 3. 49/19 combined chat history -> renders `chat_history_card.png` + `[📜 查看聊天记录]` reader button!
         await core.handle_event(
@@ -3366,6 +3392,7 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
             }
         )
         assert bot.sent_files[-1]["file"].name == "contact_card.png"
+        assert not bot.sent_files[-1]["caption"]
 
         # 6. WXGF sticker transcode (`sticker.webm`) & CDN download fallback (`sticker.webp`)
         with patch("tg_bridge.core.wxgf_to_sticker", side_effect=fake_wxgf_transcode):
