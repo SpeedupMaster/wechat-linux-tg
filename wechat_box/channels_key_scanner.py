@@ -479,7 +479,9 @@ def discover_channels_pids(
 
         comm = ""
         cmdline_raw = b""
+        has_cmdline_file = False
         ppid = 0
+        proc_state = ""
         try:
             comm_p = entry / "comm"
             if comm_p.is_file():
@@ -489,6 +491,7 @@ def discover_channels_pids(
         try:
             cmd_p = entry / "cmdline"
             if cmd_p.is_file():
+                has_cmdline_file = True
                 cmdline_raw = cmd_p.read_bytes()
         except OSError:
             pass
@@ -496,12 +499,32 @@ def discover_channels_pids(
             stat_p = entry / "stat"
             if stat_p.is_file():
                 stat_tail = stat_p.read_text(encoding="utf-8", errors="ignore").rpartition(")")[2].split()
+                if stat_tail:
+                    proc_state = stat_tail[0]
                 if len(stat_tail) >= 2 and stat_tail[1].isdigit():
                     ppid = int(stat_tail[1], 10)
         except OSError:
             pass
+        if proc_state in {"Z", "X", "x"}:
+            continue
+        if not proc_state:
+            try:
+                status_p = entry / "status"
+                if status_p.is_file():
+                    for st_line in status_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if st_line.startswith("State:"):
+                            st_val = st_line.partition(":")[2].strip()
+                            if st_val[:1] in {"Z", "X", "x"}:
+                                proc_state = st_val[:1]
+                            break
+            except OSError:
+                pass
+            if proc_state in {"Z", "X", "x"}:
+                continue
 
         cmd_text = cmdline_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip().lower()
+        if has_cmdline_file and not cmd_text:
+            continue
         proc_records.append((pid, comm, cmd_text, ppid))
         if ppid > 0:
             children_of.setdefault(ppid, []).append(pid)

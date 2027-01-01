@@ -3169,6 +3169,113 @@ def test_reap_idle_wechat_appex_renderers_include_browser_resets_idle_appex_safe
     assert all(sig == signal.SIGTERM for _, sig in killed)
 
 
+def test_discover_channels_pids_skips_zombie_appex_processes(tmp_path: Path) -> None:
+    """Zombie WeChatAppEx.bin processes (`state='Z'`, empty cmdline) MUST NOT appear in scan PIDs or shrink budgets."""
+    from wechat_box.channels_key_scanner import discover_channels_pids
+
+    proc_root = tmp_path / "proc_zombies_scan"
+    proc_root.mkdir(parents=True, exist_ok=True)
+
+    # Live wechat primary (pid=41)
+    p41 = proc_root / "41"
+    p41.mkdir()
+    (p41 / "comm").write_text("wechat\n", encoding="utf-8")
+    (p41 / "cmdline").write_bytes(b"/opt/wechat/wechat\x00")
+    (p41 / "stat").write_text("41 (wechat) S 1 0 0 0 0\n", encoding="utf-8")
+
+    # Live renderer (pid=3100)
+    p3100 = proc_root / "3100"
+    p3100.mkdir()
+    (p3100 / "comm").write_text("WeChatAppEx.bin\n", encoding="utf-8")
+    (p3100 / "cmdline").write_bytes(b"/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin\x00--type=renderer\x00")
+    (p3100 / "stat").write_text("3100 (WeChatAppEx.bin) S 41 0 0 0 0\n", encoding="utf-8")
+
+    # 11 zombie WeChatAppEx.bin processes matching real container failure log
+    zombie_pids = [122, 599, 849, 1103, 1350, 1591, 1834, 2087, 2337, 2582, 2837]
+    for zpid in zombie_pids:
+        zdir = proc_root / str(zpid)
+        zdir.mkdir()
+        (zdir / "comm").write_text("WeChatAppEx.bin\n", encoding="utf-8")
+        (zdir / "cmdline").write_bytes(b"")
+        (zdir / "status").write_text("Name:\tWeChatAppEx.bin\nState:\tZ (zombie)\n", encoding="utf-8")
+        (zdir / "stat").write_text(f"{zpid} (WeChatAppEx.bin) Z 41 0 0 0 0\n", encoding="utf-8")
+
+    pids = discover_channels_pids(proc_root, primary_wechat_pid=41, include_primary_wechat=True)
+    assert pids == [3100, 41]
+
+
+@pytest.mark.asyncio
+async def test_close_channels_viewer_windows_reaps_renderers_only_preserving_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing a Channels viewer window MUST reap idle renderers only (`include_browser=False`) so RadiumWMPF
+    never leaks zombie WeChatAppEx.bin children or trips its ~10-restart crash-loop lockout."""
+    from types import SimpleNamespace
+
+    from wechat_box import process as proc_mod
+    from wechat_box.ui.queue import UIQueue
+
+    proc_root = tmp_path / "proc_close_channels"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    (proc_root / "uptime").write_text("500.00 1000.00\n", encoding="utf-8")
+
+    def _mk(pid: int, ppid: int, comm: str, cmd: list[str]) -> None:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+        (pdir / "cmdline").write_bytes(b"\x00".join(s.encode() for s in cmd) + b"\x00")
+        (pdir / "status").write_text(f"Name:\t{comm}\nVmRSS:\t65536 kB\n", encoding="utf-8")
+        fields = ["S", str(ppid)] + ["0"] * 17 + ["49900"] + ["0"] * 5
+        (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n", encoding="utf-8")
+
+    _mk(41, 1, "wechat", ["/opt/wechat/wechat"])
+    _mk(123, 41, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"])
+    _mk(141, 123, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=zygote"])
+    _mk(150, 123, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=utility"])
+    _mk(501, 141, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"])
+
+    killed: list[tuple[int, int]] = []
+    real_reap = proc_mod.reap_idle_wechat_appex_renderers
+
+    def _wrapped_reap(*args, **kwargs):
+        kwargs["proc_root"] = proc_root
+        kwargs["kill_fn"] = lambda p, s: killed.append((p, s))
+        kwargs["clk_tck"] = 100
+        return real_reap(*args, **kwargs)
+
+    monkeypatch.setattr(proc_mod, "query_visible_x11_windows_with_pids", lambda _display: ({41}, ("Weixin",)))
+    monkeypatch.setattr(proc_mod, "reap_idle_wechat_appex_renderers", _wrapped_reap)
+
+    closed_wids: list[str] = []
+
+    class _FakeX11:
+        display = ":1"
+
+        async def list_visible_windows(self) -> dict[str, tuple[str, tuple[int, int, int, int]]]:
+            if closed_wids:
+                return {"6291470": ("Weixin", (0, 0, 1280, 800))}
+            return {
+                "6291470": ("Weixin", (0, 0, 1280, 800)),
+                "9990001": ("视频号", (100, 100, 800, 600)),
+            }
+
+        async def close_window(self, wid: str) -> bool:
+            closed_wids.append(wid)
+            return True
+
+    q = UIQueue(
+        watcher=SimpleNamespace(),
+        x11=_FakeX11(),
+        atspi=SimpleNamespace(),
+        switch_settle_sec=0.0,
+    )
+    await q._close_channels_viewer_windows({"6291470": ("Weixin", (0, 0, 1280, 800))})
+
+    assert closed_wids == ["9990001"]
+    assert [p for p, _ in killed] == [501]
+
+
 def test_channels_scanner_rejects_20350_and_picformat_thumbnail_urls() -> None:
     """Channels CDN `20350/stodownload` and `picformat=`/`wxampicformat=` URLs are thumbnails, never videos."""
     from wechat_box.channels_key_scanner import _collect_slice_stream_candidates

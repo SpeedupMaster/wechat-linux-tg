@@ -645,6 +645,7 @@ _APPEX_OPEN_WINDOW_TITLE_TOKENS: tuple[str, ...] = (
     "看一看",
 )
 _PROC_VMRSS_RE = re.compile(r"^VmRSS:\s*(\d+)\s*kB", re.MULTILINE)
+_PROC_STATE_RE = re.compile(r"^State:\s*([A-Za-z])", re.MULTILINE)
 
 
 def ensure_wechat_appex_no_sandbox_wrapper(
@@ -801,11 +802,11 @@ def reap_idle_wechat_appex_renderers(
       X11 window belongs to a `WeChatAppEx` process, or if any visible window title looks like Channels
       or a Mini-Program.
     - NEVER signals `wechat` main process, `wxocr`, `wxplayer`, or `wxutility`.
-    - When `include_browser=True`, accounts for the entire `WeChatAppEx` process tree (browser +
-      zygote/utility/gpu helpers + renderers) against `max_idle_rss_mb`, and (unless `force_reap_all`)
-      spares the whole tree if any AppEx process is younger than `min_age_sec` so newly opened windows
-      are never disrupted before mapping. `wechat` stays 100% online and spawns a fresh `WeChatAppEx.bin`
-      on next click.
+    - Always ignores zombie/dead (`Z`/`X`) or empty-cmdline processes so dead children are never signalled.
+    - By default (`include_browser=False`), ONLY reaps `--type=renderer` processes, leaving the resident
+      `WeChatAppEx.bin` browser/zygote/utility/gpu host alive so Chromium immediately `waitpid()`s exited
+      renderers without leaking zombies or tripping Linux WeChat 4.x `RadiumWMPF`'s ~10-restart crash-loop
+      breaker (which permanently disables Channels/Mini-Program popups until `wechat` itself restarts).
     """
     if visible_window_pids is None:
         return []
@@ -858,6 +859,9 @@ def reap_idle_wechat_appex_renderers(
             cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
         except OSError:
             continue
+        if not cmd.strip():
+            # Live WeChatAppEx processes always have a non-empty cmdline; empty cmdline indicates a zombie or kernel thread.
+            continue
         combined = f"{comm} {cmd}"
         if "python" in combined or "wechat_box" in combined or "tg_bridge" in combined:
             continue
@@ -865,26 +869,34 @@ def reap_idle_wechat_appex_renderers(
             continue
         if comm.startswith(("chrome_crashpad", "crashpad_handl")) or "crashpad_handler" in cmd or "--type=crashpad-handler" in cmd:
             continue
-        appex_all_pids.add(pid)
+
+        proc_state = ""
+        age_sec: float | None = None
+        try:
+            stat_tail = (entry / "stat").read_text(encoding="utf-8", errors="ignore").rpartition(")")[2].split()
+            if stat_tail:
+                proc_state = stat_tail[0]
+            if uptime_sec is not None and len(stat_tail) > 19 and stat_tail[19].isdigit():
+                start_sec = int(stat_tail[19], 10) / float(eff_tck)
+                age_sec = max(0.0, uptime_sec - start_sec)
+        except (OSError, ValueError):
+            pass
+        if proc_state in {"Z", "X", "x"}:
+            continue
 
         rss_mb = 0.0
         try:
             st_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            m_state = _PROC_STATE_RE.search(st_txt)
+            if m_state and m_state.group(1) in {"Z", "X", "x"}:
+                continue
             m_rss = _PROC_VMRSS_RE.search(st_txt)
             if m_rss:
                 rss_mb = int(m_rss.group(1), 10) / 1024.0
         except OSError:
             pass
 
-        age_sec: float | None = None
-        if uptime_sec is not None:
-            try:
-                stat_tail = (entry / "stat").read_text(encoding="utf-8", errors="ignore").rpartition(")")[2].split()
-                if len(stat_tail) > 19 and stat_tail[19].isdigit():
-                    start_sec = int(stat_tail[19], 10) / float(eff_tck)
-                    age_sec = max(0.0, uptime_sec - start_sec)
-            except (OSError, ValueError):
-                pass
+        appex_all_pids.add(pid)
 
         if "--type=" not in cmd:
             browser_procs.append((pid, rss_mb, age_sec))
@@ -1388,6 +1400,25 @@ class ProcessSupervisor:
                     self._tun_backoff = next_tun_backoff
                     self._tun_next_retry = time.monotonic() + next_tun_backoff
 
+    async def _reap_idle_appex_once(self) -> list[int]:
+        """Reclaim leaked idle `WeChatAppEx.bin --type=renderer` processes without killing the WMPF browser host."""
+        vis = await asyncio.to_thread(
+            query_visible_x11_windows_with_pids,
+            self.config.display,
+        )
+        if vis is None:
+            return []
+        vis_pids, vis_titles = vis
+        return await asyncio.to_thread(
+            reap_idle_wechat_appex_renderers,
+            visible_window_pids=vis_pids,
+            visible_window_titles=vis_titles,
+            max_idle_renderers=0,
+            max_idle_rss_mb=120.0,
+            min_age_sec=90.0,
+            include_browser=False,
+        )
+
     async def _wechat_watchdog(self) -> None:
         backoff = self.config.restart_backoff_sec
         check_interval = min(1.0, max(0.05, self.config.restart_backoff_sec))
@@ -1404,21 +1435,7 @@ class ProcessSupervisor:
             if (now_mono - last_appex_hygiene_at) >= 25.0:
                 last_appex_hygiene_at = now_mono
                 with contextlib.suppress(Exception):
-                    vis = await asyncio.to_thread(
-                        query_visible_x11_windows_with_pids,
-                        self.config.display,
-                    )
-                    if vis is not None:
-                        vis_pids, vis_titles = vis
-                        await asyncio.to_thread(
-                            reap_idle_wechat_appex_renderers,
-                            visible_window_pids=vis_pids,
-                            visible_window_titles=vis_titles,
-                            max_idle_renderers=2,
-                            max_idle_rss_mb=180.0,
-                            min_age_sec=90.0,
-                            include_browser=True,
-                        )
+                    await self._reap_idle_appex_once()
 
             proc = self._wechat_proc
             epoch = self._restart_epoch

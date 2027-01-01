@@ -119,6 +119,83 @@ def test_reap_idle_wechat_appex_include_browser_spares_freshly_started_tree(tmp_
     assert killed == []
 
 
+def test_reap_idle_wechat_appex_skips_zombie_and_empty_cmdline_processes(tmp_path: Path) -> None:
+    """Zombie WeChatAppEx.bin children (state='Z', empty cmdline, no VmRSS) MUST be ignored, never SIGTERM'd."""
+    proc_root = tmp_path / "proc_zombies"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    (proc_root / "uptime").write_text("2000.00 4000.00\n", encoding="utf-8")
+    _mk_proc(proc_root, 41, 1, "wechat", ["/opt/wechat/wechat"], 330, 1000)
+
+    zombie_pids = [122, 599, 849, 1103, 1350, 1591, 1834, 2087, 2337, 2582, 2837]
+    for zpid in zombie_pids:
+        zdir = proc_root / str(zpid)
+        zdir.mkdir(parents=True, exist_ok=True)
+        (zdir / "comm").write_text("WeChatAppEx.bin\n", encoding="utf-8")
+        (zdir / "cmdline").write_bytes(b"")
+        (zdir / "status").write_text("Name:\tWeChatAppEx.bin\nState:\tZ (zombie)\n", encoding="utf-8")
+        fields = ["Z", "41"] + ["0"] * 17 + ["10000"] + ["0"] * 5
+        (zdir / "stat").write_text(f"{zpid} (WeChatAppEx.bin) " + " ".join(fields) + "\n", encoding="utf-8")
+
+    killed: list[tuple[int, int]] = []
+    reaped = reap_idle_wechat_appex_renderers(
+        proc_root=proc_root,
+        visible_window_pids={41},
+        visible_window_titles=("Weixin",),
+        force_reap_all=True,
+        include_browser=True,
+        min_age_sec=0.0,
+        kill_fn=lambda p, s: killed.append((p, s)),
+        clk_tck=100,
+    )
+    assert reaped == []
+    assert killed == []
+
+
+@pytest.mark.asyncio
+async def test_supervisor_periodic_appex_hygiene_reaps_idle_renderers_without_killing_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Periodic watchdog hygiene MUST reclaim leaked idle renderers while keeping WeChatAppEx browser/helpers alive
+    so RadiumWMPF never leaks zombies or hits its ~10-restart crash-loop lockout."""
+    from wechat_box import process as proc_mod
+    from wechat_box.process import ProcessSupervisor, SupervisorConfig
+
+    proc_root = tmp_path / "proc_watchdog_hygiene"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    (proc_root / "uptime").write_text("2000.00 4000.00\n", encoding="utf-8")
+
+    _mk_proc(proc_root, 42, 7, "wechat", ["/opt/wechat/wechat"], 330, 1000)
+    _mk_proc(proc_root, 241, 42, "wxocr", ["/opt/wechat/wxocr"], 119, 1500)
+    _mk_proc(proc_root, 16778, 42, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--no-sandbox"], 240, 100000)
+    _mk_proc(proc_root, 16786, 16778, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=zygote"], 71, 100010)
+    _mk_proc(proc_root, 16801, 16778, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=utility"], 103, 100030)
+    _mk_proc(proc_root, 16804, 16778, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=gpu-process"], 64, 100040)
+    _mk_proc(proc_root, 16866, 16786, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 130, 100060)
+    _mk_proc(proc_root, 16867, 16786, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 165, 100070)
+    _mk_proc(proc_root, 16880, 16786, "WeChatAppEx.bin", ["/opt/wechat/RadiumWMPF/runtime/WeChatAppEx.bin", "--type=renderer"], 58, 100080)
+
+    killed: list[tuple[int, int]] = []
+    real_reap = proc_mod.reap_idle_wechat_appex_renderers
+
+    def _wrapped_reap(*args, **kwargs):
+        kwargs["proc_root"] = proc_root
+        kwargs["kill_fn"] = lambda p, s: killed.append((p, s))
+        kwargs["clk_tck"] = 100
+        return real_reap(*args, **kwargs)
+
+    monkeypatch.setattr(proc_mod, "query_visible_x11_windows_with_pids", lambda _display: ({42}, ("Weixin",)))
+    monkeypatch.setattr(proc_mod, "reap_idle_wechat_appex_renderers", _wrapped_reap)
+
+    sup = ProcessSupervisor(SupervisorConfig(display=":1"))
+    reaped = await sup._reap_idle_appex_once()
+
+    assert set(reaped) == {16866, 16867, 16880}
+    assert {p for p, _ in killed} == {16866, 16867, 16880}
+    # Browser (16778), zygote (16786), utility (16801), gpu (16804), wechat (42), wxocr (241) MUST stay alive
+    assert not ({42, 241, 16778, 16786, 16801, 16804} & set(reaped))
+
+
 # ---------------------------------------------------------------------------
 # 2. SQLCipherPool tighter page cache, handle cap & idle handle eviction
 # ---------------------------------------------------------------------------

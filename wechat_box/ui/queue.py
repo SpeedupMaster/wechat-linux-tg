@@ -4262,7 +4262,7 @@ class UIQueue:
                         visible_window_pids=vis_pids,
                         visible_window_titles=vis_titles,
                         force_reap_all=True,
-                        include_browser=True,
+                        include_browser=False,
                         min_age_sec=0.0,
                     )
 
