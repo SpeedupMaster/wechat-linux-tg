@@ -3,6 +3,12 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.5] - 2027-01-01
+
+### Fixed
+- **Preserve Live `wechatd.sock` on Partial Container Updates**: Removed redundant `rm -f /run/wxbridge/wechatd.sock` from the `token-init` service in `compose.yaml` (`WeChatdServer.start` already unlinks stale sockets on bind), preventing standalone `tg-bridge` recreations from deleting an active `wechat-box` Unix domain socket.
+- **Friendly `wechat-box` Disconnect Notices**: Added `is_wechatd_unreachable_error` / `format_wechatd_unreachable_notice` across auth callbacks (`/login`, `/wxlogin`, screenshot & retry buttons), `/screen`, `/status`, outgoing sends, and all Telegram inline button callbacks so temporary `wechat-box` restarts show clear Chinese guidance and concise warnings instead of unhandled `httpx.ConnectError: [Errno 2]` tracebacks.
+
 ## [1.1.4] - 2027-01-01
 
 ### Added
