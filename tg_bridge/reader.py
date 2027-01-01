@@ -36,7 +36,14 @@ from .formatting import render_chat_history_html
 from .history_web import HistoryWebController
 from .social import SocialLinkFetcher
 from .store import Store
-from .webapp import MOMENTS_PREFIX, MomentsWebController
+from .webapp import (
+    CONTACT_PREFIX,
+    DIRECTORY_PREFIX,
+    MOMENTS_PREFIX,
+    ContactsWebController,
+    DirectoryWebController,
+    MomentsWebController,
+)
 from .webapp.auth import _MINIAPP_FRAME_ANCESTORS
 
 if TYPE_CHECKING:
@@ -238,6 +245,21 @@ class ReaderServer:
             if core is not None
             else None
         )
+        self.contacts: ContactsWebController | None = (
+            ContactsWebController(core, public_url=self.public_url, web_app_name=self.web_app_name)
+            if core is not None
+            else None
+        )
+        self.directory: DirectoryWebController | None = (
+            DirectoryWebController(
+                core,
+                self.contacts,
+                public_url=self.public_url,
+                web_app_name=self.web_app_name,
+            )
+            if (core is not None and self.contacts is not None)
+            else None
+        )
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -255,6 +277,8 @@ class ReaderServer:
             removed += self.moments.prune_expired_caches(now=ts)
         if self.history is not None:
             removed += self.history.prune_expired_caches(now=ts)
+        if self.contacts is not None:
+            removed += self.contacts.prune_expired_caches(now=ts)
         for url_key, retry_at in list(self._article_retry_at.items()):
             if ts >= retry_at:
                 self._article_retry_at.pop(url_key, None)
@@ -274,6 +298,10 @@ class ReaderServer:
             app.router.add_get("/history/{hid}", self._handle_history)
         if self.moments is not None:
             self.moments.register_routes(app)
+        if self.contacts is not None:
+            self.contacts.register_routes(app)
+        if self.directory is not None:
+            self.directory.register_routes(app)
         return app
 
     @staticmethod
@@ -396,6 +424,38 @@ class ReaderServer:
             signed=signed,
         )
 
+    def build_contact_url(
+        self,
+        wx_id: str,
+        *,
+        tab: str = "",
+        bot_username: str = "",
+        signed: bool = False,
+    ) -> str | None:
+        if self.contacts is None or not self.public_url or not wx_id:
+            return None
+        return self.contacts.contact_link(
+            wx_id,
+            tab=tab,
+            bot_username=bot_username,
+            signed=signed,
+        )
+
+    def build_directory_url(
+        self,
+        *,
+        tab: str = "main",
+        bot_username: str = "",
+        signed: bool = False,
+    ) -> str | None:
+        if self.directory is None or not self.public_url:
+            return None
+        return self.directory.directory_link(
+            tab=tab,
+            bot_username=bot_username,
+            signed=signed,
+        )
+
     async def start(self) -> None:
         if self._runner is not None:
             return
@@ -424,6 +484,8 @@ class ReaderServer:
             await self.history.close()
         if self.moments is not None:
             await self.moments.close()
+        if self.contacts is not None:
+            await self.contacts.close()
         if self._runner is not None:
             runner, self._runner = self._runner, None
             self._site = None
@@ -440,11 +502,17 @@ class ReaderServer:
             raise web.HTTPFound(f"{self.prefix}/history/{start_param[2:]}")
         if start_param.startswith(MOMENTS_PREFIX) and self.moments is not None:
             return self.moments.render_shell(start_param[len(MOMENTS_PREFIX) :])
+        if start_param.startswith(CONTACT_PREFIX) and self.contacts is not None:
+            return self.contacts.render_shell(start_param[len(CONTACT_PREFIX) :])
+        if start_param.startswith(DIRECTORY_PREFIX) and self.directory is not None:
+            return self.directory.render_shell(start_param[len(DIRECTORY_PREFIX) :])
         doc = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reader</title><script src="https://telegram.org/js/telegram-web-app.js"></script></head><body><script>
 const sp = (window.Telegram && Telegram.WebApp && Telegram.WebApp.initDataUnsafe && Telegram.WebApp.initDataUnsafe.start_param) || "";
 if (sp.startsWith("r_")) location.replace("/read/" + encodeURIComponent(sp.slice(2)));
 else if (sp.startsWith("h_")) location.replace("/history/" + encodeURIComponent(sp.slice(2)));
 else if (sp.startsWith("m_")) location.replace("/moments/" + encodeURIComponent(sp.slice(2)) + location.hash);
+else if (sp.startsWith("c_")) location.replace("/contact/" + encodeURIComponent(sp.slice(2)) + location.hash);
+else if (sp.startsWith("d_")) location.replace("/directory/" + encodeURIComponent(sp.slice(2)) + location.hash);
 </script><p style="font-family:sans-serif;text-align:center;color:#888;padding:32px">wechat-linux-tg Reader</p></body></html>"""
         return web.Response(text=doc, content_type="text/html", charset="utf-8", headers=_COMMON_HEADERS)
 

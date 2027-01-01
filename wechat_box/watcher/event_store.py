@@ -372,6 +372,24 @@ class EventStore:
         except ValueError:
             return None
 
+    def list_friend_requests(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return recent stored friend requests newest-first."""
+        cap = max(1, min(int(limit or 100), 500))
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT data_json FROM friend_requests ORDER BY create_time DESC, rowid DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for (raw_json,) in rows:
+            try:
+                parsed = json.loads(raw_json)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                out.append(dict(parsed))
+        return out
+
     # ------------------------------------------------------------------
     # Periodic maintenance & account reset
     # ------------------------------------------------------------------

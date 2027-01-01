@@ -1,8 +1,12 @@
-"""Modular Mini App web helpers: auth, SSRF-safe HTTP net utilities, and Moments controller."""
+"""Modular Mini App web helpers: auth, SSRF-safe HTTP net utilities, Moments, Contacts & Directory controllers."""
 from __future__ import annotations
 
 from .auth import (
+    CONTACT_PREFIX,
+    CONTACT_SIG_TTL,
     DEFAULT_JSON_MAX_BYTES,
+    DIRECTORY_PREFIX,
+    DIRECTORY_SIG_TTL,
     HANDOFF_TICKET_TTL,
     INIT_DATA_FUTURE_SKEW,
     INIT_DATA_MAX_AGE,
@@ -11,15 +15,28 @@ from .auth import (
     STABLE_TICKET_BUCKET_SECS,
     STABLE_TICKET_MIN_REMAIN,
     _read_json_limited,
+    make_contact_sig,
+    make_directory_sig,
     make_handoff_ticket,
     make_moments_sig,
     make_stable_handoff_ticket,
     read_json_payload,
     render_miniapp_shell,
+    should_sign_inapp_nav,
+    verify_contact_sig,
+    verify_directory_sig,
     verify_handoff_ticket,
     verify_init_data,
     verify_moments_sig,
 )
+from .contacts_ctrl import (
+    CONTACT_SOURCE_CODE_LABELS,
+    ContactsWebController,
+    format_contact_added_at_zh,
+    format_contact_region_zh,
+    format_contact_source_zh,
+)
+from .directory_ctrl import DirectoryWebController
 from .moments_ctrl import (
     MOMENT_ERRORS,
     MomentsWebController,
@@ -44,7 +61,12 @@ from .net import (
 )
 
 __all__ = [
+    "CONTACT_PREFIX",
+    "CONTACT_SIG_TTL",
+    "CONTACT_SOURCE_CODE_LABELS",
     "DEFAULT_JSON_MAX_BYTES",
+    "DIRECTORY_PREFIX",
+    "DIRECTORY_SIG_TTL",
     "HANDOFF_TICKET_TTL",
     "INIT_DATA_FUTURE_SKEW",
     "INIT_DATA_MAX_AGE",
@@ -53,6 +75,8 @@ __all__ = [
     "MOMENT_ERRORS",
     "STABLE_TICKET_BUCKET_SECS",
     "STABLE_TICKET_MIN_REMAIN",
+    "ContactsWebController",
+    "DirectoryWebController",
     "MomentsWebController",
     "StaticAsset",
     "_fetch_public_bytes",
@@ -61,12 +85,17 @@ __all__ = [
     "_read_json_limited",
     "_resolve_public_url",
     "_safe_http_url",
+    "format_contact_added_at_zh",
+    "format_contact_region_zh",
+    "format_contact_source_zh",
     "format_moment_location",
     "format_wx_moment_rel_time",
     "get_moments_static_asset",
     "is_group_wxid",
     "load_moments_html_bytes",
     "load_moments_shell_bytes",
+    "make_contact_sig",
+    "make_directory_sig",
     "make_handoff_ticket",
     "make_moments_sig",
     "make_stable_handoff_ticket",
@@ -74,8 +103,11 @@ __all__ = [
     "read_json_payload",
     "render_miniapp_shell",
     "share_meta",
+    "should_sign_inapp_nav",
     "stream_public_http",
     "validate_public_url",
+    "verify_contact_sig",
+    "verify_directory_sig",
     "verify_handoff_ticket",
     "verify_init_data",
     "verify_moments_sig",

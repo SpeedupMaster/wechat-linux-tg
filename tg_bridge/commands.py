@@ -13,6 +13,11 @@ from telethon import Button
 from .formatting import escape_html, format_telegram_jump_url
 from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .pinyin import match_contact_score, search_contacts_ranked
+from .webapp.contacts_ctrl import (
+    format_contact_added_at_zh,
+    format_contact_region_zh,
+    format_contact_source_zh,
+)
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -23,6 +28,7 @@ UI_CALLBACK_PREFIX = "wxui:"
 _TG_PAGE_CHAR_CAP = 3600
 
 PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("contacts", "打开微信通讯录 Mini App（别名 /txl）"),
     ("moments", "浏览与发表微信朋友圈 Mini App（别名 /pyq）"),
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
@@ -45,7 +51,9 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("call", "向当前绑定的单聊微信好友发起实时语音通话"),
     ("vcall", "向当前绑定的单聊微信好友发起实时视频通话"),
     ("hangup", "挂断当前正在进行的单聊音视频通话"),
+    ("info", "打开当前好友资料 Mini App 或查看微信会话详情"),
     ("wx", "查看当前群/话题绑定的微信会话详情"),
+    ("contacts", "打开微信通讯录 Mini App（别名 /txl）"),
     ("pyq", "查看好友朋友圈或回复链接消息转发到朋友圈"),
     ("members", "列出微信群成员（点击即可复制 @昵称）"),
     ("pat", "回复消息拍一拍对方（单聊可直接发送 /pat）"),
@@ -62,13 +70,14 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
 
 HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 
-<b>📒 导航、朋友圈与会话</b>
+<b>📒 导航、通讯录、朋友圈与会话</b>
+• /contacts — 打开仿微信通讯录 Mini App 浏览好友、群聊、标签、企微、公众号与新朋友（别名 /txl）
 • /moments [好友|me|动态ID|help] — 打开微信朋友圈 Mini App 浏览或发动态（别名 /pyq）
 • /pyq https://... [配文] — 分享链接/公众号文章到朋友圈（群/话题内也可直接回复链接发送 <code>/pyq</code>）
 • /find [关键词] — 搜索联系人/群聊（支持拼音首字母如 <code>zs</code>），一键打开会话（别名 /search）
 • /open &lt;关键词|wxid&gt; — 主动为未发来消息的好友/群创建 Telegram 群或话题
 • /chats [关键词] — 查看所有已绑定会话与直达链接（别名 /list）
-• /wx — 在已绑定群/话题内查看对应的微信资料与原始 ID
+• /info / /wx — 在已绑定群/话题内打开好友资料 Mini App 或查看完整微信资料与原始 ID
 • /members [关键词] — 在微信群内列出群成员，点击复制 <code>@昵称</code>（别名 /at）
 
 <b>📞 单聊实时音视频通话（原生 Telegram 电话）</b>
@@ -241,9 +250,12 @@ class CommandRouter:
             "/status": self._cmd_status,
             "/search": self._cmd_search,
             "/find": self._cmd_find,
+            "/contacts": self._cmd_contacts,
+            "/txl": self._cmd_contacts,
             "/open": self._cmd_open,
             "/chats": self._cmd_chats,
             "/list": self._cmd_chats,
+            "/info": self._cmd_info,
             "/wx": self._cmd_wx,
             "/members": self._cmd_members,
             "/at": self._cmd_members,
@@ -789,6 +801,71 @@ class CommandRouter:
                 lines.append(f"• {badge} <b>{escape_html(title)}</b> ({kind_tag} <code>{tg_chat_id}</code>) — <code>{escape_html(wxid)}</code>")
         return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id)
 
+    # --- Address Book & Contact Profile Mini Apps (/contacts, /txl, /info) ---
+    async def _cmd_contacts(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        kw = arg.strip()
+        if kw and kw not in ("main", "requests", "chats_only", "groups", "labels", "oa", "wecom", "blocked"):
+            return await self._run_find(kw=kw, chat_id=chat_id, topic_id=topic_id, is_private=is_private)
+        if not self.core.reader.enabled:
+            return await self._reply(
+                chat_id,
+                "ℹ️ 通讯录 Mini App 需要配置 <code>bridge.web_app_url</code>（公网 HTTPS 地址）后启用。\n"
+                "当前可直接发送 <code>/find 关键词</code> 搜索联系人。",
+                topic_id=topic_id,
+            )
+        tab = kw or "main"
+        bot_uname = await self.core._get_bot_username()
+        d_url = self.core.reader.build_directory_url(tab=tab, bot_username=bot_uname)
+        if not d_url:
+            return await self._reply(chat_id, "❌ 无法生成通讯录链接，请检查 WebApp 配置。", topic_id=topic_id)
+        return await self._reply(
+            chat_id,
+            "📒 点击下方按钮在 Mini App 中打开微信通讯录",
+            topic_id=topic_id,
+            buttons=[[Button.url("📒 打开微信通讯录", d_url)]],
+        )
+
+    async def _cmd_info(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **kw: Any,
+    ) -> str:
+        if is_private or chat_id > 0:
+            return await self._reply(chat_id, "请在已绑定微信会话的群组或话题内发送 <code>/info</code>。", topic_id=topic_id)
+        thread_id = self.core.resolve_thread_for_tg(chat_id, topic_id)
+        if not thread_id:
+            return await self._reply(chat_id, "当前群组/话题尚未绑定微信会话，发送 <code>/link</code> 进行绑定。", topic_id=topic_id)
+
+        c = self.core._contacts.get(thread_id)
+        if c is None:
+            await self._load_searchable_contacts()
+            c = self.core._contacts.get(thread_id) or {}
+        is_group = bool(c.get("is_group")) or thread_id.endswith("@chatroom")
+        is_oa = bool(c.get("is_official_account")) or thread_id.startswith("gh_")
+
+        if not is_group and not is_oa and self.core.reader.enabled:
+            bot_uname = await self.core._get_bot_username()
+            c_url = self.core.reader.build_contact_url(thread_id, bot_username=bot_uname)
+            if c_url:
+                return await self._reply(
+                    chat_id,
+                    "👤 点击下方按钮在 Mini App 中打开好友资料",
+                    topic_id=topic_id,
+                    buttons=[[Button.url("👤 好友资料", c_url)]],
+                )
+        return await self._cmd_wx(chat_id=chat_id, topic_id=topic_id, is_private=is_private, **kw)
+
     # --- In-group / in-topic inspection & appearance commands -------------
     async def _cmd_wx(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:
@@ -809,6 +886,14 @@ class CommandRouter:
         remark = str(c.get("remark") or "").strip()
         nick = str(c.get("nickname") or "").strip()
         alias = str(c.get("alias") or "").strip()
+        gender = str(c.get("gender") or "").strip()
+        region = format_contact_region_zh(c)
+        signature = str(c.get("signature") or "").strip()
+        description = str(c.get("description") or "").strip()
+        source_lbl = format_contact_source_zh(c)
+        added_at = format_contact_added_at_zh(c)
+        org = str(c.get("organization") or "").strip()
+        labels = [str(lb.get("name") or "") for lb in (c.get("labels") or ()) if isinstance(lb, dict) and lb.get("name")]
         bind_loc = f"话题 <code>{chat_id}:{topic_id}</code>" if topic_id > 0 else f"群组 <code>{chat_id}</code>"
 
         lines = [
@@ -823,14 +908,43 @@ class CommandRouter:
             lines.append(f"• 昵称：{escape_html(nick)}")
         if alias:
             lines.append(f"• 微信号：<code>{escape_html(alias)}</code>")
+        if gender in ("male", "female"):
+            lines.append(f"• 性别：{'男' if gender == 'male' else '女'}")
+        if region:
+            lines.append(f"• 地区：{escape_html(region)}")
+        if signature:
+            lines.append(f"• 签名：{escape_html(signature[:120])}")
+        if description:
+            lines.append(f"• 描述：{escape_html(description[:120])}")
+        if org:
+            lines.append(f"• 企业：{escape_html(org)}")
+        if labels:
+            lines.append(f"• 标签：{escape_html('、'.join(labels))}")
+        if source_lbl:
+            lines.append(f"• 来源：{escape_html(source_lbl)}")
+        if added_at:
+            lines.append(f"• 添加时间：{escape_html(added_at)}")
+        if is_group:
+            mcount = c.get("member_count")
+            if isinstance(mcount, int) and mcount > 0:
+                lines.append(f"• 群成员数：{mcount}")
+            ann = str(c.get("announcement") or "").strip()
+            if ann:
+                lines.append(f"• 群公告：{escape_html(ann[:160])}")
         lines.append(f"• TG 绑定：{bind_loc}")
 
         buttons = None
         if not is_group and not is_oa and self.core.reader.enabled:
             bot_uname = await self.core._get_bot_username()
+            btn_row: list[Any] = []
+            c_url = self.core.reader.build_contact_url(thread_id, bot_username=bot_uname)
+            if c_url:
+                btn_row.append(Button.url("👤 好友资料", c_url))
             m_url = self.core.reader.build_moments_url(author=thread_id, bot_username=bot_uname)
             if m_url:
-                buttons = [[Button.url("📸 朋友圈", m_url)]]
+                btn_row.append(Button.url("📸 朋友圈", m_url))
+            if btn_row:
+                buttons = [btn_row]
         return await self._reply(chat_id, "\n".join(lines), topic_id=topic_id, buttons=buttons)
 
     async def _cmd_members(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:

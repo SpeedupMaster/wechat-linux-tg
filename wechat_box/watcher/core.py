@@ -1025,6 +1025,9 @@ class DBWatcher:
     def get_friend_request(self, request_id: str) -> dict[str, Any] | None:
         return self._event_store.get_friend_request(request_id)
 
+    def list_friend_requests(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return self._event_store.list_friend_requests(limit=limit)
+
     def _poll_fmessage_table(self, *, force: bool = False) -> int:
         contact_db = self._contacts.find_contact_db()
         if not contact_db:
@@ -2661,6 +2664,9 @@ class DBWatcher:
 
     def get_contacts(self) -> list[dict[str, Any]]:
         return self._contacts.get_contacts()
+
+    def get_contact_labels(self) -> list[dict[str, Any]]:
+        return self._contacts.get_contact_labels()
 
     def resolve_contact_target(self, thread_id: str, *, force_refresh: bool = False) -> dict[str, Any] | None:
         return self._contacts.resolve_contact_target(thread_id, force_refresh=force_refresh)

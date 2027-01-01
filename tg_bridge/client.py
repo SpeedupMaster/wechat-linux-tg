@@ -291,6 +291,16 @@ class WeChatdClient:
         items = res.get("contacts")
         return list(items) if isinstance(items, list) else []
 
+    async def contact_labels(self) -> list[dict[str, Any]]:
+        res = await self._request_json("GET", "/v1/contact-labels")
+        items = res.get("labels")
+        return list(items) if isinstance(items, list) else []
+
+    async def friend_requests(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        res = await self._request_json("GET", "/v1/friends/requests", params={"limit": int(limit)})
+        items = res.get("requests")
+        return list(items) if isinstance(items, list) else []
+
     async def group_members(self, room_id: str) -> dict[str, Any]:
         encoded = quote(room_id, safe="")
         return await self._request_json("GET", f"/v1/groups/{encoded}/members")

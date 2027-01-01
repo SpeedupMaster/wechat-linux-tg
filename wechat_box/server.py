@@ -322,6 +322,8 @@ class WeChatdServer:
         app.router.add_get("/v1/auth/screen", self._handle_auth_screen)
         app.router.add_get("/v1/events", self._handle_events)
         app.router.add_get("/v1/contacts", self._handle_contacts)
+        app.router.add_get("/v1/contact-labels", self._handle_contact_labels)
+        app.router.add_get("/v1/friends/requests", self._handle_friend_requests)
         app.router.add_get("/v1/groups/{room_id}/members", self._handle_group_members)
         app.router.add_get("/v1/avatars/{wx_id}", self._handle_avatar)
         app.router.add_get("/v1/media/{msg_uid}", self._handle_media)
@@ -571,6 +573,21 @@ class WeChatdServer:
     async def _handle_contacts(self, _request: web.Request) -> web.Response:
         contacts = await asyncio.to_thread(self._watcher.get_contacts)
         return web.json_response({"ok": True, "contacts": contacts})
+
+    async def _handle_contact_labels(self, _request: web.Request) -> web.Response:
+        fn = getattr(self._watcher, "get_contact_labels", None)
+        labels = await asyncio.to_thread(fn) if callable(fn) else []
+        return web.json_response({"ok": True, "labels": list(labels)})
+
+    async def _handle_friend_requests(self, request: web.Request) -> web.Response:
+        raw_lim = (request.query.get("limit") or "100").strip()
+        try:
+            lim = max(1, min(int(raw_lim), 500))
+        except ValueError:
+            lim = 100
+        fn = getattr(self._watcher, "list_friend_requests", None)
+        items = await asyncio.to_thread(fn, limit=lim) if callable(fn) else []
+        return web.json_response({"ok": True, "requests": list(items)})
 
     async def _handle_group_members(self, request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]

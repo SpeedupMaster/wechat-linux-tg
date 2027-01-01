@@ -12,12 +12,16 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 
 MOMENTS_PREFIX = "m_"
+CONTACT_PREFIX = "c_"
+DIRECTORY_PREFIX = "d_"
 INIT_DATA_MAX_AGE = 24 * 3600
 INIT_DATA_FUTURE_SKEW = 60.0
 HANDOFF_TICKET_TTL = 1800.0
 STABLE_TICKET_BUCKET_SECS = 600
 STABLE_TICKET_MIN_REMAIN = 600.0
 MOMENTS_SIG_TTL = 24 * 3600
+CONTACT_SIG_TTL = 24 * 3600
+DIRECTORY_SIG_TTL = 24 * 3600
 DEFAULT_JSON_MAX_BYTES = 256 * 1024
 _MINIAPP_FRAME_ANCESTORS = "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
 
@@ -158,6 +162,101 @@ def verify_moments_sig(
     return hmac.compare_digest(expected, sig)
 
 
+def _make_scoped_link_sig(
+    purpose: bytes,
+    eid: str,
+    bot_token: str,
+    *,
+    expires_in: int | None = None,
+    now: float | None = None,
+) -> str:
+    secret = hmac.new(purpose, bot_token.encode(), hashlib.sha256).digest()
+    if expires_in is None:
+        return hmac.new(secret, eid.encode(), hashlib.sha256).hexdigest()[:24]
+    exp = int((time.time() if now is None else float(now)) + int(expires_in))
+    mac = hmac.new(secret, f"{eid}:{exp}".encode(), hashlib.sha256).hexdigest()[:24]
+    return f"{exp}.{mac}"
+
+
+def _verify_scoped_link_sig(
+    purpose: bytes,
+    sig: str,
+    eid: str,
+    bot_token: str,
+    *,
+    now: float | None = None,
+    allow_legacy: bool = True,
+) -> bool:
+    if not sig or not eid or not bot_token:
+        return False
+    secret = hmac.new(purpose, bot_token.encode(), hashlib.sha256).digest()
+    if "." in sig:
+        exp_s, _, mac = sig.partition(".")
+        if not exp_s.isdigit() or not mac:
+            return False
+        exp = int(exp_s)
+        cur = time.time() if now is None else float(now)
+        if cur > exp:
+            return False
+        expected = hmac.new(secret, f"{eid}:{exp}".encode(), hashlib.sha256).hexdigest()[:24]
+        return hmac.compare_digest(expected, mac)
+    if not allow_legacy:
+        return False
+    expected = hmac.new(secret, eid.encode(), hashlib.sha256).hexdigest()[:24]
+    return hmac.compare_digest(expected, sig)
+
+
+def make_contact_sig(
+    eid: str,
+    bot_token: str,
+    *,
+    expires_in: int | None = CONTACT_SIG_TTL,
+    now: float | None = None,
+) -> str:
+    return _make_scoped_link_sig(b"ContactLink", eid, bot_token, expires_in=expires_in, now=now)
+
+
+def verify_contact_sig(
+    sig: str,
+    eid: str,
+    bot_token: str,
+    *,
+    now: float | None = None,
+    allow_legacy: bool = True,
+) -> bool:
+    return _verify_scoped_link_sig(b"ContactLink", sig, eid, bot_token, now=now, allow_legacy=allow_legacy)
+
+
+def make_directory_sig(
+    eid: str,
+    bot_token: str,
+    *,
+    expires_in: int | None = DIRECTORY_SIG_TTL,
+    now: float | None = None,
+) -> str:
+    return _make_scoped_link_sig(b"DirectoryLink", eid, bot_token, expires_in=expires_in, now=now)
+
+
+def verify_directory_sig(
+    sig: str,
+    eid: str,
+    bot_token: str,
+    *,
+    now: float | None = None,
+    allow_legacy: bool = True,
+) -> bool:
+    return _verify_scoped_link_sig(b"DirectoryLink", sig, eid, bot_token, now=now, allow_legacy=allow_legacy)
+
+
+def should_sign_inapp_nav(init_data: str, sig: str, bot_token: str) -> bool:
+    """Return True when the caller is browsing via a signed URL rather than Telegram `initData`."""
+    if sig and not init_data:
+        return True
+    if init_data and verify_init_data(init_data, bot_token) is not None:
+        return False
+    return bool(sig)
+
+
 async def read_json_payload(
     request: web.Request,
     *,
@@ -199,6 +298,7 @@ def render_miniapp_shell(
     cfg: dict[str, Any],
     *,
     allow_media: bool = True,
+    allow_same_origin_frames: bool = False,
 ) -> web.Response:
     nonce = secrets.token_urlsafe(12)
     cfg_bytes = (
@@ -209,6 +309,7 @@ def render_miniapp_shell(
     )
     body = raw_html.replace(b"__NONCE__", nonce.encode("ascii")).replace(b"__CFG__", cfg_bytes)
     media_part = "media-src 'self' blob:; " if allow_media else ""
+    frame_part = "frame-src 'self'; " if allow_same_origin_frames else ""
     csp = (
         "default-src 'none'; "
         f"script-src 'nonce-{nonce}' 'self'; "
@@ -216,6 +317,7 @@ def render_miniapp_shell(
         "connect-src 'self'; "
         "img-src 'self' data: blob:; "
         f"{media_part}"
+        f"{frame_part}"
         "base-uri 'none'; "
         "form-action 'none'; "
         f"{_MINIAPP_FRAME_ANCESTORS}"

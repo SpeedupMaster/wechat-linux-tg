@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 from wechat_box.dat_decrypt import detect_media_mime
 from wechat_box.parser import extract_protobuf_strings
+from wechat_box.parser.protobuf import parse_protobuf_fields
 from wechat_box.sqlcipher_pool import SQLCipherPool, decompress_wcdb_field
 
 _TRAILING_NUM_PARENS_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
@@ -19,8 +21,266 @@ _BUILTIN_LOCALIZED_TITLES: dict[str, tuple[str, ...]] = {
     "filehelper": ("文件传输助手", "File Transfer", "檔案傳輸助手"),
     "weixin": ("微信团队", "Weixin Team", "WeChat Team", "微信團隊"),
 }
+_MIN_VALID_ADDED_AT = 946_684_800  # 2000-01-01T00:00:00Z
+_MAX_VALID_ADDED_AT = 4_102_444_800  # 2100-01-01T00:00:00Z
 
 logger = logging.getLogger(__name__)
+
+
+def _decode_pb_utf8(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw.strip()
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        return ""
+    b = bytes(raw)
+    if not b or b"\x00" in b:
+        return ""
+    try:
+        text = b.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return ""
+    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in text):
+        return ""
+    return text
+
+
+def _parse_label_ids_raw(val: Any) -> list[int]:
+    """Parse label IDs from comma/semicolon-separated text, repeated ints, or packed varints."""
+    out: list[int] = []
+    seen: set[int] = set()
+
+    def _add(num: int) -> None:
+        if num > 0 and num not in seen:
+            seen.add(num)
+            out.append(num)
+
+    if isinstance(val, int) and not isinstance(val, bool):
+        _add(val)
+        return out
+    if isinstance(val, str):
+        for tok in re.split(r"[,;\s]+", val.strip()):
+            if tok.isdigit():
+                _add(int(tok))
+        return out
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        b = bytes(val)
+        txt = _decode_pb_utf8(b)
+        if txt and re.fullmatch(r"[\d,;\s]+", txt):
+            for tok in re.split(r"[,;\s]+", txt):
+                if tok.isdigit():
+                    _add(int(tok))
+            return out
+        # Try packed protobuf varints
+        pos = 0
+        parsed_packed: list[int] = []
+        valid = bool(b)
+        while pos < len(b):
+            num = 0
+            shift = 0
+            while pos < len(b):
+                byte = b[pos]
+                pos += 1
+                num |= (byte & 0x7F) << shift
+                if not (byte & 0x80):
+                    break
+                shift += 7
+                if shift > 35:
+                    valid = False
+                    break
+            if not valid or num <= 0 or num > 10_000_000:
+                valid = False
+                break
+            parsed_packed.append(num)
+        if valid and parsed_packed:
+            for n in parsed_packed:
+                _add(n)
+    return out
+
+
+def _extract_wecom_custom_info(raw_field4: Any) -> list[dict[str, str]]:
+    """Extract WeCom `custom_info` list from `contact.extra_buffer` field 4."""
+    if not isinstance(raw_field4, (bytes, bytearray, memoryview)):
+        return []
+    b = bytes(raw_field4)
+    candidates: list[str] = []
+    direct = _decode_pb_utf8(b)
+    if direct and "{" in direct:
+        candidates.append(direct)
+    try:
+        sub = parse_protobuf_fields(b)
+        for vals in sub.values():
+            for v in vals:
+                if isinstance(v, bytes):
+                    s = _decode_pb_utf8(v)
+                    if s and "{" in s:
+                        candidates.append(s)
+    except ValueError:
+        pass
+    if not candidates:
+        for s in extract_protobuf_strings(b, max_depth=3):
+            if "custom_info" in s and "{" in s:
+                candidates.append(s)
+
+    items_out: list[dict[str, str]] = []
+    for cand in candidates:
+        start = cand.find("{")
+        if start < 0:
+            continue
+        try:
+            obj = json.loads(cand[start:])
+        except ValueError:
+            continue
+        raw_items = obj.get("custom_info") if isinstance(obj, dict) else None
+        if not isinstance(raw_items, list):
+            continue
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            title = " ".join(str(item.get("title") or "").split())
+            text = " ".join(str(item.get("text") or item.get("value") or "").split())
+            act = item.get("action") if isinstance(item.get("action"), dict) else {}
+            raw_url = str(act.get("url") or item.get("url") or "").strip()
+            safe_url = raw_url if raw_url.startswith(("http://", "https://")) else ""
+            tel = str(act.get("tel") or item.get("tel") or "").strip()
+            mail_to = str(act.get("mailTo") or act.get("mail_to") or item.get("mail_to") or "").strip()
+            if not (title or text or safe_url or tel or mail_to):
+                continue
+            items_out.append(
+                {
+                    "title": title,
+                    "text": text,
+                    "url": safe_url,
+                    "tel": tel,
+                    "mailTo": mail_to,
+                }
+            )
+        if items_out:
+            break
+    return items_out
+
+
+def _parse_contact_extra_buffer(extra_buffer: Any, *, is_wecom: bool = False) -> dict[str, Any]:
+    """Decode Linux WeChat 4.x `contact.extra_buffer` Protobuf profile fields."""
+    if not isinstance(extra_buffer, (bytes, bytearray, memoryview)):
+        return {}
+    raw = decompress_wcdb_field(extra_buffer)
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        return {}
+    try:
+        pf = parse_protobuf_fields(bytes(raw))
+    except ValueError:
+        return {}
+
+    out: dict[str, Any] = {}
+    if is_wecom:
+        if 1 in pf and isinstance(pf[1][0], bytes):
+            if app_id := _decode_pb_utf8(pf[1][0]):
+                out["openim_app_id"] = app_id
+        if 2 in pf and isinstance(pf[2][0], bytes):
+            if wid := _decode_pb_utf8(pf[2][0]):
+                out["openim_wording_id"] = wid
+        if 4 in pf:
+            for v4 in pf[4]:
+                custom_info = _extract_wecom_custom_info(v4)
+                if custom_info:
+                    out["wecom_custom_info"] = custom_info
+                    break
+        if 9 in pf and isinstance(pf[9][0], bytes):
+            if ch := _decode_pb_utf8(pf[9][0]):
+                out["wecom_channels_username"] = ch
+        return out
+
+    # Standard WeChat 4.x contact extra_buffer:
+    # field 2: gender (0=unknown, 1=male, 2=female)
+    # field 4: signature
+    # field 5/6/7: country / province / city
+    # field 8: add source code (AddScene)
+    # field 29/30: label IDs (when present)
+    # field 41: added_at Unix timestamp (seconds)
+    if 2 in pf and isinstance(pf[2][0], int):
+        g = int(pf[2][0])
+        if g == 1:
+            out["gender"] = "male"
+        elif g == 2:
+            out["gender"] = "female"
+    if 4 in pf and isinstance(pf[4][0], bytes):
+        if sig := _decode_pb_utf8(pf[4][0]):
+            out["signature"] = sig
+    if 5 in pf and isinstance(pf[5][0], bytes):
+        if country := _decode_pb_utf8(pf[5][0]):
+            out["country"] = country
+    if 6 in pf and isinstance(pf[6][0], bytes):
+        if province := _decode_pb_utf8(pf[6][0]):
+            out["province"] = province
+    if 7 in pf and isinstance(pf[7][0], bytes):
+        if city := _decode_pb_utf8(pf[7][0]):
+            out["city"] = city
+    if 8 in pf and isinstance(pf[8][0], int) and pf[8][0] > 0:
+        out["source_code"] = int(pf[8][0])
+
+    label_ids: list[int] = []
+    seen_lids: set[int] = set()
+    for fnum in (30, 29):
+        for val in pf.get(fnum, ()):
+            for lid in _parse_label_ids_raw(val):
+                if lid not in seen_lids:
+                    seen_lids.add(lid)
+                    label_ids.append(lid)
+    if label_ids:
+        out["label_ids"] = label_ids
+
+    if 41 in pf and isinstance(pf[41][0], int):
+        ts = int(pf[41][0])
+        if _MIN_VALID_ADDED_AT <= ts < _MAX_VALID_ADDED_AT:
+            out["added_at"] = ts
+
+    return out
+
+
+def _parse_biz_info_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Parse a WeChat 4.x `biz_info` row into structured Official Account metadata."""
+    biz_type = int(row.get("type") or 0)
+    child_type = int(row.get("child_type") or 0)
+    kind = "other"
+    if biz_type == 1 and child_type == 0:
+        kind = "subscription"
+    elif biz_type in (2, 3) or child_type == 1:
+        kind = "service"
+
+    verify_info = ""
+    for col in ("external_info", "brand_info"):
+        raw_txt = str(row.get(col) or "").strip()
+        if not raw_txt or not raw_txt.startswith("{"):
+            continue
+        try:
+            obj = json.loads(raw_txt)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        vs = obj.get("VerifySource")
+        if isinstance(vs, dict):
+            desc = str(vs.get("Description") or vs.get("Intro") or "").strip()
+            if desc:
+                verify_info = desc
+                break
+        for k in ("VerifyInfo", "verify_info", "BrandInfo"):
+            v = str(obj.get(k) or "").strip()
+            if v:
+                verify_info = v
+                break
+        if verify_info:
+            break
+
+    home_url = str(row.get("home_url") or "").strip()
+    if not home_url.startswith(("http://", "https://")):
+        home_url = ""
+    return {
+        "kind": kind,
+        "verify_info": verify_info,
+        "verified": bool(verify_info),
+        "home_url": home_url,
+    }
 
 
 class ContactsRepository:
@@ -48,6 +308,7 @@ class ContactsRepository:
         self._set_self_nickname = set_self_nickname_fn
 
         self.contacts_cache: dict[str, dict[str, Any]] = {}
+        self.contact_labels_cache: list[dict[str, Any]] = []
         self.contacts_loaded_at: float = 0.0
         self.contacts_initial_synced: bool = False
         self.emoticon_cache: OrderedDict[str, dict[str, str]] = OrderedDict()
@@ -66,6 +327,7 @@ class ContactsRepository:
     def reset_account_state(self) -> None:
         """Clear all cached contact, session, emoticon, and DB-signature state on account switch."""
         self.contacts_cache.clear()
+        self.contact_labels_cache.clear()
         self.contacts_loaded_at = 0.0
         self.contacts_initial_synced = False
         self.emoticon_cache.clear()
@@ -589,6 +851,11 @@ class ContactsRepository:
 
         rows: list[dict[str, Any]] = []
         room_meta: dict[str, dict[str, Any]] = {}
+        labels_list: list[dict[str, Any]] = []
+        label_name_by_id: dict[int, str] = {}
+        contact_db_wordings_scoped: dict[tuple[str, str], str] = {}
+        contact_db_wordings_flat: dict[str, str] = {}
+        biz_meta: dict[str, dict[str, Any]] = {}
         if contact_db:
             try:
                 rows = self.pool.query(contact_db, "SELECT * FROM contact")
@@ -601,11 +868,17 @@ class ContactsRepository:
                     str(r["name"])
                     for r in self.pool.query(contact_db, "SELECT name FROM sqlite_master WHERE type='table'")
                 }
+                room_id_to_username: dict[int, str] = {}
                 if "chat_room" in ctables:
                     for r in self.pool.query(contact_db, "SELECT * FROM chat_room"):
                         rid = str(r.get("username") or r.get("room_id") or "").strip()
                         if not rid:
                             continue
+                        if r.get("id") is not None:
+                            try:
+                                room_id_to_username[int(r["id"])] = rid
+                            except (TypeError, ValueError):
+                                pass
                         owner = str(r.get("owner") or r.get("room_owner") or "").strip()
                         ann = str(r.get("announcement") or r.get("notice") or "").strip()
                         raw_mlist = str(r.get("member_list") or r.get("members") or "")
@@ -624,15 +897,86 @@ class ContactsRepository:
                 if "chat_room_info_detail" in ctables:
                     for r in self.pool.query(contact_db, "SELECT * FROM chat_room_info_detail"):
                         rid = str(
-                            r.get("username")
+                            r.get("username_")
+                            or r.get("username")
                             or r.get("room_username")
                             or r.get("chat_room_name")
                             or r.get("room_id")
                             or ""
                         ).strip()
-                        ann = str(r.get("announcement") or r.get("notice") or "").strip()
+                        ann = str(
+                            r.get("announcement_")
+                            or r.get("announcement")
+                            or r.get("notice")
+                            or ""
+                        ).strip()
                         if rid and ann:
                             room_meta.setdefault(rid, {})["announcement"] = ann
+                if "chatroom_member" in ctables:
+                    try:
+                        cnt_rows = self.pool.query(
+                            contact_db,
+                            "SELECT room_id, COUNT(*) AS cnt FROM chatroom_member GROUP BY room_id",
+                        )
+                        for cr in cnt_rows:
+                            raw_rid = cr.get("room_id")
+                            cnt = int(cr.get("cnt") or 0)
+                            if cnt <= 0 or raw_rid is None:
+                                continue
+                            rid_str = (
+                                room_id_to_username.get(int(raw_rid), "")
+                                if isinstance(raw_rid, int)
+                                else str(raw_rid).strip()
+                            )
+                            if rid_str and not room_meta.get(rid_str, {}).get("member_count"):
+                                room_meta.setdefault(rid_str, {})["member_count"] = cnt
+                    except Exception:
+                        pass
+                if "contact_label" in ctables:
+                    try:
+                        for lr in self.pool.query(contact_db, "SELECT * FROM contact_label"):
+                            raw_lid = lr.get("label_id_", lr.get("label_id", lr.get("id")))
+                            if raw_lid is None:
+                                continue
+                            try:
+                                lid = int(raw_lid)
+                            except (TypeError, ValueError):
+                                continue
+                            lname = str(lr.get("label_name_") or lr.get("label_name") or lr.get("name") or "").strip()
+                            if not lname:
+                                continue
+                            raw_order = lr.get("sort_order_", lr.get("sort_order", 0))
+                            try:
+                                sorder = int(raw_order or 0)
+                            except (TypeError, ValueError):
+                                sorder = 0
+                            label_name_by_id[lid] = lname
+                            labels_list.append({"id": lid, "name": lname, "sort_order": sorder})
+                        labels_list.sort(key=lambda it: (it["sort_order"], it["id"]))
+                    except Exception:
+                        pass
+                for wtable in ("openim_wording", "openim_wording_info", "OpenIMWordingInfo"):
+                    if wtable not in ctables:
+                        continue
+                    try:
+                        for wr in self.pool.query(contact_db, f'SELECT * FROM "{wtable}"'):
+                            wid = str(wr.get("wording_id") or wr.get("wordingId") or "").strip()
+                            wtxt = str(wr.get("wording") or "").strip()
+                            aid = str(wr.get("app_id") or wr.get("appId") or "").strip()
+                            if wid and wtxt:
+                                if aid:
+                                    contact_db_wordings_scoped[(aid, wid)] = wtxt
+                                contact_db_wordings_flat.setdefault(wid, wtxt)
+                    except Exception:
+                        pass
+                if "biz_info" in ctables:
+                    try:
+                        for br in self.pool.query(contact_db, "SELECT * FROM biz_info"):
+                            buname = str(br.get("username") or "").strip()
+                            if buname:
+                                biz_meta[buname] = _parse_biz_info_row(br)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -641,9 +985,12 @@ class ContactsRepository:
             wxid = str(row.get("username") or row.get("wxid") or "").strip()
             if not wxid:
                 continue
+            is_group = wxid.endswith("@chatroom")
+            is_wecom = wxid.endswith("@openim")
             alias = str(row.get("alias") or "").strip()
             nickname = str(row.get("nick_name") or row.get("nickname") or "").strip()
             remark = str(row.get("remark") or "").strip()
+            description = str(row.get("description") or "").strip()
             avatar_url = str(
                 row.get("big_head_url") or row.get("small_head_url") or row.get("avatar_url") or ""
             ).strip()
@@ -655,10 +1002,12 @@ class ContactsRepository:
                 or row.get("py_initial")
                 or ""
             ).strip()
-            signature = str(row.get("signature") or row.get("sign") or "").strip()
-            province = str(row.get("province") or "").strip()
-            city = str(row.get("city") or "").strip()
-            country = str(row.get("country") or "").strip()
+
+            eb_meta = _parse_contact_extra_buffer(row.get("extra_buffer"), is_wecom=is_wecom)
+            signature = str(row.get("signature") or row.get("sign") or eb_meta.get("signature") or "").strip()
+            country = str(row.get("country") or eb_meta.get("country") or "").strip()
+            province = str(row.get("province") or eb_meta.get("province") or "").strip()
+            city = str(row.get("city") or eb_meta.get("city") or "").strip()
             reg_parts = [
                 p
                 for p in (
@@ -671,10 +1020,13 @@ class ContactsRepository:
             region = " ".join(dict.fromkeys(reg_parts))
             verify_flag = int(row.get("verify_flag") or row.get("cert_flag") or 0)
             is_oa = wxid.startswith("gh_") or (
-                not wxid.endswith("@chatroom") and not wxid.endswith("@openim") and verify_flag >= 8
+                not is_group and not is_wecom and verify_flag >= 8
             )
             contact_type_bits = int(row.get("type") or 0)
             contact_flag_bits = int(row.get("flag") or row.get("chatroom_flag") or 0)
+            has_local_type = "local_type" in row and row.get("local_type") is not None
+            local_type = int(row.get("local_type") or 0) if has_local_type else 0
+            delete_flag = int(row.get("delete_flag") or 0)
             explicit_mute = row.get("is_muted", row.get("is_mute", row.get("mute_flag")))
             is_muted = bool(
                 ((contact_type_bits & 0x200) != 0)
@@ -683,22 +1035,118 @@ class ContactsRepository:
                 or bool(room_meta.get(wxid, {}).get("is_muted"))
                 or bool(self.session_mutes.get(wxid, False))
             )
+            is_blocked = bool((contact_flag_bits & 0x8) != 0)
+            is_starred = bool((contact_flag_bits & 0x40) != 0)
+            hide_my_posts = bool((contact_flag_bits & 0x100) != 0)
+            is_pinned = bool((contact_flag_bits & 0x800) != 0)
+            hide_their_posts = bool((contact_flag_bits & 0x10000) != 0)
+            chats_only = bool((contact_flag_bits & 0x800000) != 0)
+            is_folded = bool((contact_flag_bits & 0x10000000) != 0)
+
+            if is_group:
+                relation = "friend"
+            elif delete_flag != 0:
+                relation = "non_contact"
+            elif has_local_type:
+                if local_type in (1, 5):
+                    relation = "friend"
+                elif local_type in (3, 6):
+                    relation = "non_contact"
+                elif local_type == 0:
+                    relation = "friend" if (contact_flag_bits & 0x1) != 0 else "non_contact"
+                else:
+                    relation = "unknown"
+            else:
+                if (contact_flag_bits & 0x4) != 0 and (contact_flag_bits & 0x1) == 0:
+                    relation = "non_contact"
+                else:
+                    relation = "friend"
 
             entry: dict[str, Any] = {
                 "wxid": wxid,
                 "alias": alias,
                 "nickname": nickname,
                 "remark": remark,
-                "is_group": wxid.endswith("@chatroom"),
+                "is_group": is_group,
                 "is_official_account": is_oa,
                 "is_muted": is_muted,
+                "is_pinned": is_pinned,
+                "is_starred": is_starred,
+                "is_blocked": is_blocked,
+                "is_folded": is_folded,
+                "relation": relation,
                 "avatar_url": avatar_url,
             }
-            if wxid.endswith("@openim"):
+            if has_local_type:
+                entry["local_type"] = local_type
+            if delete_flag:
+                entry["delete_flag"] = delete_flag
+            if is_group:
+                entry["saved_to_contacts"] = (local_type == 1) if has_local_type else bool(contact_flag_bits & 0x1)
+            if not is_group and not is_oa and relation != "non_contact":
+                entry["privacy"] = {
+                    "chatsOnly": chats_only,
+                    "hideMyPosts": hide_my_posts,
+                    "hideTheirPosts": hide_their_posts,
+                }
+            if description:
+                entry["description"] = description
+            if eb_meta.get("gender"):
+                entry["gender"] = eb_meta["gender"]
+            if eb_meta.get("source_code"):
+                entry["source_code"] = eb_meta["source_code"]
+            if eb_meta.get("added_at"):
+                entry["added_at"] = eb_meta["added_at"]
+            if country or province or city:
+                entry["region_parts"] = {"country": country, "province": province, "city": city}
+
+            # Resolve contact labels from top-level column or extra_buffer
+            raw_label_ids: list[int] = []
+            for lcol in ("label_id_list", "label_ids", "contact_label"):
+                if row.get(lcol):
+                    raw_label_ids.extend(_parse_label_ids_raw(row.get(lcol)))
+            for lid in eb_meta.get("label_ids") or ():
+                if lid not in raw_label_ids:
+                    raw_label_ids.append(lid)
+            if raw_label_ids:
+                resolved_labels = [
+                    {"id": lid, "name": label_name_by_id[lid]}
+                    for lid in dict.fromkeys(raw_label_ids)
+                    if lid in label_name_by_id
+                ]
+                if resolved_labels:
+                    entry["labels"] = resolved_labels
+
+            if is_wecom:
                 entry["is_wecom"] = True
                 prev_oim = openim_entries.get(wxid)
-                if prev_oim and prev_oim.get("organization"):
-                    entry["organization"] = prev_oim["organization"]
+                company = str((prev_oim or {}).get("organization") or "").strip()
+                if not company:
+                    aid = str(eb_meta.get("openim_app_id") or "")
+                    wid = str(eb_meta.get("openim_wording_id") or "")
+                    if wid:
+                        company = contact_db_wordings_scoped.get((aid, wid)) or contact_db_wordings_flat.get(wid, "")
+                if company:
+                    entry["organization"] = company
+                custom_info = eb_meta.get("wecom_custom_info") or []
+                channels_u = str(eb_meta.get("wecom_channels_username") or "")
+                if company or custom_info or channels_u:
+                    entry["wecom_info"] = {
+                        "company": company,
+                        "customInfo": custom_info,
+                        "channelsUsername": channels_u,
+                    }
+
+            if is_oa:
+                bm = dict(biz_meta.get(wxid) or {})
+                oa_info: dict[str, Any] = {
+                    "kind": str(bm.get("kind") or "other"),
+                    "verify_info": str(bm.get("verify_info") or ""),
+                    "verified": bool(bm.get("verified") or verify_flag >= 16),
+                    "home_url": str(bm.get("home_url") or ""),
+                }
+                entry["oa_info"] = oa_info
+
             if quan_pin:
                 entry["quan_pin"] = quan_pin
             if py_initial:
@@ -720,6 +1168,7 @@ class ContactsRepository:
         prev_contacts = self.contacts_cache
         was_synced = self.contacts_initial_synced
         self.contacts_cache = contacts
+        self.contact_labels_cache = labels_list
         self.contacts_loaded_at = time.monotonic()
         self.contacts_initial_synced = True
         self._mark_db_sig(contact_db, c_sig)
@@ -777,6 +1226,104 @@ class ContactsRepository:
         self.refresh_contacts_if_needed(force=True)
         return sorted(self.contacts_cache.values(), key=lambda c: c["wxid"])
 
+    def get_contact_labels(self) -> list[dict[str, Any]]:
+        self.refresh_contacts_if_needed(force=False)
+        return [dict(lb) for lb in self.contact_labels_cache]
+
+    def _resolve_v4_chatroom_member_wxids(
+        self,
+        contact_db: str,
+        room_id: str,
+        tables: set[str],
+    ) -> list[str]:
+        """Resolve WeChat 4.x integer `chatroom_member(room_id, member_id)` rows to `wxid` strings."""
+        if "chatroom_member" not in tables:
+            return []
+        try:
+            cm_cols = {
+                str(r["name"])
+                for r in self.pool.query(contact_db, 'PRAGMA table_info("chatroom_member")')
+                if r.get("name")
+            }
+            if "member_id" not in cm_cols:
+                return []
+
+            room_int_id: int | None = None
+            if "chat_room" in tables:
+                cr_cols = {
+                    str(r["name"])
+                    for r in self.pool.query(contact_db, 'PRAGMA table_info("chat_room")')
+                    if r.get("name")
+                }
+                if "id" in cr_cols:
+                    r_rows = self.pool.query(
+                        contact_db,
+                        "SELECT id FROM chat_room WHERE username = ? LIMIT 1",
+                        (room_id,),
+                    )
+                    if r_rows and r_rows[0].get("id") is not None:
+                        try:
+                            room_int_id = int(r_rows[0]["id"])
+                        except (TypeError, ValueError):
+                            room_int_id = None
+            if room_int_id is None and "name2id" in tables:
+                n_rows = self.pool.query(
+                    contact_db,
+                    "SELECT rowid AS rid FROM name2id WHERE username = ? LIMIT 1",
+                    (room_id,),
+                )
+                if n_rows and n_rows[0].get("rid") is not None:
+                    room_int_id = int(n_rows[0]["rid"])
+            if room_int_id is None:
+                return []
+
+            m_rows = self.pool.query(
+                contact_db,
+                "SELECT member_id FROM chatroom_member WHERE room_id = ?",
+                (room_int_id,),
+            )
+            member_ids: list[int] = []
+            for mr in m_rows:
+                mid = mr.get("member_id")
+                if mid is not None:
+                    try:
+                        member_ids.append(int(mid))
+                    except (TypeError, ValueError):
+                        pass
+            if not member_ids:
+                return []
+
+            id_to_wxid: dict[int, str] = {}
+            placeholders = ",".join("?" for _ in member_ids)
+            if "name2id" in tables:
+                for nr in self.pool.query(
+                    contact_db,
+                    f"SELECT rowid AS rid, username FROM name2id WHERE rowid IN ({placeholders})",
+                    tuple(member_ids),
+                ):
+                    if nr.get("rid") is not None and nr.get("username"):
+                        id_to_wxid[int(nr["rid"])] = str(nr["username"]).strip()
+            missing = [mid for mid in member_ids if mid not in id_to_wxid]
+            if missing and "contact" in tables:
+                c_cols = {
+                    str(r["name"])
+                    for r in self.pool.query(contact_db, 'PRAGMA table_info("contact")')
+                    if r.get("name")
+                }
+                if "id" in c_cols:
+                    mp = ",".join("?" for _ in missing)
+                    for cr in self.pool.query(
+                        contact_db,
+                        f"SELECT id, username FROM contact WHERE id IN ({mp})",
+                        tuple(missing),
+                    ):
+                        if cr.get("id") is not None and cr.get("username"):
+                            id_to_wxid[int(cr["id"])] = str(cr["username"]).strip()
+            return [id_to_wxid[mid] for mid in member_ids if mid in id_to_wxid]
+        except Exception as exc:
+            logger.debug("WeChat 4.x chatroom_member lookup skipped for %s: %s", room_id, exc)
+            return []
+
     def _extract_raw_group_members(
         self,
         room_id: str,
@@ -832,6 +1379,9 @@ class ContactsRepository:
                         str(row.get("display_name") or ""),
                         str(row.get("nickname") or ""),
                     )
+                if not order:
+                    for wxid in self._resolve_v4_chatroom_member_wxids(resolved_db, room_id, tables):
+                        _record(wxid, "", "")
             if not order and "chat_room" in tables:
                 rows = self.pool.query(
                     resolved_db,
@@ -1145,6 +1695,19 @@ class ContactsRepository:
                                 "avatar_url": str(row.get("avatar_url") or c.get("avatar_url") or ""),
                             }
                         )
+                    if not members:
+                        for wxid in self._resolve_v4_chatroom_member_wxids(contact_db, room_id, tables):
+                            c = self.contacts_cache.get(wxid, {})
+                            nick = str(c.get("nickname") or wxid)
+                            disp = str(c.get("remark") or nick)
+                            members.append(
+                                {
+                                    "wxid": wxid,
+                                    "nickname": nick,
+                                    "display_name": disp,
+                                    "avatar_url": str(c.get("avatar_url") or ""),
+                                }
+                            )
                 if "chat_room" in tables:
                     rows = self.pool.query(
                         contact_db,
