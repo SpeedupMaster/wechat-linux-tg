@@ -53,6 +53,43 @@ class VoiceUnavailableError(WeChatdError):
     """Raised when `wechatd` cannot send a native hold-to-talk voice bar (501)."""
 
 
+_UNREACHABLE_ERRNOS = frozenset({2, 61, 104, 107, 111, 32})  # ENOENT, ECONNREFUSED(mac/linux), ECONNRESET, ENOTCONN, EPIPE
+
+
+def is_wechatd_unreachable_error(exc: BaseException) -> bool:
+    """Return True when `exc` indicates `wechatd` (UDS/TCP) is unreachable, restarting, or disconnected."""
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+        ),
+    ):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _UNREACHABLE_ERRNOS:
+        return True
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None and cause is not exc:
+        if isinstance(cause, OSError) and getattr(cause, "errno", None) in _UNREACHABLE_ERRNOS:
+            return True
+    return False
+
+
+def format_wechatd_unreachable_notice(exc: BaseException | None = None, *, short: bool = False) -> str:
+    """Return a concise user-facing notice when `wechat-box` / `wechatd` is unavailable."""
+    _ = exc
+    if short:
+        return "⏳ wechat-box 守护进程未就绪或正在重启，请稍等 15~30 秒后重试（若持续如此请检查 wechat-box 容器状态）"
+    return (
+        "⏳ <b>无法连接到 wechat-box 守护进程</b>\n"
+        "容器可能正在启动或重启（通常需 15–30 秒），请稍后重试；"
+        "若持续无法连接，请在宿主机执行 <code>docker compose ps</code> / <code>docker compose logs wechat-box</code> 检查，必要时运行 <code>docker compose restart wechat-box</code>。"
+    )
+
+
 def _sanitize_filename(name: str, fallback: str = "file.bin") -> str:
     raw_base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
     no_ctrl = _CONTROL_CHARS_RE.sub("", raw_base)

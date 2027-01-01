@@ -16,7 +16,13 @@ import httpx
 from telethon.tl import types
 
 from .. import stickers as _stickers_mod
-from ..client import TargetMismatchError, VoiceUnavailableError, WeChatdError
+from ..client import (
+    TargetMismatchError,
+    VoiceUnavailableError,
+    WeChatdError,
+    format_wechatd_unreachable_notice,
+    is_wechatd_unreachable_error,
+)
 from ..formatting import (
     build_wechat_quote_prefix,
     convert_unicode_to_wechat_emojis,
@@ -590,6 +596,17 @@ class OutboundSenderMixin:
             await self.bot.send_message(
                 tg_chat,
                 "⏱️ 发送到微信超时（已自动取消排队请求），请确认微信桌面状态后按需重发。",
+                reply_to=tg_msg_id,
+                parse_mode="html",
+            )
+            return None
+        except (httpx.TransportError, OSError) as exc:
+            if not is_wechatd_unreachable_error(exc):
+                raise
+            log.warning("wechatd unreachable sending outgoing TG message %s:%s -> %s: %s", tg_chat, tg_msg_id, thread_id, exc)
+            await self.bot.send_message(
+                tg_chat,
+                format_wechatd_unreachable_notice(exc),
                 reply_to=tg_msg_id,
                 parse_mode="html",
             )

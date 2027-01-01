@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from telethon import Button
 from telethon.tl import types
 
+from .client import format_wechatd_unreachable_notice, is_wechatd_unreachable_error
 from .formatting import escape_html, format_telegram_jump_url
 from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .pinyin import match_contact_score, search_contacts_ranked
@@ -572,6 +573,9 @@ class CommandRouter:
         try:
             png_bytes = await self.core.wechat.auth_screen()
         except Exception as exc:
+            if is_wechatd_unreachable_error(exc):
+                log.warning("wechatd unavailable during /screen: %s", exc)
+                return await self._reply(chat_id, format_wechatd_unreachable_notice(exc), topic_id=topic_id)
             return await self._reply(chat_id, f"❌ 获取桌面截图失败：<code>{escape_html(str(exc))}</code>", topic_id=topic_id)
         buf = io.BytesIO(png_bytes)
         buf.name = "wechat_screen.png"
@@ -619,7 +623,13 @@ class CommandRouter:
                 f"• 代理模式：<code>{escape_html(proxy_mode)}</code> | 运行时长：<code>{uptime}s</code>"
             )
         except Exception as exc:
-            wx_block = f"• 微信守护进程连接失败：<code>{escape_html(str(exc))}</code>"
+            if is_wechatd_unreachable_error(exc):
+                wx_block = (
+                    "• 微信守护进程：⏳ <b>未连接</b>（<code>wechat-box</code> 可能正在启动/重启或已退出，"
+                    "请稍后重试或检查 <code>docker compose ps</code> / <code>docker compose restart wechat-box</code>）"
+                )
+            else:
+                wx_block = f"• 微信守护进程连接失败：<code>{escape_html(str(exc))}</code>"
 
         store = self.core.store
         threads_n = len(store.list_threads())

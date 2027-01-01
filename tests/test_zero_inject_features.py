@@ -2224,4 +2224,96 @@ async def test_ui_queue_native_quote_full_width_multiline_row() -> None:
     assert x11.pasted_texts == ["这个咋关心"]
 
 
+async def test_wechatd_unreachable_friendly_notices(tmp_path: Path) -> None:
+    """Missing UDS / wechatd ConnectError produces friendly notices instead of unhandled exceptions."""
+    import httpx
+
+    from tg_bridge.client import is_wechatd_unreachable_error
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.login import WX_AUTH_CALLBACK_PREFIX
+    from tg_bridge.store import Store
+
+    conn_err = httpx.ConnectError("[Errno 2] No such file or directory")
+    assert is_wechatd_unreachable_error(conn_err) is True
+
+    store = Store(tmp_path / "unreach.db")
+    store.owner = 10001
+    store.link("wxid_alice", -20001, "爱丽丝")
+
+    bot = _Stage3Bot()
+    user = _Stage3User()
+
+    class _DownWeChat(_Stage3FakeWeChatClient):
+        async def auth_login(self, *, allow_qr: bool = True, force_qr: bool = False):
+            raise conn_err
+
+        async def auth_screen(self) -> bytes:
+            raise conn_err
+
+        async def status(self):
+            raise conn_err
+
+        async def send_text(self, *args, **kwargs):
+            raise conn_err
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        data_dir=tmp_path,
+        recall_notice_ttl_sec=0.0,
+    )
+    core = BridgeCore(config=cfg, store=store, wechat=_DownWeChat(), bot=bot, user=user, user_authorized=True)
+    try:
+        cb_manual = await core.wx_login.handle_callback(
+            f"{WX_AUTH_CALLBACK_PREFIX}manual",
+            sender_id=10001,
+            chat_id=10001,
+            msg_id=10,
+        )
+        assert cb_manual["status"] == "wechatd_unavailable"
+        assert cb_manual["alert"] is True
+        assert "wechat-box" in cb_manual["toast"]
+        assert "无法连接到 wechat-box" in bot.sent_messages[-1]["text"]
+
+        cb_screen = await core.wx_login.handle_callback(
+            f"{WX_AUTH_CALLBACK_PREFIX}screen",
+            sender_id=10001,
+            chat_id=10001,
+            msg_id=11,
+        )
+        assert cb_screen["status"] == "wechatd_unavailable"
+        assert cb_screen["alert"] is True
+        assert "wechat-box" in cb_screen["toast"]
+
+        await core.commands.handle_command(
+            text="/screen",
+            chat_id=10001,
+            sender_id=10001,
+            topic_id=0,
+            is_private=True,
+            is_forum=False,
+        )
+        assert "无法连接到 wechat-box" in bot.sent_messages[-1]["text"]
+
+        await core.commands.handle_command(
+            text="/status",
+            chat_id=10001,
+            sender_id=10001,
+            topic_id=0,
+            is_private=True,
+            is_forum=False,
+        )
+        assert "未连接" in bot.sent_messages[-1]["text"]
+        assert "Errno 2" not in bot.sent_messages[-1]["text"]
+
+        out = await core.handle_tg_outgoing(tg_chat=-20001, tg_msg_id=501, text="hello", side="user")
+        assert out is None
+        assert "无法连接到 wechat-box" in bot.sent_messages[-1]["text"]
+    finally:
+        await core.stop()
+        store.close()
+
+
+
 

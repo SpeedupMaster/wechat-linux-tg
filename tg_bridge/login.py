@@ -17,7 +17,7 @@ import segno
 from telethon import Button
 from telethon.errors import SessionPasswordNeededError
 
-from .client import WeChatdClient
+from .client import WeChatdClient, format_wechatd_unreachable_notice, is_wechatd_unreachable_error
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -921,11 +921,43 @@ class WeChatLoginFlow:
     ) -> dict[str, Any]:
         """Request login QR / one-click relogin from `wechatd` and push result to `chat_id`."""
         self._cancel_auto_task()
-        async with self._login_lock:
-            if force_qr:
-                res = await self.wechat.auth_login(allow_qr=True, force_qr=True)
-            else:
-                res = await self.wechat.auth_login(allow_qr=True)
+        try:
+            async with self._login_lock:
+                if force_qr:
+                    res = await self.wechat.auth_login(allow_qr=True, force_qr=True)
+                else:
+                    res = await self.wechat.auth_login(allow_qr=True)
+        except Exception as exc:
+            if not is_wechatd_unreachable_error(exc):
+                raise
+            log.warning("wechatd unavailable during trigger_login: %s", exc)
+            notice = format_wechatd_unreachable_notice(exc, short=False)
+            buttons = self._qr_action_buttons(retry_label="🔄 重新获取", include_switch_qr=False)
+            can_edit_source = (
+                source_msg is not None
+                and source_msg[0] == int(chat_id)
+                and source_msg in self._transient_messages
+                and source_msg not in self._media_messages
+                and callable(getattr(self.bot, "edit_message", None))
+            )
+            if can_edit_source and source_msg is not None:
+                with contextlib.suppress(Exception):
+                    await self.bot.edit_message(
+                        source_msg[0],
+                        source_msg[1],
+                        notice,
+                        buttons=buttons,
+                        parse_mode="html",
+                    )
+                    return {"ok": False, "login_state": "unreachable", "error": str(exc)}
+            await self._send_transient_text(
+                chat_id,
+                notice,
+                buttons=buttons,
+                clear_previous=True,
+                as_disconnect=False,
+            )
+            return {"ok": False, "login_state": "unreachable", "error": str(exc)}
         login_state = str(res.get("login_state") or "offline")
         login_ui_kind = str(res.get("login_ui_kind") or "")
         can_switch_account = bool(res.get("can_switch_account", False))
@@ -1051,19 +1083,41 @@ class WeChatLoginFlow:
             self._auto_attempted = True
             self._cancel_auto_task()
             target_chat = int(owner or chat_id)
-            await self.trigger_login(target_chat, source_msg=(int(chat_id), int(msg_id)))
+            res = await self.trigger_login(target_chat, source_msg=(int(chat_id), int(msg_id)))
+            if str(res.get("login_state") or "") == "unreachable":
+                return {
+                    "status": "wechatd_unavailable",
+                    "toast": format_wechatd_unreachable_notice(short=True),
+                    "alert": True,
+                }
             return {"status": "manual_triggered", "toast": "🔄 已触发微信登录"}
 
         if action == "switch_qr":
             self._auto_attempted = True
             self._cancel_auto_task()
             target_chat = int(owner or chat_id)
-            await self.trigger_login(target_chat, force_qr=True, source_msg=(int(chat_id), int(msg_id)))
+            res = await self.trigger_login(target_chat, force_qr=True, source_msg=(int(chat_id), int(msg_id)))
+            if str(res.get("login_state") or "") == "unreachable":
+                return {
+                    "status": "wechatd_unavailable",
+                    "toast": format_wechatd_unreachable_notice(short=True),
+                    "alert": True,
+                }
             return {"status": "switch_qr_triggered", "toast": "🔀 正在切换账号并获取二维码"}
 
         if action == "screen":
             target_chat = int(owner or chat_id)
-            png_bytes = await self.wechat.auth_screen()
+            try:
+                png_bytes = await self.wechat.auth_screen()
+            except Exception as exc:
+                if not is_wechatd_unreachable_error(exc):
+                    raise
+                log.warning("wechatd unavailable during auth_screen callback: %s", exc)
+                return {
+                    "status": "wechatd_unavailable",
+                    "toast": format_wechatd_unreachable_notice(exc, short=True),
+                    "alert": True,
+                }
             buf = io.BytesIO(png_bytes)
             buf.name = "wechat_screen.png"
             sent = await self.bot.send_file(

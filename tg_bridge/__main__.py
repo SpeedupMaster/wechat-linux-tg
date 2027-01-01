@@ -11,7 +11,7 @@ from typing import Any
 from telethon import TelegramClient, events
 from telethon.tl import types
 
-from .client import WeChatdClient
+from .client import WeChatdClient, format_wechatd_unreachable_notice, is_wechatd_unreachable_error
 from .commands import UI_CALLBACK_PREFIX
 from .core import (
     ALBUM_RETRY_CALLBACK_PREFIX,
@@ -162,6 +162,13 @@ async def run_bridge(config: BridgeConfig) -> None:
             await _answer_callback(event, toast)
         await _deliver_login_callback_update(core.tg_login, event, text, buttons)
 
+    def _format_cb_error(label: str, prefix: str, exc: Exception) -> tuple[str, bool]:
+        if is_wechatd_unreachable_error(exc):
+            log.warning("%s (wechatd unavailable: %s)", label, exc)
+            return format_wechatd_unreachable_notice(exc, short=True), True
+        log.exception("%s", label)
+        return f"⚠️ {prefix}：{str(exc)[:40]}", True
+
     @bot.on(events.CallbackQuery(pattern=rf"^{PAY_CALLBACK_PREFIX}"))
     async def _on_pay_claim(event: events.CallbackQuery.Event) -> None:
         toast, alert = "", False
@@ -174,8 +181,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("Payment claim callback failed")
-            toast, alert = f"⚠️ 收款操作失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("Payment claim callback failed", "收款操作失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
@@ -191,8 +197,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("UI picker callback failed")
-            toast, alert = f"⚠️ 面板操作失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("UI picker callback failed", "面板操作失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
@@ -208,8 +213,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("WeChat auth callback failed")
-            toast, alert = f"⚠️ 微信登录控制失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("WeChat auth callback failed", "微信登录控制失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
@@ -225,8 +229,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("Album retry callback failed")
-            toast, alert = f"⚠️ 相册重试失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("Album retry callback failed", "相册重试失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
@@ -242,8 +245,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("Voice STT callback failed")
-            toast, alert = f"⚠️ 语音转文字失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("Voice STT callback failed", "语音转文字失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
@@ -259,8 +261,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("Media fetch callback failed")
-            toast, alert = f"⚠️ 媒体回传失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("Media fetch callback failed", "媒体回传失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
@@ -276,8 +277,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
-            log.exception("Friend request callback failed")
-            toast, alert = f"⚠️ 好友申请操作失败：{str(exc)[:40]}", True
+            toast, alert = _format_cb_error("Friend request callback failed", "好友申请操作失败", exc)
         finally:
             await _answer_callback(event, toast, alert=alert)
 
