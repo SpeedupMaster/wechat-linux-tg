@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from telethon.tl import types
@@ -98,10 +98,16 @@ async def test_menu_command_shows_and_hides_persistent_miniapp_reply_keyboard(tm
         assert markup.persistent is True
         assert len(markup.rows) == 1
         btns = _extract_webview_buttons(markup)
-        assert btns == [
-            ("📸 朋友圈", "https://app.example.com/wx/moments/feed"),
-            ("📒 通讯录", "https://app.example.com/wx/directory/main"),
-        ]
+        assert [label for label, _ in btns] == ["📸 朋友圈", "📒 通讯录"]
+        m_parts = urlsplit(btns[0][1])
+        d_parts = urlsplit(btns[1][1])
+        assert f"{m_parts.scheme}://{m_parts.netloc}{m_parts.path}" == "https://app.example.com/wx/moments/feed"
+        assert f"{d_parts.scheme}://{d_parts.netloc}{d_parts.path}" == "https://app.example.com/wx/directory/main"
+        # Permanent HMAC signatures (no expiring `<exp>.` prefix) so SimpleWebView works without initData forever
+        m_sig = parse_qs(m_parts.query).get("sig", [""])[0]
+        d_sig = parse_qs(d_parts.query).get("sig", [""])[0]
+        assert m_sig and "." not in m_sig
+        assert d_sig and "." not in d_sig
         # Must be serializable TL markup accepted by Telethon
         assert len(bytes(markup)) > 0
 
@@ -164,10 +170,9 @@ async def test_start_attaches_miniapp_reply_keyboard_with_and_without_onboarding
         await core1.commands.handle_command(text="/start", chat_id=42, sender_id=42, is_private=True)
         assert len(bot1.sent_messages) == 1
         btns = _extract_webview_buttons(bot1.sent_messages[0].get("buttons"))
-        assert btns == [
-            ("📸 朋友圈", "https://app.example.com/moments/feed"),
-            ("📒 通讯录", "https://app.example.com/directory/main"),
-        ]
+        assert [label for label, _ in btns] == ["📸 朋友圈", "📒 通讯录"]
+        assert btns[0][1].startswith("https://app.example.com/moments/feed?sig=")
+        assert btns[1][1].startswith("https://app.example.com/directory/main?sig=")
     finally:
         await core1.stop()
         await wechat1.close()
@@ -191,18 +196,17 @@ async def test_start_attaches_miniapp_reply_keyboard_with_and_without_onboarding
         assert len(bot2.sent_messages) == 2
         assert isinstance(bot2.sent_messages[0].get("buttons"), list)
         btns = _extract_webview_buttons(bot2.sent_messages[1].get("buttons"))
-        assert btns == [
-            ("📸 朋友圈", "https://app.example.com/moments/feed"),
-            ("📒 通讯录", "https://app.example.com/directory/main"),
-        ]
+        assert [label for label, _ in btns] == ["📸 朋友圈", "📒 通讯录"]
+        assert btns[0][1].startswith("https://app.example.com/moments/feed?sig=")
+        assert btns[1][1].startswith("https://app.example.com/directory/main?sig=")
     finally:
         await core2.stop()
         await wechat2.close()
         store2.close()
 
 
-async def test_direct_keyboard_urls_authorize_via_init_data_without_sig(tmp_path: Path) -> None:
-    """Verify the exact URLs placed on the Reply Keyboard authorize cleanly with Telegram initData and empty sig."""
+async def test_keyboard_urls_authorize_in_simple_webview_without_init_data(tmp_path: Path) -> None:
+    """ReplyKeyboard SimpleWebView NEVER sends Telegram initData; keyboard URLs must authorize via permanent sig."""
     store = Store(tmp_path / "auth.db")
     store.owner = 42
     bot = _FakeBot()
@@ -211,19 +215,25 @@ async def test_direct_keyboard_urls_authorize_via_init_data_without_sig(tmp_path
     core = BridgeCore(cfg, store, wechat, bot, user=None)
     try:
         urls = core.reader.miniapp_keyboard_urls()
-        assert urls == (
-            "https://app.example.com/moments/feed",
-            "https://app.example.com/directory/main",
-        )
-        owner_init = _make_signed_init_data(cfg.tg_bot_token, 42)
-        stranger_init = _make_signed_init_data(cfg.tg_bot_token, 999)
+        assert urls is not None
+        m_sig = parse_qs(urlsplit(urls[0]).query).get("sig", [""])[0]
+        d_sig = parse_qs(urlsplit(urls[1]).query).get("sig", [""])[0]
 
         assert core.reader.moments is not None
         assert core.reader.directory is not None
-        assert core.reader.moments.authorize("feed", init_data=owner_init, sig="") == ""
-        assert core.reader.moments.authorize("feed", init_data=stranger_init, sig="") != ""
-        assert core.reader.directory._authorize("main", init_data=owner_init, sig="") == ""
-        assert core.reader.directory._authorize("main", init_data=stranger_init, sig="") != ""
+        # Empty initData (actual Telegram SimpleWebView runtime behavior) must authorize cleanly
+        assert core.reader.moments.authorize("feed", init_data="", sig=m_sig) == ""
+        assert core.reader.directory._authorize("main", init_data="", sig=d_sig) == ""
+        # Tampered sig with empty initData must still be rejected
+        assert core.reader.moments.authorize("feed", init_data="", sig="0" * 24) != ""
+        assert core.reader.directory._authorize("main", init_data="", sig="0" * 24) != ""
+        # When initData IS present, stranger is still rejected while owner is accepted
+        owner_init = _make_signed_init_data(cfg.tg_bot_token, 42)
+        stranger_init = _make_signed_init_data(cfg.tg_bot_token, 999)
+        assert core.reader.moments.authorize("feed", init_data=owner_init, sig=m_sig) == ""
+        assert core.reader.moments.authorize("feed", init_data=stranger_init, sig=m_sig) != ""
+        assert core.reader.directory._authorize("main", init_data=owner_init, sig=d_sig) == ""
+        assert core.reader.directory._authorize("main", init_data=stranger_init, sig=d_sig) != ""
     finally:
         await core.stop()
         await wechat.close()

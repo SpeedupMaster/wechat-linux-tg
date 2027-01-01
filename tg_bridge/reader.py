@@ -44,7 +44,7 @@ from .webapp import (
     DirectoryWebController,
     MomentsWebController,
 )
-from .webapp.auth import _MINIAPP_FRAME_ANCESTORS
+from .webapp.auth import _MINIAPP_FRAME_ANCESTORS, make_directory_sig, make_moments_sig
 
 if TYPE_CHECKING:
     from .core import BridgeCore
@@ -460,14 +460,24 @@ class ReaderServer:
         )
 
     def miniapp_keyboard_urls(self) -> tuple[str, str] | None:
-        """Return permanent direct HTTPS `(moments_url, directory_url)` for Bot Reply Keyboard WebView buttons."""
+        """Return permanent signed HTTPS `(moments_url, directory_url)` for Bot Reply Keyboard WebView buttons.
+
+        Telegram's `KeyboardButtonSimpleWebView` (`messages.RequestSimpleWebView`) never passes `initData`
+        (`tgWebAppData`), so the persistent reply-keyboard URLs carry non-expiring HMAC signatures keyed by
+        `bot_token` (only ever sent in the paired owner's private chat).
+        """
         if not self.public_url or not self.public_url.lower().startswith("https://"):
             return None
         if self.moments is None or self.directory is None:
             return None
+        bot_token = self.moments.bot_token
+        if not bot_token:
+            return None
+        m_sig = make_moments_sig("feed", bot_token, expires_in=None)
+        d_sig = make_directory_sig("main", bot_token, expires_in=None)
         return (
-            f"{self.public_url}/moments/feed",
-            f"{self.public_url}/directory/main",
+            f"{self.public_url}/moments/feed?sig={m_sig}",
+            f"{self.public_url}/directory/main?sig={d_sig}",
         )
 
     async def start(self) -> None:
