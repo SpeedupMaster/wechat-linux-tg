@@ -54,12 +54,14 @@ async def run_bridge(config: BridgeConfig) -> None:
         config.tg_api_id,
         config.tg_api_hash,
         proxy=proxy,
+        entity_cache_limit=1000,
     )
     user = TelegramClient(
         str(config.user_session_path),
         config.tg_api_id,
         config.tg_api_hash,
         proxy=proxy,
+        entity_cache_limit=1000,
     )
     relay: TelegramClient | None = None
     if config.call_relay_enabled:
@@ -68,6 +70,7 @@ async def run_bridge(config: BridgeConfig) -> None:
             config.tg_api_id,
             config.tg_api_hash,
             proxy=proxy,
+            entity_cache_limit=1000,
         )
 
     wechat = WeChatdClient(
@@ -600,6 +603,7 @@ async def run_bridge(config: BridgeConfig) -> None:
     sse_task = asyncio.create_task(core.run_sse_loop(), name="wechatd-sse")
     outbox_task = asyncio.create_task(core.run_outbox_loop(), name="tg-outbox")
     title_poll_task = asyncio.create_task(core.run_unnamed_group_poll_loop(), name="unnamed-group-poll")
+    memory_hygiene_task = asyncio.create_task(core.run_memory_hygiene_loop(), name="memory-hygiene")
     log.info("tg-bridge started (mode=%s, db=%s)", core.mode, config.resolved_db_path)
 
     try:
@@ -607,7 +611,7 @@ async def run_bridge(config: BridgeConfig) -> None:
     finally:
         log.info("Shutting down tg-bridge...")
         await core.stop()
-        for t in (sse_task, outbox_task, title_poll_task):
+        for t in (sse_task, outbox_task, title_poll_task, memory_hygiene_task):
             t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await t

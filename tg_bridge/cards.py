@@ -17,10 +17,13 @@ import io
 import math
 import os
 import re
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+
+from .mem import configure_pil_plugins
 
 if TYPE_CHECKING:  # pragma: no cover
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -45,7 +48,11 @@ def _ensure_pil() -> None:
             ImageOps as _ImageOps,
         )
 
+        configure_pil_plugins()
         Image, ImageDraw, ImageFont, ImageOps = _Image, _ImageDraw, _ImageFont, _ImageOps
+
+
+_LAST_FONT_USE_AT: float = 0.0
 
 
 CARD_WIDTH = 800
@@ -517,7 +524,9 @@ def _font_paths() -> tuple[str | None, str | None, str | None, bool]:
 
 @lru_cache(maxsize=64)
 def _load_font(path: str | None, size: int, *, index: int | None = None) -> Any:
+    global _LAST_FONT_USE_AT
     _ensure_pil()
+    _LAST_FONT_USE_AT = time.monotonic()
     if path:
         idx = _ttc_sc_index(path) if index is None else index
         try:
@@ -532,16 +541,29 @@ def _load_font(path: str | None, size: int, *, index: int | None = None) -> Any:
 
 @lru_cache(maxsize=1)
 def _emoji_font() -> Any | None:
+    global _LAST_FONT_USE_AT
     _, _, emoji_path, _ = _font_paths()
     if not emoji_path:
         return None
     _ensure_pil()
+    _LAST_FONT_USE_AT = time.monotonic()
     for strike in (109, 128, 72, 64):
         try:
             return ImageFont.truetype(emoji_path, strike)
         except Exception:
             continue
     return None
+
+
+def clear_font_caches(*, idle_sec: float = 600.0) -> bool:
+    """Release cached FreeType/NotoColorEmoji font handles when idle to reclaim ~10-15 MiB."""
+    if _LAST_FONT_USE_AT <= 0.0:
+        return False
+    if idle_sec > 0.0 and (time.monotonic() - _LAST_FONT_USE_AT) < idle_sec:
+        return False
+    _load_font.cache_clear()
+    _emoji_font.cache_clear()
+    return True
 
 
 def _is_emoji_base(ch: str) -> bool:

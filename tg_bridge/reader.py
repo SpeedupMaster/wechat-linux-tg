@@ -247,6 +247,20 @@ class ReaderServer:
     def enabled(self) -> bool:
         return bool(self.public_url)
 
+    def prune_caches(self, *, now: float | None = None) -> int:
+        """Evict expired in-memory entries across moments, history, and retry tracking caches."""
+        ts = time.monotonic() if now is None else float(now)
+        removed = 0
+        if self.moments is not None:
+            removed += self.moments.prune_expired_caches(now=ts)
+        if self.history is not None:
+            removed += self.history.prune_expired_caches(now=ts)
+        for url_key, retry_at in list(self._article_retry_at.items()):
+            if ts >= retry_at:
+                self._article_retry_at.pop(url_key, None)
+                removed += 1
+        return removed
+
     def _build_app(self) -> web.Application:
         app = web.Application(middlewares=[_gzip_middleware])
         app.router.add_get("/", self._handle_root_dispatch)

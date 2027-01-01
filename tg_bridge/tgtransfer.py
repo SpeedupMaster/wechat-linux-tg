@@ -14,7 +14,10 @@ from telethon.network.mtprotosender import MTProtoSender
 from telethon.tl import functions, types
 from telethon.tl.alltlobjects import LAYER
 
+from .mem import schedule_trim_memory
+
 log = logging.getLogger(__name__)
+_TRIM_AFTER_TRANSFER_BYTES = 2 * 1024 * 1024
 
 LARGE_FILE_THRESHOLD = 10 * 1024 * 1024  # 10 MiB
 PART_SIZE = 512 * 1024  # 512 KiB (Telegram MTProto maximum part size)
@@ -372,6 +375,8 @@ async def upload_file_fast(
             if fh is not None:
                 await asyncio.to_thread(fh.close)
 
+        if size >= _TRIM_AFTER_TRANSFER_BYTES:
+            schedule_trim_memory(min_interval=30.0)
         return types.InputFileBig(id=file_id, parts=total_parts, name=resolved_name)
     except asyncio.CancelledError:
         raise
@@ -546,6 +551,8 @@ async def download_file_fast(
         )
         return await _fallback_download_media(client, media_or_location, out_path)
 
+    if resolved_size >= _TRIM_AFTER_TRANSFER_BYTES:
+        schedule_trim_memory(min_interval=30.0)
     if out_path is not None:
         return out_path
     assert mem_buf is not None

@@ -295,6 +295,10 @@ def _content_disposition_attachment(filename: str) -> str:
     return f"attachment; filename=\"{ascii_fb}\"; filename*=UTF-8''{utf8_enc}"
 
 
+_HISTORY_AVATAR_CACHE_MAX_ITEMS = 256
+_HISTORY_AVATAR_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+
 class HistoryWebController:
     """Hosts `/history/{hid}*` Mini App & streaming media/avatar routes on `ReaderServer`."""
 
@@ -316,6 +320,7 @@ class HistoryWebController:
         self._allowed: OrderedDict[str, tuple[set[str], dict[str, dict[str, str]]]] = OrderedDict()
         self._ext_avatar_urls: OrderedDict[str, str] = OrderedDict()
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
+        self._avatar_cache_bytes = 0
         self._media_cache: OrderedDict[tuple[str, str, str], tuple[bytes, str, float]] = OrderedDict()
         self._media_cache_bytes = 0
         self._build_inflight: dict[str, asyncio.Task[tuple[dict[str, Any] | None, Exception | None]]] = {}
@@ -342,8 +347,39 @@ class HistoryWebController:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._build_inflight.clear()
         self._avatar_cache.clear()
+        self._avatar_cache_bytes = 0
         self._media_cache.clear()
         self._media_cache_bytes = 0
+
+    def _store_avatar_cache(self, key: str, raw: bytes, mime: str, *, expires_at: float) -> None:
+        if prev := self._avatar_cache.pop(key, None):
+            self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(prev[0]))
+        if not raw or len(raw) > _HISTORY_AVATAR_CACHE_MAX_BYTES:
+            return
+        self._avatar_cache[key] = (raw, mime, expires_at)
+        self._avatar_cache_bytes += len(raw)
+        while (
+            len(self._avatar_cache) > _HISTORY_AVATAR_CACHE_MAX_ITEMS
+            or self._avatar_cache_bytes > _HISTORY_AVATAR_CACHE_MAX_BYTES
+        ):
+            _, evicted = self._avatar_cache.popitem(last=False)
+            self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(evicted[0]))
+
+    def prune_expired_caches(self, *, now: float | None = None) -> int:
+        """Evict expired avatar and media cache entries immediately to free heap memory."""
+        ts = time.monotonic() if now is None else float(now)
+        removed = 0
+        for key, entry in list(self._avatar_cache.items()):
+            if ts >= entry[2]:
+                self._avatar_cache.pop(key, None)
+                self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(entry[0]))
+                removed += 1
+        for key, entry in list(self._media_cache.items()):
+            if ts >= entry[2]:
+                self._media_cache.pop(key, None)
+                self._media_cache_bytes = max(0, self._media_cache_bytes - len(entry[0]))
+                removed += 1
+        return removed
 
     def history_link(self, hid: str, *, bot_username: str = "", signed: bool = False) -> str | None:
         if not self.base_url or not hid:
@@ -994,9 +1030,7 @@ class HistoryWebController:
             if conv is None:
                 return None
             raw_b, mime = conv
-        self._avatar_cache[key] = (raw_b, mime, now + 600.0)
-        while len(self._avatar_cache) > 256:
-            self._avatar_cache.popitem(last=False)
+        self._store_avatar_cache(key, raw_b, mime, expires_at=now + 600.0)
         return raw_b, mime
 
     async def handle_avatar(self, request: web.Request) -> web.Response:

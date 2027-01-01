@@ -147,6 +147,13 @@ class EventStore:
                     if svr_key is not None:
                         self._remember_svr_key_unlocked(svr_key)
 
+    def shrink_memory(self) -> None:
+        with self.lock:
+            try:
+                self.conn.execute("PRAGMA shrink_memory")
+            except Exception:
+                pass
+
     def close(self) -> None:
         with self.lock:
             try:

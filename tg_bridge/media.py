@@ -9,12 +9,28 @@ import struct
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from PIL import Image, ImageOps
 
 from . import stickers as _stickers_mod
+from .mem import configure_pil_plugins
+
+if TYPE_CHECKING:  # pragma: no cover
+    from PIL import Image, ImageOps
+else:
+    Image = ImageOps = None
+
+
+def _ensure_pil() -> None:
+    """Lazily import Pillow on first image operation and restrict plugin scanning."""
+    global Image, ImageOps
+    if Image is None:
+        from PIL import Image as _Image
+        from PIL import ImageOps as _ImageOps
+
+        configure_pil_plugins()
+        Image, ImageOps = _Image, _ImageOps
 
 SILK_MAGIC = b"#!SILK_V3"
 WECHAT_SILK_PREFIX = b"\x02#!SILK_V3"
@@ -287,6 +303,7 @@ def probe_sticker_image(data: bytes) -> tuple[str, int, int, int] | None:
     if not data:
         return None
     try:
+        _ensure_pil()
         with Image.open(io.BytesIO(data)) as img:
             fmt = (img.format or "").strip().lower()
             w, h = img.size
@@ -310,6 +327,7 @@ def is_valid_decodable_gif(data: bytes) -> bool:
 
 def _animated_webp_to_gif_bytes(data: bytes) -> bytes:
     """Convert multi-frame animated WebP into GIF bytes so FFmpeg builds without WebP ANIM demuxer succeed."""
+    _ensure_pil()
     with Image.open(io.BytesIO(data)) as img:
         n_frames = max(1, int(getattr(img, "n_frames", 1) or 1))
         frames: list[Image.Image] = []
@@ -771,6 +789,7 @@ def normalize_avatar_jpeg(
             raise MediaConversionError("Failed to transcode WXGF avatar payload")
         payload = conv[0]
 
+    _ensure_pil()
     with Image.open(io.BytesIO(payload)) as raw_img:
         img = ImageOps.exif_transpose(raw_img)
         w, h = img.size
@@ -805,6 +824,7 @@ def normalize_static_sticker_webp(data: bytes, *, max_bytes: int = 512 * 1024) -
     if not data:
         raise MediaConversionError("Empty static sticker payload")
     try:
+        _ensure_pil()
         with Image.open(io.BytesIO(data)) as raw_img:
             img = ImageOps.exif_transpose(raw_img)
             w, h = img.size
@@ -863,6 +883,7 @@ def is_static_image_document(
         if len(data) >= 16 and data[12:16] in (b"VP8 ", b"VP8L"):
             return True
         try:
+            _ensure_pil()
             with Image.open(io.BytesIO(data)) as img:
                 if getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1:
                     return False
@@ -1287,6 +1308,7 @@ def _transpose_exif_orientation_bytes(raw: bytes) -> tuple[bytes, str] | None:
         return None
 
     with contextlib.suppress(Exception):
+        _ensure_pil()
         with Image.open(io.BytesIO(raw)) as img:
             orient = int(img.getexif().get(_EXIF_ORIENTATION_TAG, 1) or 1)
             if orient not in _EXIF_ROTATED_ORIENTATIONS:
@@ -1368,6 +1390,7 @@ def normalize_image_bytes_and_filename(
     # appearing as borderless stickers or `DOWNLOAD` file boxes.
     if (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or raw.startswith(b"BM"):
         with contextlib.suppress(Exception):
+            _ensure_pil()
             with Image.open(io.BytesIO(raw)) as img:
                 if getattr(img, "is_animated", False) and int(getattr(img, "n_frames", 1) or 1) > 1:
                     raw = _animated_webp_to_gif_bytes(raw)
@@ -1449,6 +1472,7 @@ def normalize_image_file_in_place(
     )
     if not needs_rewrite and (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG\r\n\x1a\n")):
         with contextlib.suppress(Exception):
+            _ensure_pil()
             with Image.open(file_path) as img:
                 orient = int(img.getexif().get(_EXIF_ORIENTATION_TAG, 1) or 1)
                 needs_rewrite = orient in _EXIF_ROTATED_ORIENTATIONS
@@ -1483,6 +1507,7 @@ def probe_image_dimensions(source: bytes | Path | None) -> tuple[int, int] | Non
     if source is None:
         return None
     with contextlib.suppress(Exception):
+        _ensure_pil()
         target: Any = io.BytesIO(source) if isinstance(source, bytes) else Path(source)
         with Image.open(target) as img:
             w, h = img.size

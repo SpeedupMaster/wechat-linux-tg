@@ -129,12 +129,12 @@ def test_sqlcipher_pool_lru_eviction_pragmas_and_autocommit(tmp_path: Path) -> N
             assert pool.query(f"db_{i}.db", "SELECT v FROM kv") == [{"v": i * 10}]
         assert list(pool._cache.keys()) == ["db_0.db", "db_1.db", "db_2.db"]
 
-        # Verify autocommit mode + 16 MiB cache_size + MEMORY temp_store
+        # Verify autocommit mode + 2 MiB cache_size + MEMORY temp_store
         h0 = pool._cache["db_0.db"]
         assert h0.conn.isolation_level is None
         cache_size = h0.conn.execute("PRAGMA cache_size").fetchone()[0]
         temp_store = h0.conn.execute("PRAGMA temp_store").fetchone()[0]
-        assert cache_size == -16384
+        assert cache_size == -2048
         assert temp_store == 2  # MEMORY
 
         # Touch db_0 to promote it in LRU -> db_1 becomes least-recently-used

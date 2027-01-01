@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 import time
 from collections import OrderedDict
 from collections.abc import Coroutine
@@ -36,6 +37,7 @@ from .media import (
     tg_voice_to_audio_file,
     wxgf_to_sticker,
 )
+from .mem import configure_pil_plugins, maybe_trim_memory_async
 from .moments import MomentsService
 from .outbound.albums import (
     OutboundAlbumMixin,
@@ -155,6 +157,7 @@ class BridgeCore(
         self.ffmpeg_bin = ffmpeg_bin
         self.link_http_client = link_http_client
         self._shared_http_client: httpx.AsyncClient | None = None
+        configure_pil_plugins()
 
         self._supervisor = TaskSupervisor(name="bridge-core")
         self._bg_tasks: set[asyncio.Task[Any]] = self._supervisor.tasks
@@ -795,6 +798,50 @@ class BridgeCore(
                 wait = 5.0
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=wait)
+
+    async def run_memory_hygiene_once(self) -> None:
+        """Prune expired TTL caches, shrink SQLite page caches, release idle fonts, and trim glibc arenas."""
+        now_m = time.monotonic()
+        self._group_members_cache.prune_expired(now=now_m)
+        self._album_retries.prune_expired(now=now_m)
+        for key, (_side, ts) in list(self._basic_group_cross_claims.items()):
+            if (now_m - ts) > 30.0:
+                self._basic_group_cross_claims.pop(key, None)
+        for key, exp in list(self._self_sent_user_msgs.items()):
+            if now_m >= exp:
+                self._self_sent_user_msgs.pop(key, None)
+        for tid, exp in list(self._recent_tg_recall_threads.items()):
+            if now_m >= exp:
+                self._recent_tg_recall_threads.pop(tid, None)
+        for tid, exp in list(self._recent_tg_pats.items()):
+            if now_m >= exp:
+                self._recent_tg_pats.pop(tid, None)
+        horizon = max(90.0, float(self._tg_media_out_echo_guard_sec) * 2.0)
+        for tid, ts in list(self._recent_tg_media_out.items()):
+            if (now_m - ts) > horizon:
+                self._recent_tg_media_out.pop(tid, None)
+        self.reader.prune_caches(now=now_m)
+        self.store.shrink_memory()
+        cards_mod = sys.modules.get("tg_bridge.cards")
+        clear_fonts = getattr(cards_mod, "clear_font_caches", None) if cards_mod is not None else None
+        if callable(clear_fonts):
+            clear_fonts(idle_sec=600.0)
+        await maybe_trim_memory_async(min_interval=0.0, collect=True)
+
+    async def run_memory_hygiene_loop(self, interval_sec: float = 300.0) -> None:
+        """Periodic background loop reclaiming idle heap and SQLite page cache memory."""
+        wait_s = max(30.0, float(interval_sec))
+        while not self._stop_event.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
+            if self._stop_event.is_set():
+                break
+            try:
+                await self.run_memory_hygiene_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("Memory hygiene iteration failed", exc_info=True)
 
     # --- SSE event consumption loop ---------------------------------------
     async def run_sse_loop(self) -> None:

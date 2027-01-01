@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,9 @@ class ContactsRepository:
         self.contacts_cache: dict[str, dict[str, Any]] = {}
         self.contacts_loaded_at: float = 0.0
         self.contacts_initial_synced: bool = False
-        self.emoticon_cache: dict[str, dict[str, str]] = {}
+        self.emoticon_cache: OrderedDict[str, dict[str, str]] = OrderedDict()
+        self._emoticon_cache_max: int = 256
+        self._emoticon_tables_cache: list[tuple[str, str]] | None = None
         self.emoticon_loaded_at: float = 0.0
 
         self.session_unreads: dict[str, int] = {}
@@ -66,6 +69,7 @@ class ContactsRepository:
         self.contacts_loaded_at = 0.0
         self.contacts_initial_synced = False
         self.emoticon_cache.clear()
+        self._emoticon_tables_cache = None
         self.emoticon_loaded_at = 0.0
         self.session_unreads.clear()
         self.session_timestamps.clear()
@@ -287,16 +291,44 @@ class ContactsRepository:
     # Emoticons
     # ------------------------------------------------------------------
 
-    def refresh_emoticon_cache_if_needed(self, *, force: bool = False) -> None:
-        if not force and self.emoticon_cache and (time.monotonic() - self.emoticon_loaded_at) < 10.0:
-            return
-        emo_db = self.find_emoticon_db()
-        if not emo_db:
-            return
-        dirty, sig = self._is_db_dirty(emo_db)
-        if not force and self.emoticon_cache and not dirty:
-            self.emoticon_loaded_at = time.monotonic()
-            return
+    @staticmethod
+    def _parse_emoticon_row(row: dict[str, Any], prev: dict[str, str] | None = None) -> dict[str, str] | None:
+        cdn_url = str(row.get("cdn_url") or row.get("cdnUrl") or row.get("cdnurl") or "").strip()
+        extern_url = str(row.get("extern_url") or row.get("externUrl") or row.get("externurl") or "").strip()
+        thumb_url = str(row.get("thumb_url") or row.get("thumbUrl") or row.get("thumburl") or "").strip()
+        encrypt_url = str(row.get("encrypt_url") or row.get("encryptUrl") or row.get("encrypturl") or "").strip()
+        aes_key = str(row.get("aes_key") or row.get("aesKey") or row.get("aeskey") or "").strip()
+        if not (cdn_url or extern_url or thumb_url or encrypt_url):
+            for blob_col in ("packed_info", "packed_info_data", "ext_info", "extra_info", "info", "buffer"):
+                raw_blob = row.get(blob_col)
+                if not raw_blob:
+                    continue
+                dec_blob = decompress_wcdb_field(raw_blob)
+                if not isinstance(dec_blob, (bytes, bytearray)):
+                    continue
+                for s_val in extract_protobuf_strings(bytes(dec_blob)):
+                    su = s_val.strip()
+                    if su.startswith(("http://", "https://")):
+                        if not cdn_url:
+                            cdn_url = su
+                        elif not extern_url and su != cdn_url:
+                            extern_url = su
+                        elif not encrypt_url and su not in (cdn_url, extern_url):
+                            encrypt_url = su
+        if not (cdn_url or extern_url or thumb_url or encrypt_url or aes_key):
+            return None
+        base = prev or {}
+        return {
+            "cdn_url": cdn_url or base.get("cdn_url", ""),
+            "extern_url": extern_url or base.get("extern_url", ""),
+            "thumb_url": thumb_url or base.get("thumb_url", ""),
+            "encrypt_url": encrypt_url or base.get("encrypt_url", ""),
+            "aes_key": aes_key or base.get("aes_key", ""),
+        }
+
+    def _get_emoticon_tables(self, emo_db: str) -> list[tuple[str, str]]:
+        if self._emoticon_tables_cache is not None:
+            return self._emoticon_tables_cache
         try:
             tables = [
                 str(r["name"])
@@ -305,67 +337,84 @@ class ContactsRepository:
             ]
         except Exception as exc:
             logger.debug("Emoticon DB table list failed on %s: %s", emo_db, exc)
-            return
+            return []
 
-        cache: dict[str, dict[str, str]] = {}
+        resolved: list[tuple[str, str]] = []
         for tname in tables:
             tlow = tname.lower()
             if "emoticon" not in tlow and "emotion" not in tlow and "emoji" not in tlow:
                 continue
             try:
-                rows = self.pool.query(emo_db, f'SELECT * FROM "{tname}"')
+                cols = [
+                    str(r["name"])
+                    for r in self.pool.query(emo_db, f'PRAGMA table_info("{tname}")')
+                    if r.get("name")
+                ]
             except Exception:
                 continue
-            for row in rows:
-                md5 = str(row.get("md5") or row.get("MD5") or "").strip().lower()
-                if not md5:
-                    continue
-                cdn_url = str(row.get("cdn_url") or row.get("cdnUrl") or row.get("cdnurl") or "").strip()
-                extern_url = str(row.get("extern_url") or row.get("externUrl") or row.get("externurl") or "").strip()
-                thumb_url = str(row.get("thumb_url") or row.get("thumbUrl") or row.get("thumburl") or "").strip()
-                encrypt_url = str(row.get("encrypt_url") or row.get("encryptUrl") or row.get("encrypturl") or "").strip()
-                aes_key = str(row.get("aes_key") or row.get("aesKey") or row.get("aeskey") or "").strip()
-                if not (cdn_url or extern_url or thumb_url or encrypt_url):
-                    for blob_col in ("packed_info", "packed_info_data", "ext_info", "extra_info", "info", "buffer"):
-                        raw_blob = row.get(blob_col)
-                        if not raw_blob:
-                            continue
-                        dec_blob = decompress_wcdb_field(raw_blob)
-                        if not isinstance(dec_blob, (bytes, bytearray)):
-                            continue
-                        for s_val in extract_protobuf_strings(bytes(dec_blob)):
-                            su = s_val.strip()
-                            if su.startswith(("http://", "https://")):
-                                if not cdn_url:
-                                    cdn_url = su
-                                elif not extern_url and su != cdn_url:
-                                    extern_url = su
-                                elif not encrypt_url and su not in (cdn_url, extern_url):
-                                    encrypt_url = su
-                if cdn_url or extern_url or thumb_url or encrypt_url or aes_key:
-                    prev = cache.get(md5, {})
-                    cache[md5] = {
-                        "cdn_url": cdn_url or prev.get("cdn_url", ""),
-                        "extern_url": extern_url or prev.get("extern_url", ""),
-                        "thumb_url": thumb_url or prev.get("thumb_url", ""),
-                        "encrypt_url": encrypt_url or prev.get("encrypt_url", ""),
-                        "aes_key": aes_key or prev.get("aes_key", ""),
-                    }
-        self.emoticon_cache = cache
+            md5_col = next((c for c in cols if c.lower() == "md5"), "")
+            if md5_col:
+                resolved.append((tname, md5_col))
+        self._emoticon_tables_cache = resolved
+        return resolved
+
+    def _put_emoticon_cache(self, md5: str, meta: dict[str, str]) -> None:
+        self.emoticon_cache[md5] = meta
+        self.emoticon_cache.move_to_end(md5)
+        while len(self.emoticon_cache) > self._emoticon_cache_max:
+            self.emoticon_cache.popitem(last=False)
+
+    def refresh_emoticon_cache_if_needed(self, *, force: bool = False) -> None:
+        emo_db = self.find_emoticon_db()
+        if not emo_db:
+            return
+        dirty, sig = self._is_db_dirty(emo_db)
+        if force or dirty:
+            self.emoticon_cache.clear()
+            self._emoticon_tables_cache = None
+            self._mark_db_sig(emo_db, sig)
         self.emoticon_loaded_at = time.monotonic()
-        self._mark_db_sig(emo_db, sig)
 
     def lookup_emoticon(self, md5: str) -> dict[str, str] | None:
-        """Look up sticker CDN/thumb URL metadata by MD5 from `emoticon.db`."""
+        """Look up sticker CDN/thumb URL metadata on-demand by MD5 from `emoticon.db` with bounded LRU caching."""
         clean_md5 = (md5 or "").strip().lower()
         if not clean_md5:
             return None
-        self.refresh_emoticon_cache_if_needed(force=False)
+        emo_db = self.find_emoticon_db()
+        if not emo_db:
+            return None
+        dirty, sig = self._is_db_dirty(emo_db)
+        if dirty:
+            self.emoticon_cache.clear()
+            self._emoticon_tables_cache = None
+            self._mark_db_sig(emo_db, sig)
+            self.emoticon_loaded_at = time.monotonic()
+
         hit = self.emoticon_cache.get(clean_md5)
-        if hit is None and (time.monotonic() - self.emoticon_loaded_at) >= 2.0:
-            self.refresh_emoticon_cache_if_needed(force=True)
-            hit = self.emoticon_cache.get(clean_md5)
-        return hit
+        if hit is not None:
+            self.emoticon_cache.move_to_end(clean_md5)
+            return hit
+
+        tables = self._get_emoticon_tables(emo_db)
+        merged: dict[str, str] | None = None
+        for tname, md5_col in tables:
+            try:
+                rows = self.pool.query(
+                    emo_db,
+                    f'SELECT * FROM "{tname}" WHERE "{md5_col}" = ? OR lower("{md5_col}") = ? LIMIT 4',
+                    (clean_md5, clean_md5),
+                )
+            except Exception:
+                continue
+            for row in rows:
+                parsed = self._parse_emoticon_row(row, merged)
+                if parsed is not None:
+                    merged = parsed
+
+        self.emoticon_loaded_at = time.monotonic()
+        if merged is not None:
+            self._put_emoticon_cache(clean_md5, merged)
+        return merged
 
     def enrich_sticker_cdn_meta(self, data: dict[str, Any], media_hints: dict[str, Any]) -> None:
         if data.get("msg_type") != "sticker":

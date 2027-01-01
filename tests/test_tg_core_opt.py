@@ -697,7 +697,7 @@ def test_store_pragmas_and_ephemeral_kv_pruning(tmp_path: Path) -> None:
     try:
         cache_size = store.db.execute("PRAGMA cache_size").fetchone()[0]
         temp_store = store.db.execute("PRAGMA temp_store").fetchone()[0]
-        assert int(cache_size) == -16384
+        assert int(cache_size) == -4096
         assert int(temp_store) == 2  # MEMORY
 
         old_ts = time.time() - 10 * 86400

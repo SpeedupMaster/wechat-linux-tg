@@ -24,6 +24,7 @@ from wechat_box.config import (
     load_daemon_config,
     resolve_bearer_token,
 )
+from wechat_box.mem import maybe_trim_memory_async, schedule_trim_memory
 from wechat_box.process import ProcessSupervisor, SupervisorConfig
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
@@ -304,6 +305,7 @@ class WeChatBoxDaemon:
                         self._apply_keys(known_keys)
 
                     extracted = await loop.run_in_executor(None, extractor.extract_for_pid, pid)
+                    schedule_trim_memory(min_interval=30.0)
                     has_updates = bool(extracted) and any(known_keys.get(k) != v for k, v in extracted.items())
                     if has_updates:
                         known_keys.update(extracted)
@@ -382,6 +384,27 @@ class WeChatBoxDaemon:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.auth_poll_interval)
 
+    async def _memory_hygiene_loop(self, interval_sec: float = 300.0) -> None:
+        """Periodically close idle DB handles, shrink SQLite page caches, and trim glibc arenas."""
+        wait_s = max(30.0, float(interval_sec))
+        while not self._stop_event.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
+            if self._stop_event.is_set():
+                break
+            if self.voip.has_active_call:
+                continue
+            try:
+                if self._pool is not None and hasattr(self._pool, "shrink_memory"):
+                    await asyncio.to_thread(self._pool.shrink_memory, idle_close_sec=300.0)
+                if self._watcher is not None and hasattr(self._watcher, "shrink_memory"):
+                    await asyncio.to_thread(self._watcher.shrink_memory)
+                await maybe_trim_memory_async(min_interval=0.0, collect=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("wechat_box memory hygiene iteration failed", exc_info=True)
+
     async def start(self) -> None:
         await self.supervisor.start()
         await self.server.start()
@@ -389,6 +412,7 @@ class WeChatBoxDaemon:
         self._bg_tasks = [
             asyncio.create_task(self._key_extraction_loop(), name="key-extractor"),
             asyncio.create_task(self._auth_poll_loop(), name="auth-poller"),
+            asyncio.create_task(self._memory_hygiene_loop(), name="memory-hygiene"),
         ]
 
     async def stop(self) -> None:

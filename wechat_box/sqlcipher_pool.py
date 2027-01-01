@@ -350,6 +350,7 @@ class _CachedDBHandle:
     is_native: bool = False
     is_plain: bool = False
     st_ino: int = 0
+    last_used_at: float = 0.0
 
 
 def _is_transient_lock_error(exc: Exception) -> bool:
@@ -370,12 +371,14 @@ class SQLCipherPool:
         keys: dict[str, str] | None = None,
         *,
         prefer_native: bool = True,
-        max_open_handles: int = 24,
+        max_open_handles: int = 10,
+        cache_size_kib: int = 2048,
     ) -> None:
         self.db_storage_dir = Path(db_storage_dir)
         self._keys: dict[str, str] = {}
         self._prefer_native = prefer_native
         self._max_open_handles = max(1, int(max_open_handles))
+        self._cache_size_kib = max(256, int(cache_size_kib))
         self._lock = threading.RLock()
         self._cache: OrderedDict[str, _CachedDBHandle] = OrderedDict()
         self._db_list_cache: tuple[float, int, list[str]] | None = None
@@ -448,6 +451,27 @@ class SQLCipherPool:
             finally:
                 cur.close()
 
+    def shrink_memory(self, *, idle_close_sec: float | None = None) -> int:
+        """Close idle DB handles older than `idle_close_sec` and run `PRAGMA shrink_memory` on remaining ones."""
+        now = time.monotonic()
+        closed = 0
+        with self._lock:
+            if idle_close_sec is not None and idle_close_sec >= 0.0:
+                stale = [
+                    rel
+                    for rel, handle in list(self._cache.items())
+                    if handle.last_used_at > 0.0 and (now - handle.last_used_at) >= idle_close_sec
+                ]
+                for rel in stale:
+                    self._close_handle(rel)
+                    closed += 1
+            for handle in self._cache.values():
+                try:
+                    handle.conn.execute("PRAGMA shrink_memory")
+                except Exception:
+                    pass
+        return closed
+
     def close(self) -> None:
         """Close all open SQLite handles and delete temporary decrypted snapshots."""
         with self._lock:
@@ -482,6 +506,8 @@ class SQLCipherPool:
         old = self._cache.pop(rel, None)
         if old is not None:
             self._dispose_handle(old)
+        if handle.last_used_at <= 0.0:
+            handle.last_used_at = time.monotonic()
         self._cache[rel] = handle
         while len(self._cache) > self._max_open_handles:
             _, evicted = self._cache.popitem(last=False)
@@ -518,6 +544,7 @@ class SQLCipherPool:
                     self._close_handle(rel)
                     raise FileNotFoundError(f"Database not found: {db_path}") from None
                 if st.st_ino == cached.st_ino and st.st_size > 0:
+                    cached.last_used_at = time.monotonic()
                     self._cache.move_to_end(rel)
                     return cached.conn
                 self._close_handle(rel)
@@ -528,6 +555,7 @@ class SQLCipherPool:
                     self._close_handle(rel)
                     raise FileNotFoundError(f"Database not found: {db_path}") from None
                 if st.st_ino == cached.st_ino and st.st_size > 0:
+                    cached.last_used_at = time.monotonic()
                     self._cache.move_to_end(rel)
                     return cached.conn
                 self._close_handle(rel)
@@ -539,6 +567,7 @@ class SQLCipherPool:
                     raise FileNotFoundError(f"Database not found: {db_path}") from None
                 sig = self._stat_signature(db_path, registered_key, db_stat=st)
                 if cached.signature == sig and st.st_ino == cached.st_ino and st.st_size > 0:
+                    cached.last_used_at = time.monotonic()
                     self._cache.move_to_end(rel)
                     return cached.conn
                 self._close_handle(rel)
@@ -558,7 +587,7 @@ class SQLCipherPool:
         if is_plain:
             uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
-            conn.execute("PRAGMA cache_size = -16384")
+            conn.execute(f"PRAGMA cache_size = -{self._cache_size_kib}")
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA query_only = ON")
             self._put_cache(
@@ -583,6 +612,8 @@ class SQLCipherPool:
             for attempt in range(len(retry_delays) + 1):
                 try:
                     conn = self._open_native_sqlcipher(db_path, key_hex)
+                    if self._cache_size_kib != 2048:
+                        conn.execute(f"PRAGMA cache_size = -{self._cache_size_kib}")
                     self._put_cache(
                         rel,
                         _CachedDBHandle(
@@ -621,7 +652,7 @@ class SQLCipherPool:
 
         uri = f"file:{tmp_path.resolve().as_posix()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
-        conn.execute("PRAGMA cache_size = -16384")
+        conn.execute(f"PRAGMA cache_size = -{self._cache_size_kib}")
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute("PRAGMA query_only = ON")
         self._put_cache(
@@ -646,7 +677,7 @@ class SQLCipherPool:
             conn.execute("PRAGMA kdf_iter = 256000")
             conn.execute("PRAGMA cipher_hmac_algorithm = HMAC_SHA512")
             conn.execute("PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512")
-            conn.execute("PRAGMA cache_size = -16384")
+            conn.execute("PRAGMA cache_size = -2048")
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA busy_timeout = 3000")
             conn.execute("PRAGMA query_only = ON")

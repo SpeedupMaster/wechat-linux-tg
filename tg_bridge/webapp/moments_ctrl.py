@@ -27,7 +27,6 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from aiohttp import web
-from PIL import Image, ImageOps
 
 from ..client import WeChatdError
 from ..emojis import convert_wechat_emojis
@@ -141,6 +140,12 @@ _MOMENTS_MEDIA_CACHE_MAX_ITEMS = 120
 _MOMENTS_MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES = 8 * 1024 * 1024
 _MOMENTS_MEDIA_CACHE_TTL = 1800.0
+_MOMENTS_AVATAR_CACHE_MAX_ITEMS = 200
+_MOMENTS_AVATAR_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_MOMENTS_COVER_CACHE_MAX_ITEMS = 32
+_MOMENTS_COVER_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_MOMENTS_OA_COVER_CACHE_MAX_ITEMS = 96
+_MOMENTS_OA_COVER_CACHE_MAX_BYTES = 8 * 1024 * 1024
 _MOMENTS_STREAM_CHUNK_BYTES = 64 * 1024
 _MOMENTS_MEDIA_KINDS_MAX = 2000
 _MOMENT_SHARE_DRAFT_TTL = 7200.0
@@ -446,6 +451,11 @@ def _prepare_moment_image_upload(raw_or_path: bytes | Path, filename: str) -> tu
     if raw[:2] == b"BM":
         return raw, f"{stem}.bmp", "image/bmp"
     try:
+        from PIL import Image, ImageOps
+
+        from ..mem import configure_pil_plugins
+
+        configure_pil_plugins()
         with Image.open(io.BytesIO(raw)) as im:
             im = ImageOps.exif_transpose(im)
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
@@ -619,10 +629,13 @@ class MomentsWebController:
         self._moments_share_draft_bytes = 0
 
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
+        self._avatar_cache_bytes = 0
         self._cover_cache: OrderedDict[str, tuple[bytes, str, str, float]] = OrderedDict()
+        self._cover_cache_bytes = 0
         self._oa_cover_urls: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._oa_cover_allowed: OrderedDict[str, set[str]] = OrderedDict()
         self._oa_cover_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
+        self._oa_cover_cache_bytes = 0
         self._upload_sem = asyncio.Semaphore(3)
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -2014,6 +2027,77 @@ class MomentsWebController:
                     with contextlib.suppress(Exception):
                         tmp_path.unlink(missing_ok=True)
 
+    def _store_avatar_cache(self, uid: str, raw: bytes, mime: str, *, expires_at: float) -> None:
+        if prev := self._avatar_cache.pop(uid, None):
+            self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(prev[0]))
+        if not raw or len(raw) > _MOMENTS_AVATAR_CACHE_MAX_BYTES:
+            return
+        self._avatar_cache[uid] = (raw, mime, expires_at)
+        self._avatar_cache_bytes += len(raw)
+        while (
+            len(self._avatar_cache) > _MOMENTS_AVATAR_CACHE_MAX_ITEMS
+            or self._avatar_cache_bytes > _MOMENTS_AVATAR_CACHE_MAX_BYTES
+        ):
+            _, evicted = self._avatar_cache.popitem(last=False)
+            self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(evicted[0]))
+
+    def _store_cover_cache(self, wxid: str, raw: bytes, mime: str, rev: str, *, expires_at: float) -> None:
+        if prev := self._cover_cache.pop(wxid, None):
+            self._cover_cache_bytes = max(0, self._cover_cache_bytes - len(prev[0]))
+        if not raw or len(raw) > _MOMENTS_COVER_CACHE_MAX_BYTES:
+            return
+        self._cover_cache[wxid] = (raw, mime, rev, expires_at)
+        self._cover_cache_bytes += len(raw)
+        while (
+            len(self._cover_cache) > _MOMENTS_COVER_CACHE_MAX_ITEMS
+            or self._cover_cache_bytes > _MOMENTS_COVER_CACHE_MAX_BYTES
+        ):
+            _, evicted = self._cover_cache.popitem(last=False)
+            self._cover_cache_bytes = max(0, self._cover_cache_bytes - len(evicted[0]))
+
+    def _store_oa_cover_cache(self, cid: str, raw: bytes, mime: str, *, expires_at: float) -> None:
+        if prev := self._oa_cover_cache.pop(cid, None):
+            self._oa_cover_cache_bytes = max(0, self._oa_cover_cache_bytes - len(prev[0]))
+        if not raw or len(raw) > _MOMENTS_OA_COVER_CACHE_MAX_BYTES:
+            return
+        self._oa_cover_cache[cid] = (raw, mime, expires_at)
+        self._oa_cover_cache_bytes += len(raw)
+        while (
+            len(self._oa_cover_cache) > _MOMENTS_OA_COVER_CACHE_MAX_ITEMS
+            or self._oa_cover_cache_bytes > _MOMENTS_OA_COVER_CACHE_MAX_BYTES
+        ):
+            _, evicted = self._oa_cover_cache.popitem(last=False)
+            self._oa_cover_cache_bytes = max(0, self._oa_cover_cache_bytes - len(evicted[0]))
+
+    def prune_expired_caches(self, *, now: float | None = None) -> int:
+        """Actively evict expired avatar/cover/media/draft entries so idle memory drops promptly."""
+        ts = time.monotonic() if now is None else float(now)
+        removed = 0
+        for uid, entry in list(self._avatar_cache.items()):
+            if ts >= entry[2]:
+                self._avatar_cache.pop(uid, None)
+                self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(entry[0]))
+                removed += 1
+        for wxid, entry in list(self._cover_cache.items()):
+            if ts >= entry[3]:
+                self._cover_cache.pop(wxid, None)
+                self._cover_cache_bytes = max(0, self._cover_cache_bytes - len(entry[0]))
+                removed += 1
+        for cid, entry in list(self._oa_cover_cache.items()):
+            if ts >= entry[2]:
+                self._oa_cover_cache.pop(cid, None)
+                self._oa_cover_cache_bytes = max(0, self._oa_cover_cache_bytes - len(entry[0]))
+                removed += 1
+        for key, entry in list(self._moments_media_cache.items()):
+            if ts >= entry[3]:
+                self._moments_media_cache.pop(key, None)
+                self._moments_media_cache_bytes = max(0, self._moments_media_cache_bytes - len(entry[0]))
+                removed += 1
+        prev_drafts = len(self._moments_share_drafts)
+        self._prune_share_drafts()
+        removed += max(0, prev_drafts - len(self._moments_share_drafts))
+        return removed
+
     async def _get_avatar_cached(self, uid: str) -> tuple[bytes, str] | None:
         now = time.monotonic()
         hit = self._avatar_cache.get(uid)
@@ -2024,9 +2108,7 @@ class MomentsWebController:
         if not raw:
             return None
         mime = _sniff_web_image_mime(raw)
-        self._avatar_cache[uid] = (raw, mime, now + 600.0)
-        while len(self._avatar_cache) > 200:
-            self._avatar_cache.popitem(last=False)
+        self._store_avatar_cache(uid, raw, mime, expires_at=now + 600.0)
         return raw, mime
 
     async def _get_cover_cached(self, wxid: str = "") -> tuple[bytes, str, str] | None:
@@ -2046,10 +2128,7 @@ class MomentsWebController:
                     if converted is not None:
                         raw, mime = converted
                 clean_mime = _sniff_web_image_mime(raw, mime)
-                self._cover_cache[wxid] = (raw, clean_mime, rev, now + 1800.0)
-                self._cover_cache.move_to_end(wxid)
-                while len(self._cover_cache) > 32:
-                    self._cover_cache.popitem(last=False)
+                self._store_cover_cache(wxid, raw, clean_mime, rev, expires_at=now + 1800.0)
                 return raw, clean_mime, rev
         return None
 
@@ -2145,9 +2224,7 @@ class MomentsWebController:
         if not raw:
             return web.Response(status=404, text="not found")
         mime = _sniff_web_image_mime(raw, ct or "image/jpeg")
-        self._oa_cover_cache[cid] = (raw, mime, now + 1800.0)
-        while len(self._oa_cover_cache) > 96:
-            self._oa_cover_cache.popitem(last=False)
+        self._store_oa_cover_cache(cid, raw, mime, expires_at=now + 1800.0)
         return _cached_binary_response(request, raw, mime, cache_control="private, max-age=1800")
 
     def _get_cached_media(self, key: tuple[str, int, str]) -> tuple[bytes, str, str] | None:
@@ -2175,6 +2252,8 @@ class MomentsWebController:
         ):
             _, evicted = self._moments_media_cache.popitem(last=False)
             self._moments_media_cache_bytes = max(0, self._moments_media_cache_bytes - len(evicted[0]))
+
+    _put_moments_media_cache = _put_cached_media
 
     async def _transcode_web_moment_media(self, raw: bytes, mime: str, variant: str) -> tuple[bytes, str]:
         if mime == "image/x-wxgf":

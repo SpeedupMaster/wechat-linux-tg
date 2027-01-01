@@ -332,6 +332,10 @@ class DBWatcher:
         await self.poll_once()
         self._watch_task = asyncio.create_task(self._watch_loop(), name="db-watcher-loop")
 
+    def shrink_memory(self) -> None:
+        """Release idle SQLite page cache memory in `events.db`."""
+        self._event_store.shrink_memory()
+
     async def stop(self) -> None:
         """Stop watcher loop, wait/cancel pending media tasks, and close event DB."""
         self._running = False

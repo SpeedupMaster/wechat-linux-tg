@@ -786,24 +786,26 @@ def reap_idle_wechat_appex_renderers(
     proc_root: Path = Path("/proc"),
     visible_window_pids: set[int] | None,
     visible_window_titles: Sequence[str] = (),
-    max_idle_renderers: int = 4,
-    max_idle_rss_mb: float = 512.0,
+    max_idle_renderers: int = 2,
+    max_idle_rss_mb: float = 180.0,
     min_age_sec: float = 60.0,
     force_reap_all: bool = False,
     include_browser: bool = False,
     kill_fn: Callable[[int, int], None] | None = None,
     clk_tck: int | None = None,
 ) -> list[int]:
-    """Reclaim leaked idle `WeChatAppEx.bin` renderer (and optionally browser) processes when no AppEx window is visible.
+    """Reclaim leaked idle `WeChatAppEx.bin` renderer (and optionally full browser/helper tree) when no AppEx window is visible.
 
     Safety invariants:
     - Fails safe (reaps nothing) if `visible_window_pids is None` (X11 probe failed), if ANY visible
       X11 window belongs to a `WeChatAppEx` process, or if any visible window title looks like Channels
       or a Mini-Program.
     - NEVER signals `wechat` main process, `wxocr`, `wxplayer`, or `wxutility`.
-    - When `include_browser=True` (used right after closing a Channels viewer window), cleanly resets
-      the idle `WeChatAppEx.bin` host process so WMPF's reusable X11 window never gets stuck after
-      `WM_DELETE_WINDOW`; `wechat` stays 100% online and spawns a fresh `WeChatAppEx.bin` on next click.
+    - When `include_browser=True`, accounts for the entire `WeChatAppEx` process tree (browser +
+      zygote/utility/gpu helpers + renderers) against `max_idle_rss_mb`, and (unless `force_reap_all`)
+      spares the whole tree if any AppEx process is younger than `min_age_sec` so newly opened windows
+      are never disrupted before mapping. `wechat` stays 100% online and spawns a fresh `WeChatAppEx.bin`
+      on next click.
     """
     if visible_window_pids is None:
         return []
@@ -834,8 +836,9 @@ def reap_idle_wechat_appex_renderers(
             eff_tck = 100
 
     appex_all_pids: set[int] = set()
-    browser_pids: list[int] = []
     # (pid, rss_mb, age_sec_or_None)
+    browser_procs: list[tuple[int, float, float | None]] = []
+    helper_procs: list[tuple[int, float, float | None]] = []
     renderers: list[tuple[int, float, float | None]] = []
     self_pid = os.getpid()
 
@@ -863,11 +866,6 @@ def reap_idle_wechat_appex_renderers(
         if comm.startswith(("chrome_crashpad", "crashpad_handl")) or "crashpad_handler" in cmd or "--type=crashpad-handler" in cmd:
             continue
         appex_all_pids.add(pid)
-        if "--type=" not in cmd:
-            browser_pids.append(pid)
-            continue
-        if "--type=renderer" not in cmd:
-            continue
 
         rss_mb = 0.0
         try:
@@ -887,16 +885,37 @@ def reap_idle_wechat_appex_renderers(
                     age_sec = max(0.0, uptime_sec - start_sec)
             except (OSError, ValueError):
                 pass
-        renderers.append((pid, rss_mb, age_sec))
 
-    if not renderers and not (include_browser and browser_pids):
+        if "--type=" not in cmd:
+            browser_procs.append((pid, rss_mb, age_sec))
+        elif "--type=renderer" in cmd:
+            renderers.append((pid, rss_mb, age_sec))
+        else:
+            helper_procs.append((pid, rss_mb, age_sec))
+
+    if not renderers and not (include_browser and (browser_procs or helper_procs)):
         return []
     if visible_window_pids & appex_all_pids:
         return []
 
-    total_rss_mb = sum(r[1] for r in renderers)
-    if not force_reap_all and len(renderers) <= max_idle_renderers and total_rss_mb < max_idle_rss_mb:
+    total_renderer_rss_mb = sum(r[1] for r in renderers)
+    total_tree_rss_mb = (
+        total_renderer_rss_mb
+        + sum(p[1] for p in browser_procs)
+        + sum(p[1] for p in helper_procs)
+    )
+    effective_rss_mb = total_tree_rss_mb if include_browser else total_renderer_rss_mb
+
+    if not force_reap_all and len(renderers) <= max_idle_renderers and effective_rss_mb < max_idle_rss_mb:
         return []
+
+    # When tearing down the browser/helper tree on periodic idle hygiene, spare the entire tree
+    # if ANY AppEx process just started (< min_age_sec) so a freshly clicked window is never killed
+    # before its X11 surface maps.
+    if include_browser and not force_reap_all and min_age_sec > 0.0:
+        for _pid, _rss, age_sec in (*browser_procs, *helper_procs, *renderers):
+            if age_sec is not None and age_sec < min_age_sec:
+                return []
 
     renderers.sort(key=lambda item: item[0])
     sig_fn = os.kill if kill_fn is None else kill_fn
@@ -911,18 +930,21 @@ def reap_idle_wechat_appex_renderers(
             continue
 
     if include_browser:
-        for bpid in sorted(browser_pids):
+        for pid, _rss_mb, age_sec in sorted((*helper_procs, *browser_procs), key=lambda item: item[0]):
+            if not force_reap_all and min_age_sec > 0.0 and age_sec is not None and age_sec < min_age_sec:
+                continue
             try:
-                sig_fn(bpid, signal.SIGTERM)
-                reaped.append(bpid)
+                sig_fn(pid, signal.SIGTERM)
+                reaped.append(pid)
             except OSError:
                 continue
 
     if reaped:
         logger.info(
-            "Reaped %d idle WeChatAppEx process(es) (total_renderer_rss=%.1fMB, force=%s, include_browser=%s, pids=%s)",
+            "Reaped %d idle WeChatAppEx process(es) (renderer_rss=%.1fMB, tree_rss=%.1fMB, force=%s, include_browser=%s, pids=%s)",
             len(reaped),
-            total_rss_mb,
+            total_renderer_rss_mb,
+            total_tree_rss_mb,
             force_reap_all,
             include_browser,
             reaped,
@@ -978,6 +1000,7 @@ class ProcessSupervisor:
         self._pulse_env: dict[str, str] | None = None
         self._xdg_runtime_dir: str | None = None
         self._pulse_server: str | None = None
+        self._novnc_server: Any = None
 
     def is_healthy(self) -> tuple[bool, list[str]]:
         """Report whether all active supervised daemons are running cleanly."""
@@ -1317,7 +1340,7 @@ class ProcessSupervisor:
 
     async def _supervise_support_daemons_once(self) -> None:
         now = time.monotonic()
-        for name in ("xvnc", "openbox", "websockify", "atspi", "pulseaudio"):
+        for name in ("xvnc", "openbox", "atspi", "pulseaudio"):
             proc = self._support_procs.get(name)
             if proc is None:
                 continue
@@ -1391,6 +1414,10 @@ class ProcessSupervisor:
                             reap_idle_wechat_appex_renderers,
                             visible_window_pids=vis_pids,
                             visible_window_titles=vis_titles,
+                            max_idle_renderers=2,
+                            max_idle_rss_mb=180.0,
+                            min_age_sec=90.0,
+                            include_browser=True,
                         )
 
             proc = self._wechat_proc
@@ -1480,7 +1507,22 @@ class ProcessSupervisor:
         await self._spawn_support("xvnc", build_xvnc_cmd(self.config), env=base_env)
         await self._wait_for_x11_ready()
         await self._spawn_support("openbox", ["openbox"], env=base_env)
-        await self._spawn_support("websockify", build_websockify_cmd(self.config), env=base_env)
+
+        if self.config.novnc_port > 0 and Path(self.config.novnc_web_dir).is_dir():
+            from wechat_box.novnc import NoVncServer
+
+            novnc = NoVncServer(
+                host=self.config.novnc_host,
+                port=self.config.novnc_port,
+                vnc_host="127.0.0.1",
+                vnc_port=self.config.vnc_port,
+                web_dir=self.config.novnc_web_dir,
+            )
+            try:
+                await novnc.start()
+                self._novnc_server = novnc
+            except Exception:
+                logger.exception("Failed to start built-in noVNC server on %s", self.vnc_listen)
 
         atspi_launcher = _find_atspi_launcher()
         if atspi_launcher:
@@ -1541,6 +1583,11 @@ class ProcessSupervisor:
         self._wechat_proc = None
         await self._cancel_wechat_stderr_task()
         self._support_procs.clear()
+
+        if self._novnc_server is not None:
+            novnc, self._novnc_server = self._novnc_server, None
+            with contextlib.suppress(Exception):
+                await novnc.stop()
 
         if self._tun_manager is not None:
             await self._tun_manager.stop()

@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from PIL import Image
 
 from .emojis import (
     WECHAT_EMOJI_MAP,
@@ -245,8 +244,11 @@ def format_link_card(
 
 
 def _convert_webp_to_jpeg(raw: bytes) -> bytes:
-    from PIL import ImageOps
+    from PIL import Image, ImageOps
 
+    from .mem import configure_pil_plugins
+
+    configure_pil_plugins()
     with Image.open(io.BytesIO(raw)) as img:
         out = io.BytesIO()
         ImageOps.exif_transpose(img).convert("RGB").save(out, format="JPEG", quality=90)
