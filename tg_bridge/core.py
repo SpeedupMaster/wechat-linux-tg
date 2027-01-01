@@ -227,6 +227,7 @@ class BridgeCore(
             ttl_sec=600.0,
         )
         self._avatar_hashes: BoundedLRUCache[int, str] = BoundedLRUCache(max_items=2000)
+        self._chat_invite_links: BoundedLRUCache[int, str] = BoundedLRUCache(max_items=512, ttl_sec=3600.0)
         self._route_locks: dict[str, asyncio.Lock] = {}
         self._route_lock_refs: dict[str, int] = {}
         self._group_create_lock = asyncio.Lock()

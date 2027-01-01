@@ -670,9 +670,13 @@ class DirectoryWebController:
                     status=500,
                     headers={"Cache-Control": "no-store"},
                 )
-            from ..formatting import format_telegram_jump_url
+            resolver = getattr(self.core, "resolve_chat_jump_url", None)
+            if callable(resolver):
+                chat_url = (await resolver(tg_chat, tg_topic, wx_thread=wx_id)) or ""
+            else:
+                from ..formatting import format_telegram_jump_url
 
-            chat_url = format_telegram_jump_url(tg_chat, tg_topic) or ""
+                chat_url = format_telegram_jump_url(tg_chat, tg_topic) or ""
             msg = "正在打开 Telegram 会话…" if chat_url else "已创建 Telegram 会话，请在聊天列表中打开"
             return web.json_response(
                 {"ticket": ticket, "ok": True, "chatUrl": chat_url, "message": msg},

@@ -400,7 +400,10 @@ class SnsManager:
         self._merge_table_interactions(sns_db, matched)
         next_cursor = str(matched[-1]["id"]) if (has_more and matched) else None
         items_out = matched if include_internal else [strip_internal_moment_fields(p) for p in matched]
-        return {"items": items_out, "next": next_cursor, "notice": ""}
+        notice = ""
+        if clean_author and not items_out and before_u64 is None and not pinned:
+            notice = "本地朋友圈缓存中暂无该好友的动态（零注入模式仅展示桌面端微信已同步到时间线的动态）"
+        return {"items": items_out, "next": next_cursor, "notice": notice}
 
     def get_moment_raw(self, moment_id: str) -> dict[str, Any] | None:
         """Fetch a single Moment post (preserving `_cdn` metadata for media decryption)."""

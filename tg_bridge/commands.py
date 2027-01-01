@@ -709,7 +709,11 @@ class CommandRouter:
         except Exception as exc:
             return f"❌ 创建/打开会话失败：<code>{escape_html(str(exc))}</code>", None
 
-        jump = format_telegram_jump_url(tg_chat, tg_topic)
+        resolver = getattr(self.core, "resolve_chat_jump_url", None)
+        if callable(resolver):
+            jump = await resolver(tg_chat, tg_topic, wx_thread=wxid)
+        else:
+            jump = format_telegram_jump_url(tg_chat, tg_topic)
         loc_desc = f"话题 <code>{tg_chat}:{tg_topic}</code>" if tg_topic > 0 else f"群组 <code>{tg_chat}</code>"
         text = (
             f"✅ <b>会话已就绪</b>：{escape_html(name)} (<code>{escape_html(wxid)}</code>)\n"

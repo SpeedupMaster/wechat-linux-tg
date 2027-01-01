@@ -707,7 +707,8 @@ async def test_contacts_and_directory_miniapp_end_to_end(tmp_path: Path) -> None
             assert c_alice["canEditRemark"] is False
             assert c_alice["canEditPrivacy"] is False
             assert c_alice["canEditChatSettings"] is False
-            assert "tgWebAppStartParam=m_" in c_alice["momentsPageUrl"]
+            assert c_alice["momentsUrl"] == ""
+            assert c_alice["momentsPageUrl"] == ""
 
             # 7a) When relay VoIP is disabled or not logged in, call button remains visible but disabled
             core.relay_enabled = False
@@ -730,7 +731,7 @@ async def test_contacts_and_directory_miniapp_end_to_end(tmp_path: Path) -> None
             assert c_norelay["callDisabledReason"] == "未登录辅助通话号"
             core.relay_ready = True
 
-            # 7b) Signed-URL browser flow (no initData, using HMAC sig) also succeeds including momentsPageUrl
+            # 7b) Signed-URL browser flow (no initData, using HMAC sig) also succeeds
             alice_signed_url = core.reader.build_contact_url("wxid_alice", signed=True)
             assert alice_signed_url is not None and "?sig=" in alice_signed_url
             alice_sig = alice_signed_url.split("?sig=", 1)[1]
@@ -738,7 +739,7 @@ async def test_contacts_and_directory_miniapp_end_to_end(tmp_path: Path) -> None
             assert r_alice_sig.status == 200
             asig_data = await r_alice_sig.json()
             assert asig_data["contact"]["displayName"] == "宝子"
-            assert "/moments/" in asig_data["contact"]["momentsPageUrl"] and "sig=" in asig_data["contact"]["momentsPageUrl"]
+            assert asig_data["contact"]["momentsPageUrl"] == ""
 
             # 8) Contact Profile -> WeCom contact (wm_chen@openim requires token entry via directory open_contact)
             r_wc_open = await cli.post(
@@ -838,4 +839,168 @@ async def test_telegram_commands_contacts_info_and_enriched_wx(tmp_path: Path) -
     assert any("startapp=m_" in u for u in btn_urls)
 
     await core.reader.stop()
+
+
+@pytest.mark.asyncio
+async def test_basic_group_open_chat_resolves_telegram_invite_jump_url(tmp_path: Path) -> None:
+    """Basic Groups (`-4...`) must resolve a cached `https://t.me/+...` invite link for Mini App & `/open` jumps."""
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from telethon.tl import functions, types
+
+    from tg_bridge.commands import CommandRouter
+    from tg_bridge.core import BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+
+    class _FakeUserClient:
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        async def __call__(self, req: Any) -> Any:
+            self.calls.append(req)
+            if isinstance(req, functions.messages.GetFullChatRequest):
+                if req.chat_id == 4123456789:
+                    return SimpleNamespace(
+                        full_chat=SimpleNamespace(
+                            exported_invite=SimpleNamespace(link="https://t.me/+existingBasicInvite", revoked=False)
+                        )
+                    )
+                if req.chat_id == 4987654321:
+                    return SimpleNamespace(
+                        full_chat=SimpleNamespace(
+                            exported_invite=SimpleNamespace(link="https://t.me/+revokedOld", revoked=True)
+                        )
+                    )
+            if isinstance(req, functions.messages.ExportChatInviteRequest):
+                assert isinstance(req.peer, types.InputPeerChat)
+                assert req.peer.chat_id == 4987654321
+                return SimpleNamespace(link="http://t.me/+freshExportedInvite")
+            raise AssertionError(f"Unexpected Telethon RPC: {req!r}")
+
+        async def get_input_entity(self, entity: Any) -> Any:
+            return entity
+
+    db_storage = tmp_path / "account" / "db_storage"
+    _build_v4_contact_db(db_storage)
+    pool = SQLCipherPool(db_storage)
+    watcher = DBWatcher(pool, event_db_path=tmp_path / "events.db", bootstrap_from_zero=True)
+    try:
+        wx_contacts = watcher.get_contacts()
+        wx_labels = watcher.get_contact_labels()
+    finally:
+        watcher._event_store.close()
+        pool.close()
+
+    wechat = _DummyWeChatClient(wx_contacts, wx_labels, [])
+    fake_user = _FakeUserClient()
+    fake_bot = _DummyBot()
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123456:TEST_BOT_TOKEN",
+        data_dir=tmp_path,
+        web_app_url="https://wx.example.com",
+        web_app_name="wxapp",
+    )
+    store = Store(tmp_path / "bridge_basic.db")
+    store.owner = 123456
+    store.set("self_wxid", "wxid_self")
+    store.link("wxid_alice", -4123456789, "宝子")
+    store.link("wxid_bob", -4987654321, "鲍勃")
+    store.link("wxid_vendor", -1001234567890, "业务-王经理")
+    store.map_message(-1001234567890, "bot", 77, "wxid_vendor", "wxm_1", "svr_1")
+
+    core = BridgeCore(cfg, store, wechat, fake_bot, user=fake_user, user_authorized=True)  # type: ignore[arg-type]
+    core._contacts = {c["wxid"]: dict(c) for c in wx_contacts}
+    core._bot_username_cache = "my_wx_bot"
+    init_data = _make_tg_init_data(cfg.tg_bot_token, user_id=123456)
+
+    try:
+        # 1) Direct unit check on BridgeCore.resolve_chat_jump_url
+        # 1a) Basic group with existing invite link -> cached on second call
+        u1 = await core.resolve_chat_jump_url(-4123456789, 0, wx_thread="wxid_alice")
+        assert u1 == "https://t.me/+existingBasicInvite"
+        calls_after_first = len(fake_user.calls)
+        u1_cached = await core.resolve_chat_jump_url(-4123456789, 0, wx_thread="wxid_alice")
+        assert u1_cached == "https://t.me/+existingBasicInvite"
+        assert len(fake_user.calls) == calls_after_first
+
+        # 1b) Basic group with revoked invite -> exports new link & normalizes http:// -> https://
+        u2 = await core.resolve_chat_jump_url(-4987654321, 0, wx_thread="wxid_bob")
+        assert u2 == "https://t.me/+freshExportedInvite"
+
+        # 1c) Supergroup uses latest msgmap message ID
+        u3 = await core.resolve_chat_jump_url(-1001234567890, 0, wx_thread="wxid_vendor")
+        assert u3 == "https://t.me/c/1234567890/77"
+
+        # 2) Contact Profile & Directory Mini App `open_chat` return the Basic Group invite URL
+        async with TestClient(TestServer(core.reader.app)) as cli:
+            r_ct = await cli.post(
+                "/contact/u_wxid_alice/data",
+                json={"action": "open_chat", "name": "宝子", "initData": init_data},
+            )
+            assert r_ct.status == 200
+            ct_json = await r_ct.json()
+            assert ct_json["chatUrl"] == "https://t.me/+existingBasicInvite"
+            assert "正在打开" in ct_json["message"]
+
+            r_dir = await cli.post(
+                "/directory/main/data",
+                json={"action": "open_chat", "wxId": "wxid_bob", "name": "鲍勃", "initData": init_data},
+            )
+            assert r_dir.status == 200
+            dir_json = await r_dir.json()
+            assert dir_json["chatUrl"] == "https://t.me/+freshExportedInvite"
+
+        # 3) `/open wxid_alice` attaches the direct jump URL button for Basic Groups
+        router = CommandRouter(core)
+        res_open = await router.handle_command(text="/open wxid_alice", chat_id=123456, sender_id=123456, is_private=True)
+        assert res_open is not None and "会话已就绪" in res_open
+        btn = fake_bot.sent[-1]["buttons"][0][0]
+        btn_url = str(
+            getattr(btn, "url", None)
+            or getattr(getattr(btn, "type", None), "url", None)
+            or getattr(getattr(btn, "button", None), "url", None)
+            or ""
+        )
+        assert btn_url == "https://t.me/+existingBasicInvite"
+
+        # 4) Migration invalidates cached invite link for the old Basic Group ID
+        core.handle_chat_migration(-4123456789, -100999888777)
+        assert core._chat_invite_links.get(-4123456789) is None
+    finally:
+        await core.reader.stop()
+        store.close()
+
+
+def test_friend_moments_album_empty_state_explains_local_cache_scope(tmp_path: Path) -> None:
+    """When a friend has 0 posts in local `SnsTimeLine`, `list_moments(author=...)` returns an informative notice."""
+    from wechat_box.sns.manager import SnsManager
+
+    db_storage = tmp_path / "account" / "db_storage"
+    sns_path = db_storage / "sns" / "sns.db"
+    sns_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(sns_path)
+    conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+    conn.execute(
+        "INSERT INTO SnsTimeLine VALUES (10001, 'wxid_other', '<TimelineObject><id>10001</id><username>wxid_other</username><createTime>1700000000</createTime><contentDesc>hello</contentDesc></TimelineObject>')"
+    )
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage)
+    sns = SnsManager(pool, self_wxid_fn=lambda: "wxid_self")
+    try:
+        page = sns.list_moments(author="wxid_dongying", limit=12)
+        assert page["items"] == []
+        assert "本地" in page["notice"] and "时间线" in page["notice"]
+
+        # Pinned-only sub-query should NOT emit the empty-album notice
+        pinned_page = sns.list_moments(author="wxid_dongying", pinned=True, limit=20)
+        assert pinned_page["items"] == []
+        assert pinned_page["notice"] == ""
+    finally:
+        pool.close()
+
 

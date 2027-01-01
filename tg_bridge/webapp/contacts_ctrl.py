@@ -24,7 +24,6 @@ from .auth import (
     make_stable_handoff_ticket,
     read_json_payload,
     render_miniapp_shell,
-    should_sign_inapp_nav,
     verify_contact_sig,
     verify_handoff_ticket,
     verify_init_data,
@@ -303,23 +302,6 @@ class ContactsWebController:
             embedded=request.query.get("embedded") == "1",
         )
 
-    def _build_moments_urls(self, wx_id: str, *, signed: bool = False) -> tuple[str, str]:
-        reader = getattr(self.core, "reader", None)
-        if reader is None or not getattr(reader, "enabled", False) or getattr(reader, "moments", None) is None:
-            return "", ""
-        bot_uname = self._cached_bot_username()
-        url = reader.build_moments_url(author=wx_id, bot_username=bot_uname, signed=signed) or ""
-        if not url:
-            return "", ""
-        if "?startapp=" in url:
-            start_param = url.split("?startapp=", 1)[1]
-            return url, f"{self.prefix}/?tgWebAppStartParam={start_param}&back=1"
-        if self.public_url and url.startswith(self.public_url):
-            rel = url[len(self.public_url) :]
-            sep = "&" if "?" in rel else "?"
-            return url, f"{self.prefix}{rel}{sep}back=1"
-        return url, ""
-
     async def _load_contact_and_labels(
         self,
         wx_id: str,
@@ -353,8 +335,6 @@ class ContactsWebController:
         ticket: str,
         contact: dict[str, Any] | None,
         all_labels: list[dict[str, Any]],
-        *,
-        signed: bool = False,
     ) -> dict[str, Any]:
         c = contact or {"wxid": wx_id}
         nickname = str(c.get("nickname") or "").strip()
@@ -405,10 +385,10 @@ class ContactsWebController:
                     "hideTheirPosts": bool(raw_priv.get("hideTheirPosts")),
                 }
 
+        # Zero-injection Linux WeChat cannot pull per-friend Moments albums/covers on demand;
+        # omit the Moments button from the Contact Profile page.
         moments_url = ""
         moments_page_url = ""
-        if relation != "non_contact" and not is_oa and wx_id not in _SYSTEM_IDS:
-            moments_url, moments_page_url = self._build_moments_urls(wx_id, signed=signed)
 
         can_message = bool(relation != "non_contact" and not is_self)
         relay_enabled = bool(getattr(self.core, "relay_enabled", True))
@@ -515,13 +495,12 @@ class ContactsWebController:
         assert resolved is not None
         wx_id, _ = resolved
         ticket = make_stable_handoff_ticket(f"c:{eid}", self._bot_token, ticket_in)
-        use_signed = should_sign_inapp_nav(init_data, sig_in, self._bot_token)
         action = str(payload.get("action") or "get").strip()
 
         if action == "get":
             force = bool(payload.get("refresh"))
             contact, all_labels = await self._load_contact_and_labels(wx_id, force_refresh=force)
-            state = self._build_contact_state(wx_id, eid, ticket, contact, all_labels, signed=use_signed)
+            state = self._build_contact_state(wx_id, eid, ticket, contact, all_labels)
             res: dict[str, Any] = {"ticket": ticket, **state}
             if force:
                 res["notice"] = "已刷新本地微信资料"
@@ -544,9 +523,13 @@ class ContactsWebController:
                     status=500,
                     headers={"Cache-Control": "no-store"},
                 )
-            from ..formatting import format_telegram_jump_url
+            resolver = getattr(self.core, "resolve_chat_jump_url", None)
+            if callable(resolver):
+                chat_url = (await resolver(tg_chat, tg_topic, wx_thread=wx_id)) or ""
+            else:
+                from ..formatting import format_telegram_jump_url
 
-            chat_url = format_telegram_jump_url(tg_chat, tg_topic) or ""
+                chat_url = format_telegram_jump_url(tg_chat, tg_topic) or ""
             msg = "正在打开 Telegram 会话…" if chat_url else "已创建 Telegram 会话，请在聊天列表中打开"
             return web.json_response(
                 {"ticket": ticket, "ok": True, "chatUrl": chat_url, "message": msg},

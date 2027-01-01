@@ -792,6 +792,21 @@ class Store:
         hit = self.tg_msgs_for_wx(wx_thread, wx_msg, wx_server, side=side, tg_chat=tg_chat)
         return (hit[0], hit[1][0]) if hit else None
 
+    def latest_tg_msg(self, tg_chat: int, wx_thread: str | None = None) -> int | None:
+        """Return the highest Telegram message ID recorded for `(tg_chat[, wx_thread])`, or None."""
+        if wx_thread:
+            row = self.db.execute(
+                "SELECT MAX(tg_msg) FROM msgmap WHERE tg_chat=? AND wx_thread=?",
+                (int(tg_chat), wx_thread),
+            ).fetchone()
+        else:
+            row = self.db.execute(
+                "SELECT MAX(tg_msg) FROM msgmap WHERE tg_chat=?",
+                (int(tg_chat),),
+            ).fetchone()
+        val = row[0] if row else None
+        return int(val) if val is not None and int(val) > 0 else None
+
     def find_tg_msgs_by_wx_server(self, wx_server: str | None, *, limit: int = 8) -> list[tuple[int, str, int]]:
         """Find `(tg_chat, side, tg_msg)` mappings matching a WeChat `svr_id` across `msgmap` and `tg_fwd_index`."""
         norm = self._norm_id(wx_server)

@@ -9,7 +9,14 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from telethon import utils as tl_utils
-from telethon.errors import ChatNotModifiedError, FloodWaitError
+from telethon.errors import (
+    ChannelPrivateError,
+    ChatAdminRequiredError,
+    ChatIdInvalidError,
+    ChatNotModifiedError,
+    ChatWriteForbiddenError,
+    FloodWaitError,
+)
 from telethon.tl import functions, types
 
 from .media import normalize_avatar_jpeg
@@ -188,6 +195,9 @@ class RoutingMixin:
         if old_av_hash is not None:
             self._avatar_hashes[new_chat] = old_av_hash
 
+        if hasattr(self, "_chat_invite_links"):
+            self._chat_invite_links.pop(old_chat, None)
+
         pending_edit = self._pending_self_title_edits.pop((old_chat, 0), None)
         if pending_edit is not None:
             self._pending_self_title_edits[(new_chat, 0)] = pending_edit
@@ -245,6 +255,115 @@ class RoutingMixin:
             return chat_id, 0
         existing = self.store.topic_for_thread(thread_id)
         return existing
+
+    @staticmethod
+    def _normalize_tg_invite_link(raw: Any) -> str:
+        if not isinstance(raw, str):
+            return ""
+        cand = raw.strip()
+        if cand.startswith("http://t.me/"):
+            return "https://" + cand[len("http://") :]
+        if cand.startswith("https://t.me/"):
+            return cand
+        return ""
+
+    async def _chat_invite_link(self, chat_id: int) -> str | None:
+        """Fetch and cache the primary `https://t.me/+...` invite link for a private Telegram group."""
+        cid = int(chat_id)
+        if cid >= 0:
+            return None
+        cache = getattr(self, "_chat_invite_links", None)
+        if cache is not None:
+            cached = cache.get(cid)
+            if cached:
+                return cached
+
+        clients: list[Any] = []
+        if self.user is not None and getattr(self, "user_ready", True):
+            clients.append(self.user)
+        if self.bot is not None and callable(self.bot):
+            clients.append(self.bot)
+        if not clients:
+            return None
+
+        is_super = cid < -1000000000000
+        bare_id = tl_utils.resolve_id(cid)[0]
+        link = ""
+        for client in clients:
+            try:
+                if is_super:
+                    peer = await client.get_input_entity(cid)
+                    full = await client(functions.channels.GetFullChannelRequest(channel=peer))
+                else:
+                    full = await client(functions.messages.GetFullChatRequest(chat_id=bare_id))
+                inv = getattr(getattr(full, "full_chat", None), "exported_invite", None)
+                if inv is not None and not getattr(inv, "revoked", False):
+                    link = self._normalize_tg_invite_link(getattr(inv, "link", None))
+            except (
+                ChatAdminRequiredError,
+                ChatWriteForbiddenError,
+                ChatIdInvalidError,
+                ChannelPrivateError,
+            ):
+                continue
+            except Exception as exc:
+                log.debug("Could not inspect existing invite link for chat %s: %s", cid, exc)
+
+            if not link:
+                try:
+                    peer = (
+                        await client.get_input_entity(cid)
+                        if is_super
+                        else types.InputPeerChat(chat_id=bare_id)
+                    )
+                    inv = await client(functions.messages.ExportChatInviteRequest(peer=peer))
+                    link = self._normalize_tg_invite_link(getattr(inv, "link", None))
+                except (
+                    ChatAdminRequiredError,
+                    ChatWriteForbiddenError,
+                    ChatIdInvalidError,
+                    ChannelPrivateError,
+                ):
+                    continue
+                except Exception as exc:
+                    log.debug("Could not export invite link for chat %s: %s", cid, exc)
+
+            if link:
+                break
+
+        if not link:
+            return None
+        if cache is not None:
+            cache.set(cid, link, ttl_sec=3600.0)
+        return link
+
+    async def resolve_chat_jump_url(
+        self,
+        tg_chat: int,
+        tg_topic: int = 0,
+        *,
+        wx_thread: str = "",
+    ) -> str | None:
+        """Build a direct Telegram jump URL for both Supergroups/Topics (`t.me/c/...`) and Basic Groups (`t.me/+...`)."""
+        from .formatting import format_telegram_jump_url
+
+        cid = int(tg_chat)
+        topic = int(tg_topic or 0)
+        if cid < -1000000000000:
+            latest_fn = getattr(self.store, "latest_tg_msg", None)
+            if topic > 0:
+                last_msg = latest_fn(cid, wx_thread or None) if callable(latest_fn) else None
+                msg_id = last_msg if (last_msg is not None and last_msg > topic) else 0
+                return format_telegram_jump_url(cid, topic, msg_id)
+            last_msg = latest_fn(cid, wx_thread or None) if callable(latest_fn) else None
+            if last_msg is not None and last_msg > 0:
+                return format_telegram_jump_url(cid, 0, last_msg)
+            if inv := await self._chat_invite_link(cid):
+                return inv
+            return format_telegram_jump_url(cid, 0, 1)
+        if cid < 0:
+            return await self._chat_invite_link(cid)
+        return None
 
     async def resolve_target(
         self,
