@@ -3,6 +3,17 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2027-01-01
+
+### Added
+- **Moments Interactions (Like / Unlike & Top-Level Comments)**: Enabled liking, unliking, and posting top-level comments on Moments directly from the Telegram Mini App via zero-injection AT-SPI2 post disambiguation + Pillow pixel verification (two-dot `..` pill, green focus border, and enabled `#07C160` Send button safety gate) with `sns.db` closed-loop confirmation, idempotency deduplication, and EN/ZH UI support (`POST/DELETE /v1/moments/{id}/like`, `POST /v1/moments/{id}/comments`).
+- **Persistent Mini App Reply Keyboard**: Added `/menu` (`/keyboard`) persistent quick-launch reply keyboard for Moments and Contacts Mini Apps in Bot private chat, and aligned `/contacts` button sizing.
+- **On-Demand Standalone Group Binding**: Added `/togroup` and `/totopic` commands to flexibly switch or bind WeChat sessions between Forum Topics and standalone Telegram groups.
+- **Builtin System Session Avatars**: Added supersampled fallback icons for WeChat system sessions (`notifymessage`, `filehelper`, `weixin`, `brandsessionholder`, `brandservicesessionholder`, `fmessage`, `newsapp`, `mphelper`, `qqmail`, `medianote`) when no DB avatar exists.
+
+### Fixed
+- **Lazy Pillow Loading**: Deferred `PIL` imports inside `tg_bridge.system_avatars` so startup memory stays lean and `test_tg_bridge_media_modules_keep_pillow_lazy_and_core_trims_plugins` passes cleanly.
+
 ## [1.0.0] - 2027-01-01
 
 First official stable release of **wechat-linux-tg** (zero-injection official Linux WeChat 4.x ↔ Telegram MTProto bidirectional bridge).
