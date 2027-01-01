@@ -1077,6 +1077,7 @@ def format_xhs_caption(
     has_explicit_title: bool = False,
     description: str = "",
     orig_url: str = "",
+    reader_url: str = "",
     is_album: bool = False,
     sent_images: int = 0,
     total_images: int = 0,
@@ -1107,7 +1108,15 @@ def format_xhs_caption(
     remaining = max(0, int(total_images) - int(sent_images)) if (total_images > 0 and sent_images > 0) else 0
     footer = ""
     if remaining > 0:
-        if orig_url:
+        if reader_url and orig_url:
+            footer = (
+                f'<i>共 {total_images} 张，剩余 {remaining} 张请点 '
+                f'<a href="{escape_html(reader_url)}">查看全部</a> 或 '
+                f'<a href="{escape_html(orig_url)}">原链接</a></i>'
+            )
+        elif reader_url:
+            footer = f'<i>共 {total_images} 张，剩余 {remaining} 张请点 <a href="{escape_html(reader_url)}">查看全部</a></i>'
+        elif orig_url:
             footer = f'<i>共 {total_images} 张，剩余 {remaining} 张请点 <a href="{escape_html(orig_url)}">原链接</a> 查看</i>'
         else:
             footer = f"<i>共 {total_images} 张，剩余 {remaining} 张请点原链接查看</i>"

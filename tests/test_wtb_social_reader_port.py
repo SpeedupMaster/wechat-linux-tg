@@ -153,6 +153,9 @@ def test_xhs_parse_note_media_v2_and_caption_formatting() -> None:
     )
     assert page.count(nonce) == 1
     assert "wx-lightbox" in page
+    assert "lbThumbs" in page
+    assert "lbZoom" in page
+    assert "wx-gallery" in page
 
     cap_15 = format_xhs_caption(
         account="小王",
@@ -166,6 +169,37 @@ def test_xhs_parse_note_media_v2_and_caption_formatting() -> None:
     )
     assert "📕 <b>小红书 · 小王</b>" in cap_15
     assert "共 15 张，剩余 5 张请点" in cap_15
+
+    mini_url = "https://t.me/wxbridge_test_bot/wxreader?startapp=r_abc123"
+    cap_15_mini = format_xhs_caption(
+        account="小王",
+        title="周末探店",
+        has_explicit_title=True,
+        description="人均50",
+        orig_url=NOTE_URL,
+        reader_url=mini_url,
+        is_album=True,
+        sent_images=10,
+        total_images=15,
+    )
+    assert "共 15 张，剩余 5 张请点" in cap_15_mini
+    assert f'<a href="{mini_url}">查看全部</a>' in cap_15_mini
+    assert '">原链接</a>' in cap_15_mini
+
+    cap_8_mini = format_xhs_caption(
+        account="小王",
+        title="周末探店",
+        has_explicit_title=True,
+        description="人均50",
+        orig_url=NOTE_URL,
+        reader_url=mini_url,
+        is_album=True,
+        sent_images=8,
+        total_images=8,
+    )
+    assert "查看全部" not in cap_8_mini
+    assert mini_url not in cap_8_mini
+    assert "🔗 原链接" in cap_8_mini
 
 
 @pytest.mark.asyncio
@@ -472,6 +506,244 @@ async def test_bridge_direct_xhs_video_single_photo_15_photo_album_and_card_fall
         sent_blk = bot.sent_files[-1]
         assert sent_blk["file"].name == "link_card.png"
         assert sent_blk["buttons"][0][0].text == "📕 打开小红书"
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_direct_xhs_omits_mini_app_button_when_reader_enabled(tmp_path: Path) -> None:
+    """With Mini App reader enabled:
+    - Direct XHS media delivery shows only `🔗 原链接` (no Mini App button).
+    - Fallback link card when note page succeeded & is cached (e.g. oversize video) keeps Mini App + `🔗 原链接`.
+    - Fallback link card when note page itself failed/blocked shows only `🔗 原链接`.
+    """
+    from tg_bridge import article as articles
+    from tg_bridge import xhs
+
+    mp4 = b"\x00\x00\x00\x18ftypmp42XHS_VIDEO_PAYLOAD"
+    pic_png = _make_png(120, 120, (255, 36, 66))
+
+    store = Store(tmp_path / "xhs_direct_miniapp.db")
+    store.owner = 42
+    store.link("wxid_alice", -1009981, "Alice")
+
+    cfg = _make_config(tmp_path)
+    cfg.render_image_cards = True
+    cfg.web_app_url = "https://reader.example.com"
+    cfg.web_app_name = "wxreader"
+    bot = FakeBot()
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(404)),
+    )
+    core = BridgeCore(cfg, store, wechat, bot, FakeUser())
+
+    def _btn_text_and_url(btn: Any) -> tuple[str, str]:
+        txt = str(getattr(btn, "text", "") or getattr(getattr(btn, "button", None), "text", "") or "")
+        url = str(
+            getattr(btn, "url", None)
+            or getattr(getattr(btn, "button", None), "url", None)
+            or getattr(getattr(btn, "type", None), "url", "")
+            or ""
+        )
+        return txt, url
+
+    try:
+        # 1) Direct XHS video -> only `🔗 原链接` button pointing to original URL
+        vid_art = xhs.parse_note(_xhs_html(VIDEO_NOTE), NOTE_URL)
+        with (
+            patch.object(articles, "fetch_article", new=AsyncMock(return_value=vid_art)),
+            patch.object(
+                xhs,
+                "download_video",
+                new=AsyncMock(return_value=xhs.XhsMedia(mp4, "video/mp4", "xhs-video.mp4")),
+            ),
+            patch.object(xhs, "download_image", new=AsyncMock(return_value=None)),
+        ):
+            await core.handle_event(
+                {
+                    "id": 11,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_ma_vid",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998101",
+                        "msg_type": "link",
+                        "link": {"title": "视频", "description": "摘要", "url": NOTE_URL},
+                    },
+                }
+            )
+        sent_vid = bot.sent_files[-1]
+        assert sent_vid["file"].name == "xhs-video.mp4"
+        assert len(sent_vid["buttons"]) == 1
+        assert len(sent_vid["buttons"][0]) == 1
+        assert _btn_text_and_url(sent_vid["buttons"][0][0]) == ("🔗 原链接", NOTE_URL)
+
+        # 2) Direct XHS single photo -> only `🔗 原链接` button pointing to original URL
+        one_note = {**IMAGE_NOTE, "imageList": [{"fileId": "1040g00one", "width": 1080, "height": 1440}]}
+        one_art = xhs.parse_note(_xhs_html(one_note), SHARE_URL)
+        with (
+            patch.object(articles, "fetch_article", new=AsyncMock(return_value=one_art)),
+            patch.object(
+                xhs,
+                "download_images",
+                new=AsyncMock(return_value=[xhs.XhsMedia(pic_png, "image/png", "xhs-1.png")]),
+            ),
+        ):
+            await core.handle_event(
+                {
+                    "id": 12,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_ma_one",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998102",
+                        "msg_type": "text",
+                        "text": f"87 小王发布了一篇小红书笔记，快来看吧！ 😆 abcd1234 😆 {SHARE_URL}，复制本条信息，打开小红书查看！",
+                    },
+                }
+            )
+        sent_one = bot.sent_files[-1]
+        assert sent_one["file"].name == "xhs-1.png"
+        assert len(sent_one["buttons"]) == 1
+        assert len(sent_one["buttons"][0]) == 1
+        assert _btn_text_and_url(sent_one["buttons"][0][0]) == ("🔗 原链接", SHARE_URL)
+
+        # 3) Fallback link card when page succeeded & cached, but video download failed/oversize -> keeps Mini App + original link
+        oversize_url = "https://www.xiaohongshu.com/explore/66112233445566778899aaef?xsec_token=T"
+        oversize_note = {**VIDEO_NOTE, "noteId": "66112233445566778899aaef"}
+        oversize_art = xhs.parse_note(_xhs_html(oversize_note), oversize_url)
+        with (
+            patch.object(articles, "fetch_article", new=AsyncMock(return_value=oversize_art)),
+            patch.object(xhs, "download_video", new=AsyncMock(return_value=None)),
+        ):
+            await core.handle_event(
+                {
+                    "id": 13,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_ma_oversize",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998103",
+                        "msg_type": "link",
+                        "link": {"title": "超大视频笔记", "description": "摘要", "url": oversize_url},
+                    },
+                }
+            )
+        sent_ovr = bot.sent_files[-1]
+        assert sent_ovr["file"].name == "link_card.png"
+        assert len(sent_ovr["buttons"]) == 1
+        assert len(sent_ovr["buttons"][0]) == 2
+        b0_txt, b0_url = _btn_text_and_url(sent_ovr["buttons"][0][0])
+        b1_txt, b1_url = _btn_text_and_url(sent_ovr["buttons"][0][1])
+        assert (b0_txt, b1_txt) == ("📕 打开小红书", "🔗 原链接")
+        assert b0_url.startswith("https://t.me/wxbridge_test_bot/wxreader?startapp=r_")
+        assert b1_url == oversize_url
+
+        # 4) Fallback link card when page fetch itself failed/blocked -> only `🔗 原链接` (no Mini App button)
+        blocked_url = "https://www.xiaohongshu.com/explore/66112233445566778899aaee?xsec_token=T"
+        with (
+            patch.object(
+                articles,
+                "fetch_article",
+                side_effect=articles.ArticleError("blocked", code="xhs_blocked", fallback_original=True),
+            ),
+            patch.object(core.social, "enrich_link", new=AsyncMock(return_value=None)),
+        ):
+            await core.handle_event(
+                {
+                    "id": 14,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_ma_blk",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998104",
+                        "msg_type": "link",
+                        "link": {"title": "被拦截笔记", "description": "摘要", "url": blocked_url},
+                    },
+                }
+            )
+        sent_blk = bot.sent_files[-1]
+        assert sent_blk["file"].name == "link_card.png"
+        assert len(sent_blk["buttons"]) == 1
+        assert len(sent_blk["buttons"][0]) == 1
+        assert _btn_text_and_url(sent_blk["buttons"][0][0]) == ("🔗 原链接", blocked_url)
+
+        # 5) 3-photo XHS album with reader enabled -> caption has only `🔗 原链接`, NO Mini App link
+        three_url = "https://www.xiaohongshu.com/explore/66112233445566778899aaf0?xsec_token=T"
+        three_note = {
+            **IMAGE_NOTE,
+            "noteId": "66112233445566778899aaf0",
+            "imageList": [{"fileId": f"1040g00three{i:02d}", "width": 1080, "height": 1440} for i in range(3)],
+        }
+        three_art = xhs.parse_note(_xhs_html(three_note), three_url)
+        with (
+            patch.object(articles, "fetch_article", new=AsyncMock(return_value=three_art)),
+            patch.object(
+                xhs,
+                "download_images",
+                new=AsyncMock(return_value=[xhs.XhsMedia(pic_png, "image/png", f"xhs-{i + 1}.png") for i in range(3)]),
+            ),
+        ):
+            await core.handle_event(
+                {
+                    "id": 15,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_ma_3img",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998105",
+                        "msg_type": "link",
+                        "link": {"title": "三图笔记", "description": "摘要", "url": three_url},
+                    },
+                }
+            )
+        sent_three = bot.sent_files[-1]
+        assert isinstance(sent_three["file"], list) and len(sent_three["file"]) == 3
+        cap_three = sent_three.get("caption") or ""
+        assert "🔗 原链接" in cap_three
+        assert "t.me/wxbridge_test_bot/wxreader" not in cap_three
+        assert "查看全部" not in cap_three
+
+        # 6) 15-photo XHS album with reader enabled -> 10-photo album + caption with Mini App `查看全部` & `原链接`
+        fifteen_url = "https://www.xiaohongshu.com/explore/66112233445566778899aaf1?xsec_token=T"
+        fifteen_note = {
+            **IMAGE_NOTE,
+            "noteId": "66112233445566778899aaf1",
+            "imageList": [{"fileId": f"1040g00fifteen{i:02d}", "width": 1080, "height": 1440} for i in range(15)],
+        }
+        fifteen_art = xhs.parse_note(_xhs_html(fifteen_note), fifteen_url)
+        with (
+            patch.object(articles, "fetch_article", new=AsyncMock(return_value=fifteen_art)),
+            patch.object(
+                xhs,
+                "download_images",
+                new=AsyncMock(return_value=[xhs.XhsMedia(pic_png, "image/png", f"xhs-{i + 1}.png") for i in range(10)]),
+            ),
+        ):
+            await core.handle_event(
+                {
+                    "id": 16,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_ma_15img",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998106",
+                        "msg_type": "link",
+                        "link": {"title": "十五图笔记", "description": "摘要", "url": fifteen_url},
+                    },
+                }
+            )
+        sent_fifteen = bot.sent_files[-1]
+        assert isinstance(sent_fifteen["file"], list) and len(sent_fifteen["file"]) == 10
+        cap_fifteen = sent_fifteen.get("caption") or ""
+        assert "共 15 张，剩余 5 张请点" in cap_fifteen
+        assert "https://t.me/wxbridge_test_bot/wxreader?startapp=r_" in cap_fifteen
+        assert ">查看全部</a>" in cap_fifteen
+        assert ">原链接</a>" in cap_fifteen
     finally:
         await core.stop()
         await wechat.close()

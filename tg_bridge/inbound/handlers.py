@@ -1846,7 +1846,6 @@ class InboundHandlersMixin:
         short_hdr = format_sender_header(
             sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me
         ).rstrip("\n") or None
-        bot_uname = await self._get_bot_username() if self.reader.enabled else ""
 
         # Direct native Xiaohongshu video or 1..10 photo album delivery (gracefully falls back to link card on error)
         if self.config.xhs_media_inline and raw_url and _xhs_mod.is_note_url(raw_url):
@@ -1867,14 +1866,7 @@ class InboundHandlersMixin:
                     if p
                 ]
                 pre_prefix = ("\n".join(pre_parts) + "\n") if pre_parts else ""
-                xhs_btn_row: list[Any] = []
-                if self.reader.enabled and xhs_orig:
-                    r_url = self.reader.build_article_url(xhs_orig, bot_username=bot_uname, prefetch=False)
-                    if r_url:
-                        xhs_btn_row.append(Button.url("📕 打开小红书", r_url))
-                if xhs_orig:
-                    xhs_btn_row.append(Button.url("🔗 原链接", xhs_orig))
-                xhs_buttons = [xhs_btn_row] if xhs_btn_row else None
+                xhs_buttons = [[Button.url("🔗 原链接", xhs_orig)]] if xhs_orig else None
 
                 try:
                     if xhs_direct["kind"] == "video":
@@ -1965,15 +1957,29 @@ class InboundHandlersMixin:
                     elif xhs_direct["kind"] == "images":
                         xhs_imgs: list[_xhs_mod.XhsMedia] = xhs_direct["images"]
                         is_album = len(xhs_imgs) >= 2
+                        xhs_total_imgs = len(xhs_art.image_urls)
+                        xhs_reader_url = ""
+                        if xhs_total_imgs > len(xhs_imgs) and self.reader.enabled:
+                            xhs_bot_uname = await self._get_bot_username()
+                            xhs_reader_target = xhs_orig or xhs_art.url or raw_url
+                            xhs_reader_url = (
+                                self.reader.build_article_url(
+                                    xhs_reader_target,
+                                    bot_username=xhs_bot_uname,
+                                    prefetch=False,
+                                )
+                                or ""
+                            )
                         i_cap = pre_prefix + format_xhs_caption(
                             account=xhs_art.account,
                             title=xhs_art.title,
                             has_explicit_title=xhs_art.has_explicit_title,
                             description=xhs_art.description,
                             orig_url=xhs_orig,
+                            reader_url=xhs_reader_url,
                             is_album=is_album,
                             sent_images=len(xhs_imgs),
-                            total_images=len(xhs_art.image_urls),
+                            total_images=xhs_total_imgs,
                         )
                         i_kw = dict(send_kw)
                         if not is_album and xhs_buttons:
@@ -2067,6 +2073,7 @@ class InboundHandlersMixin:
         if user_note.strip():
             rendered = f"{rendered}\n💬 {escape_html(convert_wechat_emojis(user_note.strip()))}"
 
+        bot_uname = await self._get_bot_username() if self.reader.enabled else ""
         wrap_url = (
             (lambda u: self.reader.build_article_url(u, bot_username=bot_uname))
             if self.reader.enabled
@@ -2084,20 +2091,43 @@ class InboundHandlersMixin:
         if extra_html:
             rendered = f"{rendered}\n{extra_html}"
 
+        is_xhs_note = bool(
+            (raw_url and _xhs_mod.is_note_url(raw_url))
+            or (effective_url and _xhs_mod.is_note_url(effective_url))
+        )
+        xhs_has_cached_content = False
+        if is_xhs_note:
+            if cached and str(cached.get("content") or "").strip():
+                xhs_has_cached_content = True
+            else:
+                for cand_url in (raw_url, url, effective_url):
+                    if not cand_url:
+                        continue
+                    try:
+                        cand_norm = _xhs_mod.normalize_url(cand_url)
+                    except ValueError:
+                        continue
+                    if isinstance(self.reader.article_cache.get(cand_norm), _articles_mod.Article):
+                        xhs_has_cached_content = True
+                        break
+
         lead_buttons: list[list[Any]] | None = None
         if effective_url:
             if self.reader.enabled:
-                reader_target = raw_url if (is_raw_wx_oa and raw_url) else effective_url
-                reader_url = self.reader.build_article_url(reader_target, bot_username=bot_uname)
-                if reader_url:
-                    lead_buttons = [
-                        [
-                            Button.url(src_info.button_label, reader_url),
-                            Button.url("🔗 原链接", reader_target if is_raw_wx_oa else effective_url),
-                        ]
-                    ]
+                if is_xhs_note and not xhs_has_cached_content:
+                    lead_buttons = [[Button.url("🔗 原链接", effective_url)]]
                 else:
-                    lead_buttons = [[Button.url(src_info.button_label, effective_url)]]
+                    reader_target = raw_url if (is_raw_wx_oa and raw_url) else effective_url
+                    reader_url = self.reader.build_article_url(reader_target, bot_username=bot_uname)
+                    if reader_url:
+                        lead_buttons = [
+                            [
+                                Button.url(src_info.button_label, reader_url),
+                                Button.url("🔗 原链接", reader_target if is_raw_wx_oa else effective_url),
+                            ]
+                        ]
+                    else:
+                        lead_buttons = [[Button.url(src_info.button_label, effective_url)]]
             elif btn_label and btn_url:
                 lead_buttons = [[Button.url(btn_label, btn_url)]]
         if lead_buttons:
