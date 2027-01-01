@@ -1731,6 +1731,49 @@ class MessageInspector:
             timeout=timeout,
         )
 
+    async def wait_for_moment_like_state(
+        self,
+        moment_id: str,
+        *,
+        expected_liked: bool,
+        timeout: float = 8.0,
+    ) -> dict[str, Any] | None:
+        def _probe() -> dict[str, Any] | None:
+            post = self._w.sns.get_moment(moment_id)
+            if isinstance(post, dict) and bool(post.get("likedByMe")) == expected_liked:
+                return post
+            return None
+
+        return await self.poll_until(_probe, timeout=timeout)
+
+    async def wait_for_moment_comment(
+        self,
+        moment_id: str,
+        *,
+        expected_text: str,
+        before_self_count: int = 0,
+        timeout: float = 8.0,
+    ) -> dict[str, Any] | None:
+        want = " ".join((expected_text or "").split()).strip()
+        me = (self._w.self_wxid or "").strip()
+
+        def _probe() -> dict[str, Any] | None:
+            post = self._w.sns.get_moment(moment_id)
+            if not isinstance(post, dict):
+                return None
+            comments = [c for c in (post.get("comments") or []) if isinstance(c, dict)]
+            matching = [
+                c
+                for c in comments
+                if (not me or str(c.get("user") or "").strip() == me)
+                and " ".join(str(c.get("text") or "").split()).strip() == want
+            ]
+            if len(matching) > before_self_count:
+                return post
+            return None
+
+        return await self.poll_until(_probe, timeout=timeout)
+
     async def wait_for_media_landing(
         self,
         thread_id: str,

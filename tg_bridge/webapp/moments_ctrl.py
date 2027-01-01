@@ -198,6 +198,9 @@ MOMENT_ERRORS: dict[str, str] = {
     "moment_cover_unavailable": "无法下载该分享卡片封面图片，请更换封面后重试",
     "moments_privacy_unsupported": "当前桌面端暂仅支持「公开」或「私密（仅自己可见）」，为保护隐私已取消发表",
     "moments_ui_unavailable": "未能在桌面端微信定位到朋友圈窗口或按钮，请确认微信已登录",
+    "moment_out_of_view": "未能在桌面端朋友圈近期时间线中定位到该动态（可能较早或已被折叠），请下拉刷新后重试",
+    "moment_ambiguous": "时间线存在多条高度相似的朋友圈动态，为避免误操作已取消",
+    "moment_interact_ui_failed": "未能完成朋友圈点赞/评论界面操作，请稍后重试",
     "wechat_offline": "微信尚未登录或未运行，请先发送 /login 完成微信登录",
     "db_not_ready": "微信数据库尚未就绪，请稍后重试",
     "own_cover_not_set": "当前未缓存朋友圈封面",
@@ -636,6 +639,7 @@ class MomentsWebController:
         self._oa_cover_allowed: OrderedDict[str, set[str]] = OrderedDict()
         self._oa_cover_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._oa_cover_cache_bytes = 0
+        self._comment_idempotency: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self._upload_sem = asyncio.Semaphore(3)
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -1327,9 +1331,9 @@ class MomentsWebController:
         except (TypeError, ValueError):
             limit = 12
 
-        if action in ("like", "unlike", "comment", "delete_comment"):
+        if action == "delete_comment":
             return web.json_response(
-                {"error": _UNSUPPORTED_INTERACTION_MSG},
+                {"error": "当前 Linux 桌面零注入模式暂不支持删除朋友圈评论"},
                 status=501,
                 headers={"Cache-Control": "no-store"},
             )
@@ -1447,6 +1451,117 @@ class MomentsWebController:
                     seen_uids=seen_uids,
                     seen_pids=seen_pids,
                 )
+
+            if action in ("like", "unlike"):
+                target_mid = str(payload.get("momentId") or payload.get("id") or "").strip()
+                if not _MOMENT_ID_RE.match(target_mid):
+                    return web.json_response(
+                        {"error": "无效的朋友圈动态 ID"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                res = (
+                    await self.core.wechat.like_moment(target_mid)
+                    if action == "like"
+                    else await self.core.wechat.unlike_moment(target_mid)
+                )
+                raw_post = res.get("post") if isinstance(res.get("post"), dict) else None
+                if raw_post is None:
+                    with contextlib.suppress(WeChatdError, httpx.HTTPError, OSError):
+                        raw_post = await self.core.wechat.moment(target_mid, refresh=False)
+                enriched = (
+                    await self._enrich_moment_for_web(
+                        raw_post,
+                        eid,
+                        ticket,
+                        seen_uids,
+                        seen_pids,
+                        self_id=self_id,
+                    )
+                    if isinstance(raw_post, dict)
+                    else None
+                )
+                self._note_allowed(eid, seen_uids, seen_pids)
+                out_body: dict[str, Any] = {
+                    "ticket": ticket,
+                    "ok": True,
+                    "state": str(res.get("state") or "succeeded"),
+                }
+                if enriched is not None:
+                    out_body["post"] = enriched
+                return web.json_response(out_body, headers={"Cache-Control": "no-store"})
+
+            if action == "comment":
+                reply_to = str(payload.get("replyTo") or "").strip()
+                if reply_to:
+                    return web.json_response(
+                        {"error": "当前 Linux 桌面零注入模式暂不支持回复指定评论，请直接发表评论"},
+                        status=501,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                target_mid = str(payload.get("momentId") or payload.get("id") or "").strip()
+                if not _MOMENT_ID_RE.match(target_mid):
+                    return web.json_response(
+                        {"error": "无效的朋友圈动态 ID"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                raw_cm_text = str(payload.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+                if not raw_cm_text:
+                    return web.json_response(
+                        {"error": "评论内容不能为空"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if len(raw_cm_text) > 2000 or _has_disallowed_control_chars(raw_cm_text):
+                    return web.json_response(
+                        {"error": "评论内容过长或包含不支持的控制字符"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                idem_raw = str(payload.get("idempotencyKey") or "").strip()
+                idem_cache_key = f"{eid}:{target_mid}:{idem_raw}" if idem_raw else ""
+                now_mono = time.monotonic()
+                if idem_cache_key:
+                    cached = self._comment_idempotency.get(idem_cache_key)
+                    if cached is not None and (now_mono - cached[0]) < 300.0:
+                        self._comment_idempotency.move_to_end(idem_cache_key)
+                        return web.json_response(
+                            {**cached[1], "ticket": ticket},
+                            headers={"Cache-Control": "no-store"},
+                        )
+
+                res = await self.core.wechat.comment_moment(target_mid, raw_cm_text)
+                raw_post = res.get("post") if isinstance(res.get("post"), dict) else None
+                if raw_post is None:
+                    with contextlib.suppress(WeChatdError, httpx.HTTPError, OSError):
+                        raw_post = await self.core.wechat.moment(target_mid, refresh=False)
+                enriched = (
+                    await self._enrich_moment_for_web(
+                        raw_post,
+                        eid,
+                        ticket,
+                        seen_uids,
+                        seen_pids,
+                        self_id=self_id,
+                    )
+                    if isinstance(raw_post, dict)
+                    else None
+                )
+                self._note_allowed(eid, seen_uids, seen_pids)
+                out_body = {
+                    "ticket": ticket,
+                    "ok": True,
+                    "state": str(res.get("state") or "succeeded"),
+                }
+                if enriched is not None:
+                    out_body["post"] = enriched
+                if idem_cache_key:
+                    self._comment_idempotency[idem_cache_key] = (now_mono, dict(out_body))
+                    self._comment_idempotency.move_to_end(idem_cache_key)
+                    while len(self._comment_idempotency) > 128:
+                        self._comment_idempotency.popitem(last=False)
+                return web.json_response(out_body, headers={"Cache-Control": "no-store"})
 
             if action == "notices":
                 unread_only = bool(payload.get("unread"))

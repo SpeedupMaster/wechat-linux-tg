@@ -91,9 +91,12 @@ from wechat_box.ui.locators_chat import (
 from wechat_box.ui.locators_moments import (
     find_chats_nav_button,
     find_moment_channels_card,
+    find_moment_post_item,
+    find_moments_action_popup,
     find_moments_camera_button,
     find_moments_clickable_by_labels,
     find_moments_composer_input,
+    find_moments_feed_list,
     find_moments_nav_button,
     find_moments_refresh_button,
     find_moments_submit_button,
@@ -104,6 +107,9 @@ from wechat_box.ui.pillow_fallback import (
     find_chat_bubble_pillow,
     find_login_window_pillow,
     find_media_bubble_pillow,
+    find_moments_comment_box_pillow,
+    find_moments_comment_send_button_pillow,
+    find_moments_more_button_pillow,
     find_orange_payment_bubble_pillow,
     find_outgoing_bubble_pillow,
     find_payment_modal_button_pillow,
@@ -160,6 +166,9 @@ ERROR_STATUS_MAP: dict[str, int] = {
     "pat_ui_failed": 422,
     "friend_accept_ui_failed": 422,
     "moments_privacy_unsupported": 422,
+    "moment_out_of_view": 422,
+    "moment_ambiguous": 409,
+    "moment_interact_ui_failed": 422,
     "voice_unavailable": 501,
     "moments_unsupported": 501,
     "wechat_offline": 503,
@@ -3147,6 +3156,371 @@ class UIQueue:
             if submitted and sns is not None:
                 for sid in consumed_upload_ids:
                     sns.consume_upload(sid, delete_file=True)
+
+    # ------------------------------------------------------------------
+    # WeChat Moments (朋友圈) like / unlike & top-level comment
+    # ------------------------------------------------------------------
+
+    def _collect_moment_match_hints(self, post: dict[str, Any]) -> dict[str, Any]:
+        """Build AT-SPI matching hints (all candidate author display names, text, media, share, location)."""
+        author_wxid = str(post.get("author") or "").strip()
+        names: list[str] = []
+
+        def _add_name(val: Any) -> None:
+            s = str(val or "").strip()
+            if s and s not in names:
+                names.append(s)
+
+        _add_name(post.get("authorName"))
+        if author_wxid:
+            resolve_fn = getattr(self._watcher, "resolve_contact_target", None)
+            if callable(resolve_fn):
+                with contextlib.suppress(Exception):
+                    target = resolve_fn(author_wxid)
+                    if isinstance(target, dict):
+                        for exp in target.get("expected_titles") or ():
+                            _add_name(exp)
+            get_contact = getattr(self._watcher, "get_contact", None)
+            if callable(get_contact):
+                with contextlib.suppress(Exception):
+                    ct = get_contact(author_wxid)
+                    if isinstance(ct, dict):
+                        _add_name(ct.get("remark"))
+                        _add_name(ct.get("display_name"))
+                        _add_name(ct.get("nickname"))
+
+        media_list = [m for m in (post.get("media") or []) if isinstance(m, dict)]
+        media_kind = ""
+        if any(m.get("kind") == "video" for m in media_list):
+            media_kind = "video"
+        elif media_list:
+            media_kind = "image"
+
+        share = post.get("share") if isinstance(post.get("share"), dict) else {}
+        loc = post.get("location") if isinstance(post.get("location"), dict) else {}
+        loc_parts = [str(loc.get(k) or "").strip() for k in ("city", "name", "poiName") if str(loc.get(k) or "").strip()]
+        location_str = " ".join(dict.fromkeys(loc_parts))
+
+        return {
+            "author_names": tuple(names),
+            "post_text": str(post.get("text") or ""),
+            "media_kind": media_kind,
+            "media_count": len(media_list),
+            "share_title": str(share.get("title") or share.get("subtitle") or ""),
+            "location": location_str,
+        }
+
+    async def _locate_moment_row_in_feed(
+        self,
+        hints: dict[str, Any],
+        *,
+        max_scroll_steps: int = 10,
+    ) -> tuple[AtspiNode, AtspiNode, AtspiNode | None]:
+        """Locate the target Moment post row in the open Moments window, scrolling down with urgent-waiter yield."""
+        root = await self._require_root()
+
+        def _search(cur_root: AtspiNode) -> tuple[AtspiNode | None, AtspiNode | None, str]:
+            return find_moment_post_item(
+                cur_root,
+                author_names=hints["author_names"],
+                post_text=hints["post_text"],
+                media_kind=hints["media_kind"],
+                media_count=hints["media_count"],
+                share_title=hints["share_title"],
+                location=hints["location"],
+            )
+
+        async def _scroll_feed(cur_root: AtspiNode, *, ticks: int = 5) -> AtspiNode:
+            feed = find_moments_feed_list(cur_root) or find_moments_window(cur_root)
+            if feed is None or not feed.has_bounds:
+                return cur_root
+            cx, cy = feed.center
+            await self._x11.click(cx, cy, button=5, clicks=ticks)
+            await self._settle(min(0.22, max(0.0, self._switch_settle_sec)))
+            return await self._require_root()
+
+        post_item, comments_item, status = _search(root)
+        if status == "ambiguous":
+            raise UIQueueError(
+                "moment_ambiguous",
+                "当前时间线存在多条高度相似的朋友圈动态，为避免误操作已中止",
+            )
+
+        steps = 0
+        while post_item is None and steps < max_scroll_steps:
+            if self._urgent_waiters > 0:
+                raise UIQueueError("moment_out_of_view", "聊天发送任务优先，已暂缓滚动查找朋友圈动态")
+            root = await _scroll_feed(root, ticks=6)
+            steps += 1
+            post_item, comments_item, status = _search(root)
+            if status == "ambiguous":
+                raise UIQueueError(
+                    "moment_ambiguous",
+                    "当前时间线存在多条高度相似的朋友圈动态，为避免误操作已中止",
+                )
+
+        # If not found (e.g. Moments window had been scrolled down earlier), jump to Home once and re-scan
+        if post_item is None and self._urgent_waiters == 0:
+            await self._press_key_audited("Home", reason="moments_interact_home_rescan", root=root)
+            await self._settle(min(0.25, max(0.0, self._switch_settle_sec)))
+            root = await self._require_root()
+            post_item, comments_item, status = _search(root)
+            home_steps = 0
+            while post_item is None and home_steps < max(3, max_scroll_steps // 2):
+                if self._urgent_waiters > 0:
+                    break
+                root = await _scroll_feed(root, ticks=6)
+                home_steps += 1
+                post_item, comments_item, status = _search(root)
+                if status == "ambiguous":
+                    raise UIQueueError(
+                        "moment_ambiguous",
+                        "当前时间线存在多条高度相似的朋友圈动态，为避免误操作已中止",
+                    )
+
+        if post_item is None or not post_item.has_bounds:
+            raise UIQueueError(
+                "moment_out_of_view",
+                "未能在朋友圈近期时间线中定位到该动态（可能较早或已被折叠），请刷新后重试",
+            )
+
+        # Ensure the post's footer (`..` button at post bottom-right) is fully inside the feed viewport
+        feed = find_moments_feed_list(root)
+        if feed is not None and feed.has_bounds:
+            nudge = 0
+            while post_item.bottom > feed.bottom - 20 and nudge < 4:
+                root = await _scroll_feed(root, ticks=3)
+                nudge += 1
+                nxt_post, nxt_cm, nxt_st = _search(root)
+                if nxt_st == "ok" and nxt_post is not None and nxt_post.has_bounds:
+                    post_item, comments_item = nxt_post, nxt_cm
+                    feed = find_moments_feed_list(root) or feed
+                else:
+                    break
+
+        return root, post_item, comments_item
+
+    async def _open_moment_action_popup(
+        self,
+        root: AtspiNode,
+        post_item: AtspiNode,
+    ) -> tuple[AtspiNode, dict[str, AtspiNode | None]]:
+        """Click the post's bottom-right `..` pill and verify via AT-SPI that the Like/Comment bar opened."""
+        existing = find_moments_action_popup(root, post_bounds=post_item.bounds)
+        if existing["comment"] is not None:
+            return root, existing
+
+        click_pt: tuple[int, int] | None = None
+        with contextlib.suppress(Exception):
+            screen_png = await self._x11.capture_screen_png()
+            if screen_png:
+                click_pt = find_moments_more_button_pillow(screen_png, post_item.bounds)
+
+        if click_pt is None:
+            click_pt = (max(post_item.x + 16, post_item.right - 40), max(post_item.y + 12, post_item.bottom - 14))
+
+        await self._x11.click(click_pt[0], click_pt[1], button=1)
+        await self._settle(min(0.22, max(0.0, self._switch_settle_sec)))
+        after_root = await self._require_root()
+        popup = find_moments_action_popup(after_root, post_bounds=post_item.bounds)
+        if popup["comment"] is not None:
+            return after_root, popup
+
+        # One fallback retry with geometric anchor if Pillow matched a nearby pixel
+        geo_pt = (max(post_item.x + 16, post_item.right - 40), max(post_item.y + 12, post_item.bottom - 14))
+        if abs(geo_pt[0] - click_pt[0]) > 6 or abs(geo_pt[1] - click_pt[1]) > 6:
+            await self._x11.click(geo_pt[0], geo_pt[1], button=1)
+            await self._settle(min(0.22, max(0.0, self._switch_settle_sec)))
+            after_root = await self._require_root()
+            popup = find_moments_action_popup(after_root, post_bounds=post_item.bounds)
+            if popup["comment"] is not None:
+                return after_root, popup
+
+        raise UIQueueError(
+            "moment_interact_ui_failed",
+            "未能展开该朋友圈动态的点赞/评论菜单，请确认窗口未被遮挡后重试",
+        )
+
+    async def like_moment(self, moment_id: str, *, unlike: bool = False) -> dict[str, Any]:
+        """Like or unlike a Moment post via AT-SPI + X11 with `sns.db` closed-loop confirmation."""
+        mid = str(moment_id or "").strip()
+        if not mid.isdigit():
+            raise UIQueueError("bad_request", f"无效的朋友圈动态 ID: {moment_id!r}")
+        return await self._like_moment_locked(mid, unlike=unlike)
+
+    @serialized_ui_op
+    async def _like_moment_locked(self, moment_id: str, *, unlike: bool = False) -> dict[str, Any]:
+        sns = getattr(self._watcher, "sns", None)
+        if sns is None:
+            raise UIQueueError("db_not_ready", "朋友圈数据库服务未就绪")
+        post = await asyncio.to_thread(sns.get_moment, moment_id)
+        if post is None:
+            raise UIQueueError("moment_not_found", f"找不到朋友圈动态: {moment_id}")
+
+        hints = self._collect_moment_match_hints(post)
+        expected_liked = not unlike
+
+        try:
+            await self._open_moments_window()
+            root, post_item, _comments_item = await self._locate_moment_row_in_feed(hints)
+            popup_root, popup = await self._open_moment_action_popup(root, post_item)
+
+            target_btn = popup["unlike"] if unlike else popup["like"]
+            if target_btn is None:
+                # Popup already shows the opposite label -> desired state is already reflected in live UI!
+                with contextlib.suppress(Exception):
+                    await self._press_key_audited("Escape", reason="dismiss_moments_popup_already_state", root=popup_root)
+                latest = await asyncio.to_thread(sns.get_moment, moment_id) or post
+                return {"ok": True, "state": "succeeded", "already": True, "post": latest}
+
+            if not await self._click_node_or_coords(target_btn):
+                raise UIQueueError("moment_interact_ui_failed", "未能点击朋友圈点赞/取消点赞按钮")
+
+            await self._settle(self._switch_settle_sec)
+            wait_fn = getattr(self._watcher, "wait_for_moment_like_state", None)
+            confirmed: dict[str, Any] | None = None
+            if callable(wait_fn):
+                confirmed = await wait_fn(
+                    moment_id,
+                    expected_liked=expected_liked,
+                    timeout=self._db_confirm_timeout,
+                )
+
+            if confirmed is not None:
+                return {"ok": True, "state": "succeeded", "post": confirmed}
+
+            latest = await asyncio.to_thread(sns.get_moment, moment_id) or post
+            return {"ok": True, "state": "needs_review", "post": latest}
+        finally:
+            await self._restore_chats_tab()
+
+    async def comment_moment(self, moment_id: str, text: str) -> dict[str, Any]:
+        """Post a top-level comment on a Moment post via AT-SPI + Pillow Send-button verification + `sns.db`."""
+        mid = str(moment_id or "").strip()
+        if not mid.isdigit():
+            raise UIQueueError("bad_request", f"无效的朋友圈动态 ID: {moment_id!r}")
+        clean_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not clean_text:
+            raise UIQueueError("bad_request", "评论内容不能为空")
+        if len(clean_text) > 2000:
+            raise UIQueueError("bad_request", "评论内容过长（最多 2000 字）")
+        return await self._comment_moment_locked(mid, clean_text)
+
+    @serialized_ui_op
+    async def _comment_moment_locked(self, moment_id: str, clean_text: str) -> dict[str, Any]:
+        sns = getattr(self._watcher, "sns", None)
+        if sns is None:
+            raise UIQueueError("db_not_ready", "朋友圈数据库服务未就绪")
+        post = await asyncio.to_thread(sns.get_moment, moment_id)
+        if post is None:
+            raise UIQueueError("moment_not_found", f"找不到朋友圈动态: {moment_id}")
+
+        me = str(getattr(sns, "self_wxid", "") or "").strip()
+        want_norm = " ".join(clean_text.split()).strip()
+        before_self_count = sum(
+            1
+            for c in (post.get("comments") or [])
+            if isinstance(c, dict)
+            and (not me or str(c.get("user") or "").strip() == me)
+            and " ".join(str(c.get("text") or "").split()).strip() == want_norm
+        )
+        hints = self._collect_moment_match_hints(post)
+
+        try:
+            await self._open_moments_window()
+            root, post_item, before_cm = await self._locate_moment_row_in_feed(hints)
+            before_cm_h = before_cm.height if (before_cm is not None and before_cm.has_bounds) else 0
+
+            _popup_root, popup = await self._open_moment_action_popup(root, post_item)
+            cm_btn = popup["comment"]
+            if cm_btn is None or not await self._click_node_or_coords(cm_btn):
+                raise UIQueueError("moment_interact_ui_failed", "未能点击朋友圈「评论」按钮")
+
+            await self._settle(max(0.20, self._switch_settle_sec) if self._switch_settle_sec > 0 else 0.0)
+            after_root = await self._require_root()
+            new_post, new_cm, new_st = find_moment_post_item(
+                after_root,
+                author_names=hints["author_names"],
+                post_text=hints["post_text"],
+                media_kind=hints["media_kind"],
+                media_count=hints["media_count"],
+                share_title=hints["share_title"],
+                location=hints["location"],
+            )
+            if new_st != "ok" or new_post is None or new_cm is None or not new_cm.has_bounds:
+                with contextlib.suppress(Exception):
+                    await self._press_key_audited("Escape", reason="abort_moment_comment_missing_box", root=after_root)
+                raise UIQueueError("moment_interact_ui_failed", "未能检测到展开的评论输入框，已安全中止")
+
+            if new_cm.height < max(80, before_cm_h + 40):
+                with contextlib.suppress(Exception):
+                    await self._press_key_audited("Escape", reason="abort_moment_comment_not_expanded", root=after_root)
+                raise UIQueueError("moment_interact_ui_failed", "评论输入框未正常展开，已安全中止")
+
+            # Clamp search region to visible Moments feed viewport
+            feed = find_moments_feed_list(after_root)
+            cm_x, cm_y, cm_w, cm_h = new_cm.bounds
+            if feed is not None and feed.has_bounds:
+                vis_top = max(cm_y, feed.y)
+                vis_bot = min(cm_y + cm_h, feed.bottom)
+                cm_bounds = (cm_x, vis_top, cm_w, max(1, vis_bot - vis_top))
+            else:
+                cm_bounds = new_cm.bounds
+
+            box_rect: tuple[int, int, int, int] | None = None
+            with contextlib.suppress(Exception):
+                pre_png = await self._x11.capture_screen_png()
+                if pre_png:
+                    box_rect = find_moments_comment_box_pillow(pre_png, cm_bounds)
+
+            if box_rect is not None:
+                input_click_pt = (box_rect[0] + min(64, max(24, box_rect[2] // 4)), box_rect[1] + min(26, max(14, box_rect[3] // 4)))
+            else:
+                input_click_pt = (cm_bounds[0] + int(cm_bounds[2] * 0.45), cm_bounds[1] + max(24, cm_bounds[3] - 68))
+
+            await self._x11.click(input_click_pt[0], input_click_pt[1], button=1)
+            await self._x11.set_clipboard_text(clean_text)
+            await self._jitter_sleep()
+            await self._hotkey_audited("ctrl", "v", reason="paste_moment_comment", root=after_root)
+            await self._settle(min(0.22, max(0.0, self._switch_settle_sec)))
+
+            # Safety gate: confirm the solid WeChat-green (#07C160) Send button actually lit up before clicking!
+            send_pt: tuple[int, int] | None = None
+            post_png = await self._x11.capture_screen_png()
+            if post_png:
+                search_rect = box_rect if box_rect is not None else cm_bounds
+                send_pt = find_moments_comment_send_button_pillow(post_png, search_rect)
+                if send_pt is None and box_rect is not None:
+                    send_pt = find_moments_comment_send_button_pillow(post_png, cm_bounds)
+
+            if send_pt is None:
+                with contextlib.suppress(Exception):
+                    await self._press_key_audited("Escape", reason="abort_moment_comment_send_disabled", root=after_root)
+                raise UIQueueError(
+                    "moment_interact_ui_failed",
+                    "粘贴评论后未检测到亮起的绿色「发送」按钮，为防止误操作已取消发送",
+                )
+
+            await self._x11.click(send_pt[0], send_pt[1], button=1)
+            await self._settle(self._switch_settle_sec)
+
+            wait_fn = getattr(self._watcher, "wait_for_moment_comment", None)
+            confirmed: dict[str, Any] | None = None
+            if callable(wait_fn):
+                confirmed = await wait_fn(
+                    moment_id,
+                    expected_text=clean_text,
+                    before_self_count=before_self_count,
+                    timeout=self._db_confirm_timeout,
+                )
+
+            if confirmed is not None:
+                return {"ok": True, "state": "succeeded", "post": confirmed}
+
+            latest = await asyncio.to_thread(sns.get_moment, moment_id) or post
+            return {"ok": True, "state": "needs_review", "post": latest}
+        finally:
+            await self._restore_chats_tab()
 
     # ------------------------------------------------------------------
     # Friend Verification Approval, On-Demand Media Download, Pat & Replace

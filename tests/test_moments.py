@@ -1058,15 +1058,19 @@ async def test_e2e_moments_miniapp_routes_notices_ttl_commands_and_publish(tmp_p
                 assert cv_resp.status == 200
                 assert await cv_resp.read() == photo_jpeg
 
-            # 5) Explicitly excluded item ④ (`like`, `comment`, `POST /cover`) returns HTTP 501 with friendly JSON
-            for unsupported_act in ("like", "comment"):
+            # 5) Explicitly excluded actions (`delete_comment`, reply `comment`, `delete_post`, `POST /cover`) -> HTTP 501
+            for unsupported_payload in (
+                {"ticket": ticket, "action": "delete_comment", "momentId": str(tid_post), "commentId": "701"},
+                {"ticket": ticket, "action": "comment", "momentId": str(tid_post), "text": "hi", "replyTo": "701"},
+                {"ticket": ticket, "action": "delete_post", "momentId": str(tid_post)},
+            ):
                 async with http.post(
                     f"{reader_base}/moments/feed/data",
-                    json={"ticket": ticket, "action": unsupported_act, "id": str(tid_post), "text": "hi"},
+                    json=unsupported_payload,
                 ) as resp:
                     assert resp.status == 501
                     err_payload = await resp.json()
-                    assert "暂未启用" in err_payload["error"]
+                    assert "暂不支持" in err_payload["error"]
 
             async with http.post(f"{reader_base}/moments/feed/cover?ticket={ticket}") as resp:
                 assert resp.status == 501
@@ -1908,3 +1912,711 @@ async def test_fetch_moments_cover_from_contact_extra_buffer_and_local_bkg_cache
     finally:
         await sns.close()
         pool.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Moments Like / Unlike & Top-Level Comment (Pillow + AT-SPI + UIQueue + E2E)
+# ---------------------------------------------------------------------------
+
+
+def _make_moments_screen_png(
+    *,
+    more_dot_center: tuple[int, int] | None = None,
+    comment_box_rect: tuple[int, int, int, int] | None = None,
+    send_btn_rect: tuple[int, int, int, int] | None = None,
+    send_enabled: bool = False,
+) -> bytes:
+    """Render a synthetic 1280x800 PNG using measured WeChat 4.x Linux RGB colors."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (1280, 800), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    if more_dot_center is not None:
+        mx, my = more_dot_center
+        # Light-gray rounded pill + two slate-blue dots (117, 123, 147)
+        draw.rectangle((mx - 14, my - 9, mx + 14, my + 9), fill=(247, 247, 247))
+        draw.ellipse((mx - 7, my - 2, mx - 3, my + 2), fill=(117, 123, 147))
+        draw.ellipse((mx + 3, my - 2, mx + 7, my + 2), fill=(117, 123, 147))
+
+    if comment_box_rect is not None:
+        bx, by, bw, bh = comment_box_rect
+        # WeChat green focus border (133, 213, 184) / (7, 193, 96)
+        draw.rectangle((bx, by, bx + bw, by + bh), fill=(247, 247, 247), outline=(7, 193, 96), width=2)
+
+    if send_btn_rect is not None:
+        sx, sy, sw, sh = send_btn_rect
+        fill_rgb = (0, 195, 117) if send_enabled else (235, 235, 235)
+        draw.rectangle((sx, sy, sx + sw, sy + sh), fill=fill_rgb)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_moments_pillow_more_comment_box_and_send_button() -> None:
+    from wechat_box.ui.pillow_fallback import (
+        find_moments_comment_box_pillow,
+        find_moments_comment_send_button_pillow,
+        find_moments_more_button_pillow,
+    )
+
+    post_bounds = (421, 265, 438, 373)  # bottom=638, right=859 (from live moments_comment.txt)
+    comments_bounds = (421, 638, 438, 161)  # bottom=799, right=859
+    box_rect = (504, 654, 324, 100)
+    send_rect = (740, 719, 76, 25)
+
+    png_disabled = _make_moments_screen_png(
+        more_dot_center=(818, 624),
+        comment_box_rect=box_rect,
+        send_btn_rect=send_rect,
+        send_enabled=False,
+    )
+    dot_pt = find_moments_more_button_pillow(png_disabled, post_bounds)
+    assert dot_pt is not None
+    assert abs(dot_pt[0] - 818) <= 6
+    assert abs(dot_pt[1] - 624) <= 6
+
+    found_box = find_moments_comment_box_pillow(png_disabled, comments_bounds)
+    assert found_box is not None
+    assert abs(found_box[0] - 504) <= 6
+    assert abs(found_box[1] - 654) <= 6
+    assert found_box[2] >= 300 and found_box[3] >= 90
+
+    # Disabled gray Send button must NOT be detected as clickable Send!
+    assert find_moments_comment_send_button_pillow(png_disabled, comments_bounds) is None
+
+    png_enabled = _make_moments_screen_png(
+        more_dot_center=(818, 690),
+        comment_box_rect=box_rect,
+        send_btn_rect=send_rect,
+        send_enabled=True,
+    )
+    send_pt = find_moments_comment_send_button_pillow(png_enabled, comments_bounds)
+    assert send_pt is not None
+    assert abs(send_pt[0] - (740 + 38)) <= 6
+    assert abs(send_pt[1] - (719 + 12)) <= 6
+
+
+def test_moments_locators_disambiguate_same_author_and_action_popup() -> None:
+    from wechat_box.ui.locators_moments import (
+        find_moment_post_item,
+        find_moments_action_popup,
+    )
+
+    # Mirrors exact live AT-SPI dump from WeChat 4.x Linux (`moments_popup.txt`)
+    post1 = AtspiNode(
+        role="list item",
+        name=(
+            "杨月明 ²⁰²⁷·₀₁·₀₁  \n📍｜武功山\n咱就是说爬不了一点山⛰️咯\n"
+            "全程坐索道都累得不行\n下次不敢坐了 Contain 6 image(s) 34 minute(s) ago "
+        ),
+        bounds=(421, 329, 438, 373),
+    )
+    comments1 = AtspiNode(role="list item", name="Comments", bounds=(421, 702, 438, 45))
+    post2 = AtspiNode(
+        role="list item",
+        name="杨月明 📍武功山\n追一片云海 Video 萍乡市\u2006·\u2006武功山国家级风景名胜区-金顶 6 hour(s) ago ",
+        bounds=(421, 763, 438, 273),
+    )
+    feed = AtspiNode(
+        role="list",
+        name="Moments",
+        bounds=(421, 49, 438, 750),
+        children=[
+            AtspiNode(role="list item", name="", bounds=(421, 49, 438, 280)),
+            post1,
+            comments1,
+            AtspiNode(role="list item", name="余下0条", bounds=(421, 747, 438, 16)),
+            post2,
+        ],
+    )
+    popup = AtspiNode(
+        role="filler",
+        bounds=(534, 674, 265, 36),
+        children=[
+            AtspiNode(role="push button", name="Cancel", bounds=(534, 674, 132, 36)),
+            AtspiNode(role="push button", name="Comment", bounds=(667, 674, 132, 36)),
+        ],
+    )
+    mwin = AtspiNode(role="frame", name="Moments", bounds=(420, 0, 440, 800), children=[feed, popup])
+    root = AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 800), children=[mwin])
+
+    hit1, cm1, st1 = find_moment_post_item(
+        root,
+        author_names=("杨月明",),
+        post_text="📍｜武功山\n咱就是说爬不了一点山⛰️咯\n全程坐索道都累得不行",
+        media_kind="image",
+        media_count=6,
+    )
+    assert st1 == "ok" and hit1 is post1 and cm1 is comments1
+
+    hit2, cm2, st2 = find_moment_post_item(
+        root,
+        author_names=("杨月明",),
+        post_text="📍武功山\n追一片云海",
+        media_kind="video",
+        media_count=1,
+        location="萍乡市·武功山国家级风景名胜区-金顶",
+    )
+    assert st2 == "ok" and hit2 is post2 and cm2 is None
+
+    act = find_moments_action_popup(root, post_bounds=post1.bounds)
+    assert act["unlike"] is not None and act["comment"] is not None and act["like"] is None
+    assert act["unlike"].name == "Cancel" and act["comment"].name == "Comment"
+
+    # Popup aligned to post1 must NOT match post2's bounds (wrong row guard!)
+    wrong_act = find_moments_action_popup(root, post_bounds=post2.bounds)
+    assert wrong_act["like"] is None and wrong_act["unlike"] is None and wrong_act["comment"] is None
+
+    # Chinese UI labels (`赞` / `评论`) also work
+    zh_popup = AtspiNode(
+        role="filler",
+        bounds=(534, 674, 265, 36),
+        children=[
+            AtspiNode(role="push button", name="赞", bounds=(534, 674, 132, 36)),
+            AtspiNode(role="push button", name="评论", bounds=(667, 674, 132, 36)),
+        ],
+    )
+    zh_root = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[AtspiNode(role="frame", name="朋友圈", bounds=(420, 0, 440, 800), children=[feed, zh_popup])],
+    )
+    zh_act = find_moments_action_popup(zh_root, post_bounds=post1.bounds)
+    assert zh_act["like"] is not None and zh_act["like"].name == "赞"
+    assert zh_act["comment"] is not None and zh_act["comment"].name == "评论"
+
+    # Two identical textless posts by same author -> must report "ambiguous", never guess!
+    dup_a = AtspiNode(role="list item", name="张三 Contain 1 image(s) 2 minute(s) ago ", bounds=(421, 100, 438, 180))
+    dup_b = AtspiNode(role="list item", name="张三 Contain 1 image(s) 2 minute(s) ago ", bounds=(421, 300, 438, 180))
+    dup_root = AtspiNode(
+        role="application",
+        name="wechat",
+        bounds=(0, 0, 1280, 800),
+        children=[
+            AtspiNode(
+                role="frame",
+                name="Moments",
+                bounds=(420, 0, 440, 800),
+                children=[AtspiNode(role="list", name="Moments", bounds=(421, 49, 438, 750), children=[dup_a, dup_b])],
+            )
+        ],
+    )
+    dup_hit, _, dup_status = find_moment_post_item(dup_root, author_names=("张三",), media_kind="image", media_count=1)
+    assert dup_hit is None and dup_status == "ambiguous"
+
+
+class _InteractiveMomentsAtspi:
+    """State-machine AT-SPI + X11 simulator for Moments scrolling, `..` popup, Like/Cancel, and inline Comment."""
+
+    def __init__(
+        self,
+        *,
+        post_name: str,
+        initially_liked: bool = False,
+        require_scroll_steps: int = 0,
+        send_stays_disabled: bool = False,
+        chinese_ui: bool = False,
+    ) -> None:
+        self.state = "main"  # main | moments | popup | comment_open
+        self.post_name = post_name
+        self.liked = initially_liked
+        self.scroll_offset = 0
+        self.require_scroll_steps = require_scroll_steps
+        self.send_stays_disabled = send_stays_disabled
+        self.chinese_ui = chinese_ui
+        self.comment_typed = False
+        self.like_clicks = 0
+        self.unlike_clicks = 0
+        self.sent_comments: list[str] = []
+        self.last_clipboard = ""
+        self.on_like_change: Any = None
+        self.on_comment_sent: Any = None
+
+    @property
+    def _post_visible(self) -> bool:
+        return self.scroll_offset >= self.require_scroll_steps
+
+    def get_wechat_root(self) -> AtspiNode:
+        nav = [
+            AtspiNode(role="push button", name="聊天" if self.chinese_ui else "Chats", bounds=(12, 80, 36, 36), actions=["click"]),
+            AtspiNode(role="push button", name="朋友圈" if self.chinese_ui else "Moments", bounds=(12, 230, 36, 36), actions=["click"]),
+            AtspiNode(role="entry", name="搜索" if self.chinese_ui else "Search", bounds=(80, 20, 200, 30)),
+        ]
+        if self.state == "main":
+            return AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 800), children=nav)
+
+        items: list[AtspiNode] = [AtspiNode(role="list item", name="", bounds=(421, 49, 438, 120))]
+        if self._post_visible:
+            post_y = 265 if self.state == "comment_open" else 329
+            post_h = 260
+            items.append(AtspiNode(role="list item", name=self.post_name, bounds=(421, post_y, 438, post_h)))
+            cm_y = post_y + post_h
+            cm_h = 161 if self.state == "comment_open" else (45 if self.liked else 0)
+            if cm_h > 0:
+                items.append(
+                    AtspiNode(
+                        role="list item",
+                        name="评论" if self.chinese_ui else "Comments",
+                        bounds=(421, cm_y, 438, cm_h),
+                    )
+                )
+        else:
+            items.append(
+                AtspiNode(
+                    role="list item",
+                    name="其他好友 路过一条无关动态 1 minute(s) ago ",
+                    bounds=(421, 180, 438, 200),
+                )
+            )
+
+        feed = AtspiNode(
+            role="list",
+            name="朋友圈" if self.chinese_ui else "Moments",
+            bounds=(421, 49, 438, 750),
+            children=items,
+        )
+        win_children: list[AtspiNode] = [
+            AtspiNode(role="push button", name="刷新" if self.chinese_ui else "Refresh", bounds=(501, 11, 40, 28)),
+            feed,
+        ]
+        if self.state == "popup" and self._post_visible:
+            like_lbl = ("取消" if self.liked else "赞") if self.chinese_ui else ("Cancel" if self.liked else "Like")
+            cm_lbl = "评论" if self.chinese_ui else "Comment"
+            win_children.append(
+                AtspiNode(
+                    role="filler",
+                    bounds=(534, 561, 265, 36),
+                    children=[
+                        AtspiNode(role="push button", name=like_lbl, bounds=(534, 561, 132, 36), actions=["click"]),
+                        AtspiNode(role="push button", name=cm_lbl, bounds=(667, 561, 132, 36), actions=["click"]),
+                    ],
+                )
+            )
+
+        mwin = AtspiNode(
+            role="frame",
+            name="朋友圈" if self.chinese_ui else "Moments",
+            bounds=(420, 0, 440, 800),
+            children=win_children,
+        )
+        return AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 800), children=[*nav, mwin])
+
+    def click_node(self, node: AtspiNode) -> bool:
+        lbl = node.name
+        if lbl in ("朋友圈", "Moments"):
+            self.state = "moments"
+            return True
+        if lbl in ("聊天", "Chats"):
+            self.state = "main"
+            return True
+        if lbl in ("Like", "赞"):
+            self.liked = True
+            self.like_clicks += 1
+            self.state = "moments"
+            if self.on_like_change:
+                self.on_like_change(True)
+            return True
+        if lbl in ("Cancel", "取消"):
+            self.liked = False
+            self.unlike_clicks += 1
+            self.state = "moments"
+            if self.on_like_change:
+                self.on_like_change(False)
+            return True
+        if lbl in ("Comment", "评论"):
+            self.state = "comment_open"
+            self.comment_typed = False
+            return True
+        return True
+
+
+class _InteractiveMomentsX11:
+    def __init__(self, sim: _InteractiveMomentsAtspi) -> None:
+        self.sim = sim
+        self.events: list[tuple[str, Any]] = []
+
+    async def set_clipboard_text(self, text: str) -> None:
+        self.sim.last_clipboard = text
+        self.events.append(("clipboard", text))
+
+    async def hotkey(self, *keys: str) -> None:
+        self.events.append(("hotkey", tuple(keys)))
+        if tuple(k.lower() for k in keys) == ("ctrl", "v") and self.sim.state == "comment_open":
+            if self.sim.last_clipboard.strip():
+                self.sim.comment_typed = True
+
+    async def key_press(self, key: str) -> None:
+        self.events.append(("key_press", key))
+        if key == "Home":
+            self.sim.scroll_offset = 0
+        elif key == "Escape" and self.sim.state in ("popup", "comment_open"):
+            self.sim.state = "moments"
+
+    async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+        self.events.append(("click", (x, y, button, clicks)))
+        if button == 5:
+            self.sim.scroll_offset += 1
+            return
+        if self.sim.state == "moments" and self.sim._post_visible:
+            # Post bottom is 329 + 260 = 589; `..` button around (818, 575)
+            if 780 <= x <= 855 and 550 <= y <= 592:
+                self.sim.state = "popup"
+                return
+        if self.sim.state == "comment_open":
+            # Green Send button around (740..816, 635..660) inside Comments rect (421, 525, 438, 161)
+            if 730 <= x <= 826 and 625 <= y <= 670 and self.sim.comment_typed and not self.sim.send_stays_disabled:
+                txt = self.sim.last_clipboard
+                self.sim.sent_comments.append(txt)
+                self.sim.state = "moments"
+                if self.sim.on_comment_sent:
+                    self.sim.on_comment_sent(txt)
+
+    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+        self.events.append(("mouse_down", (x, y, button)))
+
+    async def mouse_up(self, *, button: int = 1) -> None:
+        self.events.append(("mouse_up", button))
+
+    async def capture_screen_png(self) -> bytes:
+        post_y = 265 if self.sim.state == "comment_open" else 329
+        more_pt = (818, post_y + 246) if self.sim._post_visible else None
+        if self.sim.state == "comment_open":
+            # Comments rect is (421, 525, 438, 161)
+            return _make_moments_screen_png(
+                more_dot_center=more_pt,
+                comment_box_rect=(504, 570, 324, 100),
+                send_btn_rect=(740, 635, 76, 25),
+                send_enabled=bool(self.sim.comment_typed and not self.sim.send_stays_disabled),
+            )
+        return _make_moments_screen_png(more_dot_center=more_pt)
+
+
+@pytest.mark.asyncio
+async def test_ui_queue_moment_like_unlike_and_comment_closed_loop(tmp_path: Path) -> None:
+    raw_key = bytes.fromhex("77" * 32)
+    tid = ((1760600000 * 1000) << 23) | 55
+
+    def _build_xml(*, liked: bool, comments: list[str]) -> str:
+        likes_xml = (
+            "<user_comment><username>wxid_self</username><nickname>我</nickname></user_comment>" if liked else ""
+        )
+        cm_xml = "".join(
+            f"<user_comment><comment_id>{800 + i}</comment_id><username>wxid_self</username>"
+            f"<nickname>我</nickname><content>{c}</content><createTime>{1760600100 + i}</createTime></user_comment>"
+            for i, c in enumerate(comments)
+        )
+        return f"""<SnsDataItem>
+          <TimelineObject>
+            <id>{tid}</id>
+            <username>wxid_alice</username>
+            <createTime>1760600000</createTime>
+            <contentDesc>武功山索道真刺激</contentDesc>
+            <ContentObject><contentStyle>1</contentStyle><mediaList>
+              <media><id>1</id><type>2</type><url type="1">http://shmmsns.qpic.cn/mmsns/a/150</url></media>
+            </mediaList></ContentObject>
+          </TimelineObject>
+          <LocalExtraInfo>
+            <like_user_list>{likes_xml}</like_user_list>
+            <comment_user_list>{cm_xml}</comment_user_list>
+          </LocalExtraInfo>
+        </SnsDataItem>"""
+
+    state_comments: list[str] = []
+    state_liked = False
+
+    def _init_sns(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+        conn.execute("INSERT INTO SnsTimeLine VALUES (?, ?, ?)", (u64_to_signed64(tid), "wxid_alice", _build_xml(liked=False, comments=[])))
+
+    def _init_contact(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE contact (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT)")
+        conn.execute("INSERT INTO contact VALUES ('wxid_alice', 'Alice', '杨月明')")
+
+    _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _init_sns)
+    _build_encrypted_sqlcipher4_db(tmp_path, "contact/contact.db", raw_key, _init_contact)
+
+    def _write_sns_state() -> None:
+        import os
+
+        def _repopulate(conn: sqlite3.Connection) -> None:
+            conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+            conn.execute(
+                "INSERT INTO SnsTimeLine VALUES (?, ?, ?)",
+                (u64_to_signed64(tid), "wxid_alice", _build_xml(liked=state_liked, comments=state_comments)),
+            )
+
+        p = _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _repopulate)
+        st = p.stat()
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+    pool = SQLCipherPool(
+        tmp_path / "db_storage",
+        {"sns/sns.db": raw_key.hex(), "contact/contact.db": raw_key.hex()},
+    )
+    watcher = DBWatcher(pool, tmp_path / "events.db", self_wxid="wxid_self")
+    await watcher.poll_once()
+
+    sim = _InteractiveMomentsAtspi(
+        post_name="杨月明 武功山索道真刺激 Contain 1 image(s) 10 minute(s) ago ",
+        initially_liked=False,
+        require_scroll_steps=2,
+    )
+
+    def _on_like(val: bool) -> None:
+        nonlocal state_liked
+        state_liked = val
+        _write_sns_state()
+
+    def _on_comment(txt: str) -> None:
+        state_comments.append(txt)
+        _write_sns_state()
+
+    sim.on_like_change = _on_like
+    sim.on_comment_sent = _on_comment
+    x11 = _InteractiveMomentsX11(sim)
+    ui = UIQueue(
+        sim,  # type: ignore[arg-type]
+        x11,  # type: ignore[arg-type]
+        watcher,
+        switch_settle_sec=0.0,
+        db_confirm_timeout=1.5,
+    )
+
+    try:
+        # 1) Like (requires scrolling 2 steps to find post)
+        res_like = await ui.like_moment(str(tid), unlike=False)
+        assert res_like["ok"] is True
+        assert res_like["state"] == "succeeded"
+        assert res_like["post"]["likedByMe"] is True
+        assert sim.like_clicks == 1
+        assert sim.state == "main"
+
+        # 2) Idempotent like when already liked -> sees `Cancel`, MUST NOT click it!
+        res_like_again = await ui.like_moment(str(tid), unlike=False)
+        assert res_like_again["ok"] is True
+        assert res_like_again["state"] == "succeeded"
+        assert res_like_again.get("already") is True
+        assert sim.like_clicks == 1 and sim.unlike_clicks == 0
+
+        # 3) Unlike -> clicks `Cancel`, confirmed in sns.db
+        res_unlike = await ui.like_moment(str(tid), unlike=True)
+        assert res_unlike["ok"] is True
+        assert res_unlike["state"] == "succeeded"
+        assert res_unlike["post"]["likedByMe"] is False
+        assert sim.unlike_clicks == 1
+
+        # 4) Top-level comment -> clicks Comment, pastes text, detects green Send, clicks Send, confirmed in sns.db
+        res_cm = await ui.comment_moment(str(tid), "风景太绝了！")
+        assert res_cm["ok"] is True
+        assert res_cm["state"] == "succeeded"
+        assert any(c["text"] == "风景太绝了！" for c in res_cm["post"]["comments"])
+        assert sim.sent_comments == ["风景太绝了！"]
+
+        # 5) Safety guard: if Send button never turns green, abort cleanly without sending!
+        sim.send_stays_disabled = True
+        with pytest.raises(UIQueueError) as exc_send:
+            await ui.comment_moment(str(tid), "不应该发送成功")
+        assert exc_send.value.code == "moment_interact_ui_failed"
+        assert sim.sent_comments == ["风景太绝了！"]
+
+        # 6) Safety guard: post beyond scroll limit raises `moment_out_of_view`
+        sim.send_stays_disabled = False
+        sim.require_scroll_steps = 99
+        sim.scroll_offset = 0
+        with pytest.raises(UIQueueError) as exc_view:
+            await ui.like_moment(str(tid), unlike=False)
+        assert exc_view.value.code == "moment_out_of_view"
+    finally:
+        await watcher.sns.close()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_e2e_moments_miniapp_like_unlike_and_comment(tmp_path: Path) -> None:
+    raw_key = bytes.fromhex("88" * 32)
+    tid_post = ((1760700000 * 1000) << 23) | 77
+
+    state_liked = False
+    state_comments: list[str] = []
+
+    def _build_xml() -> str:
+        likes_xml = (
+            "<user_comment><username>wxid_self</username><nickname>我</nickname></user_comment>" if state_liked else ""
+        )
+        cm_xml = "".join(
+            f"<user_comment><comment_id>{900 + i}</comment_id><username>wxid_self</username>"
+            f"<nickname>我</nickname><content>{c}</content><createTime>{1760700100 + i}</createTime></user_comment>"
+            for i, c in enumerate(state_comments)
+        )
+        return f"""<SnsDataItem>
+          <TimelineObject>
+            <id>{tid_post}</id>
+            <username>wxid_alice</username>
+            <createTime>1760700000</createTime>
+            <contentDesc>周末去爬山</contentDesc>
+            <ContentObject><contentStyle>2</contentStyle></ContentObject>
+          </TimelineObject>
+          <LocalExtraInfo>
+            <like_user_list>{likes_xml}</like_user_list>
+            <comment_user_list>{cm_xml}</comment_user_list>
+          </LocalExtraInfo>
+        </SnsDataItem>"""
+
+    def _populate_sns(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+        conn.execute("INSERT INTO SnsTimeLine VALUES (?, ?, ?)", (u64_to_signed64(tid_post), "wxid_alice", _build_xml()))
+
+    def _populate_contact(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE contact (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT)")
+        conn.execute("INSERT INTO contact VALUES ('wxid_alice', 'Alice', '张三')")
+
+    _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _populate_sns)
+    _build_encrypted_sqlcipher4_db(tmp_path, "contact/contact.db", raw_key, _populate_contact)
+
+    def _sync_db() -> None:
+        import os
+
+        def _repopulate(conn: sqlite3.Connection) -> None:
+            conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+            conn.execute(
+                "INSERT INTO SnsTimeLine VALUES (?, ?, ?)",
+                (u64_to_signed64(tid_post), "wxid_alice", _build_xml()),
+            )
+
+        p = _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _repopulate)
+        st = p.stat()
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+    staging_dir = tmp_path / "staging"
+    pool = SQLCipherPool(
+        tmp_path / "db_storage",
+        {"sns/sns.db": raw_key.hex(), "contact/contact.db": raw_key.hex()},
+    )
+    watcher = DBWatcher(pool, tmp_path / "events.db", self_wxid="wxid_self")
+    await watcher.poll_once()
+
+    sim = _InteractiveMomentsAtspi(post_name="张三 周末去爬山 5 minute(s) ago ", chinese_ui=True)
+
+    def _on_like(v: bool) -> None:
+        nonlocal state_liked
+        state_liked = v
+        _sync_db()
+
+    def _on_cm(t: str) -> None:
+        state_comments.append(t)
+        _sync_db()
+
+    sim.on_like_change = _on_like
+    sim.on_comment_sent = _on_cm
+    x11 = _InteractiveMomentsX11(sim)
+    ui = UIQueue(sim, x11, watcher, switch_settle_sec=0.0, db_confirm_timeout=1.5)  # type: ignore[arg-type]
+
+    wxd_server = WeChatdServer(
+        token="e2e-interact-token",
+        watcher=watcher,
+        ui_queue=ui,
+        atspi=sim,  # type: ignore[arg-type]
+        staging_dir=staging_dir,
+        host="127.0.0.1",
+        port=0,
+    )
+    await wxd_server.start()
+    assert wxd_server.bound_port is not None
+    wxd_base = f"http://127.0.0.1:{wxd_server.bound_port}"
+
+    bot_token = "123456789:ABCDEF_test_bot_token_for_moments_interact"
+    owner_id = 777888999
+    store = Store(tmp_path / "bridge.db")
+    store.owner = owner_id
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="hash",
+        tg_bot_token=bot_token,
+        data_dir=tmp_path,
+        wechatd_token="e2e-interact-token",
+        wechatd_staging_dir=str(staging_dir),
+        web_app_url="https://moments.example.com",
+        web_app_listen="127.0.0.1:0",
+    )
+    wxd_client = WeChatdClient(base_url=wxd_base, token="e2e-interact-token", staging_dir=staging_dir)
+    core = BridgeCore(cfg, store, wxd_client, _FakeBot(), _FakeUser())
+    assert core.reader is not None
+    await core.reader.start()
+    reader_base = f"http://127.0.0.1:{core.reader.bound_port}"
+
+    try:
+        async with aiohttp.ClientSession() as http:
+            init_data = _make_tg_init_data(bot_token, owner_id)
+            async with http.post(f"{reader_base}/moments/feed/data", json={"initData": init_data}) as r0:
+                assert r0.status == 200
+                ticket = (await r0.json())["ticket"]
+
+            # 1) Like via Mini App API
+            async with http.post(
+                f"{reader_base}/moments/feed/data",
+                json={"ticket": ticket, "action": "like", "momentId": str(tid_post)},
+            ) as r_like:
+                assert r_like.status == 200
+                d_like = await r_like.json()
+                assert d_like["post"]["likedByMe"] is True
+
+            # 2) Unlike via Mini App API
+            async with http.post(
+                f"{reader_base}/moments/feed/data",
+                json={"ticket": ticket, "action": "unlike", "momentId": str(tid_post)},
+            ) as r_unlike:
+                assert r_unlike.status == 200
+                d_unlike = await r_unlike.json()
+                assert d_unlike["post"]["likedByMe"] is False
+
+            # 3) Top-level Comment + Idempotency key dedupe
+            async with http.post(
+                f"{reader_base}/moments/feed/data",
+                json={
+                    "ticket": ticket,
+                    "action": "comment",
+                    "momentId": str(tid_post),
+                    "text": "玩得开心！",
+                    "idempotencyKey": "mcm_dedupe_1",
+                },
+            ) as r_cm1:
+                assert r_cm1.status == 200
+                d_cm1 = await r_cm1.json()
+                assert any(c["text"] == "玩得开心！" for c in d_cm1["post"]["comments"])
+
+            async with http.post(
+                f"{reader_base}/moments/feed/data",
+                json={
+                    "ticket": ticket,
+                    "action": "comment",
+                    "momentId": str(tid_post),
+                    "text": "玩得开心！",
+                    "idempotencyKey": "mcm_dedupe_1",
+                },
+            ) as r_cm2:
+                assert r_cm2.status == 200
+                assert len(sim.sent_comments) == 1  # Idempotent retry did NOT re-submit!
+
+            # 4) Reply to a specific comment -> still HTTP 501 with clear guidance
+            async with http.post(
+                f"{reader_base}/moments/feed/data",
+                json={
+                    "ticket": ticket,
+                    "action": "comment",
+                    "momentId": str(tid_post),
+                    "text": "回复测试",
+                    "replyTo": "900",
+                },
+            ) as r_rep:
+                assert r_rep.status == 501
+                assert "回复" in (await r_rep.json())["error"]
+    finally:
+        await core.reader.stop()
+        await wxd_client.close()
+        await wxd_server.stop()
+        await watcher.sns.close()
+        pool.close()
+        store.close()

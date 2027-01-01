@@ -1344,10 +1344,183 @@ def find_voice_recording_bar_pillow(
     }
 
 
+def find_moments_more_button_pillow(
+    screen_png: bytes,
+    post_bounds: tuple[int, int, int, int],
+) -> tuple[int, int] | None:
+    """Locate the bottom-right `..` action pill inside a Moments post `[list item]`."""
+    if not screen_png:
+        return None
+    px, py, pw, ph = post_bounds
+    if pw < 120 or ph < 40:
+        return None
+    _ensure_pil()
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left = max(0, min(w - 1, px + pw - 96))
+    right = max(left + 1, min(w, px + pw - 8))
+    top = max(0, min(h - 1, py + ph - 48))
+    bottom = max(top + 1, min(h, py + ph - 2))
+    if (right - left) < 12 or (bottom - top) < 8:
+        return None
+
+    raw = img.tobytes()
+    rows_pts: list[tuple[int, int, int]] = []  # (y, min_x, max_x)
+    for y in range(top, bottom):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(left, right):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            # WeChat 4.x `..` slate-blue dots (#576B95 / #757B93)
+            if b >= 100 and (b - r) >= 12 and r <= 155 and g <= 165:
+                xs.append(x)
+        if 2 <= len(xs) <= 24 and (xs[-1] - xs[0]) <= 26:
+            rows_pts.append((y, xs[0], xs[-1]))
+
+    if not rows_pts:
+        return None
+
+    clusters: list[list[tuple[int, int, int]]] = [[rows_pts[0]]]
+    for item in rows_pts[1:]:
+        if item[0] - clusters[-1][-1][0] <= 4:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    valid: list[tuple[int, int, int, int]] = []
+    for cl in clusters:
+        y0, y1 = cl[0][0], cl[-1][0]
+        x0 = min(r[1] for r in cl)
+        x1 = max(r[2] for r in cl)
+        if 5 <= (x1 - x0) <= 28 and (y1 - y0) <= 12:
+            valid.append((x0, y0, x1, y1))
+
+    if not valid:
+        return None
+    # Bottom-most valid two-dot cluster belongs to the post footer (below any photos)
+    x0, y0, x1, y1 = valid[-1]
+    return ((x0 + x1) // 2, (y0 + y1) // 2)
+
+
+def find_moments_comment_box_pillow(
+    screen_png: bytes,
+    comment_bounds: tuple[int, int, int, int],
+) -> tuple[int, int, int, int] | None:
+    """Locate the green-bordered inline Moments comment input box inside `[list item] name='Comments'`."""
+    if not screen_png:
+        return None
+    cx, cy, cw, ch = comment_bounds
+    if cw < 160 or ch < 60:
+        return None
+    _ensure_pil()
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left = max(0, min(w - 1, cx))
+    right = max(left + 1, min(w, cx + cw))
+    top = max(0, min(h - 1, cy))
+    bottom = max(top + 1, min(h, cy + ch))
+    if (right - left) < 140 or (bottom - top) < 55:
+        return None
+
+    raw = img.tobytes()
+    min_x, min_y = w, h
+    max_x, max_y = -1, -1
+    count = 0
+    for y in range(top, bottom):
+        row_off = y * w * 3
+        for x in range(left, right):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if g >= 140 and (g - r) >= 24 and (g - b) >= 12:
+                count += 1
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+
+    if count < 120 or max_x < min_x or max_y < min_y:
+        return None
+    bw = max_x - min_x + 1
+    bh = max_y - min_y + 1
+    if bw < 140 or bh < 55:
+        return None
+    return (min_x, min_y, bw, bh)
+
+
+def find_moments_comment_send_button_pillow(
+    screen_png: bytes,
+    search_bounds: tuple[int, int, int, int],
+) -> tuple[int, int] | None:
+    """Locate the solid WeChat-green (#07C160) `Send` button inside the expanded Moments comment box.
+
+    Returns `None` when the button is disabled/gray (empty comment box), preventing blind clicks.
+    """
+    if not screen_png:
+        return None
+    sx, sy, sw, sh = search_bounds
+    if sw < 120 or sh < 50:
+        return None
+    _ensure_pil()
+    img = Image.open(io.BytesIO(screen_png)).convert("RGB")
+    w, h = img.size
+    left = max(0, min(w - 1, sx + int(sw * 0.45)))
+    right = max(left + 1, min(w, sx + sw))
+    top = max(0, min(h - 1, sy + int(sh * 0.40)))
+    bottom = max(top + 1, min(h, sy + sh))
+    if (right - left) < 40 or (bottom - top) < 16:
+        return None
+
+    raw = img.tobytes()
+    solid_rows: list[tuple[int, int, int, int]] = []  # (y, min_x, max_x, count)
+    for y in range(top, bottom):
+        row_off = y * w * 3
+        xs: list[int] = []
+        for x in range(left, right):
+            idx = row_off + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if g >= 150 and r <= 80 and (g - r) >= 90 and (g - b) >= 40:
+                xs.append(x)
+        if len(xs) >= 24 and (xs[-1] - xs[0] + 1) >= 34:
+            # Exclude thin border edges by requiring dense horizontal fill or button text cutout
+            span = xs[-1] - xs[0] + 1
+            if len(xs) / float(span) >= 0.45:
+                solid_rows.append((y, xs[0], xs[-1], len(xs)))
+
+    if len(solid_rows) < 12:
+        return None
+
+    clusters: list[list[tuple[int, int, int, int]]] = [[solid_rows[0]]]
+    for item in solid_rows[1:]:
+        if item[0] - clusters[-1][-1][0] <= 3:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    valid_clusters = [c for c in clusters if (c[-1][0] - c[0][0] + 1) >= 14 and len(c) >= 12]
+    if not valid_clusters:
+        return None
+    chosen = max(valid_clusters, key=lambda c: sum(r[3] for r in c))
+    min_x = min(r[1] for r in chosen)
+    max_x = max(r[2] for r in chosen)
+    min_y = chosen[0][0]
+    max_y = chosen[-1][0]
+    if (max_x - min_x + 1) < 36 or (max_x - min_x + 1) > 160 or (max_y - min_y + 1) > 56:
+        return None
+    return ((min_x + max_x) // 2, (min_y + max_y) // 2)
+
+
 __all__ = [
     "find_chat_bubble_pillow",
     "find_login_window_pillow",
     "find_media_bubble_pillow",
+    "find_moments_comment_box_pillow",
+    "find_moments_comment_send_button_pillow",
+    "find_moments_more_button_pillow",
     "find_orange_payment_bubble_pillow",
     "find_outgoing_bubble_pillow",
     "find_payment_modal_button_pillow",

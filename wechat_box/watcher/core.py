@@ -2769,6 +2769,34 @@ class DBWatcher:
     ) -> dict[str, Any] | None:
         return await self._inspector.wait_for_outbound_moment(after_tid_u64, timeout=timeout)
 
+    async def wait_for_moment_like_state(
+        self,
+        moment_id: str,
+        *,
+        expected_liked: bool,
+        timeout: float = 8.0,
+    ) -> dict[str, Any] | None:
+        return await self._inspector.wait_for_moment_like_state(
+            moment_id,
+            expected_liked=expected_liked,
+            timeout=timeout,
+        )
+
+    async def wait_for_moment_comment(
+        self,
+        moment_id: str,
+        *,
+        expected_text: str,
+        before_self_count: int = 0,
+        timeout: float = 8.0,
+    ) -> dict[str, Any] | None:
+        return await self._inspector.wait_for_moment_comment(
+            moment_id,
+            expected_text=expected_text,
+            before_self_count=before_self_count,
+            timeout=timeout,
+        )
+
     def suppress_session_read(self, thread_id: str, *, duration_sec: float = 8.0) -> None:
         self._contacts.suppress_session_read(thread_id, duration_sec=duration_sec)
 

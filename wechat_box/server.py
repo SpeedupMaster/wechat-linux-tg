@@ -336,6 +336,9 @@ class WeChatdServer:
         app.router.add_get("/v1/moments/cover", self._handle_moments_cover)
         app.router.add_post("/v1/moments/uploads", self._handle_moments_upload)
         app.router.add_get("/v1/moments/{moment_id}", self._handle_moment_detail)
+        app.router.add_post("/v1/moments/{moment_id}/like", self._handle_moment_like)
+        app.router.add_delete("/v1/moments/{moment_id}/like", self._handle_moment_unlike)
+        app.router.add_post("/v1/moments/{moment_id}/comments", self._handle_moment_comment)
         app.router.add_get("/v1/moments/{moment_id}/media/{index}", self._handle_moment_media)
         app.router.add_get("/v1/moment-notices", self._handle_moment_notices)
         app.router.add_post("/v1/moment-notices/read", self._handle_moment_notices_read)
@@ -1823,6 +1826,34 @@ class WeChatdServer:
             visibility=visibility,
             mentions=mentions,
         )
+        return web.json_response(result)
+
+    async def _handle_moment_like(self, request: web.Request) -> web.Response:
+        moment_id = (request.match_info.get("moment_id") or "").strip()
+        if not moment_id.isdigit():
+            return _error_response("invalid_moments_request", f"Invalid moment_id: {moment_id!r}", 400)
+        result = await self._ui_queue.like_moment(moment_id, unlike=False)
+        return web.json_response(result)
+
+    async def _handle_moment_unlike(self, request: web.Request) -> web.Response:
+        moment_id = (request.match_info.get("moment_id") or "").strip()
+        if not moment_id.isdigit():
+            return _error_response("invalid_moments_request", f"Invalid moment_id: {moment_id!r}", 400)
+        result = await self._ui_queue.like_moment(moment_id, unlike=True)
+        return web.json_response(result)
+
+    async def _handle_moment_comment(self, request: web.Request) -> web.Response:
+        moment_id = (request.match_info.get("moment_id") or "").strip()
+        if not moment_id.isdigit():
+            return _error_response("invalid_moments_request", f"Invalid moment_id: {moment_id!r}", 400)
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response("bad_request", "Request body must be valid JSON", 400)
+        if not isinstance(body, dict):
+            return _error_response("bad_request", "JSON body must be an object", 400)
+        text = str(body.get("text") or "")
+        result = await self._ui_queue.comment_moment(moment_id, text)
         return web.json_response(result)
 
     async def _handle_moment_notices(self, request: web.Request) -> web.Response:

@@ -1002,3 +1002,17 @@ class WeChatdClient:
             body["mentions"] = mentions
         return await self._request_json("POST", "/v1/moments", json_body=body, timeout=120.0)
 
+    async def like_moment(self, moment_id: str) -> dict[str, Any]:
+        return await self._request_json("POST", f"/v1/moments/{moment_id}/like", timeout=60.0)
+
+    async def unlike_moment(self, moment_id: str) -> dict[str, Any]:
+        return await self._request_json("DELETE", f"/v1/moments/{moment_id}/like", timeout=60.0)
+
+    async def comment_moment(self, moment_id: str, text: str) -> dict[str, Any]:
+        return await self._request_json(
+            "POST",
+            f"/v1/moments/{moment_id}/comments",
+            json_body={"text": text},
+            timeout=60.0,
+        )
+
