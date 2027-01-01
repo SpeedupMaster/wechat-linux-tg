@@ -281,7 +281,7 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
         "libc6-dev",
         "libglib2.0-dev",
         "PyGObject>=3.42,<3.50",
-        "-C setup-args=-Dpycairo=disabled",
+        "rm -f /opt/venv/lib/python3.12/site-packages/gi/_gi_cairo*.so",
         "--no-binary Pillow",
         "-C freetype=disable",
         "sqlcipher3-binary",

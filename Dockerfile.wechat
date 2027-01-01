@@ -74,6 +74,7 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
        libffi-dev \
        libglib2.0-dev \
        libgirepository1.0-dev \
+       libcairo2-dev \
        zlib1g-dev \
        libjpeg62-turbo-dev \
        libwebp-dev \
@@ -83,8 +84,8 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
        "${SQLCIPHER_PKG}" \
     && uv pip install --no-cache --python /opt/venv/bin/python \
        --no-deps \
-       -C setup-args=-Dpycairo=disabled \
        "PyGObject>=3.42,<3.50" \
+    && rm -f /opt/venv/lib/python3.12/site-packages/gi/_gi_cairo*.so \
     && uv pip install --no-cache --python /opt/venv/bin/python \
        --no-binary Pillow \
        -C zlib=enable \
