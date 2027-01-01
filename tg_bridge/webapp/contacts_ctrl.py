@@ -1,6 +1,7 @@
 """Contact Profile Mini App web controller (`/contact/{eid}*`)."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import logging
@@ -16,6 +17,7 @@ from aiohttp import web
 
 from ..emojis import convert_wechat_emojis
 from ..regions import format_region_zh, localize_region_text
+from ..system_avatars import render_builtin_system_avatar
 from ..web import load_bytes
 from .auth import (
     CONTACT_PREFIX,
@@ -538,6 +540,9 @@ class ContactsWebController:
         raw_bytes: bytes | None = None
         with contextlib.suppress(Exception):
             raw_bytes = await self.core.wechat.avatar(uid)
+        if not raw_bytes:
+            with contextlib.suppress(Exception):
+                raw_bytes = await asyncio.to_thread(render_builtin_system_avatar, uid)
         if not raw_bytes:
             self._avatar_missing[uid] = now
             self._avatar_missing.move_to_end(uid)

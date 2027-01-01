@@ -20,6 +20,7 @@ from telethon.errors import (
 from telethon.tl import functions, types
 
 from .media import normalize_avatar_jpeg
+from .system_avatars import render_builtin_system_avatar
 from .utils.tg_helpers import extract_topic_and_reply
 from .webapp.net import stream_public_http
 
@@ -813,6 +814,15 @@ class RoutingMixin:
                         return await asyncio.to_thread(_validate_or_normalize, raw_avatar)
                     except Exception:
                         log.warning("Failed decoding WeChat head_image avatar for %s", clean_id, exc_info=True)
+
+            # 3. Fall back to builtin system session icons (e.g. `notifymessage` / Service Notifications,
+            #    whose orange megaphone icon is client-bundled rather than stored in contact.db/head_image.db)
+            builtin_raw = await asyncio.to_thread(render_builtin_system_avatar, clean_id)
+            if builtin_raw:
+                try:
+                    return await asyncio.to_thread(_validate_or_normalize, builtin_raw)
+                except Exception:
+                    log.warning("Failed normalizing builtin system avatar for %s", clean_id, exc_info=True)
         return None
 
     def _avatar_hash_key(self, chat_id: int) -> str:

@@ -41,6 +41,7 @@ from .media import (
     transcode_wxgf_to_png_or_gif,
 )
 from .social import clean_tracking_url
+from .system_avatars import render_builtin_system_avatar
 from .webapp.auth import (
     make_stable_handoff_ticket,
     read_json_payload,
@@ -1020,6 +1021,10 @@ class HistoryWebController:
                 ).strip()
                 if fb_url.startswith(("http://", "https://")):
                     got = await self._fetch_external_image(fb_url)
+            if got is None:
+                builtin_raw = await asyncio.to_thread(render_builtin_system_avatar, key)
+                if builtin_raw:
+                    got = (builtin_raw, "image/png")
 
         if got is None:
             return None
