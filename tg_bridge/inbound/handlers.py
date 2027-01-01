@@ -62,6 +62,8 @@ from ..formatting import (
     format_text_message,
     format_transfer,
     format_xhs_caption,
+    localize_chat_history_text,
+    localize_chat_history_title,
     render_chat_history_html,
 )
 from ..forwards import extract_tg_media_uid, extract_tg_msg_date
@@ -368,7 +370,7 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
     sent = None
     sent_by_user = False
     card_png: bytes | None = None
-    card_title = convert_wechat_emojis(str(ch.get("title") or "聊天记录"))
+    card_title = localize_chat_history_title(convert_wechat_emojis(str(ch.get("title") or "聊天记录")))
     if core.config.render_image_cards:
         items = ch.get("items") if isinstance(ch.get("items"), list) else []
         preview_lines: list[str] = []
@@ -376,13 +378,13 @@ async def _handle_chat_history(core: BridgeCore, ctx: InboundMessageContext) -> 
             for it in items[:6]:
                 if isinstance(it, dict):
                     who = str(it.get("sender") or "").strip()
-                    body = convert_wechat_emojis(str(it.get("content") or "").strip())
+                    body = localize_chat_history_text(convert_wechat_emojis(str(it.get("content") or "").strip()))
                     line = f"{who}: {body}" if (who and body) else (body or who)
                     if line:
                         preview_lines.append(line)
         else:
             for ln in str(ch.get("desc") or "").splitlines():
-                clean_ln = convert_wechat_emojis(ln.strip())
+                clean_ln = localize_chat_history_text(convert_wechat_emojis(ln.strip()))
                 if clean_ln:
                     preview_lines.append(clean_ln)
 

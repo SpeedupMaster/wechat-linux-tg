@@ -31,7 +31,7 @@ from aiohttp import web
 from .cards import identify_link_source
 from .client import WeChatdError
 from .emojis import convert_wechat_emojis
-from .formatting import enrich_link_metadata
+from .formatting import enrich_link_metadata, localize_chat_history_text, localize_chat_history_title
 from .media import (
     MediaConversionError,
     decrypt_wechat_emoticon_aes,
@@ -571,8 +571,8 @@ class HistoryWebController:
                         anchor_ts = int(live_msg["create_time"])
 
         raw_items = ch.get("items") if isinstance(ch.get("items"), list) else []
-        title = convert_wechat_emojis(str(ch.get("title") or "聊天记录").strip()) or "聊天记录"
-        desc = convert_wechat_emojis(str(ch.get("desc") or "").strip())
+        title = localize_chat_history_title(convert_wechat_emojis(str(ch.get("title") or "聊天记录").strip()))
+        desc = localize_chat_history_text(convert_wechat_emojis(str(ch.get("desc") or "").strip()))
 
         unresolved_names: set[str] = set()
         link_enrich_urls: list[str] = []
@@ -688,7 +688,7 @@ class HistoryWebController:
                 )
 
                 raw_title = convert_wechat_emojis(str(it.get("title") or "").strip())
-                raw_content = convert_wechat_emojis(str(it.get("content") or "").strip())
+                raw_content = localize_chat_history_text(convert_wechat_emojis(str(it.get("content") or "").strip()))
                 item_url = str(it.get("url") or "").strip()
                 if not item_url.startswith(("http://", "https://")):
                     item_url = ""
@@ -883,9 +883,8 @@ class HistoryWebController:
                         nested_raw if isinstance(nested_raw, list) else [],
                         prefix_id=item_id,
                     )
-                    entry["nestedTitle"] = (
+                    entry["nestedTitle"] = localize_chat_history_title(
                         convert_wechat_emojis(str(it.get("nested_title") or raw_title or "聊天记录").strip())
-                        or "聊天记录"
                     )
                     entry["nestedDateText"] = n_date
                     entry["nestedItems"] = n_children

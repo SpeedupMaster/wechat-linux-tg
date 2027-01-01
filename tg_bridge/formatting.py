@@ -46,6 +46,8 @@ __all__ = [
     "format_text_message",
     "format_transfer",
     "format_xhs_caption",
+    "localize_chat_history_text",
+    "localize_chat_history_title",
     "render_chat_history_html",
     "truncate_text",
 ]
@@ -131,6 +133,8 @@ def format_quote_blockquote(quote: dict[str, Any] | None) -> str:
     full_text = str(quote.get("text") or "").strip()
     partial = str(quote.get("partial_text") or "").strip()
     qtype = str(quote.get("type") or "text").strip().lower()
+    if qtype == "chat_history" and full_text:
+        full_text = localize_chat_history_text(full_text)
     if partial and full_text and qtype not in ("", "text") and partial != full_text:
         raw_text = f"{full_text} · 「{partial}」"
     elif partial:
@@ -369,6 +373,134 @@ async def fetch_link_cover_photo(
 
 
 # --- 49/19 combined chat history ------------------------------------------
+_HIST_TITLE_EN_GROUP_RE = re.compile(
+    r"^(?:group\s+chat\s+history|chat\s+history\s+(?:for|of)\s+group\s+chat)$",
+    re.IGNORECASE,
+)
+_HIST_TITLE_EN_PAIR_RE = re.compile(
+    r"^chat\s+history\s+(?:for|of)\s+(.+?)\s+and\s+(.+?)$",
+    re.IGNORECASE,
+)
+_HIST_TITLE_EN_SINGLE_RE = re.compile(
+    r"^chat\s+history\s+(?:for|of)\s+(.+?)$",
+    re.IGNORECASE,
+)
+_HIST_TITLE_EN_BARE_RE = re.compile(r"^chat\s+history$", re.IGNORECASE)
+
+_HIST_EN_TAG_MAP: dict[str, str] = {
+    "sticker": "动画表情",
+    "animated sticker": "动画表情",
+    "emoji": "表情",
+    "photo": "图片",
+    "image": "图片",
+    "picture": "图片",
+    "video": "视频",
+    "sight": "视频",
+    "voice": "语音",
+    "audio": "语音",
+    "file": "文件",
+    "link": "链接",
+    "location": "位置",
+    "location sharing": "实时位置共享",
+    "real-time location": "实时位置共享",
+    "contact card": "名片",
+    "name card": "名片",
+    "card": "名片",
+    "official account card": "公众号名片",
+    "chat history": "聊天记录",
+    "mini program": "小程序",
+    "channels": "视频号",
+    "video account": "视频号",
+    "channels live": "视频号直播",
+    "live": "视频号直播",
+    "note": "收藏笔记",
+    "favorite note": "收藏笔记",
+    "music": "音乐",
+    "red packet": "红包",
+    "red envelope": "红包",
+    "transfer": "转账",
+    "app message": "应用消息",
+}
+
+_HIST_EN_TAG_PREFIX_RE = re.compile(r"^\[([A-Za-z][A-Za-z0-9\s-]{0,24})\](.*)$", re.DOTALL)
+_HIST_SENDER_LINE_RE = re.compile(r"^([^\n:：]{1,64}[:：]\s*)(.+)$")
+
+
+def _ends_ascii_word(s: str) -> bool:
+    return bool(s) and s[-1].isascii() and s[-1].isalnum()
+
+
+def _starts_ascii_word(s: str) -> bool:
+    return bool(s) and s[0].isascii() and s[0].isalnum()
+
+
+def localize_chat_history_title(title: str | None) -> str:
+    """Translate English WeChat `49/19` chat history titles (e.g. `Chat History for A and B`) into official Chinese."""
+    clean = " ".join((title or "").strip().split())
+    if not clean:
+        return "聊天记录"
+    if _HIST_TITLE_EN_GROUP_RE.match(clean):
+        return "群聊的聊天记录"
+    if _HIST_TITLE_EN_BARE_RE.match(clean):
+        return "聊天记录"
+    if m_pair := _HIST_TITLE_EN_PAIR_RE.match(clean):
+        left = m_pair.group(1).strip()
+        right = m_pair.group(2).strip()
+        if left and right:
+            sp_l = " " if _ends_ascii_word(left) else ""
+            sp_r = " " if _starts_ascii_word(right) else ""
+            sp_end = " " if _ends_ascii_word(right) else ""
+            return f"{left}{sp_l}和{sp_r}{right}{sp_end}的聊天记录"
+    if m_single := _HIST_TITLE_EN_SINGLE_RE.match(clean):
+        name = m_single.group(1).strip()
+        if name:
+            sp_end = " " if _ends_ascii_word(name) else ""
+            return f"{name}{sp_end}的聊天记录"
+    return clean
+
+
+def _localize_tag_body(body: str) -> str:
+    stripped = body.strip()
+    if stripped.startswith("[聊天记录]"):
+        rest_zh = stripped[len("[聊天记录]") :]
+        if rest_zh.strip():
+            lead_ws = rest_zh[: len(rest_zh) - len(rest_zh.lstrip())]
+            localized_t = localize_chat_history_title(rest_zh.strip())
+            if localized_t != rest_zh.strip():
+                return f"[聊天记录]{lead_ws}{localized_t}"
+        return body
+    if not stripped.startswith("["):
+        return body
+    m = _HIST_EN_TAG_PREFIX_RE.match(stripped)
+    if not m:
+        return body
+    key = " ".join(m.group(1).strip().lower().split())
+    zh_label = _HIST_EN_TAG_MAP.get(key)
+    if not zh_label:
+        return body
+    rest = m.group(2)
+    if key == "chat history" and rest.strip():
+        lead_ws = rest[: len(rest) - len(rest.lstrip())]
+        rest = lead_ws + localize_chat_history_title(rest.strip())
+    return f"[{zh_label}]{rest}"
+
+
+def localize_chat_history_text(text: str | None) -> str:
+    """Translate English WeChat media placeholders (e.g. `[Sticker]`, `Alice: [Photo]`) into official Chinese."""
+    if not text:
+        return ""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        localized = _localize_tag_body(line)
+        if localized == line:
+            if m_ln := _HIST_SENDER_LINE_RE.match(line):
+                rhs = _localize_tag_body(m_ln.group(2))
+                if rhs != m_ln.group(2):
+                    localized = f"{m_ln.group(1)}{rhs}"
+        out_lines.append(localized)
+    return "\n".join(out_lines)
+
+
 def format_chat_history_summary(
     chat_history: dict[str, Any],
     *,
@@ -379,8 +511,8 @@ def format_chat_history_summary(
     max_preview_items: int = 8,
 ) -> str:
     """Compact in-chat Telegram HTML summary for a WeChat `49/19` combined chat history."""
-    title = str(chat_history.get("title") or "聊天记录").strip()
-    desc = str(chat_history.get("desc") or "").strip()
+    title = localize_chat_history_title(convert_wechat_emojis(str(chat_history.get("title") or "聊天记录")))
+    desc = localize_chat_history_text(convert_wechat_emojis(str(chat_history.get("desc") or "").strip()))
     items = chat_history.get("items") or []
 
     lines: list[str] = []
@@ -399,7 +531,8 @@ def format_chat_history_summary(
         preview_lines: list[str] = []
         for item in items[:max_preview_items]:
             who = escape_html(str(item.get("sender") or "未知"))
-            content = escape_html(convert_wechat_emojis(truncate_text(str(item.get("content") or ""), 80)))
+            raw_body = localize_chat_history_text(convert_wechat_emojis(str(item.get("content") or "")))
+            content = escape_html(truncate_text(raw_body, 80))
             item_type = str(item.get("type") or "text")
             if not content and item_type != "text":
                 content = f"[{escape_html(item_type)}]"
@@ -411,7 +544,8 @@ def format_chat_history_summary(
 
 
 def chat_history_filename(chat_history: dict[str, Any]) -> str:
-    title = str(chat_history.get("title") or "chat_history").strip()
+    raw_t = str(chat_history.get("title") or "").strip()
+    title = localize_chat_history_title(convert_wechat_emojis(raw_t)) if raw_t else "chat_history"
     cleaned = _SAFE_FILE_RE.sub("_", title).strip("._")[:48] or "chat_history"
     return f"{cleaned}.html"
 
@@ -480,7 +614,7 @@ def _render_history_items_html(items: list[dict[str, Any]], *, depth: int = 0) -
         ts_esc = html.escape(time_txt)
         kind = normalize_history_item_kind(str(item.get("type") or "text"))
         raw_title = convert_wechat_emojis(str(item.get("title") or "").strip())
-        raw_content = convert_wechat_emojis(str(item.get("content") or ""))
+        raw_content = localize_chat_history_text(convert_wechat_emojis(str(item.get("content") or "")))
         url = str(item.get("url") or "").strip()
 
         avatar_html = ""
@@ -492,13 +626,17 @@ def _render_history_items_html(items: list[dict[str, Any]], *, depth: int = 0) -
         nested_items = item.get("nested_items")
         has_nested = isinstance(nested_items, list) and bool(nested_items) and depth < 4
         if has_nested:
-            ntitle_raw = convert_wechat_emojis(str(item.get("nested_title") or raw_title or "聊天记录"))
+            ntitle_raw = localize_chat_history_title(
+                convert_wechat_emojis(str(item.get("nested_title") or raw_title or "聊天记录"))
+            )
             ntitle = html.escape(ntitle_raw)
             preview_lines: list[str] = []
             for child in nested_items[:3]:
                 if isinstance(child, dict):
                     cs = convert_wechat_emojis(str(child.get("sender") or "").strip())
-                    cc = convert_wechat_emojis(str(child.get("content") or child.get("title") or "[消息]").strip())
+                    cc = localize_chat_history_text(
+                        convert_wechat_emojis(str(child.get("content") or child.get("title") or "[消息]").strip())
+                    )
                     first_ln = cc.splitlines()[0] if cc else "[消息]"
                     preview_lines.append(html.escape(f"{cs}: {first_ln}" if cs else first_ln))
             preview_html = "<br>".join(preview_lines)
@@ -628,8 +766,8 @@ def render_chat_history_html(chat_history: dict[str, Any]) -> bytes:
     """Render a self-contained, WeChat-authentic single-file `.html` viewer for a `49/19` record."""
     from .history_web import compute_history_dates
 
-    title = html.escape(convert_wechat_emojis(str(chat_history.get("title") or "聊天记录")))
-    desc = html.escape(convert_wechat_emojis(str(chat_history.get("desc") or "")))
+    title = html.escape(localize_chat_history_title(convert_wechat_emojis(str(chat_history.get("title") or "聊天记录"))))
+    desc = html.escape(localize_chat_history_text(convert_wechat_emojis(str(chat_history.get("desc") or ""))))
     items = chat_history.get("items") if isinstance(chat_history.get("items"), list) else []
     dict_items = [it for it in items if isinstance(it, dict)]
     date_text, _, _, _ = compute_history_dates(dict_items)
