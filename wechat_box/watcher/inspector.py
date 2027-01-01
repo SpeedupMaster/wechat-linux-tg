@@ -367,6 +367,44 @@ class MessageInspector:
                 break
         return out
 
+    def query_outbound_server_id(self, thread_id: str, local_id: int) -> str | None:
+        """Inspect a single outbound message row's `server_id` without reading BLOB columns.
+
+        Returns:
+        - Non-empty string != `"0"`: server accepted the message (upload finished).
+        - `"0"`: row exists and is still uploading / pending server acknowledgement.
+        - `""`: table or DB transiently unavailable (caller should keep waiting).
+        - `None`: table exists and the row no longer exists (deleted/cancelled).
+        """
+        found = self.find_thread_table(thread_id)
+        if found is None:
+            return ""
+        db_rel, table_name = found
+        try:
+            cols = self._w._table_columns(db_rel, table_name)
+            svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
+            if svr_col is None:
+                rows = self._w.pool.query(
+                    db_rel,
+                    f'SELECT local_id FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                    (int(local_id),),
+                )
+                return "0" if rows else None
+            rows = self._w.pool.query(
+                db_rel,
+                f'SELECT "{svr_col}" AS svr_id FROM "{table_name}" WHERE local_id = ? LIMIT 1',
+                (int(local_id),),
+            )
+        except Exception:
+            return ""
+        if not rows:
+            return None
+        raw = rows[0].get("svr_id")
+        if raw is None:
+            return "0"
+        s = str(raw).strip()
+        return s if s else "0"
+
     def query_payment_claim_after(
         self,
         thread_id: str,

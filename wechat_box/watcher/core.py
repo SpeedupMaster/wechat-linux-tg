@@ -2680,6 +2680,9 @@ class DBWatcher:
     def get_max_local_id(self, thread_id: str) -> int:
         return self._inspector.get_max_local_id(thread_id)
 
+    def query_outbound_server_id(self, thread_id: str, local_id: int) -> str | None:
+        return self._inspector.query_outbound_server_id(thread_id, local_id)
+
     def _query_outbound_list_after(
         self,
         thread_id: str,

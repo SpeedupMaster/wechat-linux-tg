@@ -12,12 +12,13 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import stat
 import tempfile
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _EOF_SENTINEL = object()
-_ORPHAN_STAGING_PATTERNS: tuple[str, ...] = ("wxup_*", "wxbatch_*", "wxvoice_*", "wxpyqup_*")
+_ORPHAN_STAGING_PATTERNS: tuple[str, ...] = ("wxup_*", "wxbatch_*", "wxvoice_*", "wxpyqup_*", "wxout_*")
 _FORBIDDEN_FILE_PREFIXES: tuple[str, ...] = ("/proc/", "/sys/", "/etc/", "/dev/")
 _FORBIDDEN_EXACT_PATHS: frozenset[str] = frozenset({"/proc", "/sys", "/etc", "/dev", "/run/wxbridge/token"})
 
@@ -187,6 +188,39 @@ class _StagedMultipart:
     temp_dir: Path
     fields: dict[str, str] = field(default_factory=dict)
     files: list[_StagedFile] = field(default_factory=list)
+    retained: bool = False
+
+
+def _is_pending_svr_id(raw: Any) -> bool:
+    s = "" if raw is None else str(raw).strip()
+    return not s or s == "0"
+
+
+def _extract_pending_outbound_local_ids(result: dict[str, Any]) -> list[int]:
+    """Return positive `local_id`s whose `svr_id` is still empty/0 (WeChat upload still in progress)."""
+    pending: list[int] = []
+    items = result.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if _is_pending_svr_id(item.get("svr_id")):
+                try:
+                    lid = int(item.get("local_id") or 0)
+                except (TypeError, ValueError):
+                    lid = 0
+                if lid > 0:
+                    pending.append(lid)
+        return pending
+
+    if _is_pending_svr_id(result.get("svr_id")):
+        try:
+            lid = int(result.get("local_id") or 0)
+        except (TypeError, ValueError):
+            lid = 0
+        if lid > 0:
+            pending.append(lid)
+    return pending
 
 
 class WeChatdServer:
@@ -208,6 +242,9 @@ class WeChatdServer:
         token_file: Path | str | None = None,
         keepalive_interval: float = 15.0,
         status_provider: Callable[[], dict[str, Any]] | None = None,
+        outbound_staging_poll_sec: float = 2.0,
+        outbound_staging_grace_sec: float = 2.0,
+        outbound_staging_ttl_sec: float = 1800.0,
     ) -> None:
         if not token:
             raise ValueError("Bearer token must be non-empty")
@@ -264,6 +301,11 @@ class WeChatdServer:
         self._daemon_atspi_pushed_at: float = 0.0
         self._history_hydrate_inflight: dict[str, asyncio.Task[None]] = {}
         self._history_hydrated_at: OrderedDict[str, float] = OrderedDict()
+        self._outbound_staging_poll_sec = max(0.01, float(outbound_staging_poll_sec))
+        self._outbound_staging_grace_sec = max(0.0, float(outbound_staging_grace_sec))
+        self._outbound_staging_ttl_sec = max(0.05, float(outbound_staging_ttl_sec))
+        self._outbound_staging_tasks: set[asyncio.Task[None]] = set()
+        self._outbound_staging_dirs: set[Path] = set()
 
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
@@ -1034,7 +1076,156 @@ class WeChatdServer:
                     staged.fields[field_name] = await part.text()
             yield staged
         finally:
-            await asyncio.to_thread(shutil.rmtree, temp_dir, True)
+            if not staged.retained:
+                await asyncio.to_thread(shutil.rmtree, temp_dir, True)
+
+    def _is_within_staging_dir(self, path: Path) -> bool:
+        try:
+            staging_root = self.staging_dir.resolve()
+            resolved = path.resolve()
+            resolved.relative_to(staging_root)
+            return resolved != staging_root
+        except (OSError, ValueError):
+            return False
+
+    def _adopt_staged_files_sync(
+        self,
+        paths: Sequence[Path],
+        *,
+        slot_subdirs: bool = False,
+    ) -> tuple[Path | None, list[Path]]:
+        """Atomically move files located inside `self.staging_dir` into a wechatd-owned `wxout_*` dir.
+
+        Files outside `self.staging_dir` (caller-owned paths) are returned untouched.
+        """
+        adopt_indices = [
+            idx for idx, p in enumerate(paths) if self._is_within_staging_dir(p) and p.is_file()
+        ]
+        if not adopt_indices:
+            return None, list(paths)
+
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        adopted_dir = self.staging_dir / f"wxout_{secrets.token_hex(8)}"
+        adopted_dir.mkdir(parents=True, exist_ok=True)
+        out_paths = list(paths)
+        try:
+            for idx in adopt_indices:
+                src = paths[idx]
+                if slot_subdirs:
+                    slot = adopted_dir / f"{idx:03d}"
+                    slot.mkdir(parents=True, exist_ok=True)
+                    dest = slot / src.name
+                else:
+                    dest = adopted_dir / src.name
+                try:
+                    os.replace(src, dest)
+                except OSError:
+                    shutil.copy2(src, dest)
+                out_paths[idx] = dest
+            return adopted_dir, out_paths
+        except BaseException:
+            shutil.rmtree(adopted_dir, ignore_errors=True)
+            raise
+
+    async def _adopt_staged_files_if_inside_staging(
+        self,
+        paths: Sequence[Path],
+        *,
+        slot_subdirs: bool = False,
+    ) -> tuple[Path | None, list[Path]]:
+        return await asyncio.to_thread(self._adopt_staged_files_sync, paths, slot_subdirs=slot_subdirs)
+
+    def _schedule_outbound_staging_cleanup(
+        self,
+        stage_dir: Path,
+        thread_id: str,
+        pending_local_ids: list[int],
+    ) -> None:
+        self._outbound_staging_dirs.add(stage_dir)
+        logger.info(
+            "Retaining staged outbound media %s while WeChat uploads (thread=%s local_ids=%s)",
+            stage_dir.name,
+            thread_id,
+            pending_local_ids,
+        )
+        task = asyncio.create_task(
+            self._watch_and_cleanup_outbound_staging(stage_dir, thread_id, pending_local_ids),
+            name=f"wxout-cleanup-{stage_dir.name}",
+        )
+        self._outbound_staging_tasks.add(task)
+
+    async def _finalize_outbound_staging(
+        self,
+        stage_dir: Path | None,
+        *,
+        thread_id: str,
+        result: dict[str, Any],
+    ) -> None:
+        if stage_dir is None:
+            return
+        pending = _extract_pending_outbound_local_ids(result)
+        if not pending:
+            await asyncio.to_thread(shutil.rmtree, stage_dir, True)
+            return
+        self._schedule_outbound_staging_cleanup(stage_dir, thread_id, pending)
+
+    async def _watch_and_cleanup_outbound_staging(
+        self,
+        stage_dir: Path,
+        thread_id: str,
+        pending_local_ids: list[int],
+    ) -> None:
+        query_fn = getattr(self._watcher, "query_outbound_server_id", None)
+        remaining = set(pending_local_ids)
+        deadline = time.monotonic() + self._outbound_staging_ttl_sec
+        completed_all = False
+        try:
+            while remaining and not self._shutdown_event.is_set():
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "Outbound staged media retention TTL expired (%.0fs); cleaning up %s (thread=%s pending=%s)",
+                        self._outbound_staging_ttl_sec,
+                        stage_dir.name,
+                        thread_id,
+                        sorted(remaining),
+                    )
+                    break
+
+                if callable(query_fn):
+                    done_now: list[int] = []
+                    for lid in list(remaining):
+                        try:
+                            state = await asyncio.to_thread(query_fn, thread_id, lid)
+                        except Exception:
+                            state = ""
+                        if state is None or (isinstance(state, str) and not _is_pending_svr_id(state)):
+                            done_now.append(lid)
+                    for lid in done_now:
+                        remaining.discard(lid)
+                    if not remaining:
+                        completed_all = True
+                        break
+
+                sleep_s = min(self._outbound_staging_poll_sec, max(0.01, deadline - time.monotonic()))
+                try:
+                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=sleep_s)
+                except TimeoutError:
+                    pass
+
+            if completed_all and self._outbound_staging_grace_sec > 0 and not self._shutdown_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        self._shutdown_event.wait(),
+                        timeout=self._outbound_staging_grace_sec,
+                    )
+                except TimeoutError:
+                    pass
+        finally:
+            await asyncio.to_thread(shutil.rmtree, stage_dir, True)
+            self._outbound_staging_dirs.discard(stage_dir)
+            cur = asyncio.current_task()
+            if cur is not None:
+                self._outbound_staging_tasks.discard(cur)
 
     async def _handle_send_text(self, request: web.Request) -> web.Response:
         try:
@@ -1092,12 +1283,19 @@ class WeChatdServer:
             return _error_response("bad_request", "thread_id and file_path are required", 400)
 
         validated = _validate_json_file_path(file_path_s, token_file=self._token_file)
-        result = await self._ui_queue.send_media(
-            thread_id=thread_id,
-            kind=kind,
-            file_path=validated,
-            caption=caption,
-        )
+        adopted_dir, adopted_paths = await self._adopt_staged_files_if_inside_staging([validated])
+        try:
+            result = await self._ui_queue.send_media(
+                thread_id=thread_id,
+                kind=kind,
+                file_path=adopted_paths[0],
+                caption=caption,
+            )
+        except BaseException:
+            if adopted_dir is not None:
+                await asyncio.to_thread(shutil.rmtree, adopted_dir, True)
+            raise
+        await self._finalize_outbound_staging(adopted_dir, thread_id=thread_id, result=result)
         return web.json_response(result)
 
     async def _handle_send_media_multipart(self, request: web.Request) -> web.Response:
@@ -1131,6 +1329,10 @@ class WeChatdServer:
                 file_path=temp_file,
                 caption=caption,
             )
+            pending = _extract_pending_outbound_local_ids(result)
+            if pending:
+                staged.retained = True
+                self._schedule_outbound_staging_cleanup(staged.temp_dir, thread_id, pending)
             return web.json_response(result)
 
     async def _handle_send_media_batch(self, request: web.Request) -> web.Response:
@@ -1167,13 +1369,20 @@ class WeChatdServer:
         mentions_raw = body.get("mentions")
         mentions = [m for m in mentions_raw if isinstance(m, dict)] if isinstance(mentions_raw, list) else None
 
-        result = await self._ui_queue.send_media_batch(
-            thread_id=thread_id,
-            file_paths=paths,
-            caption=caption,
-            quote_prefix=quote_prefix,
-            mentions=mentions,
-        )
+        adopted_dir, adopted_paths = await self._adopt_staged_files_if_inside_staging(paths, slot_subdirs=True)
+        try:
+            result = await self._ui_queue.send_media_batch(
+                thread_id=thread_id,
+                file_paths=adopted_paths,
+                caption=caption,
+                quote_prefix=quote_prefix,
+                mentions=mentions,
+            )
+        except BaseException:
+            if adopted_dir is not None:
+                await asyncio.to_thread(shutil.rmtree, adopted_dir, True)
+            raise
+        await self._finalize_outbound_staging(adopted_dir, thread_id=thread_id, result=result)
         return web.json_response(result)
 
     async def _handle_send_media_batch_multipart(self, request: web.Request) -> web.Response:
@@ -1232,6 +1441,10 @@ class WeChatdServer:
                 quote_prefix=quote_prefix,
                 mentions=mentions,
             )
+            pending = _extract_pending_outbound_local_ids(result)
+            if pending:
+                staged.retained = True
+                self._schedule_outbound_staging_cleanup(staged.temp_dir, thread_id, pending)
             return web.json_response(result)
 
     async def _handle_send_voice(self, request: web.Request) -> web.Response:
@@ -1763,6 +1976,15 @@ class WeChatdServer:
         if hydrate_tasks:
             await asyncio.gather(*hydrate_tasks, return_exceptions=True)
         self._history_hydrate_inflight.clear()
+        staging_tasks = list(self._outbound_staging_tasks)
+        for t in staging_tasks:
+            t.cancel()
+        if staging_tasks:
+            await asyncio.gather(*staging_tasks, return_exceptions=True)
+        self._outbound_staging_tasks.clear()
+        for d in list(self._outbound_staging_dirs):
+            await asyncio.to_thread(shutil.rmtree, d, True)
+        self._outbound_staging_dirs.clear()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
