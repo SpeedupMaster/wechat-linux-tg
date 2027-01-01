@@ -19,7 +19,7 @@ from telethon.errors import (
 )
 from telethon.tl import functions, types
 
-from .media import normalize_avatar_jpeg
+from .media import normalize_avatar_jpeg, render_group_mosaic_avatar
 from .system_avatars import render_builtin_system_avatar
 from .utils.tg_helpers import extract_topic_and_reply
 from .webapp.net import stream_public_http
@@ -754,12 +754,83 @@ class RoutingMixin:
         await self._sync_chat_avatar(chat_id, thread_id)
         return chat_id
 
+    async def _synthesize_group_avatar_bytes(
+        self,
+        room_id: str,
+        *,
+        size: int = 256,
+    ) -> bytes | None:
+        members = await self.get_group_members(room_id)
+        if not members:
+            return None
+
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for m in members:
+            if not isinstance(m, dict):
+                continue
+            m_wxid = str(m.get("wxid") or m.get("username") or "").strip()
+            if not m_wxid or m_wxid in seen or m_wxid.endswith(("@chatroom", "@im.chatroom")):
+                continue
+            seen.add(m_wxid)
+            m_url = str(m.get("avatar_url") or (self._contacts.get(m_wxid) or {}).get("avatar_url") or "").strip()
+            candidates.append((m_wxid, m_url))
+            if len(candidates) >= 15:
+                break
+        if not candidates:
+            return None
+
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_member(m_wxid: str, m_url: str) -> bytes | None:
+            async with sem:
+                with contextlib.suppress(Exception):
+                    local_raw = await self.wechat.avatar(m_wxid)
+                    if local_raw:
+                        return local_raw
+                return await self._fetch_contact_avatar_bytes(
+                    m_wxid,
+                    fallback_url=m_url,
+                    normalize_for_tg=False,
+                    _allow_group_mosaic=False,
+                )
+
+        collected: list[bytes] = []
+        first_results = await asyncio.gather(
+            *(_fetch_member(w, u) for w, u in candidates[:9]),
+            return_exceptions=True,
+        )
+        for item in first_results:
+            if isinstance(item, bytes) and item:
+                collected.append(item)
+        if len(collected) < 9 and len(candidates) > 9:
+            extra_results = await asyncio.gather(
+                *(_fetch_member(w, u) for w, u in candidates[9:15]),
+                return_exceptions=True,
+            )
+            for item in extra_results:
+                if isinstance(item, bytes) and item:
+                    collected.append(item)
+                    if len(collected) >= 9:
+                        break
+        if not collected:
+            return None
+
+        ffmpeg_bin = getattr(self, "ffmpeg_bin", "ffmpeg")
+        return await asyncio.to_thread(
+            render_group_mosaic_avatar,
+            collected[:9],
+            size=size,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+
     async def _fetch_contact_avatar_bytes(
         self,
         wx_id: str,
         fallback_url: str = "",
         *,
         normalize_for_tg: bool = False,
+        _allow_group_mosaic: bool = True,
     ) -> bytes | None:
         clean_id = (wx_id or "").strip()
         if clean_id and not self._contacts:
@@ -815,7 +886,20 @@ class RoutingMixin:
                     except Exception:
                         log.warning("Failed decoding WeChat head_image avatar for %s", clean_id, exc_info=True)
 
-            # 3. Fall back to builtin system session icons (e.g. `notifymessage` / Service Notifications,
+            # 3. For uncached groups (`@chatroom` / `@im.chatroom`), synthesize a 1..9 tile mosaic from member avatars
+            if _allow_group_mosaic and clean_id.endswith(("@chatroom", "@im.chatroom")):
+                with contextlib.suppress(Exception):
+                    mosaic_raw = await self._synthesize_group_avatar_bytes(
+                        clean_id,
+                        size=512 if normalize_for_tg else 256,
+                    )
+                    if mosaic_raw:
+                        try:
+                            return await asyncio.to_thread(_validate_or_normalize, mosaic_raw)
+                        except Exception:
+                            log.warning("Failed normalizing synthesized group avatar for %s", clean_id, exc_info=True)
+
+            # 4. Fall back to builtin system session icons (e.g. `notifymessage` / Service Notifications,
             #    whose orange megaphone icon is client-bundled rather than stored in contact.db/head_image.db)
             builtin_raw = await asyncio.to_thread(render_builtin_system_avatar, clean_id)
             if builtin_raw:

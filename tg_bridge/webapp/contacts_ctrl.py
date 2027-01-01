@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 from aiohttp import web
 
 from ..emojis import convert_wechat_emojis
+from ..media import render_group_mosaic_avatar, transcode_wxgf_to_png_or_gif
 from ..regions import format_region_zh, localize_region_text
 from ..system_avatars import render_builtin_system_avatar
 from ..web import load_bytes
@@ -29,6 +30,7 @@ from .auth import (
     verify_handoff_ticket,
     verify_init_data,
 )
+from .net import stream_public_http
 
 if TYPE_CHECKING:
     from ..core import BridgeCore
@@ -137,6 +139,23 @@ def sniff_image_mime(raw: bytes) -> str:
     return "image/jpeg"
 
 
+def _has_known_image_magic(raw: bytes) -> bool:
+    return (
+        raw.startswith(b"\xff\xd8\xff")
+        or raw.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw[:6] in (b"GIF87a", b"GIF89a")
+        or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+    )
+
+
+def _extract_wxgf_bytes(raw: bytes) -> bytes | None:
+    if len(raw) >= 4 and raw[:4] == b"wxgf":
+        return raw
+    if len(raw) >= 8 and raw[1:5] == b"wxgf":
+        return raw[1:]
+    return None
+
+
 class ContactsWebController:
     """Single-contact profile Mini App controller served on `ReaderServer`."""
 
@@ -160,6 +179,7 @@ class ContactsWebController:
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._avatar_cache_bytes: int = 0
         self._avatar_missing: OrderedDict[str, float] = OrderedDict()
+        self._avatar_inflight: dict[str, asyncio.Task[tuple[bytes, str] | None]] = {}
 
     @property
     def _bot_token(self) -> str:
@@ -263,6 +283,9 @@ class ContactsWebController:
         return removed
 
     async def close(self) -> None:
+        for task in list(self._avatar_inflight.values()):
+            task.cancel()
+        self._avatar_inflight.clear()
         self._avatar_cache.clear()
         self._avatar_cache_bytes = 0
         self._avatar_missing.clear()
@@ -519,7 +542,189 @@ class ContactsWebController:
             headers={"Cache-Control": "no-store"},
         )
 
-    async def get_avatar_bytes(self, wx_id: str) -> tuple[bytes, str] | None:
+    async def _synthesize_group_mosaic(self, room_id: str, *, ffmpeg_bin: str) -> bytes | None:
+        members: list[dict[str, Any]] = []
+        get_members = getattr(self.core, "get_group_members", None)
+        if callable(get_members):
+            with contextlib.suppress(Exception):
+                members = list((await get_members(room_id)) or ())
+        if not members:
+            fetch_members = getattr(self.core.wechat, "group_members", None)
+            if callable(fetch_members):
+                with contextlib.suppress(Exception):
+                    res = await fetch_members(room_id)
+                    if isinstance(res, dict):
+                        members = list(res.get("members") or ())
+        if not members:
+            return None
+
+        contacts_map = getattr(self.core, "_contacts", None)
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for m in members:
+            if not isinstance(m, dict):
+                continue
+            m_wxid = str(m.get("wxid") or m.get("username") or "").strip()
+            if not m_wxid or m_wxid in seen or is_group_id(m_wxid):
+                continue
+            seen.add(m_wxid)
+            c_rec = contacts_map.get(m_wxid) if isinstance(contacts_map, dict) else None
+            m_url = str(m.get("avatar_url") or (c_rec or {}).get("avatar_url") or "").strip()
+            candidates.append((m_wxid, m_url))
+            if len(candidates) >= 15:
+                break
+        if not candidates:
+            return None
+
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_member(m_wxid: str, m_url: str) -> bytes | None:
+            async with sem:
+                got = await self.get_avatar_bytes(
+                    m_wxid,
+                    fallback_url=m_url,
+                    allow_group_mosaic=False,
+                )
+                return got[0] if got else None
+
+        collected: list[bytes] = []
+        first_results = await asyncio.gather(
+            *(_fetch_member(w, u) for w, u in candidates[:9]),
+            return_exceptions=True,
+        )
+        for item in first_results:
+            if isinstance(item, bytes) and item:
+                collected.append(item)
+        if len(collected) < 9 and len(candidates) > 9:
+            extra_results = await asyncio.gather(
+                *(_fetch_member(w, u) for w, u in candidates[9:15]),
+                return_exceptions=True,
+            )
+            for item in extra_results:
+                if isinstance(item, bytes) and item:
+                    collected.append(item)
+                    if len(collected) >= 9:
+                        break
+        if not collected:
+            return None
+        return await asyncio.to_thread(
+            render_group_mosaic_avatar,
+            collected[:9],
+            size=256,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+
+    async def _load_avatar_bytes_uncached(
+        self,
+        uid: str,
+        *,
+        fallback_url: str = "",
+        allow_group_mosaic: bool = True,
+    ) -> tuple[bytes, str] | None:
+        now = time.monotonic()
+        ffmpeg_bin = str(getattr(self.core, "ffmpeg_bin", "ffmpeg") or "ffmpeg")
+
+        raw_bytes: bytes | None = None
+        mime: str | None = None
+
+        # 1. Local `head_image.db` first (instant, zero external HTTP latency when cached)
+        with contextlib.suppress(Exception):
+            raw_bytes = await self.core.wechat.avatar(uid)
+        if raw_bytes:
+            wxgf_payload = _extract_wxgf_bytes(raw_bytes)
+            if wxgf_payload is not None:
+                conv = await asyncio.to_thread(
+                    transcode_wxgf_to_png_or_gif,
+                    wxgf_payload,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                if conv is not None and conv[0]:
+                    raw_bytes, mime = conv
+                else:
+                    raw_bytes = None
+
+        # 2. Fallback to `contact.db` `avatar_url` (`big_head_url` / `small_head_url`) via HTTP
+        if not raw_bytes:
+            contacts_map = getattr(self.core, "_contacts", None)
+            if not contacts_map:
+                refresh_fn = getattr(self.core, "refresh_contacts_if_empty", None)
+                if callable(refresh_fn):
+                    with contextlib.suppress(Exception):
+                        await refresh_fn()
+                contacts_map = getattr(self.core, "_contacts", None)
+            contact = contacts_map.get(uid) if isinstance(contacts_map, dict) else None
+            url = (fallback_url or str((contact or {}).get("avatar_url") or "")).strip()
+            if url.startswith(("http://", "https://")):
+                get_http = getattr(self.core, "_get_http_client", None)
+                http_client = get_http() if callable(get_http) else None
+                got = await stream_public_http(
+                    url,
+                    http_client=http_client,
+                    max_bytes=4 * 1024 * 1024,
+                    timeout=6.0,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; WeChatLinuxBridge/0.2)"},
+                    abort_on_overflow=True,
+                )
+                if got is not None and got[0]:
+                    cand = got[0]
+                    wxgf_payload = _extract_wxgf_bytes(cand)
+                    if wxgf_payload is not None:
+                        conv = await asyncio.to_thread(
+                            transcode_wxgf_to_png_or_gif,
+                            wxgf_payload,
+                            ffmpeg_bin=ffmpeg_bin,
+                        )
+                        if conv is not None and conv[0]:
+                            raw_bytes, mime = conv
+                    elif _has_known_image_magic(cand):
+                        raw_bytes = cand
+                        mime = sniff_image_mime(cand)
+
+        # 3. Fallback for uncached groups: synthesize WeChat-style 1..9 tile mosaic from member avatars
+        if not raw_bytes and allow_group_mosaic and is_group_id(uid):
+            with contextlib.suppress(Exception):
+                mosaic = await self._synthesize_group_mosaic(uid, ffmpeg_bin=ffmpeg_bin)
+                if mosaic:
+                    raw_bytes = mosaic
+                    mime = "image/jpeg"
+
+        # 4. Fallback to builtin system session icons (e.g. `notifymessage`, `filehelper`)
+        if not raw_bytes:
+            with contextlib.suppress(Exception):
+                raw_bytes = await asyncio.to_thread(render_builtin_system_avatar, uid)
+                if raw_bytes:
+                    mime = "image/png"
+
+        if not raw_bytes:
+            self._avatar_missing[uid] = now
+            self._avatar_missing.move_to_end(uid)
+            while len(self._avatar_missing) > 512:
+                self._avatar_missing.popitem(last=False)
+            return None
+
+        resolved_mime = mime or sniff_image_mime(raw_bytes)
+        if len(raw_bytes) <= _AVATAR_CACHE_MAX_BYTES // 2:
+            prev = self._avatar_cache.pop(uid, None)
+            if prev is not None:
+                self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(prev[0]))
+            self._avatar_cache[uid] = (raw_bytes, resolved_mime, now)
+            self._avatar_cache_bytes += len(raw_bytes)
+            while (
+                len(self._avatar_cache) > _AVATAR_CACHE_MAX_ITEMS
+                or self._avatar_cache_bytes > _AVATAR_CACHE_MAX_BYTES
+            ):
+                _, (ev_raw, _, _) = self._avatar_cache.popitem(last=False)
+                self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(ev_raw))
+        self._avatar_missing.pop(uid, None)
+        return raw_bytes, resolved_mime
+
+    async def get_avatar_bytes(
+        self,
+        wx_id: str,
+        *,
+        fallback_url: str = "",
+        allow_group_mosaic: bool = True,
+    ) -> tuple[bytes, str] | None:
         uid = (wx_id or "").strip()
         if not uid:
             return None
@@ -537,34 +742,23 @@ class ContactsWebController:
         if missed_at is not None and (now - missed_at) < _AVATAR_MISSING_TTL:
             return None
 
-        raw_bytes: bytes | None = None
-        with contextlib.suppress(Exception):
-            raw_bytes = await self.core.wechat.avatar(uid)
-        if not raw_bytes:
-            with contextlib.suppress(Exception):
-                raw_bytes = await asyncio.to_thread(render_builtin_system_avatar, uid)
-        if not raw_bytes:
-            self._avatar_missing[uid] = now
-            self._avatar_missing.move_to_end(uid)
-            while len(self._avatar_missing) > 512:
-                self._avatar_missing.popitem(last=False)
-            return None
+        existing = self._avatar_inflight.get(uid)
+        if existing is not None:
+            return await asyncio.shield(existing)
 
-        mime = sniff_image_mime(raw_bytes)
-        if len(raw_bytes) <= _AVATAR_CACHE_MAX_BYTES // 2:
-            prev = self._avatar_cache.pop(uid, None)
-            if prev is not None:
-                self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(prev[0]))
-            self._avatar_cache[uid] = (raw_bytes, mime, now)
-            self._avatar_cache_bytes += len(raw_bytes)
-            while (
-                len(self._avatar_cache) > _AVATAR_CACHE_MAX_ITEMS
-                or self._avatar_cache_bytes > _AVATAR_CACHE_MAX_BYTES
-            ):
-                _, (ev_raw, _, _) = self._avatar_cache.popitem(last=False)
-                self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(ev_raw))
-        self._avatar_missing.pop(uid, None)
-        return raw_bytes, mime
+        task = asyncio.create_task(
+            self._load_avatar_bytes_uncached(
+                uid,
+                fallback_url=fallback_url,
+                allow_group_mosaic=allow_group_mosaic,
+            )
+        )
+        self._avatar_inflight[uid] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._avatar_inflight.get(uid) is task:
+                self._avatar_inflight.pop(uid, None)
 
     async def _handle_avatar(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]

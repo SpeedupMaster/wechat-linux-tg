@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -917,6 +918,104 @@ def normalize_avatar_jpeg(
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=92)
         return buf.getvalue()
+
+
+_GROUP_MOSAIC_BG = (221, 222, 224)
+_GROUP_MOSAIC_ROWS: dict[int, tuple[int, ...]] = {
+    1: (1,),
+    2: (2,),
+    3: (1, 2),
+    4: (2, 2),
+    5: (2, 3),
+    6: (3, 3),
+    7: (1, 3, 3),
+    8: (2, 3, 3),
+    9: (3, 3, 3),
+}
+
+
+def render_group_mosaic_avatar(
+    member_avatars: Sequence[bytes],
+    *,
+    size: int = 256,
+    ffmpeg_bin: str = "ffmpeg",
+) -> bytes | None:
+    """Render a WeChat-style 1..9 tile group mosaic avatar JPEG from member avatar bytes.
+
+    Used as a fallback when a `@chatroom` / `@im.chatroom` has no cached mosaic in
+    `head_image.db` and no remote `avatar_url`. Corrupt or undecodable member images are
+    skipped cleanly; returns `None` if no valid member images remain.
+    """
+    if not member_avatars:
+        return None
+    _ensure_pil()
+    decoded: list[Any] = []
+    try:
+        for raw in member_avatars:
+            if len(decoded) >= 9:
+                break
+            if not raw:
+                continue
+            payload = bytes(raw)
+            if (len(payload) >= 4 and payload[:4] == b"wxgf") or (
+                len(payload) >= 8 and payload[1:5] == b"wxgf"
+            ):
+                wxgf_raw = payload if payload[:4] == b"wxgf" else payload[1:]
+                conv = transcode_wxgf_to_png_or_gif(wxgf_raw, ffmpeg_bin=ffmpeg_bin)
+                if conv is None or not conv[0]:
+                    continue
+                payload = conv[0]
+            try:
+                with Image.open(io.BytesIO(payload)) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img)
+                    w, h = img.size
+                    if w <= 0 or h <= 0:
+                        continue
+                    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                        rgba = img.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.getchannel("A"))
+                        rgb = bg
+                    else:
+                        rgb = img.convert("RGB")
+                    decoded.append(rgb)
+            except Exception:
+                continue
+
+        count = len(decoded)
+        if count <= 0:
+            return None
+
+        canvas_size = max(64, min(640, int(size)))
+        rows = _GROUP_MOSAIC_ROWS[count]
+        cols = 1 if count == 1 else (2 if count <= 4 else 3)
+        gap_ratio = 0.035 if cols == 2 else 0.03
+        gap = max(2, int(round(canvas_size * gap_ratio)))
+        tile = max(8, (canvas_size - (cols + 1) * gap) // cols)
+
+        canvas = Image.new("RGB", (canvas_size, canvas_size), _GROUP_MOSAIC_BG)
+        num_rows = len(rows)
+        total_h = num_rows * tile + (num_rows - 1) * gap
+        y0 = (canvas_size - total_h) // 2
+
+        idx = 0
+        for r_idx, row_cols in enumerate(rows):
+            row_w = row_cols * tile + (row_cols - 1) * gap
+            x0 = (canvas_size - row_w) // 2
+            y = y0 + r_idx * (tile + gap)
+            for c_idx in range(row_cols):
+                x = x0 + c_idx * (tile + gap)
+                fitted = ImageOps.fit(decoded[idx], (tile, tile), method=Image.Resampling.LANCZOS)
+                canvas.paste(fitted, (x, y))
+                idx += 1
+
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=90, optimize=True)
+        return buf.getvalue()
+    finally:
+        for img in decoded:
+            with contextlib.suppress(Exception):
+                img.close()
 
 
 def normalize_static_sticker_webp(data: bytes, *, max_bytes: int = 512 * 1024) -> bytes:
