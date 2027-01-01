@@ -459,6 +459,17 @@ class ReaderServer:
             signed=signed,
         )
 
+    def miniapp_keyboard_urls(self) -> tuple[str, str] | None:
+        """Return permanent direct HTTPS `(moments_url, directory_url)` for Bot Reply Keyboard WebView buttons."""
+        if not self.public_url or not self.public_url.lower().startswith("https://"):
+            return None
+        if self.moments is None or self.directory is None:
+            return None
+        return (
+            f"{self.public_url}/moments/feed",
+            f"{self.public_url}/directory/main",
+        )
+
     async def start(self) -> None:
         if self._runner is not None:
             return

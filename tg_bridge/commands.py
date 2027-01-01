@@ -9,6 +9,7 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 from telethon import Button
+from telethon.tl import types
 
 from .formatting import escape_html, format_telegram_jump_url
 from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
@@ -30,6 +31,7 @@ _TG_PAGE_CHAR_CAP = 3600
 PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("contacts", "打开微信通讯录 Mini App（别名 /txl）"),
     ("moments", "浏览与发表微信朋友圈 Mini App（别名 /pyq）"),
+    ("menu", "显示或隐藏输入框下方的朋友圈/通讯录快捷按钮"),
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
     ("chats", "查看已绑定的微信会话列表与跳转链接"),
@@ -71,6 +73,7 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 <b>📒 导航、通讯录、朋友圈与会话</b>
 • /contacts — 打开仿微信通讯录 Mini App 浏览好友、群聊、标签、企微、公众号与新朋友（别名 /txl）
 • /moments [好友|me|动态ID|help] — 打开微信朋友圈 Mini App 浏览或发动态（别名 /pyq）
+• /menu [off] — 在 Bot 私聊输入框下方显示或隐藏「朋友圈 / 通讯录」常驻 Mini App 快捷按钮
 • /pyq https://... [配文] — 分享链接/公众号文章到朋友圈（群/话题内也可直接回复链接发送 <code>/pyq</code>）
 • /find [关键词] — 搜索联系人/群聊（支持拼音首字母如 <code>zs</code>），一键打开会话（别名 /search）
 • /open &lt;关键词|wxid&gt; — 主动为未发来消息的好友/群创建 Telegram 群或话题
@@ -117,6 +120,33 @@ def _contact_badge(contact: dict[str, Any]) -> str:
     if contact.get("is_official_account") or wxid.startswith("gh_"):
         return "📰"
     return "👤"
+
+
+def _build_simple_webview_button(text: str, url: str) -> Any:
+    """Build a Telethon Reply Keyboard WebApp button compatible with both 1.46+ and legacy schemas."""
+    btn_type_cls = getattr(types, "ButtonTypeSimpleWebView", None)
+    if btn_type_cls is not None:
+        return types.KeyboardButton(text=text, type=btn_type_cls(url=url))
+    legacy_cls = getattr(types, "KeyboardButtonSimpleWebView", None)
+    if legacy_cls is not None:
+        return legacy_cls(text=text, url=url)
+    raise RuntimeError("Installed Telethon version does not support simple webview keyboard buttons")
+
+
+def build_miniapp_reply_keyboard(moments_url: str, directory_url: str) -> types.ReplyKeyboardMarkup:
+    """Build a persistent single-row ReplyKeyboardMarkup with Moments & Contacts Mini App buttons."""
+    return types.ReplyKeyboardMarkup(
+        rows=[
+            types.KeyboardButtonRow(
+                buttons=[
+                    _build_simple_webview_button("📸 朋友圈", moments_url),
+                    _build_simple_webview_button("📒 通讯录", directory_url),
+                ]
+            )
+        ],
+        resize=True,
+        persistent=True,
+    )
 
 
 class CommandRouter:
@@ -234,6 +264,8 @@ class CommandRouter:
 
         handlers = {
             "/help": self._cmd_help,
+            "/menu": self._cmd_menu,
+            "/keyboard": self._cmd_menu,
             "/accept": self._cmd_accept,
             "/login": self._cmd_login,
             "/wxlogin": self._cmd_wxlogin,
@@ -375,15 +407,21 @@ class CommandRouter:
         text: str,
         *,
         topic_id: int = 0,
-        buttons: list[list[Any]] | None = None,
+        buttons: Any = None,
     ) -> str:
         kwargs: dict[str, Any] = {"parse_mode": "html"}
         if topic_id > 0:
             kwargs["reply_to"] = topic_id
-        if buttons:
+        if buttons is not None and buttons != []:
             kwargs["buttons"] = buttons
         await self.core.bot.send_message(chat_id, text, **kwargs)
         return text
+
+    def _miniapp_reply_keyboard(self) -> types.ReplyKeyboardMarkup | None:
+        urls = self.core.reader.miniapp_keyboard_urls()
+        if not urls:
+            return None
+        return build_miniapp_reply_keyboard(urls[0], urls[1])
 
     def _onboarding_buttons(self) -> list[list[Any]]:
         rows: list[list[Any]] = []
@@ -411,7 +449,15 @@ class CommandRouter:
             f"👋 已绑定主人账号：<code>{sender_id}</code>（当前模式：<code>{self.core.mode}</code>）\n"
             f"{next_step}"
         )
-        return await self._reply(chat_id, msg, buttons=self._onboarding_buttons())
+        out = await self._reply(chat_id, msg, buttons=self._onboarding_buttons())
+        kb = self._miniapp_reply_keyboard()
+        if kb is not None:
+            await self._reply(
+                chat_id,
+                "⌨️ 底部快捷按钮已就绪：点击输入框下方的「📸 朋友圈」或「📒 通讯录」即可直达 Mini App（发 <code>/menu off</code> 可隐藏）。",
+                buttons=kb,
+            )
+        return out
 
     async def _cmd_start(self, *, chat_id: int, sender_id: int, is_private: bool) -> str:
         if self.core.store.owner is None and is_private:
@@ -429,8 +475,61 @@ class CommandRouter:
             f"• 微信账号：{wx_badge}\n"
             "发送 /login 扫码登录微信，/find 搜索联系人，/status 查看状态，/help 查看全部命令。"
         )
-        buttons = self._onboarding_buttons() if (is_private and (not self.core.user_ready or not self.core.store.get("self_wxid"))) else None
-        return await self._reply(chat_id, msg, buttons=buttons)
+        inline_buttons = (
+            self._onboarding_buttons()
+            if (is_private and (not self.core.user_ready or not self.core.store.get("self_wxid")))
+            else None
+        )
+        kb = self._miniapp_reply_keyboard() if is_private else None
+        if inline_buttons is not None:
+            out = await self._reply(chat_id, msg, buttons=inline_buttons)
+            if kb is not None:
+                await self._reply(
+                    chat_id,
+                    "⌨️ 底部快捷按钮已就绪：点击输入框下方的「📸 朋友圈」或「📒 通讯录」即可直达 Mini App（发 <code>/menu off</code> 可隐藏）。",
+                    buttons=kb,
+                )
+            return out
+        return await self._reply(chat_id, msg, buttons=kb)
+
+    async def _cmd_menu(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        if not is_private or chat_id < 0:
+            return await self._reply(
+                chat_id,
+                "ℹ️ 输入框下方的 Mini App 快捷按钮仅支持在机器人私聊中使用。",
+                topic_id=topic_id,
+            )
+        sub = arg.strip().lower()
+        if sub in ("off", "hide", "close", "0"):
+            return await self._reply(
+                chat_id,
+                "✅ 已隐藏输入框下方的快捷按钮，随时发送 <code>/menu</code> 可重新显示。",
+                buttons=types.ReplyKeyboardHide(),
+            )
+        kb = self._miniapp_reply_keyboard()
+        if kb is None:
+            if self.core.reader.enabled:
+                return await self._reply(
+                    chat_id,
+                    "ℹ️ 输入框下方的 Mini App 快捷按钮要求 <code>bridge.web_app_url</code> 使用 <b>HTTPS</b> 地址。",
+                )
+            return await self._reply(
+                chat_id,
+                "ℹ️ 输入框下方的 Mini App 快捷按钮需要先在 <code>config.toml</code> 配置公网 HTTPS 的 <code>bridge.web_app_url</code>。",
+            )
+        return await self._reply(
+            chat_id,
+            "⌨️ <b>已显示底部 Mini App 快捷按钮</b>\n点击输入框下方的「📸 朋友圈」或「📒 通讯录」即可直接进入 Mini App（发 <code>/menu off</code> 可隐藏）。",
+            buttons=kb,
+        )
 
     async def _cmd_help(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         return await self._reply(chat_id, HELP_TEXT, topic_id=topic_id)
@@ -802,9 +901,9 @@ class CommandRouter:
             return await self._reply(chat_id, "❌ 无法生成通讯录链接，请检查 WebApp 配置。", topic_id=topic_id)
         return await self._reply(
             chat_id,
-            "📒 点击下方按钮在 Mini App 中打开微信通讯录",
+            "点击下方按钮在 Mini App 中打开",
             topic_id=topic_id,
-            buttons=[[Button.url("📒 打开微信通讯录", d_url)]],
+            buttons=[[Button.url("📒 通讯录", d_url)]],
         )
 
     async def _cmd_info(

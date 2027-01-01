@@ -781,8 +781,10 @@ async def test_telegram_commands_contacts_info_and_enriched_wx(tmp_path: Path) -
 
     # /contacts & /txl open Directory Mini App
     res_c = await router.handle_command(text="/contacts", chat_id=123456, sender_id=123456, is_private=True)
-    assert res_c is not None and "通讯录" in res_c
-    assert "startapp=d_main" in _btn_url(core.bot.sent[-1]["buttons"][0][0])
+    assert res_c is not None and "Mini App" in res_c
+    contacts_btn = core.bot.sent[-1]["buttons"][0][0]
+    assert "通讯录" in str(getattr(contacts_btn, "text", ""))
+    assert "startapp=d_main" in _btn_url(contacts_btn)
 
     res_txl = await router.handle_command(text="/txl groups", chat_id=123456, sender_id=123456, is_private=True)
     assert res_txl is not None
