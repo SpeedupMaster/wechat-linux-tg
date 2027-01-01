@@ -3,6 +3,15 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] - 2027-01-01
+
+### Added
+- **Clean Mini Program Cards**: Render WeChat Mini Programs (`49/33`, `49/36`) as clean image cards without redundant metadata footers or buttons.
+
+### Fixed
+- **Telegram Basic Group Dual-ID Quote Replies & Native Quote Matching**: Mirror and resolve independent `bot`/`user` message-ID spaces in Telegram Basic Groups (real-time mirroring with race buffer + on-demand `tg_fwd_index` fingerprint backfill) so replying to WeChat messages triggers native WeChat `49/57` quote replies instead of falling back to plain text; prevent leaking the Telegram Bot's display name (`WeChat`) into fallback quote prefixes by extracting real group sender headers or resolving DM contact names; harden desktop native quote targeting with full-width `QListView` row matching, whitespace-normalized multiline hints, retry click candidates, and diagnostic logging.
+- **Service Notifications**: Remove the redundant detail link button from WeChat service notification messages.
+
 ## [1.1.3] - 2027-01-01
 
 ### Added
