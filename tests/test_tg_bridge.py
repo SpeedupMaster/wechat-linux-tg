@@ -3208,7 +3208,9 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
                 },
             }
         )
-        assert "🎬 <b>视频号 · 极客公园</b> (1:05)" in (bot.sent_files[-1]["caption"] or "")
+        ch_cap = bot.sent_files[-1]["caption"] or ""
+        assert "🎬 <b>视频号 · 极客公园</b>" in ch_cap
+        assert "(1:05)" not in ch_cap
 
         await core.handle_event(
             {

@@ -1052,9 +1052,7 @@ def format_channels_card(
         head = f"{icon} <b>视频号直播 · {host}</b>{badge}" if host else f"{icon} <b>视频号直播</b>{badge}"
     else:
         author = escape_html(convert_wechat_emojis(str(channels.get("author") or "").strip()))
-        dur = float(channels.get("duration_sec") or 0.0)
-        dur_tag = f" ({int(dur) // 60}:{int(dur) % 60:02d})" if dur >= 1.0 else ""
-        head = f"🎬 <b>视频号 · {author}</b>{dur_tag}" if author else f"🎬 <b>视频号</b>{dur_tag}"
+        head = f"🎬 <b>视频号 · {author}</b>" if author else "🎬 <b>视频号</b>"
 
     title = escape_html(convert_wechat_emojis(truncate_text(str(channels.get("title") or "").strip(), 320)))
     if title:
