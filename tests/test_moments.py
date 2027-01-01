@@ -1788,3 +1788,123 @@ async def test_moments_channels_video_ui_click_fallback_in_moments_window(tmp_pa
         await watcher.stop()
         pool.close()
         await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 7. Moments Cover Lookup (`contact.db` `extra_buffer` field 27 + `business/sns/bkg`)
+# ---------------------------------------------------------------------------
+
+
+def _encode_pb_varint(val: int) -> bytes:
+    out = bytearray()
+    v = int(val)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _encode_pb_field(field_num: int, val: int | bytes) -> bytes:
+    if isinstance(val, int):
+        return _encode_pb_varint((field_num << 3) | 0) + _encode_pb_varint(val)
+    return _encode_pb_varint((field_num << 3) | 2) + _encode_pb_varint(len(val)) + val
+
+
+@pytest.mark.asyncio
+async def test_fetch_moments_cover_from_contact_extra_buffer_and_local_bkg_cache(tmp_path: Path) -> None:
+    raw_key = bytes.fromhex("77" * 32)
+    friend_cover_jpg = _make_jpeg_bytes((30, 120, 210), size=(240, 160))
+    self_cover_old_jpg = _make_jpeg_bytes((90, 90, 90), size=(200, 120))
+    self_cover_new_jpg = _make_jpeg_bytes((220, 130, 40), size=(320, 200))
+
+    friend_url_150 = "http://szmmsns.qpic.cn/mmsns/friendCoverToken123/150"
+    requested_urls: list[str] = []
+
+    def _cdn_handler(req: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(req.url))
+        if str(req.url) == "https://szmmsns.qpic.cn/mmsns/friendCoverToken123/0":
+            return httpx.Response(200, content=friend_cover_jpg, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(404)
+
+    # Real WeChat 4.x `contact.extra_buffer`:
+    # - SELF has field 27 = {1: 0, 3: 0, 4: 0, 5: 0} (no subfield 2 URL)
+    # - FRIEND has field 27 = {1: 1, 2: url_bytes, 3: bg_id, 4: 6273, 5: 4294967295}
+    self_f27 = _encode_pb_field(1, 0) + _encode_pb_field(3, 0) + _encode_pb_field(4, 0) + _encode_pb_field(5, 0)
+    self_extra = _encode_pb_field(27, self_f27)
+
+    friend_f27 = (
+        _encode_pb_field(1, 1)
+        + _encode_pb_field(2, friend_url_150.encode("utf-8"))
+        + _encode_pb_field(3, 14219532616049046028)
+        + _encode_pb_field(4, 6273)
+        + _encode_pb_field(5, 4294967295)
+    )
+    friend_extra = _encode_pb_field(27, friend_f27)
+
+    def _populate_sns_no_cover_tables(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+
+    def _populate_contact(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE contact (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT, extra_buffer BLOB)"
+        )
+        conn.execute("INSERT INTO contact VALUES ('wxid_self', '自己', '', ?)", (self_extra,))
+        conn.execute("INSERT INTO contact VALUES ('wxid_friend', '好友', '', ?)", (friend_extra,))
+        conn.execute("INSERT INTO contact VALUES ('wxid_nocover', '无封面好友', '', ?)", (self_extra,))
+
+    _build_encrypted_sqlcipher4_db(tmp_path, "sns/sns.db", raw_key, _populate_sns_no_cover_tables)
+    _build_encrypted_sqlcipher4_db(tmp_path, "contact/contact.db", raw_key, _populate_contact)
+
+    # Create local WeChat 4.x `business/sns/bkg/<hex2>/<hex30>` cover files (older + newer)
+    bkg_root = tmp_path / "business" / "sns" / "bkg"
+    old_f = bkg_root / "7a" / "63735a24aab479c70d15c65e058946"
+    new_f = bkg_root / "2c" / "f580118f4cc5513cff203da51c358b"
+    old_f.parent.mkdir(parents=True, exist_ok=True)
+    new_f.parent.mkdir(parents=True, exist_ok=True)
+    old_f.write_bytes(self_cover_old_jpg)
+    new_f.write_bytes(self_cover_new_jpg)
+    import os
+
+    os.utime(old_f, (1798682000, 1798682000))
+    os.utime(new_f, (1798683500, 1798683500))
+
+    pool = SQLCipherPool(
+        tmp_path / "db_storage",
+        {"sns/sns.db": raw_key.hex(), "contact/contact.db": raw_key.hex()},
+    )
+    sns = SnsManager(
+        pool,
+        self_wxid_fn=lambda: "wxid_self",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_cdn_handler)),
+    )
+
+    try:
+        # 1) Friend cover extracted from contact.db extra_buffer field 27.2 & upgraded `/150 -> /0`
+        f_cov = await sns.fetch_cover("wxid_friend")
+        assert f_cov is not None
+        assert f_cov[0] == friend_cover_jpg
+        assert f_cov[1] == "image/jpeg"
+        assert "https://szmmsns.qpic.cn/mmsns/friendCoverToken123/0" in requested_urls
+
+        # 2) Self cover falls back to newest valid image in `business/sns/bkg/` when extra_buffer has no URL
+        s_cov = await sns.fetch_cover("wxid_self")
+        assert s_cov is not None
+        assert s_cov[0] == self_cover_new_jpg
+        assert s_cov[1] == "image/jpeg"
+
+        # 3) Empty wxid defaults to self cover
+        s_cov_empty = await sns.fetch_cover("")
+        assert s_cov_empty is not None
+        assert s_cov_empty[0] == self_cover_new_jpg
+
+        # 4) A friend without a cover URL must NOT accidentally inherit self's local `business/sns/bkg/` cover
+        n_cov = await sns.fetch_cover("wxid_nocover")
+        assert n_cov is None
+    finally:
+        await sns.close()
+        pool.close()

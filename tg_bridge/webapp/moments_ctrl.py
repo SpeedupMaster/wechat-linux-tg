@@ -619,7 +619,7 @@ class MomentsWebController:
         self._moments_share_draft_bytes = 0
 
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
-        self._own_cover_cache: tuple[str, bytes, str, str, float] | None = None
+        self._cover_cache: OrderedDict[str, tuple[bytes, str, str, float]] = OrderedDict()
         self._oa_cover_urls: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._oa_cover_allowed: OrderedDict[str, set[str]] = OrderedDict()
         self._oa_cover_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
@@ -2031,15 +2031,25 @@ class MomentsWebController:
 
     async def _get_cover_cached(self, wxid: str = "") -> tuple[bytes, str, str] | None:
         now = time.monotonic()
-        cached = self._own_cover_cache
-        if cached is not None and cached[0] == wxid and now < cached[4]:
-            return cached[1], cached[2], cached[3]
+        hit = self._cover_cache.get(wxid)
+        if hit is not None and now < hit[3]:
+            self._cover_cache.move_to_end(wxid)
+            return hit[0], hit[1], hit[2]
         with contextlib.suppress(WeChatdError, httpx.HTTPError, OSError):
             got = await self.core.wechat.moments_cover(wxid=wxid)
             if got is not None:
                 raw, mime, rev = got
+                if mime == "image/x-wxgf" or raw[:4] == b"wxgf":
+                    converted = await asyncio.to_thread(
+                        transcode_wxgf_to_png_or_gif, raw, ffmpeg_bin=self.core.ffmpeg_bin
+                    )
+                    if converted is not None:
+                        raw, mime = converted
                 clean_mime = _sniff_web_image_mime(raw, mime)
-                self._own_cover_cache = (wxid, raw, clean_mime, rev, now + 1800.0)
+                self._cover_cache[wxid] = (raw, clean_mime, rev, now + 1800.0)
+                self._cover_cache.move_to_end(wxid)
+                while len(self._cover_cache) > 32:
+                    self._cover_cache.popitem(last=False)
                 return raw, clean_mime, rev
         return None
 

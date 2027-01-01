@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from wechat_box.parser.protobuf import extract_protobuf_strings, parse_protobuf_fields
 from wechat_box.sns.isaac64 import (
     SnsError,
     _clean_meta_attr,
@@ -660,86 +661,267 @@ class SnsManager:
         }
 
     # ------------------------------------------------------------------
-    # Cover lookup (best-effort read-only from sns.db)
+    # Cover lookup (contact.db extra_buffer field 27 + sns.db + business/sns/bkg)
     # ------------------------------------------------------------------
 
-    async def fetch_cover(self, wxid: str = "") -> tuple[bytes, str, str] | None:
-        """Attempt to read & decrypt personal/friend Moments cover from `sns.db` (`SnsCover` / `SnsExt`)."""
-        target = (wxid or self.self_wxid).strip()
-        sns_db = self.find_sns_db()
-        if not sns_db:
+    def _find_contact_db(self) -> str | None:
+        dbs = self.pool.list_databases()
+        for rel in dbs:
+            if Path(rel).name.lower() == "contact.db":
+                return rel
+        for rel in dbs:
+            name = Path(rel).name.lower()
+            if "contact" in name and "openim" not in name and not name.endswith("fts.db"):
+                return rel
+        return None
+
+    def _extract_cover_url_from_extra_buffer(self, extra_buffer: Any) -> str:
+        """Extract Moments cover URL from WeChat 4.x `contact.extra_buffer` Protobuf field 27 (`SnsUserInfo`)."""
+        if not isinstance(extra_buffer, (bytes, bytearray, memoryview)):
+            return ""
+        data = decompress_wcdb_field(extra_buffer)
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return ""
+        raw_bytes = bytes(data)
+
+        try:
+            pf = parse_protobuf_fields(raw_bytes)
+            for val in pf.get(27, ()):
+                if not isinstance(val, bytes):
+                    continue
+                try:
+                    sub = parse_protobuf_fields(val)
+                    for sub_val in sub.get(2, ()):
+                        if isinstance(sub_val, bytes):
+                            cand = sub_val.decode("utf-8", errors="ignore").strip()
+                            if cand.startswith(("http://", "https://")) and is_allowed_sns_cdn_url(
+                                cand, allow_test_hosts=self.allow_test_hosts
+                            ):
+                                return cand
+                except ValueError:
+                    cand = val.decode("utf-8", errors="ignore").strip()
+                    if cand.startswith(("http://", "https://")) and is_allowed_sns_cdn_url(
+                        cand, allow_test_hosts=self.allow_test_hosts
+                    ):
+                        return cand
+        except ValueError:
+            pass
+
+        for s in extract_protobuf_strings(raw_bytes):
+            st = s.strip()
+            if (
+                "mmsns" in st.lower()
+                and st.startswith(("http://", "https://"))
+                and is_allowed_sns_cdn_url(st, allow_test_hosts=self.allow_test_hosts)
+            ):
+                return st
+        return ""
+
+    def _lookup_contact_cover_url(self, target: str) -> str:
+        if not target:
+            return ""
+        contact_db = self._find_contact_db()
+        if not contact_db:
+            return ""
+        cols = self._table_columns(contact_db, "contact")
+        if "extra_buffer" not in cols:
+            return ""
+        user_col = next((c for c in ("username", "user_name", "wxid") if c in cols), "")
+        if not user_col:
+            return ""
+        try:
+            rows = self.pool.query(
+                contact_db,
+                f'SELECT extra_buffer FROM contact WHERE "{user_col}" = ? LIMIT 1',
+                (target,),
+            )
+        except Exception:
+            return ""
+        if not rows:
+            return ""
+        return self._extract_cover_url_from_extra_buffer(rows[0].get("extra_buffer"))
+
+    def _read_local_bkg_cover(
+        self,
+        *,
+        is_self: bool,
+        expected_url: str = "",
+    ) -> tuple[bytes, str] | None:
+        """Read cached WeChat 4.x plaintext cover JPEG/WebP/WXGF from `business/sns/bkg/<hex2>/<hex30>`."""
+        bkg_dir = self.pool.db_storage_dir.parent / "business" / "sns" / "bkg"
+        if not bkg_dir.is_dir():
             return None
-        tables = self._list_tables(sns_db)
+
+        if expected_url:
+            variants = [expected_url]
+            if expected_url.startswith("http://"):
+                variants.append("https://" + expected_url[7:])
+            elif expected_url.startswith("https://"):
+                variants.append("http://" + expected_url[8:])
+            for u in variants:
+                h = hashlib.md5(u.encode("utf-8")).hexdigest()
+                cand = bkg_dir / h[:2] / h[2:]
+                if cand.is_file():
+                    try:
+                        raw = cand.read_bytes()
+                    except OSError:
+                        continue
+                    mime = detect_sns_media_mime(raw[:32])
+                    if mime and mime.startswith("image/"):
+                        return raw, mime
+
+        if not is_self:
+            return None
+
+        candidates: list[tuple[int, Path]] = []
+        try:
+            for item in bkg_dir.rglob("*"):
+                if not item.is_file() or item.name.startswith("."):
+                    continue
+                try:
+                    st = item.stat()
+                except OSError:
+                    continue
+                if 128 <= st.st_size <= 20 * 1024 * 1024:
+                    candidates.append((st.st_mtime_ns, item))
+        except OSError:
+            return None
+
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        for _mtime_ns, path in candidates[:12]:
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            mime = detect_sns_media_mime(raw[:32])
+            if mime and mime.startswith("image/"):
+                return raw, mime
+        return None
+
+    async def fetch_cover(self, wxid: str = "") -> tuple[bytes, str, str] | None:
+        """Read & decrypt personal/friend Moments cover from `contact.db`, `sns.db`, or `business/sns/bkg`."""
+        raw_wxid = (wxid or "").strip()
+        target = (raw_wxid or self.self_wxid).strip()
+        acct_prefix = self.pool.db_storage_dir.parent.name.rsplit("_", 1)[0]
+        is_self = bool(
+            not raw_wxid
+            or (self.self_wxid and target == self.self_wxid)
+            or (acct_prefix and target == acct_prefix)
+        )
+
         cover_url = ""
         cover_token = ""
         cover_key = ""
-        for tname in tables:
-            tl = tname.lower()
-            if not any(k in tl for k in ("cover", "ext", "config", "bg")):
-                continue
-            cols = self._table_columns(sns_db, tname)
-            user_col = next((c for c in ("user_name", "username", "wxid") if c in cols), "")
-            try:
-                if target and user_col:
-                    rows = self.pool.query(
-                        sns_db,
-                        f'SELECT * FROM "{tname}" WHERE "{user_col}" = ? LIMIT 10',
-                        (target,),
-                    )
-                else:
-                    rows = self.pool.query(sns_db, f'SELECT * FROM "{tname}" LIMIT 20')
-            except Exception:
-                continue
-            for row in rows:
-                kv_key = str(row.get("key") or row.get("cfg_key") or "").strip().lower()
-                if kv_key and any(w in kv_key for w in ("bg_url", "cover_url", "sns_bg", "bgurl", "coverurl")):
-                    for vcol in ("str_value", "value", "val"):
-                        raw_v = row.get(vcol)
-                        if raw_v:
-                            dec_v = decompress_wcdb_field(raw_v)
-                            s_val = (
-                                dec_v.decode("utf-8", errors="replace").strip()
-                                if isinstance(dec_v, bytes)
-                                else str(dec_v or "").strip()
-                            )
-                            if s_val.startswith(("http://", "https://")):
-                                cover_url = s_val
-                                break
-                for k, val in row.items():
-                    kl = k.lower()
-                    if any(w in kl for w in ("bg_url", "cover_url", "sns_bg", "bgurl", "coverurl")) and val:
-                        dec_v = decompress_wcdb_field(val)
-                        s_val = (
-                            dec_v.decode("utf-8", errors="replace").strip()
-                            if isinstance(dec_v, bytes)
-                            else str(dec_v or "").strip()
-                        )
-                        if s_val.startswith(("http://", "https://")):
-                            cover_url = s_val
-                    elif "token" in kl and val:
-                        cover_token = _clean_meta_attr(val) or cover_token
-                    elif kl not in ("key", "cfg_key") and "key" in kl and val:
-                        cand_k = _clean_meta_attr(val)
-                        if cand_k.isdigit():
-                            cover_key = cand_k
-                if cover_url:
-                    break
-            if cover_url:
-                break
 
+        # 1. WeChat 4.x `contact.db` -> `contact.extra_buffer` Protobuf field 27 (`SnsUserInfo`)
+        if target:
+            cover_url = await asyncio.to_thread(self._lookup_contact_cover_url, target)
+
+        # 2. Legacy `sns.db` cover/config tables (`SnsConfigV20`, `SnsCover`, `SnsExt`, etc.)
         if not cover_url:
-            return None
+            sns_db = self.find_sns_db()
+            if sns_db:
+                tables = self._list_tables(sns_db)
+                for tname in tables:
+                    tl = tname.lower()
+                    if not any(k in tl for k in ("cover", "ext", "config", "bg")):
+                        continue
+                    cols = self._table_columns(sns_db, tname)
+                    user_col = next((c for c in ("user_name", "username", "wxid") if c in cols), "")
+                    try:
+                        if target and user_col:
+                            rows = self.pool.query(
+                                sns_db,
+                                f'SELECT * FROM "{tname}" WHERE "{user_col}" = ? LIMIT 10',
+                                (target,),
+                            )
+                        else:
+                            rows = self.pool.query(sns_db, f'SELECT * FROM "{tname}" LIMIT 20')
+                    except Exception:
+                        continue
+                    for row in rows:
+                        kv_key = str(row.get("key") or row.get("cfg_key") or "").strip().lower()
+                        if kv_key and any(
+                            w in kv_key for w in ("bg_url", "cover_url", "sns_bg", "bgurl", "coverurl")
+                        ):
+                            for vcol in ("str_value", "value", "val"):
+                                raw_v = row.get(vcol)
+                                if raw_v and isinstance(raw_v, (bytes, bytearray, memoryview, str)):
+                                    dec_v = decompress_wcdb_field(raw_v)
+                                    s_val = (
+                                        dec_v.decode("utf-8", errors="replace").strip()
+                                        if isinstance(dec_v, bytes)
+                                        else str(dec_v or "").strip()
+                                    )
+                                    if s_val.startswith(("http://", "https://")):
+                                        cover_url = s_val
+                                        break
+                        for k, val in row.items():
+                            kl = k.lower()
+                            if (
+                                any(w in kl for w in ("bg_url", "cover_url", "sns_bg", "bgurl", "coverurl"))
+                                and val
+                                and isinstance(val, (bytes, bytearray, memoryview, str))
+                            ):
+                                dec_v = decompress_wcdb_field(val)
+                                s_val = (
+                                    dec_v.decode("utf-8", errors="replace").strip()
+                                    if isinstance(dec_v, bytes)
+                                    else str(dec_v or "").strip()
+                                )
+                                if s_val.startswith(("http://", "https://")):
+                                    cover_url = s_val
+                            elif "token" in kl and val:
+                                cover_token = _clean_meta_attr(val) or cover_token
+                            elif kl not in ("key", "cfg_key") and "key" in kl and val:
+                                cand_k = _clean_meta_attr(val)
+                                if cand_k.isdigit():
+                                    cover_key = cand_k
+                        if cover_url:
+                            break
+                    if cover_url:
+                        break
 
-        raw, mime = await self._download_and_decrypt_cdn(
-            raw_url=cover_url,
-            token=cover_token,
-            key=cover_key,
-            is_video=False,
-            variant="full",
-            encrypted_hint=bool(cover_key),
-        )
-        rev = hashlib.sha256(raw).hexdigest()[:12]
-        return raw, mime, rev
+        if cover_url:
+            local_hit = await asyncio.to_thread(
+                self._read_local_bkg_cover,
+                is_self=False,
+                expected_url=cover_url,
+            )
+            if local_hit is not None:
+                raw, mime = local_hit
+                rev = hashlib.sha256(raw).hexdigest()[:12]
+                return raw, mime, rev
+            try:
+                raw, mime = await self._download_and_decrypt_cdn(
+                    raw_url=cover_url,
+                    token=cover_token,
+                    key=cover_key,
+                    is_video=False,
+                    variant="full",
+                    encrypted_hint=bool(cover_key),
+                )
+            except SnsError:
+                raw, mime = await self._download_and_decrypt_cdn(
+                    raw_url=cover_url,
+                    token=cover_token,
+                    key=cover_key,
+                    is_video=False,
+                    variant="thumb",
+                    encrypted_hint=bool(cover_key),
+                )
+            rev = hashlib.sha256(raw).hexdigest()[:12]
+            return raw, mime, rev
+
+        # 3. Self cover local cache under `business/sns/bkg/<hex2>/<hex30>`
+        if is_self:
+            local_self = await asyncio.to_thread(self._read_local_bkg_cover, is_self=True)
+            if local_self is not None:
+                raw, mime = local_self
+                rev = hashlib.sha256(raw).hexdigest()[:12]
+                return raw, mime, rev
+
+        return None
 
     # ------------------------------------------------------------------
     # Moments media CDN streaming download + ISAAC-64 decryption + bounded disk cache
