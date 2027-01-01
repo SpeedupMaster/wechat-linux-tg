@@ -1631,9 +1631,6 @@ async def _handle_template_notification(core: BridgeCore, ctx: InboundMessageCon
         is_sender=ctx.is_sender,
         mentioned_me=ctx.mentioned_me,
     )
-    notif_url = str(notif.get("url") or "").strip()
-    if notif_url.startswith(("http://", "https://")):
-        ctx.send_kw["buttons"] = [[Button.url("🔗 查看详情", notif_url)]]
     sent = await send_html_chunked(core.bot, ctx.tg_chat, rendered, **ctx.send_kw)
     core._record_tg_msg(
         sent,

@@ -3328,9 +3328,7 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
             )
             assert expected_sub in bot.sent_messages[-1]["text"]
             if mtype == "template_notification":
-                btn = bot.sent_messages[-1]["buttons"][0][0]
-                btn_url = getattr(btn, "url", None) or getattr(getattr(btn, "type", None), "url", "")
-                assert btn_url == "https://pay.weixin.qq.com/receipt/1"
+                assert bot.sent_messages[-1].get("buttons") is None
 
         # 4. Multi-article OA push (`articles`) + Mini Program metadata (`mini_program`)
         await core.handle_event(
