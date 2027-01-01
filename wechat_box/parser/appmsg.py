@@ -1331,7 +1331,11 @@ def parse_appmsg_message(
         or _xml_text(root, ".//mmreader/publisher/username")
     )
     raw_app_name = _xml_text(root, "appinfo/appname") or _xml_text(appmsg, "appinfo/appname")
-    thumb_url = _xml_text(appmsg, "thumburl") or _xml_text(appmsg, "appattach/cdnthumburl")
+    raw_thumb_url = _xml_text(appmsg, "thumburl")
+    if not raw_thumb_url.startswith(("http://", "https://")):
+        cdn_thumb_cand = _xml_text(appmsg, "appattach/cdnthumburl")
+        raw_thumb_url = cdn_thumb_cand if cdn_thumb_cand.startswith(("http://", "https://")) else ""
+    thumb_url = raw_thumb_url
 
     tmpl_notif = _extract_template_notification(root, appmsg)
     if tmpl_notif is not None and tmpl_notif["fields"]:

@@ -21,6 +21,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +86,15 @@ Media = XhsMedia
 SITE_HOSTS = ("xiaohongshu.com", "rednote.com")
 NOTE_HOSTS = (*SITE_HOSTS, "xhslink.com", "xhslink.cn")
 IMAGE_BASE = "https://sns-na-i2.xhscdn.com/"
+IMAGE_BASE_HOST = "sns-na-i2.xhscdn.com"
+IMAGE_MIRROR_HOSTS: tuple[str, ...] = (
+    "sns-img-qc.xhscdn.com",
+    "sns-img-hw.xhscdn.com",
+    "sns-img-bd.xhscdn.com",
+)
+_HOST_COOLDOWN_SEC = 180.0
+_HOST_COOLDOWN: dict[str, float] = {}
+_CONNECT_TIMEOUT_SEC = 6.0
 _NOTE_PATH_RE = re.compile(r"^/(?:explore|discovery/item|user/profile/[0-9a-zA-Z]+)/([0-9a-f]{24})/?$")
 _FILE_ID_RE = re.compile(r"^[0-9A-Za-z_./-]{8,200}$")
 _STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*")
@@ -160,6 +170,101 @@ def _https_media(url: str) -> str:
     if not host or not _on_host(host, "xhscdn.com"):
         return ""
     return urlunsplit(("https", host, parts.path, parts.query, ""))
+
+
+def _extract_image_raw_urls(img: dict[str, Any]) -> list[str]:
+    """Extract safe `xhscdn.com` fallback URLs from a Xiaohongshu `imageList` entry (highest quality first)."""
+    urls: list[str] = []
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        safe = _https_media(raw)
+        if safe and safe not in urls:
+            urls.append(safe)
+
+    _add(img.get("urlDefault"))
+    _add(img.get("url"))
+    info_list = img.get("infoList")
+    if isinstance(info_list, list):
+        preferred: list[str] = []
+        secondary: list[str] = []
+        for entry in info_list:
+            if not isinstance(entry, dict):
+                continue
+            u = entry.get("url")
+            if not isinstance(u, str):
+                continue
+            scene = str(entry.get("imageScene") or "").upper()
+            if "PRV" in scene:
+                secondary.append(u)
+            else:
+                preferred.append(u)
+        for u in (*preferred, *secondary):
+            _add(u)
+    _add(img.get("urlPre"))
+    return urls
+
+
+def _mark_host_cooled(host: str) -> None:
+    if host:
+        _HOST_COOLDOWN[host] = time.monotonic() + _HOST_COOLDOWN_SEC
+
+
+def _is_host_cooled(host: str, *, now: float | None = None) -> bool:
+    exp = _HOST_COOLDOWN.get(host)
+    if exp is None:
+        return False
+    ts = time.monotonic() if now is None else now
+    if ts >= exp:
+        _HOST_COOLDOWN.pop(host, None)
+        return False
+    return True
+
+
+def _clear_host_cooled(host: str) -> None:
+    _HOST_COOLDOWN.pop(host, None)
+
+
+def image_candidate_urls(
+    primary_url: str,
+    extras: Sequence[str] = (),
+    *,
+    deprioritize_cooled: bool = False,
+) -> list[str]:
+    """Expand a Xiaohongshu image URL into deduplicated multi-host CDN candidates (`xhscdn.com` only)."""
+    cands: list[str] = []
+
+    def _add(raw: str) -> None:
+        safe = _https_media(raw)
+        if safe and safe not in cands:
+            cands.append(safe)
+
+    primary = _https_media(primary_url)
+    if primary:
+        _add(primary)
+        parts = urlsplit(primary)
+        if (parts.hostname or "").lower() == IMAGE_BASE_HOST and parts.path and parts.path != "/":
+            # Try Tencent mirror first, then explicit page URLs (urlDefault/url), then remaining mirrors.
+            _add(urlunsplit(("https", IMAGE_MIRROR_HOSTS[0], parts.path, parts.query, "")))
+            for ex in extras:
+                _add(ex)
+            for mirror in IMAGE_MIRROR_HOSTS[1:]:
+                _add(urlunsplit(("https", mirror, parts.path, parts.query, "")))
+        else:
+            for ex in extras:
+                _add(ex)
+    else:
+        for ex in extras:
+            _add(ex)
+
+    if deprioritize_cooled and len(cands) > 1:
+        now = time.monotonic()
+        healthy = [u for u in cands if not _is_host_cooled(_host(u), now=now)]
+        cooled = [u for u in cands if _is_host_cooled(_host(u), now=now)]
+        if healthy and cooled:
+            return healthy + cooled
+    return cands
 
 
 def _int(value: Any) -> int:
@@ -266,8 +371,10 @@ def parse_note(page: str, url: str) -> Article:
     images = [img for img in note.get("imageList") or [] if isinstance(img, dict)]
     parts: list[str] = []
     cover = ""
+    cover_fallbacks: list[str] = []
     media_kind = ""
     image_urls: list[str] = []
+    image_fallbacks: list[tuple[str, ...]] = []
     video_urls: list[str] = []
     video_size = (0, 0)
     video = note.get("video") if isinstance(note.get("video"), dict) else None
@@ -275,7 +382,13 @@ def parse_note(page: str, url: str) -> Article:
         sources = _video_sources(video)
         # imageList[0] is the cover; video.image.thumbnailFileid is often a sprite sheet of frames
         thumb = ((video.get("image") or {}).get("thumbnailFileid") or "")
-        cover = (_image_url(images[0].get("fileId") or "") if images else "") or _image_url(thumb)
+        first_raws = _extract_image_raw_urls(images[0]) if images else []
+        cover = (
+            (_image_url(images[0].get("fileId") or "") if images else "")
+            or _image_url(thumb)
+            or (first_raws[0] if first_raws else "")
+        )
+        cover_fallbacks = [u for u in first_raws if u != cover]
         if not sources:
             log.info("Xiaohongshu video note without a playable stream (%s)", _describe_video(video))
             raise ArticleError(_FALLBACK, code="xhs_no_video", fallback_original=True)
@@ -290,12 +403,16 @@ def parse_note(page: str, url: str) -> Article:
                      f'{srcs}</video></div>')
     else:
         for img in images:
-            src = _image_url(img.get("fileId") or img.get("traceId") or "")
+            raw_urls = _extract_image_raw_urls(img)
+            src = _image_url(img.get("fileId") or img.get("traceId") or "") or (raw_urls[0] if raw_urls else "")
             if not src:
                 continue
-            cover = cover or src
+            if not cover:
+                cover = src
+                cover_fallbacks = [u for u in raw_urls if u != src]
             if src not in image_urls:
                 image_urls.append(src)
+                image_fallbacks.append(tuple(u for u in raw_urls if u != src))
             w, h = _int(img.get("width")), _int(img.get("height"))
             size = f' width="{w}" height="{h}"' if w and h else ""
             parts.append(f'<figure class="wx-pic"><img src="{html.escape(src)}" loading="lazy" '
@@ -324,6 +441,8 @@ def parse_note(page: str, url: str) -> Article:
         media_kind=media_kind,
         has_explicit_title=has_explicit_title,
         image_urls=tuple(image_urls),
+        image_fallbacks=tuple(image_fallbacks),
+        cover_fallbacks=tuple(cover_fallbacks),
         video_urls=tuple(video_urls),
         video_size=video_size,
     )
@@ -366,7 +485,34 @@ async def _open_cdn_stream(client: httpx.AsyncClient, url: str):
 
 
 _CONNECT_ERRORS = (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError)
-_IMAGE_CONNECT_ABORT_THRESHOLD = 2
+_IMAGE_CONNECT_ABORT_THRESHOLD = 3
+
+
+def _webp_to_jpeg_bytes(data: bytes) -> bytes | None:
+    """Convert static WebP bytes to RGB JPEG so Telegram renders them as inline photos instead of stickers."""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(data)) as img:
+            if getattr(img, "is_animated", False) and int(getattr(img, "n_frames", 1) or 1) > 1:
+                return None
+            icc = img.info.get("icc_profile")
+            transposed = ImageOps.exif_transpose(img)
+            if transposed.mode in ("RGBA", "LA") or (transposed.mode == "P" and "transparency" in transposed.info):
+                rgba = transposed.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = transposed.convert("RGB")
+            out = io.BytesIO()
+            save_kw: dict[str, Any] = {"format": "JPEG", "quality": 92, "optimize": True}
+            if icc:
+                save_kw["icc_profile"] = icc
+            rgb.save(out, **save_kw)
+            return out.getvalue()
+    except Exception:
+        return None
 
 
 def _format_http_error(err: httpx.HTTPError, url: str, *, via_proxy: bool = False) -> str:
@@ -411,7 +557,7 @@ async def _download_image_once(
         return None, None
     own = client is None
     sess = client or httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout, connect=10.0),
+        timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SEC),
         follow_redirects=False,
         proxy=proxy or None,
         trust_env=False,
@@ -441,6 +587,10 @@ async def _download_image_once(
         if sniffed is None:
             return None, None
         mime, ext = sniffed
+        if mime == "image/webp":
+            jpg = await asyncio.to_thread(_webp_to_jpeg_bytes, data)
+            if jpg:
+                data, mime, ext = jpg, "image/jpeg", "jpg"
         return Media(data, mime, f"{stem}.{ext}"), None
     except httpx.HTTPError as e:
         log.info(
@@ -456,53 +606,116 @@ async def _download_image_once(
 async def download_image(
     url: str,
     *,
+    fallbacks: Sequence[str] = (),
     max_bytes: int = MAX_IMAGE_BYTES,
     proxy: str = "",
     timeout: float = 20.0,
     client: httpx.AsyncClient | None = None,
     stem: str = "xhs-img",
+    use_host_health: bool | None = None,
+    skip_hosts: set[str] | frozenset[str] | None = None,
 ) -> Media | None:
-    """Download one Xiaohongshu CDN image (no Referer) within `max_bytes`, returning None on failure."""
-    media, _ = await _download_image_once(
-        url, max_bytes=max_bytes, proxy=proxy, timeout=timeout, client=client, stem=stem, via_proxy=bool(proxy),
+    """Download one Xiaohongshu CDN image (no Referer) with multi-host failover within `max_bytes`."""
+    track_health = (client is None) if use_host_health is None else bool(use_host_health)
+    cands = image_candidate_urls(url, fallbacks, deprioritize_cooled=track_health)
+    if not cands or max_bytes <= 0:
+        return None
+    own = client is None
+    sess = client or httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SEC),
+        follow_redirects=False,
+        proxy=proxy or None,
+        trust_env=False,
     )
-    return media
+    dead_hosts: set[str] = set(skip_hosts or ())
+    connect_failures = 0
+    via_proxy = bool(proxy)
+    try:
+        for cand in cands:
+            host = _host(cand)
+            if host and host in dead_hosts:
+                continue
+            media, err = await _download_image_once(
+                cand,
+                max_bytes=max_bytes,
+                timeout=timeout,
+                client=sess,
+                stem=stem,
+                via_proxy=via_proxy,
+            )
+            if media is not None:
+                if track_health and host:
+                    _clear_host_cooled(host)
+                return media
+            if isinstance(err, _CONNECT_ERRORS):
+                if host:
+                    dead_hosts.add(host)
+                    if track_health:
+                        _mark_host_cooled(host)
+                connect_failures += 1
+                if connect_failures >= _IMAGE_CONNECT_ABORT_THRESHOLD:
+                    break
+        return None
+    finally:
+        if own:
+            await sess.aclose()
 
 
 async def download_images(
     urls: Sequence[str],
     *,
+    fallbacks: Sequence[Sequence[str]] | None = None,
     limit: int = MAX_DIRECT_IMAGES,
     max_bytes: int = MAX_IMAGE_BYTES,
     proxy: str = "",
     concurrency: int = 4,
     timeout: float = 20.0,
     client: httpx.AsyncClient | None = None,
+    use_host_health: bool | None = None,
 ) -> list[Media]:
-    """Download up to `limit` Xiaohongshu CDN images concurrently, preserving note order."""
-    targets = [u for u in urls if _https_media(u)][: max(0, int(limit))]
-    if not targets:
+    """Download up to `limit` Xiaohongshu CDN images concurrently with probe-first multi-host failover."""
+    cap = max(0, int(limit))
+    items: list[tuple[str, Sequence[str]]] = []
+    for idx, u in enumerate(urls):
+        extras = fallbacks[idx] if (fallbacks is not None and idx < len(fallbacks)) else ()
+        if _https_media(u) or any(_https_media(e) for e in extras):
+            items.append((u, extras))
+            if len(items) >= cap:
+                break
+    if not items:
         return []
+
+    track_health = (client is None) if use_host_health is None else bool(use_host_health)
     own = client is None
     sess = client or httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout, connect=10.0),
+        timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SEC),
         follow_redirects=False,
         proxy=proxy or None,
         trust_env=False,
     )
     sem = asyncio.Semaphore(max(1, int(concurrency)))
-    results: list[Media | None] = [None] * len(targets)
+    results: list[Media | None] = [None] * len(items)
     tasks: list[asyncio.Task[None]] = []
+    dead_hosts: set[str] = set()
+    preferred_host = ""
     consecutive_connect_failures = 0
     aborted = False
     via_proxy = bool(proxy)
 
-    def _note_outcome(media: Media | None, err: httpx.HTTPError | None) -> None:
-        nonlocal consecutive_connect_failures, aborted
+    def _note_outcome(host: str, media: Media | None, err: httpx.HTTPError | None) -> None:
+        nonlocal consecutive_connect_failures, aborted, preferred_host
         if media is not None:
             consecutive_connect_failures = 0
+            if host:
+                preferred_host = host
+                if track_health:
+                    _clear_host_cooled(host)
             return
         if isinstance(err, _CONNECT_ERRORS):
+            if host:
+                dead_hosts.add(host)
+                if track_health:
+                    _mark_host_cooled(host)
             consecutive_connect_failures += 1
             if not aborted and consecutive_connect_failures >= _IMAGE_CONNECT_ABORT_THRESHOLD:
                 aborted = True
@@ -516,37 +729,79 @@ async def download_images(
                     if t is not cur and not t.done():
                         t.cancel()
 
-    async def _one(idx: int, u: str) -> None:
-        async with sem:
+    async def _download_slot(idx: int, primary_u: str, extras: Sequence[str]) -> None:
+        if aborted:
+            return
+        cands = image_candidate_urls(primary_u, extras, deprioritize_cooled=track_health)
+        if not cands:
+            return
+        if preferred_host and preferred_host not in dead_hosts:
+            pref = [u for u in cands if _host(u) == preferred_host]
+            rest = [u for u in cands if _host(u) != preferred_host]
+            if pref:
+                cands = pref + rest
+
+        distinct_hosts = {h for h in (_host(u) for u in cands) if h}
+        retry_single_host = len(distinct_hosts) <= 1
+
+        for cand in cands:
             if aborted:
                 return
+            host = _host(cand)
+            if host and host in dead_hosts:
+                continue
             m, err = await _download_image_once(
-                u, max_bytes=max_bytes, timeout=timeout, client=sess, stem=f"xhs-{idx + 1}", via_proxy=via_proxy,
+                cand,
+                max_bytes=max_bytes,
+                timeout=timeout,
+                client=sess,
+                stem=f"xhs-{idx + 1}",
+                via_proxy=via_proxy,
             )
-            _note_outcome(m, err)
+            _note_outcome(host, m, err)
             if m is not None:
                 results[idx] = m
                 return
             if aborted:
                 return
-            if isinstance(err, _CONNECT_ERRORS):
-                # Yield a tick so sibling tasks failing together can trip the breaker before retrying.
+            if isinstance(err, _CONNECT_ERRORS) and retry_single_host:
+                # Single-host URL without mirrors: allow one retry unless breaker tripped.
+                if host:
+                    dead_hosts.discard(host)
                 await asyncio.sleep(0)
                 if aborted:
                     return
-            m, err = await _download_image_once(
-                u, max_bytes=max_bytes, timeout=timeout, client=sess, stem=f"xhs-{idx + 1}", via_proxy=via_proxy,
-            )
-            _note_outcome(m, err)
-            if m is not None:
-                results[idx] = m
+                m, err = await _download_image_once(
+                    cand,
+                    max_bytes=max_bytes,
+                    timeout=timeout,
+                    client=sess,
+                    stem=f"xhs-{idx + 1}",
+                    via_proxy=via_proxy,
+                )
+                _note_outcome(host, m, err)
+                if m is not None:
+                    results[idx] = m
+                    return
+                return
+
+    async def _one(idx: int, primary_u: str, extras: Sequence[str]) -> None:
+        async with sem:
+            await _download_slot(idx, primary_u, extras)
 
     try:
-        tasks = [asyncio.create_task(_one(i, u)) for i, u in enumerate(targets)]
-        gathered = await asyncio.gather(*tasks, return_exceptions=True)
-        for item in gathered:
-            if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
-                raise item
+        # Probe the first image sequentially so a dead CDN host is detected on a single timeout
+        # and switched before fanning out remaining images concurrently.
+        await _download_slot(0, items[0][0], items[0][1])
+        if not aborted and len(items) > 1:
+            tasks = [
+                asyncio.create_task(_one(i, u, ex))
+                for i, (u, ex) in enumerate(items[1:], start=1)
+            ]
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+            for item in gathered:
+                if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
+                    raise item
         return [m for m in results if m is not None]
     finally:
         for t in tasks:

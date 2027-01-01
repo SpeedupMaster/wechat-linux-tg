@@ -77,6 +77,8 @@ class Article:
     media_kind: str = ""  # "", "video", "images" (structured hint for native chat extraction)
     has_explicit_title: bool = False
     image_urls: tuple[str, ...] = ()
+    image_fallbacks: tuple[tuple[str, ...], ...] = ()
+    cover_fallbacks: tuple[str, ...] = ()
     video_urls: tuple[str, ...] = ()
     video_size: tuple[int, int] = (0, 0)
 
@@ -95,6 +97,8 @@ def article_to_dict(art: Article) -> dict[str, Any]:
         "media_kind": art.media_kind,
         "has_explicit_title": bool(art.has_explicit_title),
         "image_urls": list(art.image_urls),
+        "image_fallbacks": [list(group) for group in art.image_fallbacks],
+        "cover_fallbacks": list(art.cover_fallbacks),
         "video_urls": list(art.video_urls),
         "video_size": [int(art.video_size[0]), int(art.video_size[1])],
     }
@@ -104,6 +108,12 @@ def article_from_dict(data: dict[str, Any]) -> Article:
     """Reconstruct an `Article` from JSON-decoded subprocess IPC data."""
     raw_size = data.get("video_size")
     vsize = (int(raw_size[0]), int(raw_size[1])) if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2 else (0, 0)
+    raw_img_fb = data.get("image_fallbacks") or ()
+    img_fb = tuple(
+        tuple(str(u) for u in grp if u)
+        for grp in raw_img_fb
+        if isinstance(grp, (list, tuple))
+    )
     return Article(
         url=str(data.get("url") or ""),
         title=str(data.get("title") or ""),
@@ -116,6 +126,8 @@ def article_from_dict(data: dict[str, Any]) -> Article:
         media_kind=str(data.get("media_kind") or ""),
         has_explicit_title=bool(data.get("has_explicit_title")),
         image_urls=tuple(str(u) for u in (data.get("image_urls") or ())),
+        image_fallbacks=img_fb,
+        cover_fallbacks=tuple(str(u) for u in (data.get("cover_fallbacks") or ()) if u),
         video_urls=tuple(str(u) for u in (data.get("video_urls") or ())),
         video_size=vsize,
     )

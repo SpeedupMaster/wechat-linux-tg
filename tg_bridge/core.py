@@ -151,6 +151,7 @@ class BridgeCore(
         self.ffmpeg_bin = ffmpeg_bin
         self.link_http_client = link_http_client
         self._shared_http_client: httpx.AsyncClient | None = None
+        self._xhs_http_client: httpx.AsyncClient | None = None
         configure_pil_plugins()
 
         self._supervisor = TaskSupervisor(name="bridge-core")
@@ -311,6 +312,18 @@ class BridgeCore(
                 timeout=httpx.Timeout(15.0, connect=8.0),
             )
         return self._shared_http_client
+
+    def _get_xhs_http_client(self) -> httpx.AsyncClient:
+        """Return injected `link_http_client` or lazily-created persistent direct `httpx.AsyncClient` for XHS CDN."""
+        if self.link_http_client is not None:
+            return self.link_http_client
+        if self._xhs_http_client is None:
+            self._xhs_http_client = httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(20.0, connect=6.0),
+                trust_env=False,
+            )
+        return self._xhs_http_client
 
     def _mark_user_authorized(self) -> None:
         self.user_authorized = True
@@ -865,6 +878,10 @@ class BridgeCore(
             client, self._shared_http_client = self._shared_http_client, None
             with contextlib.suppress(Exception):
                 await client.aclose()
+        if self._xhs_http_client is not None:
+            xhs_client, self._xhs_http_client = self._xhs_http_client, None
+            with contextlib.suppress(Exception):
+                await xhs_client.aclose()
         await self.reader.stop()
         await self.geocoder.close()
         await self.social.close()

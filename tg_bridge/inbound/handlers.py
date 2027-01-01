@@ -107,6 +107,15 @@ SNIPPET_MAX_CHARS = 200
 OA_CARD_MAX_ARTICLES = 8
 
 
+def _first_http_url(*candidates: Any) -> str:
+    """Return the first candidate string that is an HTTP(S) URL, ignoring non-URL CDN IDs."""
+    for cand in candidates:
+        val = str(cand or "").strip()
+        if val.startswith(("http://", "https://")):
+            return val
+    return ""
+
+
 def _truncate_oa_button_title(title: str, *, max_units: int = 40) -> str:
     """Truncate a secondary Official Account article title to fit cleanly on a full-width Telegram inline button."""
     clean = " ".join((title or "").split())
@@ -1925,13 +1934,23 @@ class InboundHandlersMixin:
                 if art.url and art.url != norm:
                     self.store.save_cached_article(art.url, payload)
 
-        ext_client = self.link_http_client
+        xhs_client = self._get_xhs_http_client()
+        use_host_health = self.link_http_client is None
         if art.media_kind == "video" and art.video_urls:
-            vid = await _xhs_mod.download_video(art.video_urls, dl_cap, client=ext_client)
+            vid = await _xhs_mod.download_video(art.video_urls, dl_cap, client=xhs_client)
             if vid is None:
                 log.info("Xiaohongshu video download failed or exceeded limit for %s; falling back to card", url)
                 return None
-            cov = await _xhs_mod.download_image(art.cover, client=ext_client) if art.cover else None
+            cov = (
+                await _xhs_mod.download_image(
+                    art.cover,
+                    fallbacks=art.cover_fallbacks,
+                    client=xhs_client,
+                    use_host_health=use_host_health,
+                )
+                if art.cover
+                else None
+            )
             return {
                 "kind": "video",
                 "article": art,
@@ -1944,13 +1963,15 @@ class InboundHandlersMixin:
             img_cap = min(dl_cap, _xhs_mod.MAX_IMAGE_BYTES) if dl_cap > 0 else _xhs_mod.MAX_IMAGE_BYTES
             imgs = await _xhs_mod.download_images(
                 art.image_urls,
+                fallbacks=art.image_fallbacks or None,
                 limit=_xhs_mod.MAX_DIRECT_IMAGES,
                 max_bytes=img_cap,
-                client=ext_client,
+                client=xhs_client,
+                use_host_health=use_host_health,
             )
             if not imgs:
                 log.info("Xiaohongshu image download failed for %s; falling back to card", url)
-                return None
+                return {"kind": "images_failed", "article": art, "orig_url": url}
             return {
                 "kind": "images",
                 "article": art,
@@ -1986,9 +2007,13 @@ class InboundHandlersMixin:
         ).rstrip("\n") or None
 
         # Direct native Xiaohongshu video or 1..10 photo album delivery (gracefully falls back to link card on error)
+        xhs_direct_images_failed = False
         if self.config.xhs_media_inline and raw_url and _xhs_mod.is_note_url(raw_url):
             max_xhs_bytes = max(1, int(self.config.channels_max_inline_mb)) * 1024 * 1024
             xhs_direct = await self._prepare_xhs_direct_media(raw_url, max_xhs_bytes)
+            if isinstance(xhs_direct, dict) and xhs_direct.get("kind") == "images_failed":
+                xhs_direct_images_failed = True
+                xhs_direct = None
             if xhs_direct is not None:
                 xhs_art: _articles_mod.Article = xhs_direct["article"]
                 xhs_orig = str(xhs_direct.get("orig_url") or xhs_art.url or raw_url).strip()
@@ -2234,20 +2259,23 @@ class InboundHandlersMixin:
             or (effective_url and _xhs_mod.is_note_url(effective_url))
         )
         xhs_has_cached_content = False
+        xhs_cover_fallbacks: tuple[str, ...] = ()
         if is_xhs_note:
             if cached and str(cached.get("content") or "").strip():
                 xhs_has_cached_content = True
-            else:
-                for cand_url in (raw_url, url, effective_url):
-                    if not cand_url:
-                        continue
-                    try:
-                        cand_norm = _xhs_mod.normalize_url(cand_url)
-                    except ValueError:
-                        continue
-                    if isinstance(self.reader.article_cache.get(cand_norm), _articles_mod.Article):
-                        xhs_has_cached_content = True
-                        break
+            for cand_url in (raw_url, url, effective_url):
+                if not cand_url:
+                    continue
+                try:
+                    cand_norm = _xhs_mod.normalize_url(cand_url)
+                except ValueError:
+                    continue
+                cached_art_obj = self.reader.article_cache.get(cand_norm)
+                if isinstance(cached_art_obj, _articles_mod.Article):
+                    xhs_has_cached_content = True
+                    if not xhs_cover_fallbacks and cached_art_obj.cover_fallbacks:
+                        xhs_cover_fallbacks = cached_art_obj.cover_fallbacks
+                    break
 
         lead_buttons: list[list[Any]] | None = None
         if effective_url:
@@ -2271,14 +2299,13 @@ class InboundHandlersMixin:
         if lead_buttons:
             send_kw["buttons"] = lead_buttons
 
-        cover_url = str(
-            link.get("thumb_url")
-            or link.get("cover")
-            or (cached or {}).get("cover")
-            or ""
-        ).strip()
-        cover_235_url = str(link.get("cover_235_url") or "").strip()
-        thumb_1_1_url = str(link.get("thumb_1_1_url") or "").strip()
+        cover_url = _first_http_url(
+            link.get("thumb_url"),
+            link.get("cover"),
+            (cached or {}).get("cover"),
+        )
+        cover_235_url = _first_http_url(link.get("cover_235_url"))
+        thumb_1_1_url = _first_http_url(link.get("thumb_1_1_url"))
         is_oa_push = bool(self.is_official_account_thread(thread_id, data) and not is_group and not is_sender)
         cover_client = self._get_http_client()
         short_hdr = format_sender_header(
@@ -2293,7 +2320,19 @@ class InboundHandlersMixin:
             if not clean_u:
                 return None
             if clean_u not in cover_cache:
-                cover_cache[clean_u] = await fetch_link_cover_photo(clean_u, http_client=cover_client)
+                if _xhs_mod._https_media(clean_u):
+                    if xhs_direct_images_failed:
+                        cover_cache[clean_u] = None
+                    else:
+                        xhs_cov = await _xhs_mod.download_image(
+                            clean_u,
+                            fallbacks=xhs_cover_fallbacks if clean_u == cover_url else (),
+                            client=self._get_xhs_http_client(),
+                            use_host_health=(self.link_http_client is None),
+                        )
+                        cover_cache[clean_u] = (xhs_cov.data, xhs_cov.filename) if xhs_cov is not None else None
+                else:
+                    cover_cache[clean_u] = await fetch_link_cover_photo(clean_u, http_client=cover_client)
             return cover_cache[clean_u]
 
         # 1. Official WeChat multi-article OA card (`2..N` items) when `render_image_cards=True`

@@ -796,3 +796,263 @@ async def test_article_fetcher_curl_cffi_session_reuse_and_concurrency_cap() -> 
             assert created_kwargs.get("allow_redirects") is False
         finally:
             await fetcher.close()
+
+
+def _make_webp(w: int = 48, h: int = 48, color: tuple[int, int, int] = (30, 140, 220)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="WEBP")
+    return buf.getvalue()
+
+
+def test_xhs_parse_note_extracts_safe_fallback_urls_and_ipc_roundtrip() -> None:
+    """`xhs.parse_note` preserves `xhscdn.com` `urlDefault`/`url`/`infoList`/`urlPre` fallbacks (dropping foreign hosts)
+    and `article_to_dict`/`article_from_dict` preserves them across worker IPC.
+    """
+    from tg_bridge import article as articles
+    from tg_bridge import xhs
+
+    note = {
+        "noteId": NOTE_ID,
+        "type": "normal",
+        "title": "实况测试",
+        "time": 1795099128000,
+        "desc": "正文",
+        "user": {"nickName": "测试号"},
+        "imageList": [
+            {
+                "fileId": "1040g00831live01",
+                "width": 1080,
+                "height": 1440,
+                "urlDefault": "http://sns-webpic-qc.xhscdn.com/20270101/sig1/1040g00831live01!nd_dft_wlteh_jpg_3",
+                "urlPre": "http://sns-webpic-qc.xhscdn.com/20270101/sig1/1040g00831live01!nd_prv_wlteh_jpg_3",
+                "infoList": [
+                    {"imageScene": "WB_PRV", "url": "http://sns-webpic-qc.xhscdn.com/20270101/sig1/prv.jpg"},
+                    {"imageScene": "WB_DFT", "url": "http://sns-webpic-qc.xhscdn.com/20270101/sig1/dft.jpg"},
+                    {"imageScene": "WB_DFT", "url": "https://evil.example/steal.jpg"},
+                ],
+            },
+            {
+                "url": "http://sns-webpic-qc.xhscdn.com/20270101/sig2/only_raw_url!h5_1080jpg",
+                "width": 1080,
+                "height": 1440,
+            },
+        ],
+    }
+    art = xhs.parse_note(_xhs_html(note), NOTE_URL)
+    assert art.media_kind == "images"
+    assert art.image_urls == (
+        "https://sns-na-i2.xhscdn.com/1040g00831live01?imageView2/2/w/1080/format/jpg",
+        "https://sns-webpic-qc.xhscdn.com/20270101/sig2/only_raw_url!h5_1080jpg",
+    )
+    assert len(art.image_fallbacks) == 2
+    assert "https://sns-webpic-qc.xhscdn.com/20270101/sig1/1040g00831live01!nd_dft_wlteh_jpg_3" in art.image_fallbacks[0]
+    assert "https://sns-webpic-qc.xhscdn.com/20270101/sig1/dft.jpg" in art.image_fallbacks[0]
+    assert all("evil.example" not in u for group in art.image_fallbacks for u in group)
+
+    rt = articles.article_from_dict(articles.article_to_dict(art))
+    assert rt.image_fallbacks == art.image_fallbacks
+
+    # Video cover also preserves safe fallback URLs from imageList[0]
+    vid_art = xhs.parse_note(_xhs_html(VIDEO_NOTE), NOTE_URL)
+    assert "https://sns-webpic-qc.xhscdn.com/202611212045/sig/1040g008cover!h5_1080jpg" in vid_art.cover_fallbacks
+    assert articles.article_from_dict(articles.article_to_dict(vid_art)).cover_fallbacks == vid_art.cover_fallbacks
+
+
+@pytest.mark.asyncio
+async def test_xhs_download_images_multi_host_failover_probe_first_and_webp_normalization() -> None:
+    """When `sns-na-i2.xhscdn.com` hits `ConnectTimeout`, `download_images` probes once, marks the dead host,
+    and switches all images to a working mirror or `urlDefault` fallback, normalizing WebP to JPEG for Telegram.
+    """
+    from tg_bridge import xhs
+
+    png_bytes = _make_png(48, 48, (220, 40, 70))
+    webp_bytes = _make_webp(48, 48, (30, 140, 220))
+
+    # 1) sns-na-i2 times out -> probe-first marks sns-na-i2 dead after 1 timeout and switches all 4 images to sns-img-qc
+    na_hits = 0
+    qc_paths: list[str] = []
+
+    async def mirror_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal na_hits
+        host = (req.url.host or "").lower()
+        if host == "sns-na-i2.xhscdn.com":
+            na_hits += 1
+            raise httpx.ConnectTimeout("connect timed out")
+        if host == "sns-img-qc.xhscdn.com":
+            qc_paths.append(req.url.path)
+            return httpx.Response(200, content=png_bytes, headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    urls = [
+        f"https://sns-na-i2.xhscdn.com/1040g00img{i}?imageView2/2/w/1080/format/jpg"
+        for i in range(1, 5)
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mirror_handler)) as client:
+        imgs = await xhs.download_images(urls, limit=10, concurrency=4, client=client)
+
+    assert len(imgs) == 4
+    assert [m.filename for m in imgs] == ["xhs-1.png", "xhs-2.png", "xhs-3.png", "xhs-4.png"]
+    assert na_hits == 1
+    assert set(qc_paths) == {"/1040g00img1", "/1040g00img2", "/1040g00img3", "/1040g00img4"}
+
+    # 2) All mirror hosts fail (ConnectTimeout or 404), explicit urlDefault fallback on sns-webpic-qc returns WebP -> normalized to JPEG
+    async def webpic_handler(req: httpx.Request) -> httpx.Response:
+        host = (req.url.host or "").lower()
+        if host == "sns-na-i2.xhscdn.com":
+            raise httpx.ConnectTimeout("connect timed out")
+        if host == "sns-webpic-qc.xhscdn.com":
+            return httpx.Response(200, content=webp_bytes, headers={"content-type": "image/webp"})
+        return httpx.Response(404)
+
+    fallbacks = [("https://sns-webpic-qc.xhscdn.com/20270101/sig/1040g00img1!nd_dft_wlteh_webp_3",)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(webpic_handler)) as client:
+        imgs2 = await xhs.download_images(
+            [urls[0]],
+            fallbacks=fallbacks,
+            limit=10,
+            concurrency=4,
+            client=client,
+        )
+    assert len(imgs2) == 1
+    assert imgs2[0].mime == "image/jpeg"
+    assert imgs2[0].filename == "xhs-1.jpg"
+    assert imgs2[0].data.startswith(b"\xff\xd8\xff")
+
+    # 3) Single-image `download_image` (video cover) also fails over to working mirror / fallback
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mirror_handler)) as client:
+        cov = await xhs.download_image(urls[0], client=client)
+    assert cov is not None
+    assert cov.mime == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_xhs_non_http_cdnthumburl_falls_back_to_cached_cover_and_reuses_xhs_client(tmp_path: Path) -> None:
+    """1) `parse_appmsg_message` does not put non-HTTP WeChat `<cdnthumburl>` hex IDs into `link['thumb_url']`.
+    2) `_deliver_link` ignores non-HTTP `thumb_url` and fetches cached XHS cover for fallback cards.
+    3) `BridgeCore._get_xhs_http_client()` reuses one persistent client across notes and closes on `stop()`.
+    """
+    from tg_bridge import article as articles
+    from tg_bridge import xhs
+    from wechat_box.parser.appmsg import parse_appmsg_message
+
+    xml_non_http = (
+        "<msg><appmsg><title>live实况疯狂心动</title>"
+        "<des>@薇拉旅拍摄影 的笔记 124人分享</des><type>5</type>"
+        f"<url>{NOTE_URL}</url>"
+        "<thumburl></thumburl>"
+        "<appattach><cdnthumburl>3057020100044b30490201000204deadbeef</cdnthumburl></appattach>"
+        "<appinfo><appname>小红书</appname></appinfo>"
+        "</appmsg></msg>"
+    )
+    ev = parse_appmsg_message(
+        body=xml_non_http,
+        encoded_sub_type=5,
+        thread_id="wxid_alice",
+        is_group=False,
+        local_id=1,
+        svr_id="1001",
+        create_time=1798815284,
+        is_sender=False,
+        sender_id="wxid_alice",
+        sender_name="Alice",
+        mentions=[],
+        media_hints={},
+    )
+    assert ev["data"]["link"]["thumb_url"] == ""
+
+    xml_http = xml_non_http.replace(
+        "3057020100044b30490201000204deadbeef",
+        "https://mmbiz.qpic.cn/valid_http_thumb.jpg",
+    )
+    ev_http = parse_appmsg_message(
+        body=xml_http,
+        encoded_sub_type=5,
+        thread_id="wxid_alice",
+        is_group=False,
+        local_id=2,
+        svr_id="1002",
+        create_time=1798815285,
+        is_sender=False,
+        sender_id="wxid_alice",
+        sender_name="Alice",
+        mentions=[],
+        media_hints={},
+    )
+    assert ev_http["data"]["link"]["thumb_url"] == "https://mmbiz.qpic.cn/valid_http_thumb.jpg"
+
+    # Bridge fallback card ignores non-HTTP thumb_url and uses cached XHS cover (failing over from dead sns-na-i2)
+    cov_png = _make_png(140, 140, (255, 60, 90))
+    cover_reqs: list[str] = []
+
+    async def xhs_http_handler(req: httpx.Request) -> httpx.Response:
+        cover_reqs.append(str(req.url))
+        if (req.url.host or "").lower() == "sns-na-i2.xhscdn.com":
+            raise httpx.ConnectTimeout("connect timed out")
+        if (req.url.host or "").lower() in ("sns-img-qc.xhscdn.com", "sns-webpic-qc.xhscdn.com"):
+            return httpx.Response(200, content=cov_png, headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    store = Store(tmp_path / "xhs_fallback_thumb.db")
+    store.owner = 42
+    store.link("wxid_alice", -1009982, "Alice")
+    cfg = _make_config(tmp_path)
+    cfg.render_image_cards = True
+    bot = FakeBot()
+    wechat = WeChatdClient(
+        base_url="http://wechatd",
+        token="t",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(404)),
+    )
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(xhs_http_handler))
+    core = BridgeCore(cfg, store, wechat, bot, FakeUser(), link_http_client=mock_http)
+
+    # Also verify persistent default XHS client reuse & cleanup on a core without injected link_http_client
+    core_default = BridgeCore(cfg, store, wechat, FakeBot(), FakeUser())
+    c1 = core_default._get_xhs_http_client()
+    c2 = core_default._get_xhs_http_client()
+    assert c1 is c2
+    await core_default.stop()
+    assert c1.is_closed
+
+    try:
+        oversize_url = "https://www.xiaohongshu.com/explore/66112233445566778899aaf9?xsec_token=T"
+        oversize_note = {**VIDEO_NOTE, "noteId": "66112233445566778899aaf9"}
+        oversize_art = xhs.parse_note(_xhs_html(oversize_note), oversize_url)
+        captured_thumb: list[bytes | None] = []
+        orig_render = __import__("tg_bridge.cards", fromlist=["render_link_card"]).render_link_card
+
+        def spy_render_link_card(*args: Any, **kwargs: Any) -> bytes | None:
+            captured_thumb.append(kwargs.get("thumbnail_bytes"))
+            return orig_render(*args, **kwargs)
+
+        with (
+            patch.object(articles, "fetch_article", new=AsyncMock(return_value=oversize_art)),
+            patch.object(xhs, "download_video", new=AsyncMock(return_value=None)),
+            patch("tg_bridge.inbound.handlers.render_link_card", side_effect=spy_render_link_card),
+        ):
+            await core.handle_event(
+                {
+                    "id": 21,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": "m_xhs_non_http_thumb",
+                        "thread_id": "wxid_alice",
+                        "svr_id": "998201",
+                        "msg_type": "link",
+                        "link": {
+                            "title": "live实况疯狂心动",
+                            "description": "@薇拉旅拍摄影 的笔记 124人分享",
+                            "url": oversize_url,
+                            "thumb_url": "3057020100044b30490201000204deadbeef",
+                        },
+                    },
+                }
+            )
+        assert captured_thumb and captured_thumb[-1] is not None
+        assert len(captured_thumb[-1]) > 0
+        assert any("xhscdn.com" in u for u in cover_reqs)
+    finally:
+        await mock_http.aclose()
+        await core.stop()
+        await wechat.close()
+        store.close()
