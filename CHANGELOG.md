@@ -3,6 +3,11 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2027-01-01
+
+### Fixed
+- **Persistent Mini App Reply Keyboard Auth**: Attach permanent HMAC-SHA256 `?sig=` parameters to the `/menu` / `/start` reply keyboard WebView URLs (`/moments/feed` and `/directory/main`) because Telegram's `KeyboardButtonSimpleWebView` (`messages.RequestSimpleWebView`) does not pass `initData` (`tgWebAppData`).
+
 ## [1.1.0] - 2027-01-01
 
 ### Added
