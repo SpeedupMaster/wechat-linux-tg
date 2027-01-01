@@ -1767,6 +1767,28 @@ def test_parser_category_b_rich_types_and_subtypes() -> None:
         "page_path": "pages/menu/index.html?shop=12",
     }
 
+    mini_prog_with_media = parse_wcdb_message(
+        {
+            "local_id": 1221,
+            "server_id": "901221",
+            "local_type": (33 << 32) | 49,
+            "create_time": 1735020023,
+            "is_sender": 0,
+            "message_content": (
+                "<msg><appmsg><type>33</type><title>Oeat | 西餐</title><des>4.6 ¥128/人 芳村 西餐</des>"
+                "<sourcedisplayname>大众点评美食电影运动旅游门票</sourcedisplayname>"
+                "<weappinfo><appid>wx734c1ad7b3562129</appid><username>gh_bc5b635c05c4@app</username>"
+                "<pagepath>/pages/poi/poi.html?</pagepath>"
+                "<weappiconurl>https://wx.qlogo.cn/mp_icon.png</weappiconurl>"
+                "<weapppagethumbrawurl>https://mmbiz.qpic.cn/mp_cover.jpg</weapppagethumbrawurl>"
+                "</weappinfo></appmsg></msg>"
+            ),
+        },
+        "wxid_alice",
+    )["data"]
+    assert mini_prog_with_media["link"]["thumb_url"] == "https://mmbiz.qpic.cn/mp_cover.jpg"
+    assert mini_prog_with_media["link"]["mini_program"]["icon_url"] == "https://wx.qlogo.cn/mp_icon.png"
+
     # 9. Recursive 49/57 <refermsg> quoting rich AppMsg (49/6 file) + <partialtext>
     quoted_file_xml = (
         "&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;6&lt;/type&gt;&lt;title&gt;系统架构图.pdf&lt;/title&gt;&lt;/appmsg&gt;&lt;/msg&gt;"

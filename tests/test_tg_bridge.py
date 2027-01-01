@@ -26,6 +26,7 @@ from tg_bridge.cards import (
     render_chat_history_card,
     render_contact_card,
     render_link_card,
+    render_mini_program_card,
     render_red_packet_card,
     render_transfer_card,
 )
@@ -2603,11 +2604,41 @@ def test_pillow_wechat_cards_and_fontless_cjk_fallback() -> None:
         assert im_u.getpixel((6, 6)) == (235, 147, 56)
         assert im_o.getpixel((6, 6)) == (175, 110, 42)
 
+    # 4b. Dedicated WeChat Mini Program cards (text-only, circular icon + large cover, small square thumb)
+    large_cover_buf = io.BytesIO()
+    Image.new("RGB", (520, 416), (60, 110, 180)).save(large_cover_buf, format="PNG")
+    large_cover = large_cover_buf.getvalue()
+
+    mp_plain = render_mini_program_card(
+        title="Oeat | 西餐",
+        description="4.6 ¥128/人 芳村 西餐",
+        app_name="大众点评美食电影运动旅游门票",
+    )
+    mp_with_cover = render_mini_program_card(
+        title="瑞幸咖啡点单",
+        description="门店自取免排队",
+        app_name="瑞幸咖啡",
+        icon_bytes=thumb,
+        cover_bytes=large_cover,
+    )
+    mp_with_thumb = render_mini_program_card(
+        title="精选好物",
+        description="官方正品现货速发",
+        app_name="京东购物",
+        cover_bytes=thumb,
+    )
+    assert all(x is not None and x.startswith(b"\x89PNG\r\n\x1a\n") for x in (mp_plain, mp_with_cover, mp_with_thumb))
+    with Image.open(io.BytesIO(mp_plain)) as im_plain, Image.open(io.BytesIO(mp_with_cover)) as im_cov:
+        assert im_plain.width == CARD_WIDTH
+        assert im_cov.width == CARD_WIDTH
+        assert im_cov.height > im_plain.height + 200
+
     # 5. Fontless CJK fallback returns None cleanly (never renders tofu boxes), while ASCII still works
     clear_card_caches()
     try:
         with patch("tg_bridge.cards._font_paths", return_value=(None, None, None, False)):
             assert render_link_card(title="中文无字体自动回退", description="测试", url="https://example.com") is None
+            assert render_mini_program_card(title="中文小程序", app_name="大众点评") is None
             assert render_transfer_card(amount_text="¥10.00", memo="中文备注") is None
             ascii_card = render_link_card(
                 title="Pure ASCII Card",
@@ -2615,6 +2646,12 @@ def test_pillow_wechat_cards_and_fontless_cjk_fallback() -> None:
                 url="https://github.com/python/cpython",
             )
             assert ascii_card is not None
+            ascii_mp = render_mini_program_card(
+                title="Mini App Order",
+                description="ASCII fallback",
+                app_name="Demo App",
+            )
+            assert ascii_mp is not None
     finally:
         clear_card_caches()
 
@@ -3332,23 +3369,70 @@ async def test_core_category_b_rich_messages_wxgf_cdn_and_nested_history(tmp_pat
                     "svr_id": "sv_weapp",
                     "msg_type": "link",
                     "link": {
-                        "title": "咖啡点单小程序",
-                        "url": "",
-                        "source_name": "瑞幸咖啡",
+                        "title": "Oeat | 西餐",
+                        "description": "4.6 ¥128/人 芳村 西餐",
+                        "url": "https://mp.weixin.qq.com/mp/waerrpage?appid=wx734c1ad7b3562129&type=upgrade#wechat_redirect",
+                        "source_name": "大众点评美食电影运动旅游门票",
                         "app_type": 33,
                         "mini_program": {
-                            "app_id": "wx_luckin_app",
-                            "app_username": "gh_luckin@app",
-                            "page_path": "pages/order/index",
+                            "app_id": "wx734c1ad7b3562129",
+                            "app_username": "gh_bc5b635c05c4@app",
+                            "page_path": "/pages/poi/poi.html?",
                         },
                     },
                 },
             }
         )
-        mp_txt = bot.sent_messages[-1]["text"]
-        assert "<blockquote expandable>" in mp_txt
-        assert "wx_luckin_app" in mp_txt
-        assert "pages/order/index" in mp_txt
+        mp_msg = bot.sent_messages[-1]
+        mp_txt = mp_msg["text"]
+        assert "Oeat | 西餐" in mp_txt
+        assert "大众点评美食电影运动旅游门票" in mp_txt
+        assert "<blockquote expandable>" not in mp_txt
+        assert "AppID" not in mp_txt
+        assert "原始ID" not in mp_txt
+        assert "wx734c1ad7b3562129" not in mp_txt
+        assert "gh_bc5b635c05c4@app" not in mp_txt
+        assert "/pages/poi/poi.html?" not in mp_txt
+        assert "<a href=" not in mp_txt
+        assert mp_msg.get("buttons") is None
+
+        # 4b. Mini Program in image card mode: renders dedicated `mini_program_card.png` with NO metadata footer and NO buttons
+        cfg.render_image_cards = True
+        await core.handle_event(
+            {
+                "id": 211,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "m_weapp_card",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_weapp_card",
+                    "msg_type": "link",
+                    "link": {
+                        "title": "Oeat | 西餐",
+                        "description": "4.6 ¥128/人 芳村 西餐",
+                        "url": "https://mp.weixin.qq.com/mp/waerrpage?appid=wx734c1ad7b3562129&type=upgrade#wechat_redirect",
+                        "source_name": "大众点评美食电影运动旅游门票",
+                        "app_type": 33,
+                        "mini_program": {
+                            "app_id": "wx734c1ad7b3562129",
+                            "app_username": "gh_bc5b635c05c4@app",
+                            "page_path": "/pages/poi/poi.html?",
+                        },
+                    },
+                },
+            }
+        )
+        mp_card_file = bot.sent_files[-1]
+        assert getattr(mp_card_file["file"], "name", "") == "mini_program_card.png"
+        assert mp_card_file["file"].getvalue().startswith(b"\x89PNG\r\n\x1a\n")
+        assert mp_card_file.get("buttons") is None
+        mp_cap = mp_card_file.get("caption") or ""
+        assert "AppID" not in mp_cap
+        assert "原始ID" not in mp_cap
+        assert "wx734c1ad7b3562129" not in mp_cap
+        assert "gh_bc5b635c05c4@app" not in mp_cap
+        assert "/pages/poi/poi.html?" not in mp_cap
+        cfg.render_image_cards = False
 
         # 5. WeCom contact card (text mode shows 企业/地区/签名; image card mode falls back to HTTP `avatar_url`)
         wecom_card_payload = {

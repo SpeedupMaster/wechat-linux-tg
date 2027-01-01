@@ -1400,14 +1400,18 @@ def parse_appmsg_message(
         mp_user = _xml_text(weapp, "username") or source_wxid
         mp_path = _xml_text(weapp, "pagepath")
         mp_icon = _xml_text(weapp, "weappiconurl")
-        if not thumb_url and mp_icon:
-            link["thumb_url"] = mp_icon
-        if mp_appid or mp_user or mp_path:
-            link["mini_program"] = {
+        mp_page_thumb = _xml_text(weapp, "weapppagethumbrawurl")
+        if not thumb_url and mp_page_thumb.startswith(("http://", "https://")):
+            link["thumb_url"] = mp_page_thumb
+        if mp_appid or mp_user or mp_path or mp_icon.startswith(("http://", "https://")):
+            mp_info: dict[str, Any] = {
                 "app_id": mp_appid,
                 "app_username": mp_user,
                 "page_path": mp_path,
             }
+            if mp_icon.startswith(("http://", "https://")):
+                mp_info["icon_url"] = mp_icon
+            link["mini_program"] = mp_info
 
     payload = _base_payload(
         thread_id=thread_id,

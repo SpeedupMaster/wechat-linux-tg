@@ -208,8 +208,17 @@ def format_link_card(
     cached_article: dict[str, Any] | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Render a Telegram HTML link card and optional `(button_label, button_url)`."""
-    url = str((cached_article or {}).get("url") or link.get("url") or "").strip()
-    title = str(link.get("title") or (cached_article or {}).get("title") or url or "分享链接").strip()
+    raw_app_type = link.get("app_type")
+    app_type = int(raw_app_type) if str(raw_app_type or "").isdigit() else None
+    is_mini_program = bool(app_type in (33, 36) or isinstance(link.get("mini_program"), dict))
+
+    url = "" if is_mini_program else str((cached_article or {}).get("url") or link.get("url") or "").strip()
+    title = str(
+        link.get("title")
+        or (cached_article or {}).get("title")
+        or url
+        or ("微信小程序" if is_mini_program else "分享链接")
+    ).strip()
     desc = str(link.get("description") or (cached_article or {}).get("description") or "").strip()
     source = str(
         link.get("source_name")
@@ -218,7 +227,10 @@ def format_link_card(
         or ""
     ).strip()
     app_name = str(link.get("app_name") or "").strip()
-    badge, platform = detect_link_platform(url, app_name)
+    if is_mini_program:
+        badge, platform = "🧩", "小程序"
+    else:
+        badge, platform = detect_link_platform(url, app_name)
 
     lines: list[str] = []
     hdr = format_sender_header(
@@ -236,7 +248,7 @@ def format_link_card(
         lines.append(f'<a href="{html.escape(url, quote=True)}">{escape_html(convert_wechat_emojis(title))}</a>')
     else:
         lines.append(f"<b>{escape_html(convert_wechat_emojis(title))}</b>")
-    if desc:
+    if desc and desc != title:
         lines.append(f"<blockquote>{escape_html(convert_wechat_emojis(truncate_text(desc, 220)))}</blockquote>")
 
     btn_label = f"{badge} 打开{platform}" if url else None

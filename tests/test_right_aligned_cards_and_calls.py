@@ -625,3 +625,55 @@ async def test_inbound_call_card_updates_on_phone_reject_cancel_and_race(
         await core.stop()
         await wechat.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_mini_program_card_right_aligned_without_meta_or_buttons(tmp_path: Path) -> None:
+    store = Store(tmp_path / "mp_right.db")
+    store.owner = 42
+    store.link("wxid_alice", -1009911, "Alice")
+
+    cfg = _make_config(tmp_path, web_app_url="https://reader.example.com")
+    bot = _FakeBot()
+    user = _FakeUser(bot=bot, inline_enabled=True)
+    wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    core = BridgeCore(cfg, store, wechat, bot, user)
+    try:
+        await core.handle_event(
+            {
+                "id": 91,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:901",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "sv_mp_self",
+                    "is_sender": True,
+                    "sender_name": "我",
+                    "msg_type": "link",
+                    "link": {
+                        "title": "Oeat | 西餐",
+                        "description": "4.6 ¥128/人 芳村 西餐",
+                        "url": "https://mp.weixin.qq.com/mp/waerrpage?appid=wx734c1ad7b3562129#wechat_redirect",
+                        "source_name": "大众点评美食电影运动旅游门票",
+                        "app_type": 33,
+                        "mini_program": {
+                            "app_id": "wx734c1ad7b3562129",
+                            "app_username": "gh_bc5b635c05c4@app",
+                            "page_path": "/pages/poi/poi.html?",
+                        },
+                    },
+                },
+            }
+        )
+        assert not bot.sent_files
+        assert not user.inline_clicks
+        assert len(user.sent_files) == 1
+        sent_mp = user.sent_files[0]
+        assert sent_mp["filename"] == "mini_program_card.png"
+        assert sent_mp["data"].startswith(b"\x89PNG\r\n\x1a\n")
+        assert sent_mp.get("buttons") is None
+        assert not (sent_mp.get("caption") or "")
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()

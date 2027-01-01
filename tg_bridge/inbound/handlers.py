@@ -26,6 +26,7 @@ from ..cards import (
     render_chat_history_card,
     render_contact_card,
     render_link_card,
+    render_mini_program_card,
     render_oa_multi_card,
     render_red_packet_card,
     render_transfer_card,
@@ -48,7 +49,6 @@ from ..formatting import (
     format_link_card,
     format_location,
     format_location_sharing,
-    format_mini_program_meta,
     format_oa_secondary_articles,
     format_oa_single_push_caption,
     format_pat,
@@ -2000,7 +2000,18 @@ class InboundHandlersMixin:
         is_group = bool(data.get("is_group")) or thread_id.endswith("@chatroom")
         sender_name = str(data.get("sender_name") or "")
 
-        raw_url = str(link.get("url") or "").strip()
+        raw_app_type = link.get("app_type")
+        app_type = int(raw_app_type) if str(raw_app_type or "").isdigit() else None
+        raw_oa_articles = link.get("articles")
+        oa_articles = (
+            [it for it in raw_oa_articles if isinstance(it, dict)]
+            if isinstance(raw_oa_articles, list)
+            else []
+        )
+        mini_program_info = link.get("mini_program") if isinstance(link.get("mini_program"), dict) else None
+        is_mini_program = bool((app_type in (33, 36) or mini_program_info is not None) and len(oa_articles) < 2)
+
+        raw_url = "" if is_mini_program else str(link.get("url") or "").strip()
         url = clean_tracking_url(raw_url) or raw_url
         short_hdr = format_sender_header(
             sender_name, is_group=is_group, is_sender=is_sender, mentioned_me=mentioned_me
@@ -2214,13 +2225,10 @@ class InboundHandlersMixin:
             oa_disp = self.contact_display_name(thread_id, fallback=sender_name).strip()
             if oa_disp and not oa_disp.startswith("gh_"):
                 source_name = oa_disp
-        raw_app_type = link.get("app_type")
-        app_type = int(raw_app_type) if str(raw_app_type or "").isdigit() else None
-
         effective_link: dict[str, Any] = {
             **link,
             "url": effective_url,
-            "title": merged_title or effective_url or "分享链接",
+            "title": merged_title or effective_url or (source_name if is_mini_program else "") or ("微信小程序" if is_mini_program else "分享链接"),
             "description": merged_desc,
             "source_name": source_name,
         }
@@ -2242,15 +2250,8 @@ class InboundHandlersMixin:
             if self.reader.enabled
             else None
         )
-        raw_oa_articles = link.get("articles")
-        oa_articles = (
-            [it for it in raw_oa_articles if isinstance(it, dict)]
-            if isinstance(raw_oa_articles, list)
-            else []
-        )
         oa_sec_html = format_oa_secondary_articles(oa_articles, wrap_url=wrap_url)
-        mp_meta_html = format_mini_program_meta(link.get("mini_program"))
-        extra_html = "\n".join(blk for blk in (oa_sec_html, mp_meta_html) if blk)
+        extra_html = oa_sec_html
         if extra_html:
             rendered = f"{rendered}\n{extra_html}"
 
@@ -2398,7 +2399,6 @@ class InboundHandlersMixin:
                     quote=quote,
                     quote_mapped=quote_mapped,
                     extra_text=user_note,
-                    extra_html=mp_meta_html,
                 )
                 buf = io.BytesIO(oa_card_png)
                 buf.name = "oa_card.png"
@@ -2411,12 +2411,93 @@ class InboundHandlersMixin:
                     **multi_kw,
                 )
 
+        # 1b. WeChat Mini Program card (pure visual card: no AppID/原始ID/路径 footer and no external buttons)
+        if sent is None and is_mini_program and self.config.render_image_cards:
+            mp_icon_url = _first_http_url((mini_program_info or {}).get("icon_url"))
+            mp_cover_url = next(
+                (u for u in (cover_url, thumb_1_1_url, cover_235_url) if u and u != mp_icon_url),
+                "",
+            )
+            icon_hit = await _get_cover(mp_icon_url) if mp_icon_url else None
+            cover_hit = await _get_cover(mp_cover_url) if mp_cover_url else None
+            mp_card_png = await asyncio.to_thread(
+                render_mini_program_card,
+                title=convert_wechat_emojis(effective_link["title"]),
+                description=convert_wechat_emojis(merged_desc),
+                app_name=convert_wechat_emojis(source_name) if source_name else None,
+                icon_bytes=icon_hit[0] if icon_hit is not None else None,
+                cover_bytes=cover_hit[0] if cover_hit is not None else None,
+            )
+            if mp_card_png is not None:
+                if is_sender and self._can_send_as_user(need_file=True):
+                    user_reply_to, user_quote_mapped = self._resolve_user_reply_target(
+                        thread_id=thread_id,
+                        tg_chat=tg_chat,
+                        tg_topic=tg_topic,
+                        quote=quote,
+                        bot_reply_to=send_kw.get("reply_to"),
+                        bot_quote_mapped=quote_mapped,
+                    )
+                    silent = bool(send_kw.get("silent", False))
+                    u_cap = self._build_card_caption(
+                        sender_name="",
+                        is_group=False,
+                        is_sender=False,
+                        mentioned_me=False,
+                        quote=quote,
+                        quote_mapped=user_quote_mapped,
+                        extra_text=user_note,
+                    )
+                    u_buf = io.BytesIO(mp_card_png)
+                    u_buf.name = "mini_program_card.png"
+                    try:
+                        sent_u = await self._send_user_media_with_safe_caption(
+                            tg_chat,
+                            u_buf,
+                            caption=u_cap,
+                            reply_to=user_reply_to,
+                            silent=silent,
+                        )
+                    except Exception as exc:
+                        if is_topic_deleted_error(exc) or is_transient_error(exc):
+                            raise
+                        log.debug("Could not send mini program card via user client (%s); falling back to bot", exc)
+                        sent_u = None
+                    if sent_u is not None:
+                        self._record_user_card_msg(
+                            sent_u,
+                            tg_chat=tg_chat,
+                            thread_id=thread_id,
+                            msg_uid=msg_uid,
+                            svr_id=svr_id,
+                            sender_name="我",
+                            snippet_text=str(effective_link.get("title") or source_name or "[小程序]"),
+                        )
+                        return
+                card_caption = self._build_card_caption(
+                    sender_name=sender_name,
+                    is_group=is_group,
+                    is_sender=is_sender,
+                    mentioned_me=mentioned_me,
+                    quote=quote,
+                    quote_mapped=quote_mapped,
+                    extra_text=user_note,
+                )
+                buf = io.BytesIO(mp_card_png)
+                buf.name = "mini_program_card.png"
+                sent = await send_media_with_safe_caption(
+                    self.bot,
+                    tg_chat,
+                    buf,
+                    caption=card_caption,
+                    short_header=short_hdr,
+                    **send_kw,
+                )
+
         # 2a. Direct Official Account single-article push (`gh_*`) -> official 2.35:1 large cover photo
         #     + Telegram message caption (bold title + plain description text) + buttons below
-        if sent is None and is_oa_push and len(oa_articles) < 2:
+        if sent is None and not is_mini_program and is_oa_push and len(oa_articles) < 2:
             oa_push_body = format_oa_single_push_caption(effective_link["title"], merged_desc)
-            if mp_meta_html:
-                oa_push_body = f"{oa_push_body}\n{mp_meta_html}"
             lead_item = oa_articles[0] if oa_articles else {}
             banner_hit: tuple[bytes, str] | None = None
             if self.config.oa_cover_photo or self.config.render_image_cards:
@@ -2452,7 +2533,7 @@ class InboundHandlersMixin:
                 )
 
         # 2b. Forwarded/shared horizontal link card (`link_card.png` in DM/group chats, matching wtb)
-        if sent is None and self.config.render_image_cards and not is_oa_push and len(oa_articles) < 2:
+        if sent is None and not is_mini_program and self.config.render_image_cards and not is_oa_push and len(oa_articles) < 2:
             thumb_hit = await _get_cover(thumb_1_1_url) if thumb_1_1_url else None
             if thumb_hit is None and cover_url:
                 thumb_hit = await _get_cover(cover_url)
@@ -2488,7 +2569,6 @@ class InboundHandlersMixin:
                             quote=quote,
                             quote_mapped=user_quote_mapped,
                             extra_text=user_note,
-                            extra_html=mp_meta_html,
                         )
                         or ""
                     )
@@ -2546,7 +2626,6 @@ class InboundHandlersMixin:
                     quote=quote,
                     quote_mapped=quote_mapped,
                     extra_text=user_note,
-                    extra_html=mp_meta_html,
                 )
                 buf = io.BytesIO(card_png)
                 buf.name = "link_card.png"
@@ -2560,7 +2639,7 @@ class InboundHandlersMixin:
                 )
 
         # 3. Non-card cover photo mode (when `render_image_cards=False` or CJK font fallback returned `None`)
-        if sent is None and self.config.oa_cover_photo and (cover_235_url or cover_url):
+        if sent is None and not is_mini_program and self.config.oa_cover_photo and (cover_235_url or cover_url):
             cover_hit = await _get_cover(cover_235_url or cover_url)
             if cover_hit is None and cover_235_url and cover_url and cover_url != cover_235_url:
                 cover_hit = await _get_cover(cover_url)

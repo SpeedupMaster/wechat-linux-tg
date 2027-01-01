@@ -1,12 +1,13 @@
 """WeChat-style Pillow card renderer & app-share plain-text link extractor.
 
 Renders crisp 800px WeChat-style PNG cards (lazily loading Pillow and FreeType faces):
-1. `render_link_card` — Horizontal share link / forwarded Official Account article / Mini Program card with brand badge & rounded thumb.
-2. `render_oa_multi_card` — Official WeChat multi-article Official Account push card (2.35:1 hero cover with dark bottom scrim & white headline + white secondary list with 1:1 square thumbnails).
-3. `render_contact_card` — Personal / Official Account contact card with avatar & WeChat ID details.
-4. `render_chat_history_card` — Combined `49/19` chat history white summary card.
-5. `render_transfer_card` — WeChat Pay transfer card (pending bright orange `#EB9338` vs settled `#AF6E2A`).
-6. `render_red_packet_card` — WeChat Hongbao card (sealed bright orange `#EB9338` vs opened `#AF6E2A`).
+1. `render_link_card` — Horizontal share link / forwarded Official Account article card with brand badge & rounded thumb.
+2. `render_mini_program_card` — Official WeChat-style Mini Program card (app icon + name header, title/description, optional cover, divider & purple Mini Program footer).
+3. `render_oa_multi_card` — Official WeChat multi-article Official Account push card (2.35:1 hero cover with dark bottom scrim & white headline + white secondary list with 1:1 square thumbnails).
+4. `render_contact_card` — Personal / Official Account contact card with avatar & WeChat ID details.
+5. `render_chat_history_card` — Combined `49/19` chat history white summary card.
+6. `render_transfer_card` — WeChat Pay transfer card (pending bright orange `#EB9338` vs settled `#AF6E2A`).
+7. `render_red_packet_card` — WeChat Hongbao card (sealed bright orange `#EB9338` vs opened `#AF6E2A`).
 
 Also provides `extract_text_link` (without loading Pillow!) to turn noisy plain-text app share
 snippets from Douyin, Xiaohongshu, Bilibili, and Kuaishou into clean link card payloads.
@@ -1007,6 +1008,273 @@ def render_link_card(
     except Exception:
         source_y = y + max(0, (BADGE_SIZE - SOURCE_SIZE) // 2) - 3
     _draw_mixed_text(canvas, draw, (PAD_X + BADGE_SIZE + 12, source_y), source.label, source_font, SOURCE_SIZE, SOURCE_COLOR)
+
+    out = io.BytesIO()
+    canvas.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def _draw_rounded_cover(canvas: Any, cover: Any, box: tuple[int, int, int, int], radius: int) -> None:
+    _ensure_pil()
+    x, y, w, h = box[0], box[1], box[2] - box[0], box[3] - box[1]
+    scale = 4
+    fitted = ImageOps.fit(cover, (w, h), Image.Resampling.LANCZOS)
+    mask = Image.new("L", (w * scale, h * scale), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w * scale - 1, h * scale - 1), radius=radius * scale, fill=255)
+    mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+    canvas.paste(fitted, (x, y), mask)
+
+    border = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
+    ImageDraw.Draw(border).rounded_rectangle(
+        (0, 0, w * scale - 1, h * scale - 1),
+        radius=radius * scale,
+        outline=(*BORDER_COLOR, 255),
+        width=scale,
+    )
+    border = border.resize((w, h), Image.Resampling.LANCZOS)
+    canvas.paste(border, (x, y), border)
+
+
+def _draw_mini_program_emblem(
+    canvas: Any,
+    x: int,
+    y: int,
+    size: int,
+    *,
+    color: tuple[int, int, int] = (100, 103, 240),
+) -> None:
+    """Draw the iconic WeChat Mini Program interlocking S-loop emblem with 4x supersampling."""
+    _ensure_pil()
+    scale = 4
+    s = size * scale
+    layer = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    col = (*color, 255)
+
+    r = s * 0.185
+    cx_l, cy_l = s * 0.50 - r, s * 0.57
+    cx_r, cy_r = s * 0.50 + r, s * 0.43
+    lw = max(4, round(s * 0.10))
+
+    pts: list[tuple[float, float]] = []
+    # Left loop: 295 deg -> 270 -> 180 -> 90 -> 0 deg (meets center vertical stem)
+    steps_l = 32
+    for i in range(steps_l + 1):
+        ang = math.radians(295.0 - 295.0 * (i / steps_l))
+        pts.append((cx_l + math.cos(ang) * r, cy_l + math.sin(ang) * r))
+    # Right loop: 180 deg -> 270 -> 360 -> 450 -> 475 deg (115 deg)
+    steps_r = 32
+    for i in range(steps_r + 1):
+        ang = math.radians(180.0 + 295.0 * (i / steps_r))
+        pts.append((cx_r + math.cos(ang) * r, cy_r + math.sin(ang) * r))
+
+    _draw_round_polyline(d, pts, lw, col)
+    resized = layer.resize((size, size), Image.Resampling.LANCZOS)
+    canvas.paste(resized, (x, y), resized)
+
+
+def _draw_mini_program_app_icon(
+    canvas: Any,
+    x: int,
+    y: int,
+    size: int,
+    *,
+    icon_im: Any | None,
+    app_name: str,
+    bold_path: str | None,
+    has_cjk: bool,
+) -> None:
+    _ensure_pil()
+    if icon_im is not None:
+        _draw_rounded_thumb(canvas, icon_im, (x, y, x + size, y + size), size // 2)
+        return
+
+    scale = 4
+    s = size * scale
+    badge = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(badge)
+    d.ellipse((0, 0, s - 1, s - 1), fill=(238, 240, 254, 255))
+
+    initial = ""
+    for ch in app_name.strip():
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            initial = ch.upper()
+            break
+
+    if initial and (has_cjk or initial.isascii()):
+        f = _load_font(bold_path, round(s * 0.50))
+        d.text((s // 2, round(s * 0.51)), initial, font=f, fill=(100, 103, 240, 255), anchor="mm")
+        resized = badge.resize((size, size), Image.Resampling.LANCZOS)
+        canvas.paste(resized, (x, y), resized)
+    else:
+        resized = badge.resize((size, size), Image.Resampling.LANCZOS)
+        canvas.paste(resized, (x, y), resized)
+        inner = max(16, round(size * 0.68))
+        off = (size - inner) // 2
+        _draw_mini_program_emblem(canvas, x + off, y + off, inner)
+
+
+def render_mini_program_card(
+    *,
+    title: str | None,
+    description: str | None = None,
+    app_name: str | None = None,
+    icon_bytes: bytes | None = None,
+    cover_bytes: bytes | None = None,
+) -> bytes | None:
+    """Render an official WeChat-style Mini Program card PNG, or `None` if CJK text lacks a CJK font."""
+    reg_path, bold_path, _, has_cjk = _font_paths()
+    default_app = "微信小程序" if has_cjk else "WeChat Mini Program"
+    footer_label = "小程序" if has_cjk else "Mini Program"
+
+    clean_app = " ".join((app_name or "").split()) or default_app
+    clean_title = " ".join((title or "").split()) or clean_app
+    clean_desc = " ".join((description or "").split())
+    if clean_desc == clean_title:
+        clean_desc = ""
+
+    if not has_cjk and any(_NON_ASCII_RE.search(t) for t in (clean_app, clean_title, clean_desc, footer_label)):
+        return None
+
+    _ensure_pil()
+    app_font_size = 25
+    title_font = _load_font(bold_path, TITLE_SIZE)
+    faux_bold = bool(reg_path and bold_path == reg_path)
+    app_font = _load_font(reg_path, app_font_size)
+    desc_font = _load_font(reg_path, DESC_SIZE)
+    footer_font = _load_font(reg_path, SOURCE_SIZE)
+
+    icon_im = _decode_thumb(icon_bytes)
+    cover_im = _decode_thumb(cover_bytes)
+    large_cover = cover_im is not None and cover_im.width >= 200 and cover_im.height >= 160
+    side_thumb = cover_im is not None and not large_cover
+
+    inner_w = CARD_WIDTH - PAD_X * 2
+    header_icon_size = 38
+    header_icon_gap = 14
+    header_text_w = inner_w - header_icon_size - header_icon_gap
+    app_lines = _wrap_lines(clean_app, app_font, app_font_size, header_text_w, max_lines=1)
+    app_line = app_lines[0] if app_lines else clean_app
+
+    title_lines = _wrap_lines(clean_title, title_font, TITLE_SIZE, inner_w, max_lines=2)
+    desc_w = (inner_w - THUMB_SIZE - THUMB_GAP) if side_thumb else inner_w
+    desc_lines = _wrap_lines(clean_desc, desc_font, DESC_SIZE, desc_w, max_lines=3) if clean_desc else []
+
+    title_h = len(title_lines) * TITLE_LINE_H
+    desc_h = len(desc_lines) * DESC_LINE_H
+    side_body_h = max(desc_h, THUMB_SIZE if side_thumb else 0)
+    has_side_body = side_body_h > 0
+
+    cover_h = 0
+    if large_cover and cover_im is not None:
+        ratio = max(1.25, min(2.0, cover_im.width / max(1, cover_im.height)))
+        cover_h = min(440, max(280, round(inner_w / ratio)))
+
+    gap_header_title = 18
+    gap_title_body = 12
+    gap_cover = 18
+    divider_gap_top = 24
+    divider_gap_bottom = 14
+    footer_icon_size = 28
+    pad_bottom = 22
+
+    total_h = (
+        PAD_TOP
+        + header_icon_size
+        + gap_header_title
+        + title_h
+        + (gap_title_body + side_body_h if has_side_body else 0)
+        + (gap_cover + cover_h if cover_h > 0 else 0)
+        + divider_gap_top
+        + 2
+        + divider_gap_bottom
+        + footer_icon_size
+        + pad_bottom
+    )
+
+    canvas = Image.new("RGB", (CARD_WIDTH, total_h), BG_COLOR)
+    draw = ImageDraw.Draw(canvas)
+
+    # 1. Header: circular Mini Program app icon + app name
+    y = PAD_TOP
+    _draw_mini_program_app_icon(
+        canvas,
+        PAD_X,
+        y,
+        header_icon_size,
+        icon_im=icon_im,
+        app_name=clean_app,
+        bold_path=bold_path,
+        has_cjk=has_cjk,
+    )
+    try:
+        abbox = app_font.getbbox(app_line)
+        app_y = round(y + header_icon_size / 2 - (abbox[1] + abbox[3]) / 2)
+    except Exception:
+        app_y = y + max(0, (header_icon_size - app_font_size) // 2) - 2
+    _draw_mixed_text(
+        canvas,
+        draw,
+        (PAD_X + header_icon_size + header_icon_gap, app_y),
+        app_line,
+        app_font,
+        app_font_size,
+        (110, 114, 120),
+    )
+    y += header_icon_size + gap_header_title
+
+    # 2. Title
+    for line in title_lines:
+        _draw_mixed_text(
+            canvas,
+            draw,
+            (PAD_X, y),
+            line,
+            title_font,
+            TITLE_SIZE,
+            TITLE_COLOR,
+            faux_bold_path=reg_path if faux_bold else None,
+        )
+        y += TITLE_LINE_H
+
+    # 3. Description (+ small square thumb on right if non-banner thumb)
+    if has_side_body:
+        y += gap_title_body
+        dy = y
+        for line in desc_lines:
+            _draw_mixed_text(canvas, draw, (PAD_X, dy), line, desc_font, DESC_SIZE, DESC_COLOR)
+            dy += DESC_LINE_H
+        if side_thumb and cover_im is not None:
+            tx = CARD_WIDTH - PAD_X - THUMB_SIZE
+            _draw_rounded_thumb(canvas, cover_im, (tx, y, tx + THUMB_SIZE, y + THUMB_SIZE), THUMB_RADIUS)
+        y += side_body_h
+
+    # 4. Large page preview cover (when available)
+    if cover_h > 0 and cover_im is not None:
+        y += gap_cover
+        _draw_rounded_cover(canvas, cover_im, (PAD_X, y, PAD_X + inner_w, y + cover_h), THUMB_RADIUS)
+        y += cover_h
+
+    # 5. Divider + authentic Mini Program footer
+    y += divider_gap_top
+    draw.line([(PAD_X, y), (CARD_WIDTH - PAD_X, y)], fill=(238, 238, 238), width=2)
+    y += 2 + divider_gap_bottom
+
+    _draw_mini_program_emblem(canvas, PAD_X, y, footer_icon_size)
+    try:
+        fbbox = footer_font.getbbox(footer_label)
+        foot_text_y = round(y + footer_icon_size / 2 - (fbbox[1] + fbbox[3]) / 2)
+    except Exception:
+        foot_text_y = y + max(0, (footer_icon_size - SOURCE_SIZE) // 2) - 2
+    _draw_mixed_text(
+        canvas,
+        draw,
+        (PAD_X + footer_icon_size + 10, foot_text_y),
+        footer_label,
+        footer_font,
+        SOURCE_SIZE,
+        (142, 146, 152),
+    )
 
     out = io.BytesIO()
     canvas.save(out, "PNG", optimize=True)
