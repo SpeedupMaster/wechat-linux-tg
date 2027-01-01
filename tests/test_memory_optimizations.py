@@ -138,8 +138,8 @@ def test_sqlcipher_pool_shrink_memory_closes_idle_handles_and_uses_compact_cache
         hot_cache_sz = pool._cache["hot.db"].conn.execute("PRAGMA cache_size").fetchone()[0]
         assert abs(int(hot_cache_sz)) <= 4096
 
-        # Age cold.db beyond idle_close_sec while keeping hot.db fresh
-        pool._cache["cold.db"].last_used_at -= 600.0
+        # Age cold.db beyond idle_close_sec (including negative offset simulating fresh VM uptime < 600s)
+        pool._cache["cold.db"].last_used_at = -480.0
         cold_conn = pool._cache["cold.db"].conn
 
         closed_count = pool.shrink_memory(idle_close_sec=300.0)

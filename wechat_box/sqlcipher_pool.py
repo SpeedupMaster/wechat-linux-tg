@@ -350,7 +350,7 @@ class _CachedDBHandle:
     is_native: bool = False
     is_plain: bool = False
     st_ino: int = 0
-    last_used_at: float = 0.0
+    last_used_at: float | None = None
 
 
 def _is_transient_lock_error(exc: Exception) -> bool:
@@ -460,7 +460,7 @@ class SQLCipherPool:
                 stale = [
                     rel
                     for rel, handle in list(self._cache.items())
-                    if handle.last_used_at > 0.0 and (now - handle.last_used_at) >= idle_close_sec
+                    if handle.last_used_at is not None and (now - handle.last_used_at) >= idle_close_sec
                 ]
                 for rel in stale:
                     self._close_handle(rel)
@@ -506,7 +506,7 @@ class SQLCipherPool:
         old = self._cache.pop(rel, None)
         if old is not None:
             self._dispose_handle(old)
-        if handle.last_used_at <= 0.0:
+        if handle.last_used_at is None:
             handle.last_used_at = time.monotonic()
         self._cache[rel] = handle
         while len(self._cache) > self._max_open_handles:

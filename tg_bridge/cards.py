@@ -52,7 +52,7 @@ def _ensure_pil() -> None:
         Image, ImageDraw, ImageFont, ImageOps = _Image, _ImageDraw, _ImageFont, _ImageOps
 
 
-_LAST_FONT_USE_AT: float = 0.0
+_LAST_FONT_USE_AT: float | None = None
 
 
 CARD_WIDTH = 800
@@ -557,7 +557,7 @@ def _emoji_font() -> Any | None:
 
 def clear_font_caches(*, idle_sec: float = 600.0) -> bool:
     """Release cached FreeType/NotoColorEmoji font handles when idle to reclaim ~10-15 MiB."""
-    if _LAST_FONT_USE_AT <= 0.0:
+    if _LAST_FONT_USE_AT is None:
         return False
     if idle_sec > 0.0 and (time.monotonic() - _LAST_FONT_USE_AT) < idle_sec:
         return False
