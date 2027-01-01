@@ -1571,6 +1571,7 @@ async def test_tg_bridge_native_quote_friend_accept_media_fetch_pat_and_edit_rep
         assert fr_card["chat_id"] == 10001
         assert "陈明" in fr_card["text"]
         assert "扫一扫" in fr_card["text"]
+        assert "/accept" not in fr_card["text"]
         rmk_btn = fr_card["buttons"][0][1]
         rmk_btn_data = getattr(rmk_btn, "data", None) or rmk_btn.type.data
         assert rmk_btn_data.decode().startswith(FRIEND_REQ_CALLBACK_PREFIX)
@@ -1593,31 +1594,19 @@ async def test_tg_bridge_native_quote_friend_accept_media_fetch_pat_and_edit_rep
         assert wx.accepted_friends[0]["request_id"] == "fr_abc123"
         assert wx.accepted_friends[0]["remark"] == "陈明-架构师"
 
-        # 7. CommandRouter `/accept` & `/pat` dispatch
-        await core.handle_event(
-            {
-                "id": 4,
-                "type": "friend_request.created",
-                "data": {
-                    "request_id": "fr_cmd999",
-                    "wxid": "wxid_cmd99",
-                    "nickname": "周杰",
-                    "greeting": "项目合作",
-                    "scene": 15,
-                    "scene_label": "手机号搜索",
-                },
-            }
-        )
-        tok2 = store.get("freq_id:fr_cmd999")
-        assert tok2
+        # 7. Removed `/accept` command is absent & `/pat` dispatch still works
+        from tg_bridge.commands import GROUP_BOT_COMMANDS, HELP_TEXT, PRIVATE_BOT_COMMANDS
+
+        assert "accept" not in {c for c, _ in PRIVATE_BOT_COMMANDS}
+        assert "accept" not in {c for c, _ in GROUP_BOT_COMMANDS}
+        assert "/accept" not in HELP_TEXT
         cmd_reply = await core.commands.handle_command(
-            text=f"/accept {tok2} 周总-合作",
+            text="/accept fr_cmd999 周总-合作",
             chat_id=10001,
             sender_id=10001,
             is_private=True,
         )
-        assert cmd_reply is not None and "已通过" in cmd_reply
-        assert wx.accepted_friends[-1]["remark"] == "周总-合作"
+        assert cmd_reply is None
 
         pat_cmd_reply = await core.commands.handle_command(
             text="/pat",

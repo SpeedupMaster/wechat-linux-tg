@@ -35,7 +35,6 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
     ("chats", "查看已绑定的微信会话列表与跳转链接"),
-    ("accept", "通过微信好友申请：/accept <申请码|wxid> [备注]"),
     ("login", "微信扫码 / TG个人号 (/login tg)"),
     ("status", "查看微信守护进程、虚拟声卡与队列状态"),
     ("screen", "实时截取 Linux 微信虚拟桌面 PNG 排障"),
@@ -91,7 +90,6 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • /sync — 批量同步全部已绑定会话的标题与头像
 • /recall — 回复自己发出的消息撤回微信消息（直接删单条消息也会自动联动撤回；编辑文本自动撤回重发）
 • /pat — 回复某人消息触发微信原生「拍一拍」（单聊可直接发送，也可给消息点 👋 表情触发）
-• /accept &lt;申请码|wxid&gt; [备注] — 通过新的微信好友验证申请并设置备注
 • /addsticker [包名] [Emoji] — 回复表情/图片收藏到 Telegram 贴纸包
 • <i>提示：群/话题内以 <code>//</code> 开头的消息仅作内部备忘，不会发往微信</i>
 
@@ -266,7 +264,6 @@ class CommandRouter:
             "/help": self._cmd_help,
             "/menu": self._cmd_menu,
             "/keyboard": self._cmd_menu,
-            "/accept": self._cmd_accept,
             "/login": self._cmd_login,
             "/wxlogin": self._cmd_wxlogin,
             "/screen": self._cmd_screen,
@@ -1704,11 +1701,4 @@ class CommandRouter:
             f"• 失败项：<code>{stats['errors']}</code>"
         )
         return await self._reply(chat_id, text, topic_id=topic_id)
-
-    async def _cmd_accept(self, *, arg: str, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
-        parts = arg.strip().split(maxsplit=1)
-        key = parts[0].strip() if parts else ""
-        remark = parts[1].strip() if len(parts) > 1 else ""
-        msg = await self.core.accept_friend_by_command(key=key, remark=remark, chat_id=chat_id)
-        return await self._reply(chat_id, msg, topic_id=topic_id)
 

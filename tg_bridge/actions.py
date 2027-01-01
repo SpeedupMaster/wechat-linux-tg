@@ -1242,7 +1242,7 @@ class ActionsMixin:
 
     # --- incoming friend verification requests (`friend_request.created`) -
     @staticmethod
-    def _format_friend_request_html(rec: dict[str, Any], tok: str, *, status_line: str = "") -> str:
+    def _format_friend_request_html(rec: dict[str, Any], *, status_line: str = "") -> str:
         nick = escape_html(str(rec.get("nickname") or rec.get("wxid") or "新朋友"))
         alias = str(rec.get("alias") or "").strip()
         wxid = str(rec.get("wxid") or "").strip()
@@ -1267,8 +1267,6 @@ class ActionsMixin:
             lines.append(f"<blockquote>💬 {greeting}</blockquote>")
         if status_line:
             lines.append(status_line)
-        else:
-            lines.append(f"<i>命令通过：</i><code>/accept {escape_html(tok)} [备注名]</code>")
         return "\n".join(lines)
 
     def _build_friend_req_buttons(self, tok: str) -> list[list[Any]]:
@@ -1305,7 +1303,7 @@ class ActionsMixin:
         if req_id:
             self.store.set(f"freq_id:{req_id}", tok)
 
-        html_text = self._format_friend_request_html(rec, tok)
+        html_text = self._format_friend_request_html(rec)
         buttons = self._build_friend_req_buttons(tok)
         avatar_url = rec["avatar_url"]
         sent = None
@@ -1355,7 +1353,7 @@ class ActionsMixin:
 
             rmk_note = f"（备注：<b>{escape_html(final_remark)}</b>）" if final_remark else ""
             status_html = f"✅ <b>已通过好友验证</b>{rmk_note}"
-            updated_html = self._format_friend_request_html(rec, tok, status_line=status_html)
+            updated_html = self._format_friend_request_html(rec, status_line=status_html)
 
             open_btns: list[list[Any]] | None = None
             if resolved_wxid and not resolved_wxid.startswith("v3_"):
@@ -1476,44 +1474,6 @@ class ActionsMixin:
                 parse_mode="html",
             )
         return True
-
-    async def accept_friend_by_command(
-        self,
-        *,
-        key: str,
-        remark: str,
-        chat_id: int,
-    ) -> str:
-        """Accept a friend request via `/accept <tok|request_id|wxid|nickname> [remark]`."""
-        clean_key = (key or "").strip()
-        if not clean_key:
-            return "用法：<code>/accept 申请码 [备注名]</code>（也可以直接点击好友申请卡片上的按钮）"
-
-        tok = clean_key
-        if clean_key.startswith("fr_"):
-            mapped_tok = self.store.get(f"freq_id:{clean_key}")
-            if mapped_tok:
-                tok = mapped_tok
-        raw_rec = self.store.get(f"freq:{tok}")
-        if raw_rec:
-            rec = json.loads(raw_rec)
-            res = await self._execute_friend_accept(tok, rec, remark=remark, chat_id=chat_id)
-            if res.get("status") == "accepted":
-                rmk_s = f"（备注：<code>{escape_html(remark)}</code>）" if remark else ""
-                return f"✅ 已通过 <b>{escape_html(str(rec.get('nickname') or tok))}</b> 的好友验证{rmk_s}"
-            return f"❌ 通过好友申请失败：<code>{escape_html(str(res.get('message') or res.get('toast') or '失败'))}</code>"
-
-        try:
-            is_wxid = clean_key.startswith(("wxid_", "v3_"))
-            res = await self.wechat.accept_friend(
-                wxid=clean_key if is_wxid else "",
-                nickname="" if is_wxid else clean_key,
-                remark=remark.strip(),
-            )
-            rmk_s = f"（备注：<code>{escape_html(remark)}</code>）" if remark else ""
-            return f"✅ 已通过 <b>{escape_html(str(res.get('nickname') or clean_key))}</b> 的好友验证{rmk_s}"
-        except WeChatdError as exc:
-            return f"❌ 通过好友申请失败：<code>{escape_html(exc.message)}</code>"
 
     # --- active WeChat Pat (`/pat` & `👋` Emoji Reaction) ------------------
     async def handle_pat_command(
