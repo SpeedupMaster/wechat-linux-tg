@@ -14,8 +14,10 @@ from __future__ import annotations
 import functools
 import io
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageDraw
+if TYPE_CHECKING:  # pragma: no cover
+    from PIL import ImageDraw
 
 _WHITE = (255, 255, 255)
 
@@ -217,6 +219,8 @@ def has_builtin_system_avatar(wx_id: str) -> bool:
 
 @functools.lru_cache(maxsize=32)
 def _render_cached(canonical_id: str, size: int) -> bytes:
+    from PIL import Image, ImageDraw
+
     bg, drawer = _SYSTEM_AVATAR_SPECS[canonical_id]
     # 2x supersampling for crisp anti-aliased vector edges
     hi = max(128, int(size)) * 2
