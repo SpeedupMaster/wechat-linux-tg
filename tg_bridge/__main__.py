@@ -25,6 +25,7 @@ from .core import (
     parse_proxy_url,
 )
 from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
+from .mem import maybe_trim_memory_async
 from .store import Store
 from .tgtransfer import download_file_fast
 from .utils.tg_helpers import extract_topic_and_reply
@@ -111,6 +112,9 @@ async def run_bridge(config: BridgeConfig) -> None:
         await core.refresh_contacts()
     except Exception as exc:
         log.warning("Initial contact cache warmup failed on startup: %s", exc)
+
+    # Immediately reclaim startup import/warmup heap pages instead of waiting for the 5-minute hygiene cycle
+    await maybe_trim_memory_async(min_interval=0.0, collect=True)
 
     async def _answer_callback(event: Any, toast: str = "", *, alert: bool = False) -> None:
         with contextlib.suppress(Exception):

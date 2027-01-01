@@ -393,6 +393,7 @@ class WeChatBoxDaemon:
             asyncio.create_task(self._auth_poll_loop(), name="auth-poller"),
             asyncio.create_task(self._memory_hygiene_loop(), name="memory-hygiene"),
         ]
+        schedule_trim_memory(min_interval=0.0, collect=True)
 
     async def stop(self) -> None:
         self._stop_event.set()

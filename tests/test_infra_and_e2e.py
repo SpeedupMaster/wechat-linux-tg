@@ -276,7 +276,9 @@ def test_dockerfile_wechat_minimal_stack_and_anti_goals() -> None:
     # and builds a 1 KB fonts-noto-cjk shim.
     assert "uv python install" not in df_lower
     assert "uv venv --python /usr/local/bin/python3.12 /opt/venv" in venv_stage
-    assert "uv pip install --no-cache" in venv_stage
+    assert "uv pip install --no-cache --compile-bytecode" in venv_stage
+    assert "__pycache__" not in venv_stage
+    assert "/opt/venv/bin/python -m compileall -q /app/wechat_box" in runtime_stage
     for token in (
         "libc6-dev",
         "libglib2.0-dev",
@@ -542,7 +544,7 @@ def test_dockerfile_bridge_requirements() -> None:
         "COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv",
         "build-essential",
         "uv venv --python /usr/local/bin/python3.12 /opt/venv",
-        "uv pip install --no-cache --python /opt/venv/bin/python",
+        "uv pip install --no-cache --compile-bytecode --python /opt/venv/bin/python",
         "pilk",
         "telethon",
         "cryptg",
@@ -561,6 +563,8 @@ def test_dockerfile_bridge_requirements() -> None:
     assert "pytgcalls" not in df_text.lower()
     assert "ntgcalls" not in df_text.lower()
     assert "zstandard" not in df_text.lower()
+    assert "__pycache__" not in builder_stage
+    assert "/opt/venv/bin/python -m compileall -q /app/tg_bridge" in runtime_stage
 
     # Stage 3 (runtime): shared debian:bookworm-slim base, trimmed Python, custom FFmpeg, minimal Pillow libs & self-checks
     for token in (
@@ -648,6 +652,7 @@ def test_open_source_license_and_github_ghcr_workflow() -> None:
         "type=semver,pattern={{version}}",
         "docker buildx imagetools create",
         "Prune obsolete GHCR package versions",
+        "startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'",
         "uv run ruff check .",
         "uv run pytest -v",
     ):

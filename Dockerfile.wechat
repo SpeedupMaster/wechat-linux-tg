@@ -79,14 +79,14 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
        libjpeg62-turbo-dev \
        libwebp-dev \
     && uv venv --python /usr/local/bin/python3.12 /opt/venv \
-    && uv pip install --no-cache --python /opt/venv/bin/python \
+    && uv pip install --no-cache --compile-bytecode --python /opt/venv/bin/python \
        aiohttp cryptography zstandard \
        "${SQLCIPHER_PKG}" \
-    && uv pip install --no-cache --python /opt/venv/bin/python \
+    && uv pip install --no-cache --compile-bytecode --python /opt/venv/bin/python \
        --no-deps \
        "PyGObject>=3.42,<3.50" \
     && rm -f /opt/venv/lib/python3.12/site-packages/gi/_gi_cairo*.so \
-    && uv pip install --no-cache --python /opt/venv/bin/python \
+    && uv pip install --no-cache --compile-bytecode --python /opt/venv/bin/python \
        --no-binary Pillow \
        -C zlib=enable \
        -C jpeg=enable \
@@ -104,7 +104,7 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && ! test -d /opt/venv/lib/python3.12/site-packages/cairo \
     && ! test -d /opt/venv/lib/python3.12/site-packages/pillow.libs \
     && rm -f /opt/venv/lib/python3.12/site-packages/zstandard/_cffi*.so \
-    && find /opt/venv/lib/python3.12/site-packages -type d \( -name tests -o -name test -o -name __pycache__ \) -prune -exec rm -rf {} + \
+    && find /opt/venv/lib/python3.12/site-packages -type d \( -name tests -o -name test \) -prune -exec rm -rf {} + \
     && find /opt/venv/lib/python3.12/site-packages -type f \( -name "*.pyi" -o -name "*.c" -o -name "*.h" -o -name "*.pxd" -o -name "*.pyx" \) -delete \
     && find /opt/venv -type f -name "*.so*" -exec strip --strip-unneeded {} + \
     && mkdir -p /out/pyroot/usr/local \
@@ -126,7 +126,6 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
        /out/pyroot/usr/local/lib/python3.12/lib2to3 \
        /out/pyroot/usr/local/lib/python3.12/config-3.12-* \
        /out/pyroot/usr/local/lib/python3.12/test \
-    && find /out/pyroot/usr/local/lib/python3.12 -type d -name "__pycache__" -prune -exec rm -rf {} + \
     && find /out/pyroot/usr/local/lib -type f -name "*.so*" -exec strip --strip-unneeded {} + \
     && strip --strip-unneeded /out/pyroot/usr/local/bin/python3.12 \
     && mkdir -p /tmp/alsa-dl /tmp/alsa-pkg /out/alsa-pulse /tmp/noto-shim/DEBIAN \
@@ -277,6 +276,7 @@ COPY docker/wechat-entrypoint.sh /usr/local/bin/wechat-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/wechat-entrypoint.sh /app/scripts/inspect_atspi.py \
     && mkdir -p /var/lib/wechat /run/wxbridge \
+    && /opt/venv/bin/python -m compileall -q /app/wechat_box \
     && test -f /usr/share/novnc/vnc.html \
     && test -x /usr/local/bin/hev-socks5-tunnel \
     && test -f /usr/lib/*-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so \
