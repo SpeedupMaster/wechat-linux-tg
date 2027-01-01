@@ -3,6 +3,15 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2027-01-01
+
+### Added
+- **In-Place Red Packet & Transfer Card Status Updates**: Passively track WeChat red packet (`send_id`) and transfer (`transfer_id` / `paysubtype`) status transitions across `general.db` and `10000` system claim notices, updating existing Telegram cards in-place (both Bot messages and right-aligned `via_bot` inline cards, plus plain-text fallback cards) to settled/opened/expired states and removing claim buttons automatically.
+
+### Fixed
+- **Xiaohongshu Multi-CDN Image Failover & Probe-First Retry**: Preserve `xhscdn.com` fallback URLs (`urlDefault` / `url` / `infoList` / `urlPre`) in `Article` (including IPC serialization), expand `sns-na-i2.xhscdn.com` mirror hosts (`sns-img-qc`, `sns-img-hw`, `sns-img-bd`), normalize fallback WebP images to JPEG for Telegram albums, reuse a persistent XHS HTTP client, and probe the first image sequentially with per-host cooldown so a single dead/rate-limited `sns-na-i2` node automatically fails over instead of aborting the whole album.
+- **Xiaohongshu Fallback Card Cover Thumbnail**: Stop copying non-HTTP WeChat `<appattach><cdnthumburl>` hex IDs into `link["thumb_url"]` (`appmsg.py`), ignore non-HTTP values when resolving `cover_url` (`handlers.py`), and fetch XHS fallback card covers through multi-CDN failover so fallback cards keep their cover thumbnail.
+
 ## [1.1.2] - 2027-01-01
 
 ### Changed
