@@ -215,3 +215,230 @@ async def test_dual_forum_routing_priority_curated_oa_and_deleted_topic_recreati
         assert drain_chat == -100100
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_mainforum_and_forum_commands_mutual_exclusion_and_off_persistence(tmp_path: Path) -> None:
+    store = Store(tmp_path / "cmd_forum.db")
+    store.owner = 7001
+    bot = _FakeForumBot()
+    cfg = BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="1:A", bridge_mode="topics", data_dir=tmp_path)
+    core = BridgeCore(cfg, store, wechat=SimpleNamespace(), bot=bot)  # type: ignore[arg-type]
+    store.set_mode("topics")
+
+    try:
+        # Private /mainforum shows overview without mutating
+        r_priv = await core.commands.handle_command(
+            text="/mainforum",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        assert r_priv is not None
+        assert store.main_forum_chat is None
+
+        # Set Archive/default forum in -100100
+        await core.commands.handle_command(
+            text="/forum",
+            chat_id=-100100,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        assert store.forum_chat == -100100
+
+        # Setting /mainforum on the SAME group -100100 must be rejected
+        r_conflict = await core.commands.handle_command(
+            text="/mainforum",
+            chat_id=-100100,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        assert r_conflict is not None
+        assert store.main_forum_chat is None
+
+        # Setting /mainforum on distinct supergroup -100200 succeeds
+        await core.commands.handle_command(
+            text="/mainforum",
+            chat_id=-100200,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        assert store.main_forum_chat == -100200
+
+        # Setting /forum on -100200 while it is main_forum_chat is also rejected
+        await core.commands.handle_command(
+            text="/forum",
+            chat_id=-100200,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        assert store.forum_chat == -100100
+
+        # /mainforum off writes explicit '0' disable marker
+        await core.commands.handle_command(
+            text="/mainforum off",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        assert store.main_forum_chat is None
+        assert store.get("main_forum_chat") == "0"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_tomain_and_toarchive_single_chat_promotion_demotion_and_picker(tmp_path: Path) -> None:
+    store = Store(tmp_path / "tomain.db")
+    store.owner = 7001
+    bot = _FakeForumBot()
+
+    class _FakeWechat:
+        async def contacts(self) -> list[dict[str, Any]]:
+            return [
+                {"wxid": "wxid_alice", "remark": "阿丽", "nickname": "Alice"},
+                {"wxid": "wxid_alex", "remark": "阿乐", "nickname": "Alex"},
+                {"wxid": "gh_bank", "nickname": "招行通知", "is_official_account": True},
+            ]
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        bridge_mode="topics",
+        data_dir=tmp_path,
+        forum_chat=-100100,
+        main_forum_chat=-100200,
+        oa_forum_chat=-100300,
+    )
+    core = BridgeCore(cfg, store, wechat=_FakeWechat(), bot=bot)  # type: ignore[arg-type]
+    store.set_mode("topics")
+
+    try:
+        # 1. Start with wxid_alice bound in Archive (-100100, 11)
+        store.link_topic("wxid_alice", -100100, 11, "阿丽")
+
+        # Run `/tomain` with no args directly inside Archive topic (-100100, 11)
+        await core.commands.handle_command(
+            text="/tomain",
+            chat_id=-100100,
+            topic_id=11,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        new_bind = store.topic_for_thread("wxid_alice")
+        assert new_bind is not None and new_bind[0] == -100200 and new_bind[1] > 0
+        main_tid = new_bind[1]
+        assert (-100100, 11) in bot.closed_topics
+
+        # 2. Run `/toarchive 阿` in private DM -> triggers picker between 阿丽 & 阿乐; select 阿丽
+        bot.sent_messages.clear()
+        await core.commands.handle_command(
+            text="/toarchive 阿",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        assert bot.sent_messages, "Expected picker message"
+        picker_msg = bot.sent_messages[-1]
+        picker_btns = picker_msg.get("buttons") or []
+        alice_cb: bytes | str | None = None
+        for row in picker_btns:
+            for btn in row:
+                lbl = getattr(btn, "text", "")
+                raw_data = getattr(getattr(btn, "type", None), "data", None) or getattr(btn, "data", None)
+                if "阿丽" in lbl and raw_data:
+                    alice_cb = raw_data
+                    break
+        assert alice_cb is not None
+        cb_res = await core.commands.handle_ui_callback(
+            alice_cb,
+            sender_id=7001,
+            chat_id=7001,
+            msg_id=int(picker_msg["id"]),
+        )
+        assert cb_res["status"] == "toarchive"
+        arc_bind = store.topic_for_thread("wxid_alice")
+        assert arc_bind is not None and arc_bind[0] == -100100 and arc_bind[1] != 11
+        assert (-100200, main_tid) in bot.closed_topics
+
+        # 3. Curate OA `gh_bank` to Main via `/tomain gh_bank`, then `/toarchive gh_bank` -> lands in OA (-100300)!
+        await core.commands.handle_command(
+            text="/tomain gh_bank",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        oa_main = store.topic_for_thread("gh_bank")
+        assert oa_main is not None and oa_main[0] == -100200
+
+        await core.commands.handle_command(
+            text="/toarchive gh_bank",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        oa_arc = store.topic_for_thread("gh_bank")
+        assert oa_arc is not None and oa_arc[0] == -100300
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_status_and_chats_display_dual_forum_tiers_and_counts(tmp_path: Path) -> None:
+    store = Store(tmp_path / "status_chats.db")
+    store.owner = 7001
+    bot = _FakeForumBot()
+
+    class _FakeWechat:
+        async def status(self) -> dict[str, Any]:
+            return {"login_state": "online", "wxid": "wxid_me", "nickname": "Me", "db_ready": True}
+
+        async def contacts(self) -> list[dict[str, Any]]:
+            return []
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        bridge_mode="topics",
+        data_dir=tmp_path,
+        forum_chat=-100100,
+        main_forum_chat=-100200,
+        oa_forum_chat=-100300,
+    )
+    core = BridgeCore(cfg, store, wechat=_FakeWechat(), bot=bot)  # type: ignore[arg-type]
+    store.set_mode("topics")
+
+    try:
+        store.link_topic("wxid_vip", -100200, 21, "VIP好友")
+        store.link_topic("wxid_arc1", -100100, 31, "普通群A")
+        store.link_topic("wxid_arc2", -100100, 32, "普通群B")
+        store.link_topic("gh_daily", -100300, 41, "日报号")
+
+        st_txt = await core.commands.handle_command(
+            text="/status",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        assert st_txt is not None
+        assert "-100200" in st_txt and "-100100" in st_txt and "-100300" in st_txt
+
+        chats_txt = await core.commands.handle_command(
+            text="/chats",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        assert chats_txt is not None
+        assert "主群话题" in chats_txt
+        assert "归档话题" in chats_txt
+        assert "公众号话题" in chats_txt
+    finally:
+        store.close()

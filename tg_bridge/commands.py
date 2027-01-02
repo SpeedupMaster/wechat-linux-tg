@@ -12,6 +12,7 @@ from telethon import Button
 from telethon.tl import types
 
 from .client import format_wechatd_unreachable_notice, is_wechatd_unreachable_error
+from .commands_forums import ForumCommandsMixin
 from .formatting import escape_html, format_telegram_jump_url
 from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .pinyin import match_contact_score, search_contacts_ranked
@@ -42,6 +43,9 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("screen", "实时截取 Linux 微信虚拟桌面 PNG 排障"),
     ("vnc", "查看 noVNC 本地 SSH 隧道安全访问命令"),
     ("mode", "查看或切换 groups / topics 路由模式"),
+    ("linkmany", "多选批量勾选联系人/群聊绑定到主话题群"),
+    ("tomain", "将指定会话迁入 Main 主话题群"),
+    ("toarchive", "将指定会话归档至默认 Archive 话题群"),
     ("togroup", "topics 模式下将指定会话拆出为独立群组"),
     ("totopic", "topics 模式下将独立群会话迁回话题"),
     ("sync", "批量同步所有已绑定会话的微信备注/群名与头像"),
@@ -61,10 +65,14 @@ GROUP_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("rename", "同步最新微信备注/群名为当前群或话题标题"),
     ("avatar", "重新拉取微信头像同步为当前独立群头像"),
     ("link", "绑定或交互式选择要绑定的微信会话"),
+    ("linkmany", "多选批量勾选微信会话绑定到当前或主话题群"),
     ("unlink", "解除当前群或话题的微信绑定"),
+    ("tomain", "将当前或指定会话迁入 Main 主话题群"),
+    ("toarchive", "将当前或指定会话归档回 Archive 话题群"),
     ("togroup", "topics 模式下将当前或指定会话拆出为独立群组"),
     ("totopic", "topics 模式下将当前或指定独立群迁回话题"),
-    ("forum", "将当前开启话题的超级群设为默认 Topics 总群"),
+    ("mainforum", "将当前开启话题的超级群设为 Main 主话题群"),
+    ("forum", "将当前开启话题的超级群设为默认/Archive 话题群"),
     ("oaforum", "将当前话题超级群设为公众号 (gh_*) 聚合群"),
     ("help", "查看命令帮助"),
 )
@@ -85,7 +93,10 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 
 <b>🔗 绑定、外观与特色</b>
 • /link [关键词|wxid] — 在群/话题内交互式点选或直接绑定微信会话（topics 模式下在独立群内绑定会自动同步头像并关闭旧话题）
+• /linkmany [关键词] — 多选批量勾选微信好友/群聊一键迁入 Main 主话题群（或当前所在话题超级群）
 • /unlink — 解除当前群组或话题绑定
+• /tomain [关键词|wxid] — 将当前话题或指定会话迁入 Main 主话题群（关闭旧 Archive 话题保留历史）
+• /toarchive [关键词|wxid] — 将当前话题或指定会话归档至默认 Archive 话题群（公众号归档回 oaforum）
 • /togroup [关键词|wxid] — topics 模式下按需将当前话题或指定会话自动创建为独立群组（关闭原话题保留历史）
 • /totopic [关键词|wxid] — topics 模式下将独立群会话迁回默认话题群（公众号回 oaforum）
 • /rename — 刷新当前群/话题标题为最新微信备注或群名（别名 /title）
@@ -99,7 +110,8 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 <b>⚙️ 登录与运维</b>
 • /login [tg] [qr] — 获取微信二维码/重登；<code>tg</code> 登录个人号
 • /mode [groups|topics] — 查看或切换独立群 / 话题模式
-• /forum — 在话题超级群内设为默认 Topics 总群
+• /mainforum [off] — 在话题超级群内设为 Main 主话题群（核心会话开启通知）
+• /forum — 在话题超级群内设为默认/Archive 话题群（建议静音兜底其余会话）
 • /oaforum [off] — 在话题超级群内设为公众号 (<code>gh_*</code>) 聚合群
 • /status — 查看 wechatd 状态、虚拟声卡与绑定统计
 • /screen — 实时截取 Linux 微信虚拟桌面 PNG 排障
@@ -150,7 +162,7 @@ def build_miniapp_reply_keyboard(moments_url: str, directory_url: str) -> types.
     )
 
 
-class CommandRouter:
+class CommandRouter(ForumCommandsMixin):
     """Routes slash commands and interactive picker callbacks from Telegram owner to BridgeCore."""
 
     def __init__(self, core: BridgeCore) -> None:
@@ -288,10 +300,13 @@ class CommandRouter:
             "/title": self._cmd_rename,
             "/avatar": self._cmd_avatar,
             "/mode": self._cmd_mode,
+            "/mainforum": self._cmd_mainforum,
             "/forum": self._cmd_forum,
             "/oaforum": self._cmd_oaforum,
             "/link": self._cmd_link,
             "/unlink": self._cmd_unlink,
+            "/tomain": self._cmd_tomain,
+            "/toarchive": self._cmd_toarchive,
             "/togroup": self._cmd_togroup,
             "/totopic": self._cmd_totopic,
             "/recall": self._cmd_recall_private_hint,
@@ -382,6 +397,24 @@ class CommandRouter:
             )
             await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)
             return {"status": "totopic", "toast": "✅ 已迁回话题", "wxid": wxid}
+
+        if action in ("tomain", "toarchive"):
+            wxid = str(payload.get("wxid") or "").strip()
+            invoke_chat = int(payload.get("chat_id") or chat_id)
+            invoke_topic = int(payload.get("topic_id") or 0)
+            tier = "main" if action == "tomain" else "archive"
+            self._ui_tokens.pop(tok, None)
+            text, buttons, close_after = await self._execute_forum_tier_move(
+                wxid,
+                tier=tier,
+                invoke_chat_id=invoke_chat,
+                invoke_topic_id=invoke_topic,
+            )
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)
+            if close_after is not None:
+                await self.core._close_forum_topic(close_after[0], close_after[1])
+            toast_msg = "✅ 已迁入主群" if tier == "main" else "✅ 已归档"
+            return {"status": action, "toast": toast_msg, "wxid": wxid}
 
         return {"status": "unknown", "toast": ""}
 
@@ -707,12 +740,27 @@ class CommandRouter:
             if (topic_groups_n > 0 or self.core.mode == "topics")
             else f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code>\n"
         )
+        forum_counts = store.count_topics_by_chat()
+        if store.main_forum_chat:
+            main_cnt = forum_counts.get(store.main_forum_chat, 0)
+            arc_cnt = forum_counts.get(store.forum_chat, 0) if store.forum_chat else 0
+            oa_cnt = forum_counts.get(store.oa_forum_chat, 0) if store.oa_forum_chat else 0
+            forums_line = (
+                f"• Main 群：<code>{store.main_forum_chat}</code> ({main_cnt}) | "
+                f"Archive 群：<code>{store.forum_chat or '-'}</code> ({arc_cnt}) | "
+                f"OA 群：<code>{store.oa_forum_chat or '-'}</code> ({oa_cnt})\n"
+            )
+        else:
+            forums_line = (
+                f"• Forum 群：<code>{store.forum_chat or '-'}</code> | "
+                f"OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
+            )
         text = (
             "📊 <b>wechat-linux-tg 状态</b>\n"
             f"{wx_block}\n"
             f"• 路由模式：<code>{self.core.mode}</code>\n"
             f"• TG 个人号：{tg_user_ok}\n"
-            f"• Forum 群：<code>{store.forum_chat or '-'}</code> | OA Forum 群：<code>{store.oa_forum_chat or '-'}</code>\n"
+            f"{forums_line}"
             f"{bindings_line}"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
             f"• 语音转文字 (CF Whisper)：<code>{stt_status}</code>\n"
@@ -736,17 +784,19 @@ class CommandRouter:
 
     def _existing_destination(self, wxid: str) -> tuple[int, int] | None:
         store = self.core.store
-        if self.core.mode == "topics":
-            hit = store.topic_for_thread(wxid)
-            if hit and hit[1] == 0:
+        hit = store.topic_for_thread(wxid)
+        if self.core.mode == "topics" and hit is not None:
+            if hit[1] == 0:
+                return hit
+            oa_forum = store.oa_forum_chat if self.core.config.oa_forum_enabled else None
+            if hit[1] > 0 and hit[0] not in (store.forum_chat, oa_forum):
                 return hit
         is_oa = wxid.startswith("gh_")
-        if is_oa and store.oa_forum_chat:
-            hit = store.topic_for_thread(wxid)
+        if is_oa and store.oa_forum_chat and self.core.config.oa_forum_enabled:
             if hit and hit[0] == store.oa_forum_chat:
                 return hit
         if self.core.mode == "topics":
-            return store.topic_for_thread(wxid)
+            return hit
         chat_id = store.chat_for_thread(wxid)
         return (chat_id, 0) if chat_id is not None else None
 
@@ -925,7 +975,7 @@ class CommandRouter:
             title = e["title"] or self.core.contact_display_name(wxid)
             tg_chat_id, tg_top = e["tg_chat"], e["tg_topic"]
             jump = format_telegram_jump_url(tg_chat_id, tg_top)
-            kind_tag = "话题" if tg_top > 0 else "独立群"
+            kind_tag = self._topic_tier_badge(tg_chat_id, tg_top)
             if jump:
                 lines.append(f"• {badge} <a href=\"{jump}\"><b>{escape_html(title)}</b></a> ({kind_tag}) — <code>{escape_html(wxid)}</code>")
             else:
@@ -1188,22 +1238,40 @@ class CommandRouter:
     async def _cmd_forum(self, *, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if is_private or chat_id > 0:
             return await self._reply(chat_id, "请在开启话题 (Forum) 的 Telegram 超级群内执行 /forum。", topic_id=topic_id)
+        if self.core.store.main_forum_chat and chat_id == self.core.store.main_forum_chat:
+            return await self._reply(
+                chat_id,
+                "⚠️ 当前超级群已设为 Main 主话题群（<code>/mainforum</code>）。请在归档超级群内执行 <code>/forum</code>，或先执行 <code>/mainforum off</code>。",
+                topic_id=topic_id,
+            )
+        if self.core.store.oa_forum_chat and chat_id == self.core.store.oa_forum_chat:
+            return await self._reply(
+                chat_id,
+                "⚠️ 当前超级群已设为公众号聚合群（<code>/oaforum</code>），请在独立的话题超级群内执行 <code>/forum</code>。",
+                topic_id=topic_id,
+            )
         self.core.store.forum_chat = chat_id
         return await self._reply(
             chat_id,
-            f"✅ 已将当前超级群 (<code>{chat_id}</code>) 设为默认 Topics 总群。",
+            f"✅ 已将当前超级群 (<code>{chat_id}</code>) 设为默认/Archive 话题群。",
             topic_id=topic_id,
         )
 
     async def _cmd_oaforum(self, *, arg: str, chat_id: int, topic_id: int = 0, is_private: bool = True, **_kw: Any) -> str:
         if arg.strip().lower() == "off":
-            self.core.store.oa_forum_chat = None
+            self.core.store.disable_forum_slot("oa_forum_chat")
             return await self._reply(chat_id, "✅ 已关闭公众号聚合话题群 (<code>oa_forum_chat</code>)。", topic_id=topic_id)
         if is_private or chat_id > 0:
             cur = self.core.store.oa_forum_chat
             return await self._reply(
                 chat_id,
                 f"当前公众号聚合话题群：<code>{cur or '未启用'}</code>\n请在话题超级群内执行 /oaforum 开启，或 /oaforum off 关闭。",
+                topic_id=topic_id,
+            )
+        if chat_id in (self.core.store.forum_chat, self.core.store.main_forum_chat):
+            return await self._reply(
+                chat_id,
+                "⚠️ 当前超级群已用作 Main 或默认/Archive 话题群，请在单独的话题超级群内执行 <code>/oaforum</code>。",
                 topic_id=topic_id,
             )
         self.core.store.oa_forum_chat = chat_id
@@ -1242,7 +1310,11 @@ class CommandRouter:
         lock = self.core._acquire_route_lock(wxid)
         try:
             async with lock:
-                is_forum_topic = topic_id > 0 or chat_id in (store.forum_chat, store.oa_forum_chat)
+                is_forum_topic = topic_id > 0 or chat_id in (
+                    store.forum_chat,
+                    store.main_forum_chat,
+                    store.oa_forum_chat,
+                )
                 stored_title = title
                 try:
                     await self.core._edit_chat_title(chat_id, title, topic_id=topic_id if is_forum_topic else 0)
