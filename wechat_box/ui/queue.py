@@ -4758,8 +4758,10 @@ class UIQueue:
                         orig_btn = find_media_preview_original_button(preview_root)
                         if orig_btn is not None:
                             break
-                        landed_now = await _probe_media_landed(force_original=True)
-                        if landed_now is not None and bool(landed_now.get("is_original", False)):
+                        landed_now = await _probe_media_landed(force_original=(msg_type != "video"))
+                        if landed_now is not None and (
+                            msg_type == "video" or bool(landed_now.get("is_original", False))
+                        ):
                             break
                         if not hovered_preview and preview_win.has_bounds:
                             hovered_preview = True
@@ -4769,6 +4771,10 @@ class UIQueue:
                                 hy = preview_win.y + int(preview_win.height * 0.82)
                                 with contextlib.suppress(Exception):
                                     await move_fn(hx, hy)
+                    elif msg_type == "video":
+                        landed_in_bubble = await _probe_media_landed(force_original=False)
+                        if landed_in_bubble is not None and int(landed_in_bubble.get("size") or 0) > baseline_size:
+                            break
                     rem = deadline - time.monotonic()
                     if rem <= 0 or poll_step <= 0:
                         break
@@ -4796,7 +4802,11 @@ class UIQueue:
                     else:
                         trigger_method = "preview_opened_no_button"
 
-                    if msg_type in {"image", "video"}:
+                    should_close_preview = msg_type == "image"
+                    if msg_type == "video":
+                        vid_hit = await _probe_media_landed(force_original=False)
+                        should_close_preview = bool(vid_hit and int(vid_hit.get("size") or 0) > 0)
+                    if should_close_preview:
                         with contextlib.suppress(Exception):
                             await self._dismiss_overlay_escape(
                                 reason="close_media_preview_window",
@@ -4856,6 +4866,10 @@ class UIQueue:
                             ),
                             settle_after_dismiss=False,
                         )
+            elif msg_type == "video":
+                # Left-click the center play/download icon FIRST (never open right-click QMenu on video bubbles,
+                # because WeChat 4.x QMenu has no video download item and its X11 pointer grab swallows Button1).
+                await _open_preview_and_click_original()
             else:
                 if not await _try_context_menu_download(
                     ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
@@ -4892,6 +4906,7 @@ class UIQueue:
             "ok": True,
             "triggered": True,
             "already_ready": False,
+            "msg_type": msg_type,
             "button_clicked": button_clicked,
             "preview_opened": preview_opened,
             "trigger_method": trigger_method,
@@ -4904,6 +4919,17 @@ class UIQueue:
             "baseline_size": baseline_size,
             "baseline_quality": baseline_quality,
         }
+
+    @serialized_ui_op
+    async def dismiss_media_preview_window(self) -> bool:
+        """Close an open standalone Media Preview / Video Player window without touching main WeChat."""
+        with contextlib.suppress(Exception):
+            return await self._dismiss_overlay_escape(
+                reason="close_media_preview_window",
+                allowed_contexts=frozenset({"media_preview_window"}),
+                refresh_root=True,
+            )
+        return False
 
     async def _list_visible_x11_windows(self) -> dict[str, tuple[str, tuple[int, int, int, int]]]:
         list_fn = getattr(self._x11, "list_visible_windows", None)

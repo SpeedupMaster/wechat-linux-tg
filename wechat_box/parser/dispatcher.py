@@ -353,9 +353,16 @@ def parse_wcdb_message(
         root = safe_parse_xml(body)
         vnode = root.find("videomsg") if root is not None else None
         attrib = vnode.attrib if vnode is not None else {}
-        md5 = attrib.get("md5", "") or attrib.get("rawmd5", "") or media_hints["md5"]
+        primary_md5 = (attrib.get("md5", "") or "").strip()
+        raw_md5 = (attrib.get("rawmd5", "") or "").strip()
+        md5 = primary_md5 or raw_md5 or media_hints["md5"]
         if md5 and not media_hints["md5"]:
             media_hints["md5"] = md5
+        if raw_md5 and raw_md5 != md5:
+            extra_md5s = list(media_hints.get("md5s") or [])
+            if raw_md5 not in extra_md5s:
+                extra_md5s.append(raw_md5)
+                media_hints["md5s"] = extra_md5s
         media = {
             "available": False,
             "has_thumb": False,
@@ -367,6 +374,8 @@ def parse_wcdb_message(
             "height": _safe_int(attrib.get("cdnthumbheight"), 0),
             "md5": md5,
         }
+        if raw_md5 and raw_md5 != md5:
+            media["raw_md5"] = raw_md5
         payload = _base_payload(
             thread_id=thread_id,
             local_id=local_id,

@@ -1475,6 +1475,7 @@ class DBWatcher:
                 search_tokens.append(tok)
 
         _add_token(media_meta.get("md5"))
+        _add_token(media_meta.get("raw_md5"))
         _add_token(media_hints.get("md5"))
         for extra_md5 in media_hints.get("md5s") or ():
             _add_token(extra_md5)

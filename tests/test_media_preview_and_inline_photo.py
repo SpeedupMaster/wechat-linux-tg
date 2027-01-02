@@ -1666,4 +1666,244 @@ async def test_media_fetch_callback_in_place_update_and_clear_caption(tmp_path: 
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_video_fetch_left_clicks_first_waits_past_2s_and_preserves_error_caption(
+    tmp_path: Path,
+) -> None:
+    """Video (`msg_type='video'`) fetch must left-click bubble FIRST (never opening QMenu right-click first,
+    which swallows Button1), wait past 2.0s for async in-bubble `.mp4` CDN download (including `rawmd5.mp4`),
+    dismiss any auto-opened Video Player after landing, and keep warning text visible if `fetch_media` errors.
+    """
+    peer = "永明圈圈"
+    tid = "99887766@chatroom"
+    tname = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+    vid_md5 = "aaaa1111bbbb2222cccc3333dddd4444"
+    raw_md5 = "eeee5555ffff66667777888899990000"
+
+    acct_root = tmp_path / "xwechat_files" / "wxid_vid_test"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    video_dir = acct_root / "msg" / "video" / "2027-01"
+    video_dir.mkdir(parents=True)
+
+    thumb_buf = io.BytesIO()
+    Image.new("RGB", (180, 320), (140, 120, 90)).save(thumb_buf, format="JPEG", quality=75)
+    (video_dir / f"{vid_md5}_thumb.jpg").write_bytes(thumb_buf.getvalue())
+    mp4_file = video_dir / f"{raw_md5}.mp4"
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"V" * 4096)
+
+    vid_xml = (
+        f'<msg><videomsg md5="{vid_md5}" rawmd5="{raw_md5}" '
+        f'length="{len(mp4_bytes)}" playlength="11" cdnthumbwidth="180" cdnthumbheight="320" /></msg>'
+    )
+    msg_db = db_storage / "message" / "message_0.db"
+    conn = sqlite3.connect(msg_db)
+    conn.execute(
+        f'CREATE TABLE "{tname}" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, is_sender INTEGER, message_content TEXT)'
+    )
+    conn.execute(f'INSERT INTO "{tname}" VALUES (2, 880002, 43, 1798879600, 0, ?)', (vid_xml,))
+    conn.commit()
+    conn.close()
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        bootstrap_from_zero=True,
+        media_wait_timeout=0.0,
+        wait_backoff_s=(0.15, 0.25),
+    )
+    watcher._contacts_cache[tid] = {
+        "wxid": tid,
+        "alias": "",
+        "nickname": peer,
+        "remark": "",
+        "is_group": True,
+    }
+
+    ui_state: dict[str, Any] = {
+        "menu_open": False,
+        "qmenu_grab_active": False,
+        "player_open": False,
+        "escape_count": 0,
+    }
+    clicks: list[tuple[int, int, int]] = []
+    bg_tasks: list[asyncio.Task[None]] = []
+
+    class _VideoAtspi:
+        def _root(self) -> AtspiNode:
+            pwin = _build_english_preview_window().children[1] if ui_state["player_open"] else None
+            menu = (
+                AtspiNode(
+                    role="popup menu",
+                    name="Menu",
+                    bounds=(440, 422, 160, 180),
+                    states=frozenset({"showing", "visible"}),
+                    children=[
+                        AtspiNode(
+                            role="menu item",
+                            name="Forward",
+                            bounds=(444, 430, 150, 28),
+                            states=frozenset({"enabled", "showing", "visible"}),
+                        )
+                    ],
+                )
+                if ui_state["menu_open"]
+                else None
+            )
+            return _build_main_chat_root(peer, preview_win=pwin, context_menu=menu)
+
+        def get_wechat_root(self) -> AtspiNode:
+            return self._root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return self._root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _QMenuGrabVideoX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks_n: int = 1) -> None:
+            _ = clicks_n
+            clicks.append((x, y, button))
+            if button == 3:
+                ui_state["menu_open"] = True
+                # Real Qt6 QMenu pointer grab swallows the immediately following Button1 after Escape
+                ui_state["qmenu_grab_active"] = True
+                return
+            if button == 1 and x >= 350 and 180 <= y <= 380:
+                if ui_state["qmenu_grab_active"]:
+                    return
+                # In-bubble circular progress takes 2.3s (> old 2.0s bailout) before writing `<rawmd5>.mp4`
+                # and popping open the standalone Video Player window!
+                async def _delayed_mp4_land() -> None:
+                    await asyncio.sleep(2.3)
+                    mp4_file.write_bytes(mp4_bytes)
+                    ui_state["player_open"] = True
+
+                bg_tasks.append(asyncio.create_task(_delayed_mp4_land()))
+
+        async def key_press(self, key: str) -> None:
+            if key == "Escape":
+                ui_state["escape_count"] += 1
+                if ui_state["menu_open"]:
+                    ui_state["menu_open"] = False
+                elif ui_state["player_open"]:
+                    ui_state["player_open"] = False
+
+        async def hotkey(self, *_keys: str) -> None:
+            pass
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    atspi = _VideoAtspi()
+    q = UIQueue(
+        atspi=atspi,  # type: ignore[arg-type]
+        x11=_QMenuGrabVideoX11(),  # type: ignore[arg-type]
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.05,
+    )
+    server = WeChatdServer(
+        token="secret-tok",
+        watcher=watcher,
+        ui_queue=q,
+        atspi=atspi,  # type: ignore[arg-type]
+        sock_path=None,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await watcher.poll_once(force=True)
+    await server.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.bound_port}"
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer secret-tok"}) as http:
+            resp = await asyncio.wait_for(
+                http.post(
+                    f"{base_url}/v1/media/{tid}:2/fetch",
+                    json={"thread_id": tid, "timeout": 15.0},
+                ),
+                timeout=10.0,
+            )
+            body = await resp.json()
+
+        assert resp.status == 200, f"Expected 200 video fetch, got {resp.status}: {body}"
+        assert body["ok"] is True
+        assert body["size"] == len(mp4_bytes)
+        assert clicks and clicks[0][2] == 1, f"Video fetch MUST left-click first, got clicks={clicks}"
+        assert not any(btn == 3 for _, _, btn in clicks), f"Video fetch must not right-click QMenu: {clicks}"
+        assert ui_state["player_open"] is False, "Auto-opened Video Player should be dismissed after .mp4 lands"
+    finally:
+        for t in bg_tasks:
+            t.cancel()
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+    # Also verify: if `fetch_media` fails with WeChatdError (e.g. HTTP 422), `handle_media_fetch_callback`
+    # preserves `base_text` AND appends the `⚠️ ...` failure line instead of wiping the caption to bare `朱成坤`!
+    edited_err_msgs: list[dict[str, Any]] = []
+
+    def _err_wx_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/fetch"):
+            return httpx.Response(
+                422,
+                json={"ok": False, "error": "media_download_ui_failed", "message": "未能在微信界面触发原文件下载"},
+            )
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    class _ErrBotStub:
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def edit_message(self, chat_id: int, msg_id: int, text: str = "", **kw: Any) -> Any:
+            edited_err_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kw})
+            return SimpleNamespace(id=msg_id)
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="groups",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path / "tg_err",
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.link(tid, -100333444, peer)
+    wx_err = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_err_wx_handler))
+    core = BridgeCore(cfg, store, wx_err, _ErrBotStub(), None)
+    try:
+        core._remember_unlanded_media(
+            -100333444,
+            71,
+            msg_type="video",
+            filename=f"{vid_md5}.mp4",
+            base_text="<b>朱成坤</b>",
+            has_media=True,
+            delivered_size=len(thumb_buf.getvalue()),
+        )
+        store.map_message(-100333444, "bot", 71, tid, f"{tid}:2", "880002")
+        err_res = await core.handle_media_fetch_callback(
+            f"{MEDIA_FETCH_CALLBACK_PREFIX}run",
+            sender_id=42,
+            chat_id=-100333444,
+            msg_id=71,
+        )
+        assert err_res["status"] == "error"
+        assert "<b>朱成坤</b>" in edited_err_msgs[-1]["text"]
+        assert "⚠️" in edited_err_msgs[-1]["text"]
+        assert "未能在微信界面触发原文件下载" in edited_err_msgs[-1]["text"]
+        assert edited_err_msgs[-1]["buttons"] is not None
+    finally:
+        await core.stop()
+        await wx_err.close()
+        store.close()
+
+
+
 

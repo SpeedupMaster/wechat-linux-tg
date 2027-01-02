@@ -666,6 +666,7 @@ class WeChatdServer:
 
         already_ready = bool(trig.get("already_ready", False))
         ui_triggered = bool(trig.get("triggered", False))
+        trig_msg_type = str(trig.get("msg_type") or "").strip().lower()
         baseline_size = int(trig.get("baseline_size") or 0)
         immediate_after_size = int(trig.get("immediate_after_size") or baseline_size)
         trigger_method = str(
@@ -703,6 +704,35 @@ class WeChatdServer:
         if already_ready:
             download_started = False
             info = await wait_fn(thread_id, **_make_wait_kw(0.0, req_orig=False))
+        elif trig_msg_type == "video" and ui_triggered:
+            # Left-clicking a WeChat video bubble IS the download/play trigger (no separate "查看原图" button):
+            # WeChat downloads `<md5>.mp4` asynchronously in-bubble or inside Video Player, then auto-opens player.
+            preview_was_open = bool(trig.get("preview_opened", False))
+            video_wait = wait_timeout if (button_clicked or preview_was_open) else min(wait_timeout, 30.0)
+            try:
+                info = await wait_fn(thread_id, **_make_wait_kw(video_wait, req_orig=False))
+            finally:
+                dismiss_fn = getattr(self._ui_queue, "dismiss_media_preview_window", None)
+                if callable(dismiss_fn):
+                    with contextlib.suppress(Exception):
+                        await dismiss_fn()
+            landed_size = int((info or {}).get("size") or 0)
+            download_started = landed_size > baseline_size or immediate_changed
+            if info is None:
+                elapsed_ms = int((time.monotonic() - t_start) * 1000)
+                logger.warning(
+                    "Video media download did not land: method=%s preview_opened=%s baseline_size=%d elapsed_ms=%d",
+                    trigger_method,
+                    preview_was_open,
+                    baseline_size,
+                    elapsed_ms,
+                )
+                if not preview_was_open and not button_clicked:
+                    return _error_response(
+                        "media_download_ui_failed",
+                        "未能在微信界面触发视频下载（可能视频已过期或未在可视区加载），请在手机微信查看",
+                        422,
+                    )
         elif button_clicked:
             info = await wait_fn(thread_id, **_make_wait_kw(wait_timeout, req_orig=True))
         else:

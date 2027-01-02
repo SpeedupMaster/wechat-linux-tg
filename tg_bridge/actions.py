@@ -1389,9 +1389,12 @@ class ActionsMixin:
                 else:
                     raw_bytes, dl_mime = await self.wechat.download_media(effective_uid, tier="full")
             except WeChatdError as exc:
-                if callable(edit_fn) and base_text:
+                if callable(edit_fn):
+                    err_detail = escape_html(str(exc.message or exc.code or "下载失败").strip()[:120])
+                    err_note = f"⚠️ <b>{err_detail}</b>"
+                    err_line = f"{base_text}\n{err_note}".strip() if base_text else err_note
                     with contextlib.suppress(Exception):
-                        await edit_fn(chat_id, msg_id, base_text, buttons=run_buttons, parse_mode="html")
+                        await edit_fn(chat_id, msg_id, err_line, buttons=run_buttons, parse_mode="html")
                 return {"status": "error", "error": exc.code, "toast": f"⚠️ {exc.message[:60]}", "alert": True}
 
             if msg_type == "image":
@@ -1607,6 +1610,8 @@ class ActionsMixin:
             if is_original:
                 if msg_type == "image":
                     orig_caption = ""
+                elif msg_type == "video":
+                    orig_caption = base_text
                 else:
                     cap_suffix = f"（{detail_s}）" if detail_s else ""
                     orig_caption = f"📥 <code>{escape_html(fname)}</code>{cap_suffix}"
