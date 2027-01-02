@@ -440,6 +440,59 @@ class BridgeCore(
             return False
         return True
 
+    def _is_archive_forum_chat(self, tg_chat: int) -> bool:
+        if not tg_chat:
+            return False
+        main_fc = self.store.main_forum_chat
+        arc_fc = self.store.forum_chat
+        return bool(main_fc and arc_fc and int(tg_chat) == int(arc_fc))
+
+    def _max_auto_fetch_bytes(self, msg_type: str) -> int:
+        mtype = (msg_type or "").strip().lower()
+        if mtype == "video":
+            mb = float(getattr(self.config, "auto_fetch_video_max_mb", 50.0) or 0.0)
+        elif mtype == "file":
+            mb = float(getattr(self.config, "auto_fetch_file_max_mb", 20.0) or 0.0)
+        else:
+            return 0
+        if mb <= 0:
+            return 0
+        cap_bytes = int(mb * 1024 * 1024)
+        max_bot_upload = int(getattr(self.bot, "max_upload_bytes", 0) or 0)
+        if max_bot_upload > 0:
+            cap_bytes = min(cap_bytes, max_bot_upload)
+        return max(0, cap_bytes)
+
+    def _should_auto_fetch_media(
+        self,
+        msg_type: str,
+        thread_id: str,
+        *,
+        is_sender: bool,
+        declared_size: int = 0,
+        tg_chat: int = 0,
+        data: dict[str, Any] | None = None,
+        mentioned_me: bool = False,
+    ) -> bool:
+        mtype = (msg_type or "").strip().lower()
+        if mtype == "image":
+            return self._should_auto_fetch_image(thread_id, is_sender=is_sender)
+        if mtype not in ("video", "file"):
+            return False
+        clean_tid = (thread_id or "").strip()
+        if is_sender or clean_tid.startswith("gh_"):
+            return False
+        cap_bytes = self._max_auto_fetch_bytes(mtype)
+        if cap_bytes <= 0:
+            return False
+        size_val = int(declared_size or 0)
+        if size_val <= 0 or size_val > cap_bytes:
+            return False
+        effective_mentioned = mentioned_me or (isinstance(data, dict) and self._is_mentioned_me(data))
+        if not effective_mentioned and self._is_archive_forum_chat(tg_chat):
+            return False
+        return True
+
     def _is_mentioned_me(self, data: dict[str, Any]) -> bool:
         if bool(data.get("is_sender")):
             return False
@@ -822,12 +875,25 @@ class BridgeCore(
                 quote_mapped = True
 
         # Album aggregation for rapid consecutive images/videos without quotes
+        media_meta = data.get("media") if isinstance(data.get("media"), dict) else {}
+        can_album_buffer = bool(media_meta.get("available", True)) or (
+            msg_type == "video"
+            and callable(getattr(self.wechat, "fetch_media", None))
+            and self._should_auto_fetch_media(
+                msg_type,
+                thread_id,
+                is_sender=is_sender,
+                declared_size=int(media_meta.get("declared_size") or media_meta.get("size") or 0),
+                tg_chat=tg_chat,
+                data=data,
+            )
+        )
         if (
             not from_outbox
             and self.config.album_window_sec > 0
             and msg_type in ("image", "video")
             and not quote
-            and (data.get("media") or {}).get("available", True)
+            and can_album_buffer
         ):
             already_aged_alone = bool(
                 submitted_mono is not None

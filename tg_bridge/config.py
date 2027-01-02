@@ -143,6 +143,8 @@ class BridgeConfig:
     auto_replace_on_edit: bool = True
     pat_on_reaction: bool = True
     auto_fetch_self_images: bool = True
+    auto_fetch_video_max_mb: float = 50.0
+    auto_fetch_file_max_mb: float = 20.0
     transfer_chunk_size_kb: int = 512
     transfer_parallel_connections: int = 6
     inflight_send_wait_sec: float = 45.0
@@ -550,6 +552,34 @@ def load_config(
             "1",
         ).lower()
         in ("1", "true", "yes", "on"),
+        auto_fetch_video_max_mb=max(
+            0.0,
+            float(
+                _get(
+                    "MEDIA_AUTO_FETCH_VIDEO_MAX_MB",
+                    _first_val(
+                        merged_env.get("AUTO_FETCH_VIDEO_MAX_MB"),
+                        media_sec.get("auto_fetch_video_max_mb"),
+                        br_sec.get("auto_fetch_video_max_mb"),
+                    ),
+                    "50.0",
+                )
+            ),
+        ),
+        auto_fetch_file_max_mb=max(
+            0.0,
+            float(
+                _get(
+                    "MEDIA_AUTO_FETCH_FILE_MAX_MB",
+                    _first_val(
+                        merged_env.get("AUTO_FETCH_FILE_MAX_MB"),
+                        media_sec.get("auto_fetch_file_max_mb"),
+                        br_sec.get("auto_fetch_file_max_mb"),
+                    ),
+                    "20.0",
+                )
+            ),
+        ),
         auto_revoke_on_delete=_get(
             "AUTO_REVOKE_ON_DELETE",
             br_sec.get("auto_revoke_on_delete"),

@@ -19,6 +19,7 @@ from PIL import Image
 from telethon.errors import PhotoInvalidDimensionsError
 
 from tg_bridge.client import WeChatdClient
+from tg_bridge.config import load_config
 from tg_bridge.core import MEDIA_FETCH_CALLBACK_PREFIX, BridgeConfig, BridgeCore
 from tg_bridge.store import Store
 from wechat_box.atspi_tree import AtspiNode
@@ -2184,6 +2185,389 @@ async def test_file_fetch_temp_skip_partial_chunk_guard_and_history_scroll(
     finally:
         await w3.stop()
         pool3.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_fetch_video_and_file_within_size_threshold_and_skip_rules(
+    tmp_path: Path,
+) -> None:
+    """Scheme A: Incoming unlanded `video` (<= auto_fetch_video_max_mb, default 50 MiB) and `file`
+    (<= auto_fetch_file_max_mb, default 20 MiB) automatically trigger `fetch_media` and deliver full media
+    directly without retry buttons, while skipping oversize, disabled (0), self-sent, Bot API cap exceeded,
+    unknown-size (0 B), and non-mentioned Archive forum topics.
+    """
+    # 1. Config defaults + TOML [media] + env overrides
+    default_cfg = load_config(
+        env={"TG_BOT_TOKEN": "123:tok", "WECHATD_TOKEN": "tok"},
+        dotenv_path=None,
+        toml_path=None,
+    )
+    assert default_cfg.auto_fetch_video_max_mb == 50.0
+    assert default_cfg.auto_fetch_file_max_mb == 20.0
+
+    toml_file = tmp_path / "cfg_auto_fetch.toml"
+    toml_file.write_text(
+        "[media]\nauto_fetch_video_max_mb = 35\nauto_fetch_file_max_mb = 12.5\n",
+        encoding="utf-8",
+    )
+    toml_cfg = load_config(
+        env={"TG_BOT_TOKEN": "123:tok", "WECHATD_TOKEN": "tok"},
+        dotenv_path=None,
+        toml_path=toml_file,
+    )
+    assert toml_cfg.auto_fetch_video_max_mb == 35.0
+    assert toml_cfg.auto_fetch_file_max_mb == 12.5
+
+    env_cfg = load_config(
+        env={
+            "TG_BOT_TOKEN": "123:tok",
+            "WECHATD_TOKEN": "tok",
+            "MEDIA_AUTO_FETCH_VIDEO_MAX_MB": "0",
+            "AUTO_FETCH_FILE_MAX_MB": "8",
+        },
+        dotenv_path=None,
+        toml_path=toml_file,
+    )
+    assert env_cfg.auto_fetch_video_max_mb == 0.0
+    assert env_cfg.auto_fetch_file_max_mb == 8.0
+
+    # 2. End-to-end inbound delivery & skip matrix
+    thumb_buf = io.BytesIO()
+    Image.new("RGB", (180, 320), (80, 90, 100)).save(thumb_buf, format="JPEG", quality=75)
+    thumb_jpg = thumb_buf.getvalue()
+    img_buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (40, 120, 200)).save(img_buf, format="JPEG", quality=85)
+    img_jpg = img_buf.getvalue()
+    mp4_payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"V" * 4096)
+    pdf_payload = b"%PDF-1.7\n" + (b"F" * 4096)
+
+    fetch_calls: list[str] = []
+    landed_uids: set[str] = {"wxid_alice:alb_img"}
+    fail_uids: set[str] = {"wxid_alice:alb_vid_fail"}
+
+    def _wx_handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path.endswith("/fetch"):
+            uid = path.split("/v1/media/", 1)[1].rsplit("/fetch", 1)[0]
+            fetch_calls.append(uid)
+            if uid in fail_uids:
+                return httpx.Response(
+                    422,
+                    json={"ok": False, "error": "media_download_ui_failed", "message": "未能在微信界面触发原文件下载"},
+                )
+            landed_uids.add(uid)
+            is_vid = "vid" in uid
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "msg_uid": uid,
+                    "triggered": True,
+                    "is_original": True,
+                    "quality": "original",
+                    "size": len(mp4_payload if is_vid else pdf_payload),
+                    "declared_size": 4_883_745 if is_vid else 5_242_880,
+                    "filename": "clip_888.mp4" if is_vid else "spec_doc.pdf",
+                },
+            )
+        if path.startswith("/v1/media/"):
+            uid = path.split("/v1/media/", 1)[1]
+            tier = req.url.params.get("tier", "full")
+            if tier == "thumb":
+                return httpx.Response(200, content=thumb_jpg, headers={"content-type": "image/jpeg"})
+            if uid not in landed_uids:
+                return httpx.Response(404, json={"ok": False, "error": "media_not_found", "message": "not landed"})
+            if "alb_img" in uid:
+                return httpx.Response(200, content=img_jpg, headers={"content-type": "image/jpeg"})
+            if "vid" in uid:
+                return httpx.Response(200, content=mp4_payload, headers={"content-type": "video/mp4"})
+            return httpx.Response(200, content=pdf_payload, headers={"content-type": "application/pdf"})
+        return httpx.Response(200, json={"ok": True, "contacts": []})
+
+    sent_files: list[dict[str, Any]] = []
+    sent_texts: list[dict[str, Any]] = []
+
+    class _BotStub:
+        max_upload_bytes: int = 0
+        _next_id: int = 500
+
+        async def get_me(self) -> Any:
+            return SimpleNamespace(id=999999, username="test_bot")
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            self._next_id += 1
+            if isinstance(file, list):
+                names = [getattr(item, "name", "") for item in file]
+                payloads = [item.getvalue() if hasattr(item, "getvalue") else b"" for item in file]
+                sent_files.append({"id": self._next_id, "chat_id": chat_id, "is_album": True, "names": names, "payloads": payloads, **kw})
+                return [SimpleNamespace(id=self._next_id + i) for i in range(len(file))]
+            raw = Path(file).read_bytes() if isinstance(file, (str, Path)) else (file.read() if hasattr(file, "read") else bytes(file))
+            fname = getattr(file, "name", "")
+            sent_files.append({"id": self._next_id, "chat_id": chat_id, "is_album": False, "name": fname, "raw": raw, **kw})
+            return SimpleNamespace(id=self._next_id)
+
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> Any:
+            self._next_id += 1
+            sent_texts.append({"id": self._next_id, "chat_id": chat_id, "text": text, **kw})
+            return SimpleNamespace(id=self._next_id)
+
+    cfg = BridgeConfig(
+        tg_api_id=12345,
+        tg_api_hash="hash",
+        tg_bot_token="123:tok",
+        bridge_mode="auto",
+        wechatd_url="http://wechatd",
+        wechatd_token="tok",
+        data_dir=tmp_path / "scheme_a",
+        album_window_sec=60.0,
+        auto_fetch_video_max_mb=50.0,
+        auto_fetch_file_max_mb=20.0,
+    )
+    store = Store(cfg.resolved_db_path)
+    store.owner = 42
+    store.set_mode("groups")
+    store.set("self_wxid", "wxid_me")
+    store.link("wxid_alice", -100101, "宝子")
+    store.link("99887766@chatroom", -100102, "👥 永明圈圈")
+    wechat = WeChatdClient(base_url="http://wechatd", token="tok", transport=httpx.MockTransport(_wx_handler))
+    bot = _BotStub()
+    core = BridgeCore(cfg, store, wechat, bot, None)
+
+    try:
+        # Case A: Muted standalone group (`is_muted=True`, like `永明圈圈`) incoming 4.66 MiB video -> auto-fetched!
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "99887766@chatroom:vid_888",
+                    "thread_id": "99887766@chatroom",
+                    "svr_id": "900888",
+                    "is_sender": False,
+                    "is_group": True,
+                    "is_muted": True,
+                    "sender_name": "朱成坤",
+                    "msg_type": "video",
+                    "media": {
+                        "available": False,
+                        "has_thumb": True,
+                        "filename": "raw888.mp4",
+                        "size": 4_883_745,
+                        "declared_size": 4_883_745,
+                    },
+                },
+            }
+        )
+        await core.flush_album("99887766@chatroom")
+        assert fetch_calls == ["99887766@chatroom:vid_888"]
+        assert len(sent_files) == 1
+        assert sent_files[-1]["raw"] == mp4_payload
+        assert sent_files[-1]["name"] == "clip_888.mp4"
+        assert sent_files[-1].get("supports_streaming") is True
+        assert sent_files[-1].get("buttons") is None
+        assert "缩略图" not in (sent_files[-1].get("caption") or "")
+
+        # Case B: Incoming 5 MiB file (`available=False, has_thumb=False`) -> auto-fetched directly as document!
+        await core.handle_event(
+            {
+                "id": 2,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:file_1",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "900889",
+                    "is_sender": False,
+                    "sender_name": "宝子",
+                    "msg_type": "file",
+                    "media": {
+                        "available": False,
+                        "has_thumb": False,
+                        "filename": "spec_doc.pdf",
+                        "size": 5_242_880,
+                        "declared_size": 5_242_880,
+                    },
+                },
+            }
+        )
+        assert fetch_calls == ["99887766@chatroom:vid_888", "wxid_alice:file_1"]
+        assert len(sent_files) == 2
+        assert sent_files[-1]["raw"] == pdf_payload
+        assert sent_files[-1]["force_document"] is True
+        assert sent_files[-1].get("buttons") is None
+        assert sent_texts == []
+
+        # Case C: Oversize video (60 MiB > 50 MiB), oversize file (25 MiB > 20 MiB), self-sent video, and 0-byte unknown size -> ALL skipped!
+        fetch_calls.clear()
+        await core.handle_event(
+            {
+                "id": 3,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:vid_big",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "900890",
+                    "is_sender": False,
+                    "sender_name": "宝子",
+                    "msg_type": "video",
+                    "media": {"available": False, "has_thumb": True, "filename": "big.mp4", "size": 60 * 1024 * 1024},
+                },
+            }
+        )
+        await core.flush_album("wxid_alice")
+        await core.handle_event(
+            {
+                "id": 4,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:file_big",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "900891",
+                    "is_sender": False,
+                    "sender_name": "宝子",
+                    "msg_type": "file",
+                    "media": {"available": False, "has_thumb": False, "filename": "big.zip", "size": 25 * 1024 * 1024},
+                },
+            }
+        )
+        await core.handle_event(
+            {
+                "id": 5,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:vid_self",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "900892",
+                    "is_sender": True,
+                    "sender_name": "我",
+                    "msg_type": "video",
+                    "media": {"available": False, "has_thumb": True, "filename": "self.mp4", "size": 1_048_576},
+                },
+            }
+        )
+        await core.flush_album("wxid_alice")
+        await core.handle_event(
+            {
+                "id": 6,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:file_unknown_sz",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "900893",
+                    "is_sender": False,
+                    "sender_name": "宝子",
+                    "msg_type": "file",
+                    "media": {"available": False, "has_thumb": False, "filename": "mystery.bin", "size": 0},
+                },
+            }
+        )
+        assert fetch_calls == []
+        assert sent_files[-1]["name"] == "thumb.jpg"
+        assert sent_files[-1].get("buttons") is not None
+        assert len(sent_texts) == 2
+        assert all(t.get("buttons") is not None for t in sent_texts)
+
+        # Case D: Bot API `max_upload_bytes` (10 MiB) caps effective threshold even when `auto_fetch_video_max_mb` is 50 MiB
+        bot.max_upload_bytes = 10 * 1024 * 1024
+        await core.handle_event(
+            {
+                "id": 7,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "wxid_alice:vid_over_bot_cap",
+                    "thread_id": "wxid_alice",
+                    "svr_id": "900894",
+                    "is_sender": False,
+                    "sender_name": "宝子",
+                    "msg_type": "video",
+                    "media": {"available": False, "has_thumb": True, "filename": "15m.mp4", "size": 15 * 1024 * 1024},
+                },
+            }
+        )
+        await core.flush_album("wxid_alice")
+        assert fetch_calls == []
+        bot.max_upload_bytes = 0
+
+        # Case E: Dual-forum Archive topic (`main_forum_chat` + `forum_chat`) skips unmentioned video, but auto-fetches @-mentioned video!
+        store.set_mode("topics")
+        store.main_forum_chat = -100555
+        store.forum_chat = -100666
+        store.link_topic("archive_grp@chatroom", -100666, 77, "👥 闲聊归档群")
+        await core.handle_event(
+            {
+                "id": 8,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "archive_grp@chatroom:vid_arc_skip",
+                    "thread_id": "archive_grp@chatroom",
+                    "svr_id": "900895",
+                    "is_sender": False,
+                    "is_group": True,
+                    "sender_name": "路人甲",
+                    "msg_type": "video",
+                    "media": {"available": False, "has_thumb": True, "filename": "arc1.mp4", "size": 2_097_152},
+                },
+            }
+        )
+        await core.flush_album("archive_grp@chatroom")
+        assert fetch_calls == []
+
+        await core.handle_event(
+            {
+                "id": 9,
+                "type": "message.created",
+                "data": {
+                    "msg_uid": "archive_grp@chatroom:vid_arc_mention",
+                    "thread_id": "archive_grp@chatroom",
+                    "svr_id": "900896",
+                    "is_sender": False,
+                    "is_group": True,
+                    "sender_name": "路人甲",
+                    "mentions": ["wxid_me"],
+                    "msg_type": "video",
+                    "media": {"available": False, "has_thumb": True, "filename": "arc2.mp4", "size": 2_097_152},
+                },
+            }
+        )
+        await core.flush_album("archive_grp@chatroom")
+        assert fetch_calls == ["archive_grp@chatroom:vid_arc_mention"]
+        assert sent_files[-1]["raw"] == mp4_payload
+
+        # Case F: Multi-item album auto-fetches eligible <=50 MiB video into album, and failed album fetch tries ONCE (no double UI click!)
+        store.set_mode("groups")
+        fetch_calls.clear()
+        for eid, uid, mtype, media_meta in (
+            (10, "wxid_alice:alb_img", "image", {"available": True, "is_original": True, "filename": "a1.jpg", "size": len(img_jpg)}),
+            (11, "wxid_alice:alb_vid_ok", "video", {"available": False, "has_thumb": True, "filename": "a2.mp4", "size": 3_145_728}),
+            (12, "wxid_alice:alb_vid_fail", "video", {"available": False, "has_thumb": True, "filename": "a3.mp4", "size": 3_145_728}),
+        ):
+            await core.handle_event(
+                {
+                    "id": eid,
+                    "type": "message.created",
+                    "data": {
+                        "msg_uid": uid,
+                        "thread_id": "wxid_alice",
+                        "svr_id": f"9009{eid}",
+                        "is_sender": False,
+                        "sender_name": "宝子",
+                        "msg_type": mtype,
+                        "media": media_meta,
+                    },
+                }
+            )
+        await core.flush_album("wxid_alice")
+        assert fetch_calls == ["wxid_alice:alb_vid_ok", "wxid_alice:alb_vid_fail"], (
+            f"Failed album video fetch must NOT be retried a second time in _deliver_unlanded_album_items: {fetch_calls}"
+        )
+        album_batches = [f for f in sent_files if f.get("is_album")]
+        assert len(album_batches) == 1
+        assert album_batches[0]["payloads"] == [img_jpg, mp4_payload]
+        assert sent_files[-1]["name"] == "thumb.jpg"
+        assert sent_files[-1].get("buttons") is not None
+    finally:
+        await core.stop()
+        await wechat.close()
+        store.close()
 
 
 

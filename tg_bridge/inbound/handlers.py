@@ -2805,6 +2805,7 @@ class InboundHandlersMixin:
         force_document: bool = False,
         quote_mapped: bool = False,
         mentioned_me: bool = False,
+        allow_auto_fetch: bool = True,
     ) -> None:
         import tg_bridge.core as _core_mod
 
@@ -2852,21 +2853,34 @@ class InboundHandlersMixin:
         try:
             auto_fetch_attempted = False
             auto_fetch_succeeded = False
-            # Automatically trigger WeChat native "查看原图" for incoming images when original HD file hasn't landed yet
+            fetched_sz = 0
+            need_auto_fetch = (not available) or (
+                msg_type == "image" and has_original_flag and not is_original_confirmed
+            )
+            # Automatically trigger WeChat native download for incoming original images and size-capped videos/files
             if (
-                msg_type == "image"
-                and self._should_auto_fetch_image(thread_id, is_sender=is_sender)
+                allow_auto_fetch
+                and need_auto_fetch
                 and msg_uid
-                and (not available or (has_original_flag and not is_original_confirmed))
                 and callable(getattr(self.wechat, "fetch_media", None))
+                and self._should_auto_fetch_media(
+                    msg_type,
+                    thread_id,
+                    is_sender=is_sender,
+                    declared_size=declared_size,
+                    tg_chat=tg_chat,
+                    data=data,
+                    mentioned_me=mentioned_me,
+                )
             ):
                 auto_fetch_attempted = True
+                fetch_timeout = 60.0 if msg_type in ("video", "file") else 45.0
                 try:
                     auto_fetch_res = await self.wechat.fetch_media(
                         msg_uid,
                         thread_id=thread_id,
                         svr_id=svr_id,
-                        timeout=45.0,
+                        timeout=fetch_timeout,
                     )
                     if isinstance(auto_fetch_res, dict) and auto_fetch_res.get("ok", True):
                         auto_fetch_succeeded = True
@@ -2885,16 +2899,17 @@ class InboundHandlersMixin:
                     if exc.status_code >= 500:
                         decrypt_error_msg = exc.message
                 except Exception as exc:
-                    log.debug("Auto-fetch original image skipped for %s: %s", msg_uid, exc)
+                    log.debug("Auto-fetch media (%s) skipped for %s: %s", msg_type, msg_uid, exc)
 
             # Even if initial SSE reported `available=False` and UI auto-fetch failed (e.g. 422),
-            # WeChat may have landed `msg/attach/.../<id>.dat` asynchronously in the meantime—probe `tier="full"` first!
-            if msg_uid and (available or (msg_type == "image" and auto_fetch_attempted)):
-                if not available and not auto_fetch_succeeded:
+            # WeChat may have landed the file asynchronously in the meantime—probe `tier="full"` first!
+            if msg_uid and (available or auto_fetch_attempted):
+                if not available and not auto_fetch_succeeded and msg_type == "image":
                     has_original_flag = True
                     is_original_confirmed = False
+                stream_hint_size = max(declared_size, fetched_sz)
                 if (
-                    declared_size > STREAM_MEDIA_THRESHOLD_BYTES
+                    stream_hint_size > STREAM_MEDIA_THRESHOLD_BYTES
                     and callable(getattr(self.wechat, "download_media_to_file", None))
                 ):
                     tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="wxbridge_in_")
@@ -3141,6 +3156,8 @@ class InboundHandlersMixin:
             file_arg = await _prepare_file_arg(self.bot)
 
             file_kw = dict(send_kw)
+            if msg_type == "video" and not used_thumb_fallback and not force_document:
+                file_kw.setdefault("supports_streaming", True)
             if fetch_buttons is not None:
                 file_kw["buttons"] = fetch_buttons
             sent = await send_media_with_safe_caption(

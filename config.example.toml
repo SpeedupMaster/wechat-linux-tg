@@ -57,6 +57,9 @@ native_voice_out = true
 original_grace_s = 0.0
 # 允许对手机等其他设备同步来的自发图片主动触发原图下载（内置三重 TG 出站回显防循环保护）
 auto_fetch_self_images = true
+# 收到未落盘的微信视频 / 普通文件时，自动触发微信后台下载的体积上限（MiB；设为 0 关闭自动下载，双群模式下的静音归档群自动跳过）
+auto_fetch_video_max_mb = 50
+auto_fetch_file_max_mb = 20
 
 # 可选：通用语音转文字（STT）组件进阶参数（默认按 .env 已填密钥自动选用百炼 qwen-audio-4-asr 或 Cloudflare Whisper）
 # [stt]

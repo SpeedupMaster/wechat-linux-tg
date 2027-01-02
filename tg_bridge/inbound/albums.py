@@ -86,30 +86,45 @@ class InboundAlbumMixin:
     async def _download_album_items_concurrent(
         self,
         items: list[dict[str, Any]],
+        *,
+        tg_chat: int = 0,
     ) -> tuple[list[tuple[dict[str, Any], io.BytesIO]], list[dict[str, Any]]]:
-        """Download album items concurrently (up to 4), auto-fetching unlanded original images first."""
+        """Download album items concurrently (up to 4), auto-fetching unlanded original images and eligible videos first."""
         fetch_fn = getattr(self.wechat, "fetch_media", None)
         if callable(fetch_fn):
             for item in items:
                 mtype = str(item.get("msg_type") or "").lower()
                 item_tid = str(item.get("thread_id") or "")
-                if mtype != "image" or not self._should_auto_fetch_image(
+                media = item.get("media") if isinstance(item.get("media"), dict) else {}
+                decl_sz = int(media.get("declared_size") or media.get("size") or 0)
+                if not self._should_auto_fetch_media(
+                    mtype,
                     item_tid,
                     is_sender=bool(item.get("is_sender")),
+                    declared_size=decl_sz,
+                    tg_chat=tg_chat,
+                    data=item,
                 ):
                     continue
                 msg_uid = str(item.get("msg_uid") or "")
-                media = item.get("media") if isinstance(item.get("media"), dict) else {}
                 avail = bool(media.get("available", True))
-                need_fetch = (not avail) or ("is_original" in media and not bool(media.get("is_original")))
+                need_fetch = (not avail) or (
+                    mtype == "image" and "is_original" in media and not bool(media.get("is_original"))
+                )
                 if msg_uid and need_fetch:
+                    fetch_timeout = 60.0 if mtype in ("video", "file") else 45.0
                     with contextlib.suppress(Exception):
-                        await fetch_fn(
+                        fetch_res = await fetch_fn(
                             msg_uid,
-                            thread_id=str(item.get("thread_id") or ""),
+                            thread_id=item_tid,
                             svr_id=str(item.get("svr_id") or ""),
-                            timeout=45.0,
+                            timeout=fetch_timeout,
                         )
+                        if isinstance(fetch_res, dict) and fetch_res.get("ok", True):
+                            if fetch_res.get("msg_uid"):
+                                item["msg_uid"] = str(fetch_res["msg_uid"])
+                            if fetch_res.get("filename") and isinstance(item.get("media"), dict):
+                                item["media"]["filename"] = str(fetch_res["filename"])
 
         sem = asyncio.Semaphore(4)
 
@@ -184,6 +199,7 @@ class InboundAlbumMixin:
                     force_document=(mtype == "file"),
                     quote_mapped=False,
                     mentioned_me=mentioned_me,
+                    allow_auto_fetch=False,
                 )
             except Exception as exc:
                 if is_transient_error(exc):
@@ -254,7 +270,7 @@ class InboundAlbumMixin:
                         raise
                 return
 
-            landed, unlanded = await self._download_album_items_concurrent(buf.items)
+            landed, unlanded = await self._download_album_items_concurrent(buf.items, tg_chat=buf.tg_chat)
 
             if landed:
                 valid_items = [it for it, _bio in landed]
