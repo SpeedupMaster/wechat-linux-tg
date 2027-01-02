@@ -2286,7 +2286,7 @@ async def test_e2e_incoming_voice_cf_whisper_manual_and_auto_closed_loop(tmp_pat
     try:
         with (
             patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus),
-            patch("tg_bridge.whisper.silk_to_opus", side_effect=_fake_silk_to_opus),
+            patch("tg_bridge.stt.silk_to_opus", side_effect=_fake_silk_to_opus),
         ):
             sse_task = asyncio.create_task(core.run_sse_loop())
 

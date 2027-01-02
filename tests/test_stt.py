@@ -515,3 +515,306 @@ timeout_sec = 45.0
     with pytest.raises(ValueError, match="base_url"):
         load_config(env={**base_env, "VOICE_STT_BASE_URL": "ftp://bad.host/v1"}, dotenv_path=None, toml_path=None)
 
+
+async def test_bridge_core_generic_stt_bailian_cloudflare_status_and_http_lifecycle(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.config import BridgeConfig
+    from tg_bridge.core import VOICE_STT_CALLBACK_PREFIX, BridgeCore
+    from tg_bridge.store import Store
+
+    class _FakeMsg:
+        def __init__(self, msg_id: int, text: str = "") -> None:
+            self.id = msg_id
+            self.message = text
+
+    class _FakeBot:
+        def __init__(self) -> None:
+            self._next = 100
+            self.sent_messages: list[dict[str, Any]] = []
+            self.sent_files: list[dict[str, Any]] = []
+            self.edited_messages: list[dict[str, Any]] = []
+
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> _FakeMsg:
+            self._next += 1
+            self.sent_messages.append({"id": self._next, "chat_id": chat_id, "text": text, **kw})
+            return _FakeMsg(self._next, text)
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> _FakeMsg:
+            self._next += 1
+            self.sent_files.append({"id": self._next, "chat_id": chat_id, "caption": kw.get("caption"), **kw})
+            return _FakeMsg(self._next, str(kw.get("caption") or ""))
+
+        async def edit_message(self, chat_id: int, msg_id: int, text: str, **kw: Any) -> _FakeMsg:
+            self.edited_messages.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kw})
+            return _FakeMsg(msg_id, text)
+
+    media_downloads: list[str] = []
+
+    def _wechat_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/status":
+            return httpx.Response(200, json={"state": "online", "pid": 1234, "db_ready": True})
+        if req.url.path == "/v1/contacts":
+            return httpx.Response(
+                200,
+                json={
+                    "contacts": [
+                        {"wxid": "wxid_alice", "nickname": "Alice", "is_group": False, "is_muted": False},
+                        {"wxid": "1001@chatroom", "nickname": "项目群", "is_group": True, "is_muted": False},
+                        {"wxid": "2002@chatroom", "nickname": "免打扰群", "is_group": True, "is_muted": True},
+                    ]
+                },
+            )
+        if req.url.path.startswith("/v1/media/"):
+            media_downloads.append(req.url.path)
+            return httpx.Response(
+                200,
+                content=b"\x02#!SILK_V3fake-silk-audio",
+                headers={"content-type": "audio/silk"},
+            )
+        return httpx.Response(404, json={"ok": False, "error": "not_found"})
+
+    stt_requests: list[dict[str, Any]] = []
+    stt_queue: list[httpx.Response] = []
+
+    def _stt_handler(req: httpx.Request) -> httpx.Response:
+        stt_requests.append({"url": str(req.url), "body": json.loads(req.content.decode("utf-8"))})
+        if stt_queue:
+            return stt_queue.pop(0)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "百炼默认转写文本"}}]},
+        )
+
+    async def _fake_silk_to_opus(raw: bytes, **_kw: Any) -> tuple[bytes, float]:
+        return (b"OggS-fake-opus-voice-bytes", 4.0)
+
+    monkeypatch.setattr("tg_bridge.core.silk_to_opus", _fake_silk_to_opus)
+    monkeypatch.setattr("tg_bridge.stt.silk_to_opus", _fake_silk_to_opus)
+
+    store = Store(tmp_path / "bridge.db")
+    store.owner = 999
+    store.link("wxid_alice", -1001, "Alice")
+    store.link("1001@chatroom", -1002, "👥 项目群")
+    store.link("2002@chatroom", -1003, "👥 免打扰群")
+
+    stt_http = httpx.AsyncClient(transport=httpx.MockTransport(_stt_handler))
+    wx_client = WeChatdClient(
+        base_url="http://wechatd.local",
+        token="tok",
+        transport=httpx.MockTransport(_wechat_handler),
+    )
+
+    bot = _FakeBot()
+    cfg = BridgeConfig(
+        tg_api_id=0,
+        tg_api_hash="",
+        tg_bot_token="1:t",
+        tg_transport="bot_api",
+        data_dir=tmp_path,
+        voice_stt_button=True,
+        voice_stt_auto="off",
+    )
+    core = BridgeCore(cfg, store, wx_client, bot=bot, link_http_client=stt_http)
+
+    def _btn_cb(btn: Any) -> str:
+        raw = getattr(btn, "data", None) or getattr(getattr(btn, "button", None), "data", None) or btn.type.data
+        return raw.decode("utf-8")
+
+    # 1. Unconfigured -> no button attached, `/status` shows `• 语音转文字：<code>未配置</code>`, stale callback hints STT_API_KEY
+    await core.commands.handle_command(chat_id=999, sender_id=999, text="/status")
+    assert "• 语音转文字：<code>未配置</code>" in bot.sent_messages[-1]["text"]
+
+    await core.handle_event(
+        {
+            "id": 1,
+            "type": "message.created",
+            "data": {
+                "thread_id": "wxid_alice",
+                "msg_uid": "wxid_alice:1",
+                "svr_id": "s1",
+                "is_group": False,
+                "is_sender": False,
+                "sender_name": "Alice",
+                "msg_type": "voice",
+                "media": {"duration_sec": 4.0},
+            },
+        }
+    )
+    assert bot.sent_files[-1].get("buttons") is None
+    stale = await core.handle_voice_stt_callback(
+        f"{VOICE_STT_CALLBACK_PREFIX}run",
+        sender_id=999,
+        chat_id=-1001,
+        msg_id=bot.sent_files[-1]["id"],
+    )
+    assert stale["status"] == "not_configured"
+    assert "STT_API_KEY" in stale["toast"]
+
+    # Explicit `provider = "off"` shows `已关闭` in `/status` and disabled toast on stale button
+    cfg.voice_stt_provider = "off"
+    cfg.stt_api_key = "sk-bailian-live"
+    await core.commands.handle_command(chat_id=999, sender_id=999, text="/status")
+    assert "• 语音转文字：<code>已关闭</code>" in bot.sent_messages[-1]["text"]
+    off_cb = await core.handle_voice_stt_callback(
+        f"{VOICE_STT_CALLBACK_PREFIX}run",
+        sender_id=999,
+        chat_id=-1001,
+        msg_id=bot.sent_files[-1]["id"],
+    )
+    assert off_cb["status"] == "not_configured"
+    assert "关闭" in off_cb["toast"]
+
+    # 2. Bailian `qwen-audio-4-asr` (`provider = "auto"`, `stt_api_key` set): `/status`, manual button & auto-STT
+    cfg.voice_stt_provider = "auto"
+    cfg.voice_stt_prompt = "项目专有词汇"
+    await core.commands.handle_command(chat_id=999, sender_id=999, text="/status")
+    assert "• 语音转文字 (Qwen-Audio-4-ASR · 百炼)：<code>off</code>" in bot.sent_messages[-1]["text"]
+
+    stt_queue.append(
+        httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "百炼群语音手动转写成功"}}]},
+        )
+    )
+    await core.handle_event(
+        {
+            "id": 2,
+            "type": "message.created",
+            "data": {
+                "thread_id": "1001@chatroom",
+                "msg_uid": "1001@chatroom:2",
+                "svr_id": "s2",
+                "is_group": True,
+                "is_sender": False,
+                "sender_name": "Bob",
+                "msg_type": "voice",
+                "media": {"duration_sec": 4.0},
+            },
+        }
+    )
+    f_grp = bot.sent_files[-1]
+    assert _btn_cb(f_grp["buttons"][0][0]) == f"{VOICE_STT_CALLBACK_PREFIX}run"
+
+    ok = await core.handle_voice_stt_callback(
+        f"{VOICE_STT_CALLBACK_PREFIX}run",
+        sender_id=999,
+        chat_id=-1002,
+        msg_id=f_grp["id"],
+    )
+    assert ok["status"] == "done"
+    assert ok["text"] == "百炼群语音手动转写成功"
+    assert bot.edited_messages[-1]["text"] == "<b>Bob</b>\n<blockquote>📝 百炼群语音手动转写成功</blockquote>"
+    assert bot.edited_messages[-1]["buttons"] is None
+    assert stt_requests[-1]["url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    assert stt_requests[-1]["body"]["model"] == "qwen-audio-4-asr"
+    assert stt_requests[-1]["body"]["messages"][0]["role"] == "system"
+    expected_uri = f"data:audio/ogg;base64,{base64.b64encode(b'OggS-fake-opus-voice-bytes').decode('ascii')}"
+    assert stt_requests[-1]["body"]["messages"][1]["content"][0]["input_audio"]["data"] == expected_uri
+
+    # 3. Auto-STT (`non_muted`) reuses single media download and supports >1024-char overflow + LRU cache
+    cfg.voice_stt_auto = "non_muted"
+    await core.refresh_contacts()
+    dl_before = len(media_downloads)
+    req_before = len(stt_requests)
+    stt_queue.append(
+        httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "百炼私聊自动转写直出"}}]},
+        )
+    )
+    await core.handle_event(
+        {
+            "id": 3,
+            "type": "message.created",
+            "data": {
+                "thread_id": "wxid_alice",
+                "msg_uid": "wxid_alice:3",
+                "svr_id": "s3",
+                "is_group": False,
+                "is_sender": False,
+                "sender_name": "Alice",
+                "msg_type": "voice",
+                "media": {"duration_sec": 4.0},
+            },
+        }
+    )
+    assert _btn_cb(bot.sent_files[-1]["buttons"][0][0]) == f"{VOICE_STT_CALLBACK_PREFIX}busy"
+    await core.wait_background_tasks(timeout=5.0)
+    assert len(media_downloads) == dl_before + 1
+    assert len(stt_requests) == req_before + 1
+    assert bot.edited_messages[-1]["text"] == "<blockquote>📝 百炼私聊自动转写直出</blockquote>"
+
+    # Muted group under `non_muted` keeps manual button; clicking >1024-char transcript sends silent reply & caches
+    req_before_muted = len(stt_requests)
+    await core.handle_event(
+        {
+            "id": 4,
+            "type": "message.created",
+            "data": {
+                "thread_id": "2002@chatroom",
+                "msg_uid": "2002@chatroom:4",
+                "svr_id": "s4",
+                "is_group": True,
+                "is_sender": False,
+                "sender_name": "Carol",
+                "msg_type": "voice",
+                "media": {"duration_sec": 4.0},
+            },
+        }
+    )
+    await core.wait_background_tasks(timeout=5.0)
+    assert len(stt_requests) == req_before_muted
+    muted_msg_id = bot.sent_files[-1]["id"]
+    assert _btn_cb(bot.sent_files[-1]["buttons"][0][0]) == f"{VOICE_STT_CALLBACK_PREFIX}run"
+
+    long_text = "这是一段由阿里云百炼 Qwen-Audio-4-ASR 转写的超长微信语音内容。" * 60
+    stt_queue.append(
+        httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": long_text}}]})
+    )
+    ov = await core.handle_voice_stt_callback(
+        f"{VOICE_STT_CALLBACK_PREFIX}run",
+        sender_id=999,
+        chat_id=-1003,
+        msg_id=muted_msg_id,
+    )
+    assert ov["status"] == "done"
+    assert bot.edited_messages[-1]["buttons"] is None
+    assert bot.sent_messages[-1]["silent"] is True
+    assert bot.sent_messages[-1]["reply_to"] == muted_msg_id
+    assert "Qwen-Audio-4-ASR" in bot.sent_messages[-1]["text"]
+
+    # Repeat click hits bounded LRU cache without making another HTTP call
+    req_before_cache = len(stt_requests)
+    cached_hit = await core.handle_voice_stt_callback(
+        f"{VOICE_STT_CALLBACK_PREFIX}run",
+        sender_id=999,
+        chat_id=-1003,
+        msg_id=muted_msg_id,
+    )
+    assert cached_hit["status"] == "done"
+    assert len(stt_requests) == req_before_cache
+
+    # 4. Fallback to Cloudflare Whisper when STT_API_KEY is unset and CF credentials are present
+    cfg.stt_api_key = ""
+    cfg.cf_account_id = "cf_acc"
+    cfg.cf_api_token = "cf_tok"
+    await core.commands.handle_command(chat_id=999, sender_id=999, text="/status")
+    assert "• 语音转文字 (CF Whisper)：<code>non_muted</code>" in bot.sent_messages[-1]["text"]
+
+    # 5. Dedicated `_get_stt_http_client()` lazy direct client creation & `stop()` cleanup
+    core_no_inject = BridgeCore(cfg, store, wx_client, bot=bot, link_http_client=None)
+    direct_stt_client = core_no_inject._get_stt_http_client()
+    assert isinstance(direct_stt_client, httpx.AsyncClient)
+    assert direct_stt_client.is_closed is False
+    await core_no_inject.stop()
+    assert direct_stt_client.is_closed is True
+
+    await core.stop()
+    await wx_client.close()
+    await stt_http.aclose()
+    store.close()
+
+

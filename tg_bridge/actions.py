@@ -33,6 +33,13 @@ from .media import (
     should_send_image_as_document,
 )
 from .sticker_packs import StickerPackError, parse_addsticker_args
+from .stt import (
+    STTError,
+    STTProvider,
+    normalize_stt_provider_name,
+    prepare_audio_for_stt,
+    resolve_stt_provider,
+)
 from .tgtransfer import upload_file_fast
 from .user_cards import deserialize_inline_msg_id
 from .utils.tg_helpers import (
@@ -42,7 +49,6 @@ from .utils.tg_helpers import (
     is_transient_error,
     utf16_len_of_html,
 )
-from .whisper import CloudflareWhisperClient, WhisperError, prepare_audio_for_whisper
 
 log = logging.getLogger(__name__)
 
@@ -224,21 +230,30 @@ class ActionsMixin:
 
         self._voice_headers.pop(msg_key, None)
 
+    def _get_stt_provider(self) -> STTProvider | None:
+        try:
+            return resolve_stt_provider(self.config)
+        except ValueError:
+            return None
+
     def _is_voice_stt_configured(self) -> bool:
-        return bool(
-            str(getattr(self.config, "cf_account_id", "") or "").strip()
-            and str(getattr(self.config, "cf_api_token", "") or "").strip()
-        )
+        provider = self._get_stt_provider()
+        return bool(provider is not None and provider.is_configured)
 
-    def _build_whisper_client(self) -> CloudflareWhisperClient:
-        return CloudflareWhisperClient(
-            account_id=str(getattr(self.config, "cf_account_id", "") or "").strip(),
-            api_token=str(getattr(self.config, "cf_api_token", "") or "").strip(),
-            language=str(getattr(self.config, "voice_stt_language", "") or "").strip(),
-            initial_prompt=str(getattr(self.config, "voice_stt_prompt", "") or "").strip(),
-        )
+    def _voice_stt_not_configured_message(self) -> str:
+        raw_prov = str(getattr(self.config, "voice_stt_provider", "auto") or "auto").strip()
+        try:
+            prov_name = normalize_stt_provider_name(raw_prov)
+        except ValueError:
+            prov_name = "auto"
+        if prov_name == "off":
+            return "语音转文字已在配置中关闭"
+        provider = self._get_stt_provider()
+        if provider is not None and not provider.is_configured:
+            return provider.not_configured_hint
+        return "未配置语音转文字（请设置 STT_API_KEY 或 CF_ACCOUNT_ID / CF_API_TOKEN）"
 
-    async def _transcribe_voice_via_cloudflare(
+    async def _transcribe_voice(
         self,
         *,
         thread_id: str,
@@ -252,30 +267,27 @@ class ActionsMixin:
             if cached:
                 return cached
 
-        client = self._build_whisper_client()
-        if not client.is_configured:
-            raise WhisperError(
-                "not_configured",
-                "未配置 Cloudflare Workers AI（请设置 CF_ACCOUNT_ID 和 CF_API_TOKEN）",
-            )
+        provider = self._get_stt_provider()
+        if provider is None or not provider.is_configured:
+            raise STTError("not_configured", self._voice_stt_not_configured_message())
 
         raw = audio_bytes
         if not raw:
             if not msg_uid:
-                raise WhisperError("audio_unavailable", "找不到该语音对应的音频文件标识")
+                raise STTError("audio_unavailable", "找不到该语音对应的音频文件标识")
             try:
                 raw, _ = await self.wechat.download_media(msg_uid, tier="full")
             except WeChatdError as exc:
-                raise WhisperError("audio_unavailable", f"获取语音音频失败：{exc.message}") from exc
+                raise STTError("audio_unavailable", f"获取语音音频失败：{exc.message}") from exc
             if not raw:
-                raise WhisperError("audio_unavailable", "语音音频尚未落盘，请稍后重试")
+                raise STTError("audio_unavailable", "语音音频尚未落盘，请稍后重试")
 
-        prepared = await prepare_audio_for_whisper(
+        prepared = await prepare_audio_for_stt(
             raw,
             pilk_module=self.pilk_module,
             ffmpeg_bin=self.ffmpeg_bin,
         )
-        tr_text = await client.transcribe_audio(prepared, http_client=self._get_http_client())
+        tr_text = await provider.transcribe(prepared, http_client=self._get_stt_http_client())
         if tr_text and cache_key:
             self._voice_transcripts[cache_key] = tr_text
         return tr_text
@@ -314,7 +326,7 @@ class ActionsMixin:
         header_html: str,
         audio_bytes: bytes | None = None,
     ) -> None:
-        """Automatically transcribe an incoming WeChat voice note via Cloudflare Workers AI Whisper."""
+        """Automatically transcribe an incoming WeChat voice note via the configured STT provider."""
         import tg_bridge.core as _core_mod
 
         msg_key = (int(tg_chat), int(tg_msg_id))
@@ -333,13 +345,13 @@ class ActionsMixin:
                 if self._stop_event.is_set():
                     return
                 try:
-                    tr_text = await self._transcribe_voice_via_cloudflare(
+                    tr_text = await self._transcribe_voice(
                         thread_id=thread_id,
                         msg_uid=msg_uid,
                         svr_id=svr_id,
                         audio_bytes=audio_bytes,
                     )
-                except WhisperError as exc:
+                except STTError as exc:
                     log.info("Auto voice STT skipped/failed for %s (%s): %s", msg_uid or svr_id, exc.code, exc.message)
                     tr_text = ""
                 except Exception as exc:
@@ -391,7 +403,7 @@ class ActionsMixin:
         if not self._is_voice_stt_configured():
             return {
                 "status": "not_configured",
-                "toast": "⚠️ 未配置 Cloudflare Workers AI（CF_ACCOUNT_ID / CF_API_TOKEN）",
+                "toast": f"⚠️ {self._voice_stt_not_configured_message()}",
                 "alert": True,
             }
 
@@ -422,12 +434,12 @@ class ActionsMixin:
                     await edit_fn(chat_id, msg_id, header_html, buttons=busy_buttons, parse_mode="html")
 
             try:
-                tr_text = await self._transcribe_voice_via_cloudflare(
+                tr_text = await self._transcribe_voice(
                     thread_id=thread_id,
                     msg_uid=msg_uid,
                     svr_id=svr_id,
                 )
-            except WhisperError as exc:
+            except STTError as exc:
                 if callable(edit_fn):
                     with contextlib.suppress(Exception):
                         await edit_fn(chat_id, msg_id, header_html, buttons=run_buttons, parse_mode="html")

@@ -3910,7 +3910,7 @@ async def test_voice_stt_button_edit_in_place_overflow_and_errors(tmp_path: Path
     try:
         with (
             patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus),
-            patch("tg_bridge.whisper.silk_to_opus", side_effect=_fake_silk_to_opus),
+            patch("tg_bridge.stt.silk_to_opus", side_effect=_fake_silk_to_opus),
         ):
             # 1. Group voice -> attaches `[📝 转文字]` button
             await core.handle_event(
@@ -4115,7 +4115,7 @@ async def test_voice_stt_auto_modes_overflow_and_fallback(tmp_path: Path) -> Non
     try:
         with (
             patch("tg_bridge.core.silk_to_opus", side_effect=_fake_silk_to_opus),
-            patch("tg_bridge.whisper.silk_to_opus", side_effect=_fake_silk_to_opus),
+            patch("tg_bridge.stt.silk_to_opus", side_effect=_fake_silk_to_opus),
         ):
             # 2. Direct chat incoming voice (`non_muted`) -> delivered immediately with `⏳ 转写中…`,
             #    then edits caption in-place and updates reply snippet!

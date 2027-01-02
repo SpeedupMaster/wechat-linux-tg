@@ -768,11 +768,17 @@ class CommandRouter(ForumCommandsMixin):
         else:
             tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
             tg_mode_line = f"• TG 个人号：{tg_user_ok}"
-        stt_status = (
-            self.core.config.voice_stt_auto
-            if (self.core.config.cf_account_id.strip() and self.core.config.cf_api_token.strip())
-            else "未配置"
-        )
+        stt_provider = self.core._get_stt_provider()
+        raw_stt_prov = str(getattr(self.core.config, "voice_stt_provider", "auto") or "auto").strip().lower()
+        if stt_provider is not None and stt_provider.is_configured:
+            stt_line = (
+                f"• 语音转文字 ({escape_html(stt_provider.display_name)})："
+                f"<code>{escape_html(self.core.config.voice_stt_auto)}</code>\n"
+            )
+        elif raw_stt_prov in ("off", "none", "false", "0", "disabled"):
+            stt_line = "• 语音转文字：<code>已关闭</code>\n"
+        else:
+            stt_line = "• 语音转文字：<code>未配置</code>\n"
         bindings_line = (
             f"• 已绑定群组：<code>{threads_n}</code> | 已绑定话题：<code>{topics_n}</code> | 独立群（topics）：<code>{topic_groups_n}</code>\n"
             if (topic_groups_n > 0 or self.core.mode == "topics")
@@ -801,7 +807,7 @@ class CommandRouter(ForumCommandsMixin):
             f"{forums_line}"
             f"{bindings_line}"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
-            f"• 语音转文字 (CF Whisper)：<code>{stt_status}</code>\n"
+            f"{stt_line}"
             f"• Outbox 待重试：<code>{outbox_n}</code> | Cursor：<code>{store.get_wechatd_cursor()}</code>"
             f"{drop_line}"
         )

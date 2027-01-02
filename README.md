@@ -107,7 +107,7 @@ ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
 | **引用与 `@`** | 原生回复映射 + 局部选段引用块；免打扰群 `@我` 自动破静默响铃 | 回复近期消息触发**微信原生灰色引用块**；群内发 `@昵称` 唤起真艾特 |
 | **免打扰与已读** | 自动同步微信群免打扰静默投递；**手机读消息自动消 TG 未读红点** | — |
 | **图片、视频与相册** | 流式解密 `.dat` 并自动聚合成 TG 相册；未落盘大文件支持按钮按需回传 | 多图/视频相册自动分块批量粘贴；**「以文件发送」静态图按微信原图送达** |
-| **语音消息** | `SILK v3 → Opus` 原生可倍速语音条；支持 Cloudflare Whisper 自动转文字 | 虚拟麦克风触发**微信原生「按住说话」语音条**（超长自动切片或回退 `.m4a`） |
+| **语音消息** | `SILK v3 → Opus` 原生可倍速语音条；支持阿里云百炼 `qwen-audio-4-asr` / Cloudflare Whisper 自动转文字 | 虚拟麦克风触发**微信原生「按住说话」语音条**（超长自动切片或回退 `.m4a`） |
 | **动态表情与贴纸** | GIF 与微信 `WXGF` 透明双流自动转 `VP9 .webm` 贴纸，可归集贴纸包 | 静态 / TGS 动态 / WebM 视频贴纸自动转码为 PNG / GIF 表情发出 |
 | **合并转发与 Forward** | `49/19` 渲染白底摘要卡，支持 **Mini App / 网页原生排版阅读**与离线 HTML | 单条转发还原原文件/真链接；**多选转发自动合并聊天记录文本与媒体** |
 | **地理位置** | 原生 Telegram Venue 地点卡片 + 实时位置共享提醒 | `WGS-84 ↔ GCJ-02` 自动纠偏 + 免 Key 逆地理编码补全中文地址与导航短链 |
@@ -220,7 +220,8 @@ Bot 会自动按「私聊」与「群聊/话题」注册快捷 `/` 菜单，仅�
 | `TG_API_ID` / `TG_API_HASH` | *空（纯 Bot 模式）* | 可选：Telegram MTProto 凭据（从 [my.telegram.org](https://my.telegram.org/apps) 获取，填入后启用个人号增强） |
 | `TG_PROXY` | *空（直连）* | `tg-bridge` 连 TG 代理，支持 `socks5://user:pass@host:port` 或 `http://host:port` |
 | `WECHAT_PROXY` | *空（直连）* | `wechat-box` 网卡层透明 SOCKS5 代理（`hev-socks5-tunnel` 接管，零进程注入） |
-| `CF_ACCOUNT_ID` / `CF_API_TOKEN` | *空（关闭）* | 填入后启用 Cloudflare Workers AI（`whisper-large-v3-turbo`）微信语音转文字 |
+| `STT_API_KEY` | *空（关闭）* | 推荐：填入阿里云百炼国内站 API Key 后启用最新 `qwen-audio-4-asr` 微信语音转文字（兼容 `DASHSCOPE_API_KEY` 及后续扩展模型） |
+| `CF_ACCOUNT_ID` / `CF_API_TOKEN` | *空（关闭）* | 备选：填入后启用 Cloudflare Workers AI（`whisper-large-v3-turbo`）语音转文字（未配 `STT_API_KEY` 时自动回退） |
 | `CLOUDFLARE_TUNNEL_TOKEN` | *空（不启用）* | 配合 `--profile cloudflare` 免开端口将 Mini App / 阅读器安全暴露为 HTTPS |
 | `WECHAT_HOSTNAME` | `wechat-linux` | 自定义微信「登录设备管理」显示的固定主机名（仅限字母、数字与 `-`） |
 | `NOVNC_PORT` | `6080` | 宿主机仅绑定 `127.0.0.1` 的应急 `noVNC` 端口 |
@@ -238,7 +239,7 @@ Bot 会自动按「私聊」与「群聊/话题」注册快捷 `/` 菜单，仅�
 | `bridge.title_direct` / `title_group` | `"{name}"` / `"👥 {name}"` | 私聊与群聊对应的 Telegram 群名/话题名模板 |
 | `bridge.skip_threads` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
 | `bridge.render_image_cards` | `true` | 使用 Pillow 渲染 800px 微信风高清分享、合并转发、名片与红包转账卡片 |
-| `bridge.voice_stt_auto` | `"non_muted"` | 语音自动转文字范围：`"off"` / `"direct"` / `"non_muted"`（私聊+非免打扰群）/ `"all"` |
+| `bridge.voice_stt_auto` | `"non_muted"` | 语音自动转文字范围：`"off"` / `"direct"` / `"non_muted"`（私聊+非免打扰群）/ `"all"`（可选 `[stt]` 段自定义 `provider` / `model` / `base_url` / `prompt`） |
 | `bridge.emoji_to_wechat` | `false` | 将 TG 发出的常见 Unicode Emoji（如 `🙂`）反向转为微信 `[微笑]` 代码 |
 | `bridge.sticker_pack_auto` | `"off"` | 收到微信表情自动归集贴纸包策略：`"off"` / `"direct"` / `"all"` |
 | `bridge.auto_relogin` | `false` | 微信掉线后随机延迟 `45~180s` 自动点「进入微信」重登一次（防顶号，1 小时冷却） |

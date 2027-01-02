@@ -157,6 +157,7 @@ class BridgeCore(
         self.link_http_client = link_http_client
         self._shared_http_client: httpx.AsyncClient | None = None
         self._xhs_http_client: httpx.AsyncClient | None = None
+        self._stt_http_client: httpx.AsyncClient | None = None
         configure_pil_plugins()
 
         self._supervisor = TaskSupervisor(name="bridge-core")
@@ -279,7 +280,7 @@ class BridgeCore(
         # In-flight manual payment/red-packet callback tokens preventing double-tap races
         self._pay_inflight: set[str] = set()
 
-        # Cloudflare Workers AI Whisper voice-to-text (`📝 转文字`) state & bounded caches
+        # Pluggable Speech-to-Text (`📝 转文字`) state & bounded caches
         self._voice_headers: BoundedLRUCache[tuple[int, int], str] = BoundedLRUCache(max_items=500)
         self._voice_headers_cap = 500
         self._voice_transcripts: BoundedLRUCache[str, str] = BoundedLRUCache(max_items=500)
@@ -340,6 +341,19 @@ class BridgeCore(
                 trust_env=False,
             )
         return self._xhs_http_client
+
+    def _get_stt_http_client(self) -> httpx.AsyncClient:
+        """Return injected `link_http_client` or lazily-created direct `httpx.AsyncClient` for trusted STT endpoints."""
+        if self.link_http_client is not None:
+            return self.link_http_client
+        if self._stt_http_client is None:
+            timeout_sec = max(5.0, float(getattr(self.config, "voice_stt_timeout_sec", 60.0) or 60.0))
+            self._stt_http_client = httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(timeout_sec, connect=10.0),
+                trust_env=False,
+            )
+        return self._stt_http_client
 
     def _mark_user_authorized(self) -> None:
         self.user_authorized = True
@@ -1066,6 +1080,10 @@ class BridgeCore(
             xhs_client, self._xhs_http_client = self._xhs_http_client, None
             with contextlib.suppress(Exception):
                 await xhs_client.aclose()
+        if self._stt_http_client is not None:
+            stt_client, self._stt_http_client = self._stt_http_client, None
+            with contextlib.suppress(Exception):
+                await stt_client.aclose()
         await self.reader.stop()
         await self.geocoder.close()
         await self.social.close()
