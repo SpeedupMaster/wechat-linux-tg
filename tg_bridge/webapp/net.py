@@ -261,14 +261,14 @@ def _is_mock_http_client(client: httpx.AsyncClient | None) -> bool:
     if not isinstance(client, httpx.AsyncClient):
         return True
     transport = getattr(client, "_transport", None)
-    if isinstance(transport, httpx.MockTransport):
-        return True
+    if not isinstance(transport, httpx.MockTransport):
+        return False
     mounts = getattr(client, "_mounts", None)
     if isinstance(mounts, dict) and mounts:
         non_null = [t for t in mounts.values() if t is not None]
-        if non_null and all(isinstance(t, httpx.MockTransport) for t in non_null):
-            return True
-    return False
+        if not all(isinstance(t, httpx.MockTransport) for t in non_null):
+            return False
+    return True
 
 
 def _has_public_ip_pinning(client: httpx.AsyncClient | None) -> bool:
@@ -299,29 +299,25 @@ async def _fetch_public_bytes(
         base_headers["Referer"] = referer
 
     timeout = httpx.Timeout(_MOMENT_SHARE_FETCH_TIMEOUT, connect=5.0)
-    async with httpx.AsyncClient(
-        timeout=timeout,
-        follow_redirects=False,
-        proxy=proxy or None,
-        trust_env=False,
-    ) as client:
+    client_cm = (
+        httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            proxy=proxy,
+            trust_env=False,
+        )
+        if via_proxy
+        else build_public_http_client(timeout=timeout, follow_redirects=False)
+    )
+    async with client_cm as client:
         for _ in range(_MOMENT_SHARE_MAX_REDIRECTS + 1):
-            req_url = cur_url
-            req_headers = dict(base_headers)
-            req_extensions: dict[str, Any] | None = None
-            if not via_proxy and pinned_ip:
-                req_url, host_hdr, orig_host = _pin_url_to_ip(cur_url, pinned_ip)
-                if host_hdr:
-                    req_headers["Host"] = host_hdr
-                if orig_host and urlsplit(cur_url).scheme.lower() == "https":
-                    req_extensions = {"sni_hostname": orig_host}
-            async with client.stream("GET", req_url, headers=req_headers, extensions=req_extensions) as resp:
+            async with client.stream("GET", cur_url, headers=dict(base_headers)) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = (resp.headers.get("location") or "").strip()
                     if not loc:
                         raise ValueError("网页重定向无效")
                     nxt = urljoin(cur_url, loc)
-                    cur_url, err, pinned_ip = await _resolve_public_url(nxt, via_proxy=via_proxy)
+                    cur_url, err, _pinned_ip = await _resolve_public_url(nxt, via_proxy=via_proxy)
                     if err:
                         raise ValueError(err)
                     continue

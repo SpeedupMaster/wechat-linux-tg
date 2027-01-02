@@ -615,7 +615,20 @@ class CommandRouter:
         await self.core.bot.send_file(chat_id, buf, **kwargs)
         return "screen_sent"
 
-    async def _cmd_vnc(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+    async def _cmd_vnc(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        if not is_private or chat_id < 0:
+            return await self._reply(
+                chat_id,
+                "🔒 为防止泄露一次性桌面鉴权凭证，请在<b>机器人私聊</b>中发送 <code>/vnc</code> 获取 noVNC 访问链接。",
+                topic_id=topic_id,
+            )
         port = self.core.config.novnc_port
         vnc_listen = f"127.0.0.1:{port}"
         novnc_token = ""

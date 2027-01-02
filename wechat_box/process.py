@@ -590,17 +590,23 @@ class Tun2SocksManager:
 
         # Prevent IPv6 direct egress from bypassing IPv4 tun0 when host Docker has IPv6 enabled.
         sysctl_cmds, fallback_v6_route, _ = build_tun_ipv6_guard_commands()
-        v6_disabled = True
-        for sc_cmd in sysctl_cmds:
-            with contextlib.suppress(OSError):
-                sc_proc = await asyncio.create_subprocess_exec(
-                    *sc_cmd,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                if await sc_proc.wait() != 0:
-                    v6_disabled = False
+        v6_disabled = False
+        if sysctl_cmds:
+            all_sc_ok = True
+            for sc_cmd in sysctl_cmds:
+                try:
+                    sc_proc = await asyncio.create_subprocess_exec(
+                        *sc_cmd,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    if await sc_proc.wait() != 0:
+                        all_sc_ok = False
+                        break
+                except OSError:
+                    all_sc_ok = False
                     break
+            v6_disabled = all_sc_ok
         if not v6_disabled:
             with contextlib.suppress(OSError):
                 r6_proc = await asyncio.create_subprocess_exec(
@@ -862,8 +868,7 @@ def query_visible_x11_windows_with_pids(
                 check=False,
             )
             title = t_res.stdout.strip()
-            if title:
-                titles.append(title)
+            titles.append(title)
         except Exception:
             return None
     return pids, tuple(titles)

@@ -383,9 +383,11 @@ def serialized_ui_op[T](
                     op_ok = True
                     return res
                 finally:
-                    if getattr(self, "_clipboard_pasted_at", None) is not None:
-                        await self._scrub_clipboard(confirmed=op_ok)
-                    self._active_op_started_at = None
+                    try:
+                        if getattr(self, "_clipboard_pasted_at", None) is not None:
+                            await self._scrub_clipboard(confirmed=op_ok)
+                    finally:
+                        self._active_op_started_at = None
             finally:
                 if locked:
                     self._lock.release()
@@ -1208,7 +1210,7 @@ class UIQueue:
                 if not clicked:
                     await self._x11.key_press("Return")
             elif raw_token != display_name:
-                for _ in range(len(display_name)):
+                for _ in range(self._count_backspace_graphemes(display_name)):
                     await self._x11.key_press("BackSpace")
                 await self._set_clipboard_text(f"{raw_token} ")
                 await self._x11.hotkey("ctrl", "v")
@@ -1248,10 +1250,50 @@ class UIQueue:
         elif raw_token == display_name:
             await self._x11.type_text(" ")
         else:
-            for _ in range(len(display_name)):
+            for _ in range(self._count_backspace_graphemes(display_name)):
                 await self._x11.key_press("BackSpace")
             await self._set_clipboard_text(f"{raw_token} ")
             await self._x11.hotkey("ctrl", "v")
+
+    @staticmethod
+    def _count_backspace_graphemes(text: str) -> int:
+        """Count extended grapheme clusters deleted per Qt QTextCursor BackSpace press."""
+        import unicodedata
+
+        if not text:
+            return 0
+        clusters = 0
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            clusters += 1
+            i += 1
+            if ch == "\r" and i < n and text[i] == "\n":
+                i += 1
+                continue
+            if 0x1F1E6 <= ord(ch) <= 0x1F1FF and i < n and 0x1F1E6 <= ord(text[i]) <= 0x1F1FF:
+                i += 1
+            while i < n:
+                nxt = text[i]
+                cp = ord(nxt)
+                cat = unicodedata.category(nxt)
+                if (
+                    cat in {"Mn", "Mc", "Me"}
+                    or 0xFE00 <= cp <= 0xFE0F
+                    or 0xE0100 <= cp <= 0xE01EF
+                    or 0x1F3FB <= cp <= 0x1F3FF
+                    or cp == 0x200C
+                ):
+                    i += 1
+                    continue
+                if cp == 0x200D:
+                    i += 1
+                    if i < n:
+                        i += 1
+                    continue
+                break
+        return clusters
 
     async def _type_group_mentions(self, mentions: Sequence[dict[str, str]]) -> None:
         """Select each group mention from WeChat's '@' popup without losing characters on fallback."""
@@ -2494,16 +2536,7 @@ class UIQueue:
         caption: str = "",
     ) -> dict[str, Any]:
         _ = enqueued_at
-        try:
-            return await asyncio.wait_for(
-                self._do_send_media(thread_id, norm_kind, path, caption=caption),
-                timeout=self._send_timeout_s,
-            )
-        except TimeoutError:
-            raise UIQueueError(
-                "ui_timeout",
-                f"send_media timed out after {self._send_timeout_s:.1f}s on {thread_id}",
-            ) from None
+        return await self._do_send_media(thread_id, norm_kind, path, caption=caption)
 
     async def _do_send_media(
         self,
@@ -2513,41 +2546,48 @@ class UIQueue:
         *,
         caption: str = "",
     ) -> dict[str, Any]:
-        target = self._watcher.resolve_contact_target(thread_id)
-        if target is None:
-            raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
-
-        before_local_id = int(self._watcher.get_max_local_id(thread_id))
-        root = await self._ensure_active_chat(target, include_messages=False)
-        await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
-
-        png_bytes: bytes | None = None
-        if norm_kind == "sticker" and not await asyncio.to_thread(_is_gif_file, path):
-            png_bytes = await asyncio.to_thread(_is_static_image_to_png, path)
-
         confirmed: dict[str, Any] | None = None
         try:
-            if png_bytes is not None:
-                await self._set_clipboard_png(png_bytes)
-            else:
-                await self._set_clipboard_files([path.resolve()])
+            async with asyncio.timeout(self._send_timeout_s):
+                target = self._watcher.resolve_contact_target(thread_id)
+                if target is None:
+                    raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {thread_id}")
 
-            await self._x11.hotkey("ctrl", "v")
-            await self._trigger_send_key(root)
+                before_local_id = int(self._watcher.get_max_local_id(thread_id))
+                root = await self._ensure_active_chat(target, include_messages=False)
+                await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
 
-            confirmed = await self._watcher.wait_for_outbound_message(
-                thread_id,
-                before_local_id,
-                timeout=self._db_confirm_timeout,
-            )
-            if confirmed is None:
-                raise UIQueueError(
-                    "db_confirm_timeout",
-                    f"Timed out waiting for outbound media DB confirmation on {thread_id}",
-                )
-        finally:
-            if self._clipboard_pasted_at is not None:
-                await self._scrub_clipboard(confirmed=confirmed is not None)
+                png_bytes: bytes | None = None
+                if norm_kind == "sticker" and not await asyncio.to_thread(_is_gif_file, path):
+                    png_bytes = await asyncio.to_thread(_is_static_image_to_png, path)
+
+                try:
+                    if png_bytes is not None:
+                        await self._set_clipboard_png(png_bytes)
+                    else:
+                        await self._set_clipboard_files([path.resolve()])
+
+                    await self._x11.hotkey("ctrl", "v")
+                    await self._trigger_send_key(root)
+
+                    confirmed = await self._watcher.wait_for_outbound_message(
+                        thread_id,
+                        before_local_id,
+                        timeout=self._db_confirm_timeout,
+                    )
+                    if confirmed is None:
+                        raise UIQueueError(
+                            "db_confirm_timeout",
+                            f"Timed out waiting for outbound media DB confirmation on {thread_id}",
+                        )
+                finally:
+                    if self._clipboard_pasted_at is not None:
+                        await self._scrub_clipboard(confirmed=confirmed is not None)
+        except TimeoutError:
+            raise UIQueueError(
+                "ui_timeout",
+                f"send_media timed out after {self._send_timeout_s:.1f}s on {thread_id}",
+            ) from None
 
         local_id = int(confirmed["local_id"])
         svr_id = str(confirmed["svr_id"])
@@ -2561,29 +2601,30 @@ class UIQueue:
             after_media_local_id = max(before_local_id, local_id)
             is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
             try:
-                fresh_root = await self._require_workspace_root(
-                    include_messages=False,
-                    include_chats_list=bool(target.get("is_temporary_title")),
-                )
-                await self._focus_chat_input(
-                    fresh_root,
-                    expected_titles=target.get("expected_titles"),
-                    target=target,
-                )
-                cap_hit = await self._paste_and_send_text_in_active_chat(
-                    fresh_root,
-                    thread_id=thread_id,
-                    is_group=is_group,
-                    before_local_id=after_media_local_id,
-                    text=caption_clean,
-                )
-                if cap_hit is not None:
-                    c_lid = int(cap_hit["local_id"])
-                    c_sid = str(cap_hit["svr_id"])
-                    c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
-                    caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
-                    caption_status = "confirmed"
-            except UIQueueError:
+                async with asyncio.timeout(self._send_timeout_s):
+                    fresh_root = await self._require_workspace_root(
+                        include_messages=False,
+                        include_chats_list=bool(target.get("is_temporary_title")),
+                    )
+                    await self._focus_chat_input(
+                        fresh_root,
+                        expected_titles=target.get("expected_titles"),
+                        target=target,
+                    )
+                    cap_hit = await self._paste_and_send_text_in_active_chat(
+                        fresh_root,
+                        thread_id=thread_id,
+                        is_group=is_group,
+                        before_local_id=after_media_local_id,
+                        text=caption_clean,
+                    )
+                    if cap_hit is not None:
+                        c_lid = int(cap_hit["local_id"])
+                        c_sid = str(cap_hit["svr_id"])
+                        c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
+                        caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
+                        caption_status = "confirmed"
+            except (UIQueueError, TimeoutError):
                 logger.warning(
                     "Outbound media succeeded on %s (local_id=%d), but caption focus/send failed",
                     thread_id,

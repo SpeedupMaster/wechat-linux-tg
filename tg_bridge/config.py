@@ -176,8 +176,26 @@ def load_config(
                     resolved_toml = sys_cand
                     break
     if resolved_toml and resolved_toml.is_file():
-        with resolved_toml.open("rb") as fh:
-            toml_data = tomllib.load(fh)
+        try:
+            with resolved_toml.open("rb") as fh:
+                toml_data = tomllib.load(fh)
+        except PermissionError as exc:
+            has_env_creds = bool(
+                merged_env.get("TG_API_ID") and merged_env.get("TG_API_HASH") and merged_env.get("TG_BOT_TOKEN")
+            )
+            if not has_env_creds:
+                raise PermissionError(
+                    f"Cannot read {resolved_toml} after privilege drop ({exc}). "
+                    "Fix host permissions with: chgrp 10001 config.toml && chmod 640 config.toml"
+                ) from exc
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Config file %s is not readable by current user (%s); falling back to environment variables. "
+                "Run `chgrp 10001 config.toml && chmod 640 config.toml` on the host to enable TOML settings.",
+                resolved_toml,
+                exc,
+            )
     tg_sec = toml_data.get("telegram", {}) if isinstance(toml_data.get("telegram"), dict) else {}
     br_sec = toml_data.get("bridge", {}) if isinstance(toml_data.get("bridge"), dict) else {}
     wx_sec = toml_data.get("wechatd", {}) if isinstance(toml_data.get("wechatd"), dict) else {}

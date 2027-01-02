@@ -2149,20 +2149,75 @@ def read_selected_session_title(root: AtspiNode) -> str | None:
     return selected_titles[0] if len(selected_titles) == 1 else None
 
 
+_NON_MENTION_MENU_ITEMS: frozenset[str] = frozenset(
+    {
+        "引用",
+        "复制",
+        "撤回",
+        "删除",
+        "转发",
+        "收藏",
+        "多选",
+        "打开",
+        "另存为",
+        "quote",
+        "copy",
+        "recall",
+        "delete",
+        "forward",
+        "favorite",
+        "favorites",
+        "select",
+        "file",
+        "edit",
+        "view",
+        "help",
+        "文件",
+        "编辑",
+        "视图",
+        "帮助",
+    }
+)
+
+
+def _is_mention_popup_container(node: AtspiNode) -> bool:
+    if not node.is_visible:
+        return False
+    name_l = node.name.lower()
+    has_mention_keyword = any(
+        k in name_l for k in ("@", "mention", "提醒", "at_popup", "at-popup", "选择提醒")
+    )
+    if node.role in {"list", "panel", "table"}:
+        if not has_mention_keyword:
+            return False
+        return any(
+            child.is_visible and child.role in _CLICKABLE_ITEM_ROLES and child.display_text
+            for child in node.iter_descendants(include_self=False)
+        )
+    if node.role not in {"popup menu", "menu", "window"}:
+        return False
+    if node.role == "window" and node.bounds is not None:
+        _x, _y, bw, bh = node.bounds
+        if bw >= 700 and bh >= 500:
+            return False
+    clickable_labels = [
+        child.display_text.strip()
+        for child in node.iter_descendants(include_self=False)
+        if child.is_visible and child.role in _CLICKABLE_ITEM_ROLES and child.display_text.strip()
+    ]
+    if not clickable_labels:
+        return False
+    if has_mention_keyword:
+        return True
+    if all(lbl.splitlines()[0].strip().lower() in _NON_MENTION_MENU_ITEMS for lbl in clickable_labels):
+        return False
+    return True
+
+
 def _has_open_mention_popup(root: AtspiNode | None) -> bool:
     if root is None:
         return False
-    for node in root.iter_descendants():
-        if not node.is_visible:
-            continue
-        name_l = node.name.lower()
-        if node.role in {"popup menu", "menu"}:
-            return True
-        if node.role in {"list", "panel", "table"} and any(
-            k in name_l for k in ("@", "mention", "提醒", "at_popup", "at-popup", "选择")
-        ):
-            return True
-    return False
+    return any(_is_mention_popup_container(node) for node in root.iter_descendants())
 
 
 _MENTION_ALL_POPUP_LABELS: frozenset[str] = frozenset(
@@ -2184,12 +2239,7 @@ def find_mention_popup_candidates(root: AtspiNode, display_name: str) -> AtspiNo
     for node in root.iter_descendants():
         if not node.is_visible:
             continue
-        name_l = node.name.lower()
-        is_mention_popup = node.role in {"popup menu", "menu", "window"} or (
-            node.role in {"list", "panel", "table"}
-            and any(k in name_l for k in ("@", "mention", "提醒", "at_popup", "at-popup", "选择"))
-        )
-        if is_mention_popup:
+        if _is_mention_popup_container(node):
             for child in node.iter_descendants(include_self=False):
                 if child.is_visible and child.role in _CLICKABLE_ITEM_ROLES and child.display_text:
                     popup_items.append(child)

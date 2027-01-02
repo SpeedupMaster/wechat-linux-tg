@@ -243,10 +243,10 @@ class WeChatdClient:
             json_body = {"allow_qr": allow_qr}
             if force_qr:
                 json_body["force_qr"] = True
-        return await self._request_json("POST", "/v1/auth/login", json_body=json_body, timeout=60.0)
+        return await self._request_json("POST", "/v1/auth/login", json_body=json_body, timeout=195.0)
 
     async def auth_screen(self) -> bytes:
-        resp = await self._client.get("/v1/auth/screen", headers=self._auth_headers())
+        resp = await self._client.get("/v1/auth/screen", headers=self._auth_headers(), timeout=195.0)
         if resp.status_code >= 400:
             self._raise_for_payload(resp)
         return resp.content
@@ -436,7 +436,7 @@ class WeChatdClient:
             "svr_id": svr_id,
             "timeout": float(timeout),
         }
-        http_timeout = max(45.0, float(timeout) + 15.0)
+        http_timeout = max(195.0, float(timeout) + 165.0)
         return await self._request_json("POST", f"/v1/media/{encoded}/fetch", json_body=body, timeout=http_timeout)
 
     async def iter_media(

@@ -196,7 +196,7 @@ class VoipManager:
                 if vis is not None:
                     _pids, titles = vis
                     if len(titles) == 0 or (
-                        len(titles) == 1 and (titles[0] or "").strip().lower() in {"微信", "wechat"}
+                        len(titles) == 1 and (titles[0] or "").strip().lower() in {"微信", "wechat", "weixin"}
                     ):
                         self._last_single_main_window = True
                         return
