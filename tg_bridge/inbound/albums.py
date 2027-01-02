@@ -341,6 +341,7 @@ class InboundAlbumMixin:
                                 fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
                                 target_chat, new_topic = await self._recreate_deleted_topic(
                                     thread_id,
+                                    failed_binding=(target_chat, buf.tg_topic),
                                     is_group=is_group,
                                     is_official_account=is_oa,
                                     fallback_name=fallback_name,
@@ -393,6 +394,7 @@ class InboundAlbumMixin:
                                 fallback_name = str(first.get("sender_name") or "") if not is_group else thread_id
                                 target_chat, new_topic = await self._recreate_deleted_topic(
                                     thread_id,
+                                    failed_binding=(target_chat, buf.tg_topic),
                                     is_group=is_group,
                                     is_official_account=is_oa,
                                     fallback_name=fallback_name,

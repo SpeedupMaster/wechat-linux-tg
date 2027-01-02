@@ -335,6 +335,7 @@ class CommandRouter(ForumCommandsMixin):
         sender_id: int | None,
         chat_id: int,
         msg_id: int,
+        ack_fn: Any = None,
     ) -> dict[str, Any]:
         """Handle interactive inline button clicks (`wxui:<token>`)."""
         raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
@@ -348,6 +349,7 @@ class CommandRouter(ForumCommandsMixin):
                 sender_id=sender_id,
                 chat_id=chat_id,
                 msg_id=msg_id,
+                ack_fn=ack_fn,
             )
 
         if sender_id is None or not self._is_owner(int(sender_id)):
@@ -1320,10 +1322,11 @@ class CommandRouter(ForumCommandsMixin):
         lock = self.core._acquire_route_lock(wxid)
         try:
             async with lock:
+                oa_active = store.oa_forum_chat if self.core.config.oa_forum_enabled else None
                 is_forum_topic = topic_id > 0 or chat_id in (
                     store.forum_chat,
                     store.main_forum_chat,
-                    store.oa_forum_chat,
+                    oa_active,
                 )
                 stored_title = title
                 try:

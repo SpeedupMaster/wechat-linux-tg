@@ -42,6 +42,14 @@ class _FakeForumBot:
     async def get_me(self) -> Any:
         return SimpleNamespace(id=999000, username="wx_bridge_test_bot")
 
+    async def __call__(self, req: Any) -> Any:
+        title = getattr(req, "title", None)
+        topic_id = getattr(req, "topic_id", 0)
+        peer = getattr(req, "peer", None) or getattr(req, "channel", 0)
+        if isinstance(title, str):
+            self.edited_titles.append((int(peer), int(topic_id or 0), title))
+        return SimpleNamespace()
+
 
 def _base_env() -> dict[str, str]:
     return {
@@ -684,5 +692,256 @@ async def test_linkmany_in_custom_supergroup_floodwait_retry_and_fail_closed_aut
         assert res_partial["status"] == "linkmany_partial"
         assert res_partial["moved"] == 1
         assert "45" in bot.edited_messages[-1]["text"]
+    finally:
+        store.close()
+
+
+
+def test_review1_cross_slot_oa_collisions_and_store_seeding_collision(tmp_path: Path) -> None:
+    # 1. oa_forum_chat colliding with forum_chat or main_forum_chat in config.toml must raise ValueError
+    for dup_pair in (
+        "forum_chat = -100111\noa_forum_chat = -100111\n",
+        "main_forum_chat = -100222\noa_forum_chat = -100222\n",
+    ):
+        p = tmp_path / "dup.toml"
+        p.write_text(f"[bridge]\n{dup_pair}", encoding="utf-8")
+        with pytest.raises(ValueError, match="forum_chat|oa_forum_chat"):
+            load_config(toml_path=p, dotenv_path=None, env=_base_env())
+
+    # 2. Existing Store.kv has forum_chat = -100100; adding main_forum_chat = -100100 in config must NOT collide
+    db_p = tmp_path / "collide.db"
+    s1 = Store(db_p)
+    s1.forum_chat = -100100
+    s1.close()
+
+    s2 = Store(db_p)
+    try:
+        cfg = BridgeConfig(
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_bot_token="1:A",
+            data_dir=tmp_path,
+            main_forum_chat=-100100,
+            oa_forum_chat=-100300,
+        )
+        _core = BridgeCore(cfg, s2, wechat=SimpleNamespace(), bot=_FakeForumBot())  # type: ignore[arg-type]
+        assert s2.forum_chat == -100100
+        assert s2.main_forum_chat is None
+        assert s2.oa_forum_chat == -100300
+
+        # Also verify `/oaforum off` persists across restart
+        s2.disable_forum_slot("oa_forum_chat")
+    finally:
+        s2.close()
+
+    s3 = Store(db_p)
+    try:
+        _core3 = BridgeCore(cfg, s3, wechat=SimpleNamespace(), bot=_FakeForumBot())  # type: ignore[arg-type]
+        assert s3.oa_forum_chat is None
+    finally:
+        s3.close()
+
+
+@pytest.mark.asyncio
+async def test_review2_3_5_6_linkmany_ack_partial_retention_standalone_notice_oa_tab_and_250_pool(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "lm_rev.db")
+    store.owner = 7001
+
+    class _FakeFlood(Exception):
+        def __init__(self, seconds: float) -> None:
+            super().__init__(f"FloodWait {seconds}s")
+            self.seconds = seconds
+
+    class _ControlledBot(_FakeForumBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_on_call: dict[int, Exception] = {}
+            self.call_idx = 0
+
+        async def create_forum_topic(self, forum_chat: int, *, title: str, icon_color: int) -> int:
+            self.call_idx += 1
+            exc = self.fail_on_call.pop(self.call_idx, None)
+            if exc is not None:
+                raise exc
+            return await super().create_forum_topic(forum_chat, title=title, icon_color=icon_color)
+
+    bot = _ControlledBot()
+    # 240 contacts + 1 Archive item beyond 200 alphabetical items + 1 OA + 1 standalone group
+    big_contacts: list[dict[str, Any]] = [
+        {"wxid": f"wxid_c_{i:03d}", "remark": f"联系人{i:03d}"} for i in range(240)
+    ] + [
+        {"wxid": "wxid_zz_archive", "remark": "末尾归档好友"},
+        {"wxid": "wxid_standalone", "remark": "原独立群好友"},
+        {"wxid": "gh_corp_alert", "nickname": "生产告警服务号", "is_official_account": True},
+    ]
+
+    class _FakeWechat:
+        async def contacts(self) -> list[dict[str, Any]]:
+            return big_contacts
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        bridge_mode="topics",
+        data_dir=tmp_path,
+        forum_chat=-100100,
+        main_forum_chat=-100200,
+        oa_forum_chat=-100300,
+    )
+    core = BridgeCore(cfg, store, wechat=_FakeWechat(), bot=bot)  # type: ignore[arg-type]
+    store.set_mode("topics")
+    core.commands._linkmany_step_delay_sec = 0.0
+
+    try:
+        store.link_topic("wxid_zz_archive", -100100, 88, "末尾归档好友")
+        store.link_topic_group("wxid_standalone", -500999, "原独立群好友")
+
+        await core.commands.handle_command(text="/linkmany", chat_id=7001, sender_id=7001, is_private=True)
+        panel = bot.sent_messages[-1]
+        pid = int(panel["id"])
+        btns = _extract_inline_buttons(panel)
+
+        # 1. `[📰公号]` (`:f:oa`) tab exists and reveals `gh_corp_alert`, while >200 contacts are not truncated!
+        oa_tab_cb = next(cb for _lbl, cb in btns if b":f:oa" in cb)
+        await core.commands.handle_ui_callback(oa_tab_cb, sender_id=7001, chat_id=7001, msg_id=pid)
+        oa_btns = _extract_inline_buttons(bot.edited_messages[-1])
+        oa_item_cb = next(cb for lbl, cb in oa_btns if "生产告警服务号" in lbl)
+        await core.commands.handle_ui_callback(oa_item_cb, sender_id=7001, chat_id=7001, msg_id=pid)
+
+        # 2. Switch to `archive` tab: `末尾归档好友` (beyond 240 items!) is still present and selectable!
+        arc_tab_cb = next(cb for _lbl, cb in oa_btns if b":f:archive" in cb)
+        await core.commands.handle_ui_callback(arc_tab_cb, sender_id=7001, chat_id=7001, msg_id=pid)
+        arc_btns = _extract_inline_buttons(bot.edited_messages[-1])
+        arc_item_cb = next(cb for lbl, cb in arc_btns if "末尾归档好友" in lbl)
+        await core.commands.handle_ui_callback(arc_item_cb, sender_id=7001, chat_id=7001, msg_id=pid)
+
+        # 3. Also select `原独立群好友` via `all` tab Page 1 (bucket 2 after Archive & unbound? Or find via pool)
+        sid = oa_tab_cb.decode("utf-8").split(":")[2]
+        sess = core.commands._ensure_linkmany_state().get(sid)
+        assert sess is not None
+        assert len(sess["pool"]) >= 243
+        sess["selected"].add("wxid_standalone")
+
+        # 4. Commit with immediate ack_fn + partial FloodWait (40s > 30s) on the 2nd item:
+        #    - ack_fn MUST fire BEFORE create_forum_topic finishes
+        #    - session MUST remain in cache with `busy is False` and remaining 2 items still in `selected`!
+        acked: list[str] = []
+
+        async def _ack(toast: str, alert: bool = False) -> None:
+            _ = alert
+            # At ack time, no topic should have been created yet!
+            assert bot.call_idx == 0
+            acked.append(toast)
+
+        bot.fail_on_call[2] = _FakeFlood(40.0)
+        commit_cb = f"wxui:lm:{sid}:ok".encode()
+        res1 = await core.commands.handle_ui_callback(
+            commit_cb,
+            sender_id=7001,
+            chat_id=7001,
+            msg_id=pid,
+            ack_fn=_ack,
+        )
+        assert len(acked) == 1
+        assert res1["status"] == "linkmany_partial"
+        assert res1["moved"] == 1
+        still_sess = core.commands._ensure_linkmany_state().get(sid)
+        assert still_sess is not None
+        assert still_sess["busy"] is False
+        assert len(still_sess["selected"]) == 2
+
+        # 5. Retry commit on the SAME `sid` -> completes the remaining 2 items, and notifies standalone group (-500999)!
+        res2 = await core.commands.handle_ui_callback(
+            commit_cb,
+            sender_id=7001,
+            chat_id=7001,
+            msg_id=pid,
+        )
+        assert res2["status"] == "linkmany_done"
+        assert res2["moved"] == 2
+        assert any(m["chat_id"] == -500999 for m in bot.sent_messages)
+        assert (-500999, 0) not in bot.closed_topics
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review4_7_8_concurrent_deleted_topic_dedup_oa_disabled_and_main_sync_read_outbound(
+    tmp_path: Path,
+) -> None:
+    import asyncio as _aio
+
+    store = Store(tmp_path / "race.db")
+    store.owner = 7001
+    read_peers: list[tuple[int, int]] = []
+
+    class _FakeUser:
+        async def __call__(self, req: Any) -> Any:
+            peer = getattr(req, "peer", None)
+            top_id = getattr(req, "msg_id", None) or getattr(req, "top_msg_id", None)
+            if peer is not None and top_id is not None:
+                read_peers.append((int(peer), int(top_id)))
+            return SimpleNamespace()
+
+    class _SlowTopicBot(_FakeForumBot):
+        async def create_forum_topic(self, forum_chat: int, *, title: str, icon_color: int) -> int:
+            await _aio.sleep(0.03)
+            return await super().create_forum_topic(forum_chat, title=title, icon_color=icon_color)
+
+    slow_bot = _SlowTopicBot()
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        bridge_mode="topics",
+        data_dir=tmp_path,
+        forum_chat=-100100,
+        main_forum_chat=-100200,
+        oa_forum_chat=-100300,
+        oa_forum_enabled=False,
+    )
+    core = BridgeCore(
+        cfg,
+        store,
+        wechat=SimpleNamespace(contacts=lambda: _aio.sleep(0, result=[{"wxid": "wxid_vip", "remark": "新备注VIP"}])),  # type: ignore[arg-type]
+        bot=slow_bot,
+        user=_FakeUser(),
+        user_authorized=True,
+    )
+    store.set_mode("topics")
+
+    try:
+        # 1. Concurrent `_recreate_deleted_topic` for the same `failed_binding=(-100200, 55)` creates ONLY ONE topic!
+        store.link_topic("wxid_vip", -100200, 55, "旧名VIP")
+        r1, r2 = await _aio.gather(
+            core._recreate_deleted_topic("wxid_vip", failed_binding=(-100200, 55), fallback_name="VIP"),
+            core._recreate_deleted_topic("wxid_vip", failed_binding=(-100200, 55), fallback_name="VIP"),
+        )
+        assert r1 == r2
+        assert r1[0] == -100200 and r1[1] != 55
+        assert len(slow_bot.created_topics) == 1
+
+        # 2. Because `oa_forum_enabled=False`, a legacy topic in disabled `-100300` drains to Archive (`-100100`) on deletion!
+        store.link_topic("gh_legacy", -100300, 77, "旧号")
+        oa_rec = await core._recreate_deleted_topic(
+            "gh_legacy",
+            failed_binding=(-100300, 77),
+            is_official_account=True,
+            fallback_name="旧号",
+        )
+        assert oa_rec[0] == -100100
+
+        # 3. Outbound lookup (`resolve_thread_for_tg`), read-sync (`_handle_session_read`), and `sync_bindings` work on Main!
+        vip_tid = r1[1]
+        assert core.resolve_thread_for_tg(-100200, vip_tid) == "wxid_vip"
+        await core._handle_session_read({"thread_id": "wxid_vip"})
+        assert (-100200, vip_tid) in read_peers
+
+        stats = await core.sync_bindings()
+        assert stats["errors"] == 0
+        assert store.topic_title("wxid_vip") == "新备注VIP"
     finally:
         store.close()

@@ -839,6 +839,7 @@ class BridgeCore(
                 log.info("Forum topic %s:%s deleted; recreating topic for %s", tg_chat, tg_topic, thread_id)
                 tg_chat, tg_topic = await self._recreate_deleted_topic(
                     thread_id,
+                    failed_binding=(tg_chat, tg_topic),
                     is_group=is_group,
                     is_official_account=is_oa,
                     fallback_name=fallback_name,

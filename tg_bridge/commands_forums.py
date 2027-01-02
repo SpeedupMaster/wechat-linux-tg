@@ -52,11 +52,12 @@ class ForumCommandsMixin:
 
     def _topic_tier_badge(self, tg_chat: int, tg_topic: int) -> str:
         store = self.core.store
+        oa_active = store.oa_forum_chat if self.core.config.oa_forum_enabled else None
         if tg_topic <= 0:
             return "独立群"
         if store.main_forum_chat and tg_chat == store.main_forum_chat:
             return "⭐主群话题"
-        if store.oa_forum_chat and tg_chat == store.oa_forum_chat:
+        if oa_active and tg_chat == oa_active:
             return "📰公众号话题"
         if store.main_forum_chat and store.forum_chat and tg_chat == store.forum_chat:
             return "📥归档话题"
@@ -72,9 +73,10 @@ class ForumCommandsMixin:
         if d_top <= 0:
             return " · 📦独立群"
         store = self.core.store
+        oa_active = store.oa_forum_chat if self.core.config.oa_forum_enabled else None
         if store.main_forum_chat and d_chat == store.main_forum_chat:
             return " · ⭐主群"
-        if store.oa_forum_chat and d_chat == store.oa_forum_chat:
+        if oa_active and d_chat == oa_active:
             return " · 📰公众号"
         if store.forum_chat and d_chat == store.forum_chat:
             return " · 📥归档" if store.main_forum_chat else " · 话题"
@@ -432,7 +434,8 @@ class ForumCommandsMixin:
                 "ℹ️ 尚未配置目标话题超级群，请先在主话题超级群发送 <code>/mainforum</code>（或在默认超级群发送 <code>/forum</code>）。",
             )
 
-        known_forums = {c for c in (store.main_forum_chat, store.forum_chat, store.oa_forum_chat) if c is not None}
+        oa_active = store.oa_forum_chat if self.core.config.oa_forum_enabled else None
+        known_forums = {c for c in (store.main_forum_chat, store.forum_chat, oa_active) if c is not None}
         if not is_forum and chat_id not in known_forums:
             return (
                 None,
@@ -443,7 +446,7 @@ class ForumCommandsMixin:
             return chat_id, "Main 主话题群", None
         if store.forum_chat and chat_id == store.forum_chat:
             return chat_id, "Archive 话题群", None
-        if store.oa_forum_chat and chat_id == store.oa_forum_chat:
+        if oa_active and chat_id == oa_active:
             return chat_id, "公众号话题群", None
         return chat_id, f"本话题超级群 ({chat_id})", None
 
@@ -467,7 +470,7 @@ class ForumCommandsMixin:
 
         all_items = list(by_wxid.values())
         if query:
-            return search_contacts_ranked(all_items, query, limit=200)
+            return search_contacts_ranked(all_items, query, limit=500)
 
         arc_chat = store.forum_chat
 
@@ -477,10 +480,10 @@ class ForumCommandsMixin:
             dest = self._existing_destination(w)  # type: ignore[attr-defined]
             if dest is not None and dest[0] == target_chat and dest[1] > 0:
                 bucket = 3
-            elif is_oa:
-                bucket = 4
             elif arc_chat and dest is not None and dest[0] == arc_chat and dest[1] > 0 and arc_chat != target_chat:
                 bucket = 0
+            elif is_oa:
+                bucket = 4
             elif dest is None:
                 bucket = 1
             else:
@@ -488,7 +491,7 @@ class ForumCommandsMixin:
             disp = str(item.get("remark") or item.get("nickname") or w)
             return bucket, disp
 
-        return sorted(all_items, key=_sort_key)[:200]
+        return sorted(all_items, key=_sort_key)
 
     def _filter_linkmany_indices(self, session: dict[str, Any]) -> list[int]:
         pool: list[dict[str, Any]] = session["pool"]
@@ -507,6 +510,9 @@ class ForumCommandsMixin:
                     indices.append(idx)
             elif tab == "group":
                 if is_group:
+                    indices.append(idx)
+            elif tab == "oa":
+                if is_oa:
                     indices.append(idx)
             elif tab == "archive":
                 dest = self._existing_destination(w)  # type: ignore[attr-defined]
@@ -551,6 +557,7 @@ class ForumCommandsMixin:
             ("direct", "👤好友"),
             ("group", "👥群聊"),
             ("archive", "📥归档"),
+            ("oa", "📰公号"),
         )
         tab_row = [
             Button.inline(f"•{lbl}•" if tab == key else lbl, f"{pfx}f:{key}")
@@ -650,6 +657,7 @@ class ForumCommandsMixin:
         sender_id: int | None,
         chat_id: int,
         msg_id: int,
+        ack_fn: Any = None,
     ) -> dict[str, Any]:
         if not is_strict_owner(self.core.store.owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 无权操作此面板", "alert": True}
@@ -677,7 +685,7 @@ class ForumCommandsMixin:
             await self._edit_or_send(chat_id, msg_id, "已取消批量绑定。")  # type: ignore[attr-defined]
             return {"status": "cancelled", "toast": "已取消"}
 
-        if op == "f" and arg in ("all", "direct", "group", "archive"):
+        if op == "f" and arg in ("all", "direct", "group", "archive", "oa"):
             session["tab"] = arg
             session["page"] = 0
             cache[sid] = session
@@ -747,7 +755,13 @@ class ForumCommandsMixin:
         if op == "ok":
             if not selected:
                 return {"status": "empty", "toast": "ℹ️ 请先点击列表勾选至少 1 个会话", "alert": True}
-            return await self._execute_linkmany_commit(sid, session, chat_id=chat_id, msg_id=msg_id)
+            return await self._execute_linkmany_commit(
+                sid,
+                session,
+                chat_id=chat_id,
+                msg_id=msg_id,
+                ack_fn=ack_fn,
+            )
 
         return {"status": "ignored", "toast": ""}
 
@@ -758,7 +772,10 @@ class ForumCommandsMixin:
         *,
         chat_id: int,
         msg_id: int,
+        ack_fn: Any = None,
     ) -> dict[str, Any]:
+        from .commands import UI_CALLBACK_PREFIX
+
         cache = self._ensure_linkmany_state()
         session["busy"] = True
         cache[sid] = session
@@ -769,94 +786,120 @@ class ForumCommandsMixin:
         selected: set[str] = session["selected"]
         ordered_items = [item for item in pool if str(item.get("wxid") or "") in selected]
         step_delay = max(0.0, float(getattr(self, "_linkmany_step_delay_sec", 0.35)))
-
-        await self._edit_or_send(  # type: ignore[attr-defined]
-            chat_id,
-            msg_id,
-            f"⏳ <b>正在批量创建并绑定 {len(ordered_items)} 个话题至 {escape_html(target_label)}</b>，请稍候...",
-            buttons=None,
-        )
+        flood_margin = 1.0 if step_delay > 0 else 0.01
 
         moved = 0
         skipped = 0
+        completed_wxids: set[str] = set()
         moved_links: list[str] = []
         errors: list[str] = []
         aborted_flood_sec: float | None = None
 
-        for idx, item in enumerate(ordered_items):
-            wxid = str(item.get("wxid") or "")
-            is_group = bool(item.get("is_group")) or wxid.endswith(("@chatroom", "@im.chatroom"))
-            is_oa = bool(item.get("is_official_account")) or wxid.startswith("gh_")
-            fallback_name = str(item.get("remark") or item.get("nickname") or wxid)
+        try:
+            if callable(ack_fn):
+                with contextlib.suppress(Exception):
+                    await ack_fn(f"⏳ 开始批量创建 {len(ordered_items)} 个话题...", False)
 
-            res: dict[str, Any] | None = None
-            for attempt in range(2):
-                try:
-                    res = await self.core.move_thread_to_forum_topic(
-                        wxid,
-                        target_forum=target_chat,
-                        is_group=is_group,
-                        is_official_account=is_oa,
-                        fallback_name=fallback_name,
-                    )
-                    break
-                except Exception as exc:
-                    fw_sec = _extract_flood_wait_seconds(exc)
-                    if fw_sec is not None:
-                        if attempt == 0 and fw_sec <= LINKMANY_FLOOD_RETRY_MAX_SEC:
-                            await asyncio.sleep(fw_sec)
-                            continue
-                        aborted_flood_sec = fw_sec
+            await self._edit_or_send(  # type: ignore[attr-defined]
+                chat_id,
+                msg_id,
+                f"⏳ <b>正在批量创建并绑定 {len(ordered_items)} 个话题至 {escape_html(target_label)}</b>，请稍候...",
+                buttons=None,
+            )
+
+            for idx, item in enumerate(ordered_items):
+                wxid = str(item.get("wxid") or "")
+                is_group = bool(item.get("is_group")) or wxid.endswith(("@chatroom", "@im.chatroom"))
+                is_oa = bool(item.get("is_official_account")) or wxid.startswith("gh_")
+                fallback_name = str(item.get("remark") or item.get("nickname") or wxid)
+
+                res: dict[str, Any] | None = None
+                for attempt in range(2):
+                    try:
+                        res = await self.core.move_thread_to_forum_topic(
+                            wxid,
+                            target_forum=target_chat,
+                            is_group=is_group,
+                            is_official_account=is_oa,
+                            fallback_name=fallback_name,
+                        )
                         break
-                    errors.append(f"{fallback_name}: {str(exc)[:60]}")
+                    except Exception as exc:
+                        fw_sec = _extract_flood_wait_seconds(exc)
+                        if fw_sec is not None:
+                            if attempt == 0 and fw_sec <= LINKMANY_FLOOD_RETRY_MAX_SEC:
+                                await asyncio.sleep(fw_sec + flood_margin)
+                                continue
+                            aborted_flood_sec = fw_sec
+                            break
+                        errors.append(f"{fallback_name}: {str(exc)[:60]}")
+                        break
+
+                if aborted_flood_sec is not None:
                     break
+                if res is None:
+                    continue
 
-            if aborted_flood_sec is not None:
-                break
-            if res is None:
-                continue
+                completed_wxids.add(wxid)
+                if res.get("status") == "already_in_forum":
+                    skipped += 1
+                    continue
 
-            if res.get("status") == "already_in_forum":
-                skipped += 1
-                continue
+                moved += 1
+                t_tid = int(res["tg_topic"])
+                title = str(res.get("title") or fallback_name)
+                jump = res.get("jump_url")
+                if len(moved_links) < 10:
+                    if jump:
+                        moved_links.append(f'• <a href="{jump}"><b>{escape_html(title)}</b></a>')
+                    else:
+                        moved_links.append(f"• <b>{escape_html(title)}</b> (<code>{target_chat}:{t_tid}</code>)")
 
-            moved += 1
-            t_tid = int(res["tg_topic"])
-            title = str(res.get("title") or fallback_name)
-            jump = res.get("jump_url")
-            if len(moved_links) < 10:
-                if jump:
-                    moved_links.append(f'• <a href="{jump}"><b>{escape_html(title)}</b></a>')
-                else:
-                    moved_links.append(f"• <b>{escape_html(title)}</b> (<code>{target_chat}:{t_tid}</code>)")
-
-            with contextlib.suppress(Exception):
-                await self._reply(  # type: ignore[attr-defined]
-                    target_chat,
-                    f"📌 <b>已批量迁入 {escape_html(target_label)}</b>\n"
-                    f"• 会话：<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)",
-                    topic_id=t_tid,
-                )
-
-            old_binding = res.get("old_binding")
-            if old_binding is not None:
-                old_chat, old_tid = int(old_binding[0]), int(old_binding[1])
-                if old_tid > 0 and old_chat != target_chat:
-                    btns = [[Button.url(f"↗️ 打开{target_label}话题", jump)]] if jump else None
-                    notice = (
-                        f"📦 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已迁入 "
-                        f"{escape_html(target_label)} <code>{target_chat}:{t_tid}</code>，本话题已自动关闭以保留历史记录。"
+                with contextlib.suppress(Exception):
+                    await self._reply(  # type: ignore[attr-defined]
+                        target_chat,
+                        f"📌 <b>已批量迁入 {escape_html(target_label)}</b>\n"
+                        f"• 会话：<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)",
+                        topic_id=t_tid,
                     )
-                    with contextlib.suppress(Exception):
-                        await self._reply(old_chat, notice, topic_id=old_tid, buttons=btns)  # type: ignore[attr-defined]
-                    await self.core._close_forum_topic(old_chat, old_tid)
 
-            if step_delay > 0 and idx + 1 < len(ordered_items):
-                await asyncio.sleep(step_delay)
+                old_binding = res.get("old_binding")
+                if old_binding is not None:
+                    old_chat, old_tid = int(old_binding[0]), int(old_binding[1])
+                    if (old_chat, old_tid) != (target_chat, t_tid):
+                        btns = [[Button.url(f"↗️ 打开{target_label}话题", jump)]] if jump else None
+                        close_clause = "，本话题已自动关闭以保留历史记录。" if old_tid > 0 else "，后续收发请前往新话题进行。"
+                        notice = (
+                            f"📦 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已迁入 "
+                            f"{escape_html(target_label)} <code>{target_chat}:{t_tid}</code>{close_clause}"
+                        )
+                        with contextlib.suppress(Exception):
+                            await self._reply(old_chat, notice, topic_id=old_tid, buttons=btns)  # type: ignore[attr-defined]
+                        if old_tid > 0:
+                            await self.core._close_forum_topic(old_chat, old_tid)
 
-        cache.pop(sid, None)
-        remaining = max(0, len(ordered_items) - moved - skipped - len(errors))
+                if step_delay > 0 and idx + 1 < len(ordered_items):
+                    await asyncio.sleep(step_delay)
+        finally:
+            session["busy"] = False
+
+        selected.difference_update(completed_wxids)
+        remaining = len(selected)
         is_partial = aborted_flood_sec is not None or bool(errors)
+        retry_buttons: list[list[Any]] | None = None
+        if is_partial and selected:
+            cache[sid] = session
+            pfx = f"{UI_CALLBACK_PREFIX}{LINKMANY_CALLBACK_SUBPREFIX}{sid}:"
+            retry_buttons = [
+                [
+                    Button.inline(f"🔄 继续重试剩余 ({remaining})", f"{pfx}ok"),
+                    Button.inline("🔙 返回面板", f"{pfx}p:{session.get('page', 0)}"),
+                ],
+                [Button.inline("✖️ 关闭", f"{pfx}x")],
+            ]
+        else:
+            cache.pop(sid, None)
+
         header_icon = "⚠️" if is_partial else "✅"
         summary_lines = [
             f"{header_icon} <b>批量绑定至 {escape_html(target_label)} {'部分完成' if is_partial else '完成'}</b>",
@@ -865,16 +908,24 @@ class ForumCommandsMixin:
         if skipped:
             summary_lines.append(f"• 原已在目标群跳过：<code>{skipped}</code> 个")
         if aborted_flood_sec is not None:
+            rem_names = [
+                escape_html(str(it.get("remark") or it.get("nickname") or it.get("wxid") or ""))
+                for it in ordered_items
+                if str(it.get("wxid") or "") in selected
+            ][:5]
+            rem_preview = f"（{'、'.join(rem_names)}{'…' if remaining > 5 else ''}）" if rem_names else ""
             summary_lines.append(
                 f"• 触发 Telegram 建话题限流（需等待 <code>{int(round(aborted_flood_sec))}s</code>），"
-                f"剩余 <code>{remaining}</code> 个未处理，请稍后再次执行 <code>/linkmany</code>。"
+                f"剩余 <code>{remaining}</code> 个已为你保留勾选{rem_preview}，稍后点击下方按钮即可继续。"
             )
         if errors:
-            summary_lines.append(f"• 失败：<code>{len(errors)}</code> 个（{escape_html(errors[0])}）")
+            shown_errs = "；".join(escape_html(e) for e in errors[:3])
+            more_tag = f" 等共 {len(errors)} 项" if len(errors) > 3 else ""
+            summary_lines.append(f"• 失败：<code>{len(errors)}</code> 个（{shown_errs}{more_tag}）")
         if moved_links:
             summary_lines.append("\n<b>已绑定话题直达：</b>\n" + "\n".join(moved_links))
 
-        await self._edit_or_send(chat_id, msg_id, "\n".join(summary_lines), buttons=None)  # type: ignore[attr-defined]
+        await self._edit_or_send(chat_id, msg_id, "\n".join(summary_lines), buttons=retry_buttons)  # type: ignore[attr-defined]
         return {
             "status": "linkmany_partial" if is_partial else "linkmany_done",
             "moved": moved,

@@ -252,14 +252,14 @@ def load_config(
     forum_chat_cfg = _parse_toml_forum_chat("forum_chat", br_sec.get("forum_chat"))
     main_forum_chat_cfg = _parse_toml_forum_chat("main_forum_chat", br_sec.get("main_forum_chat"))
     oa_forum_chat_cfg = _parse_toml_forum_chat("oa_forum_chat", br_sec.get("oa_forum_chat"))
-    if (
-        forum_chat_cfg is not None
-        and main_forum_chat_cfg is not None
-        and forum_chat_cfg == main_forum_chat_cfg
-    ):
-        raise ValueError(
-            f"[bridge].main_forum_chat ({main_forum_chat_cfg}) cannot be identical to [bridge].forum_chat"
-        )
+    forum_pairs = (
+        ("forum_chat", forum_chat_cfg, "main_forum_chat", main_forum_chat_cfg),
+        ("forum_chat", forum_chat_cfg, "oa_forum_chat", oa_forum_chat_cfg),
+        ("main_forum_chat", main_forum_chat_cfg, "oa_forum_chat", oa_forum_chat_cfg),
+    )
+    for k1, v1, k2, v2 in forum_pairs:
+        if v1 is not None and v2 is not None and v1 == v2:
+            raise ValueError(f"[bridge].{k2} ({v2}) cannot be identical to [bridge].{k1}")
 
     data_dir_raw = merged_env.get("BRIDGE_DATA_DIR") or merged_env.get("DATA_DIR") or str(br_sec.get("data_dir") or "data")
     db_path_raw = merged_env.get("BRIDGE_DB_PATH") or str(br_sec.get("db_path") or "")

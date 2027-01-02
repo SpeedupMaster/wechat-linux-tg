@@ -202,18 +202,28 @@ async def run_bridge(config: BridgeConfig) -> None:
     @bot.on(events.CallbackQuery(pattern=rf"^{UI_CALLBACK_PREFIX}"))
     async def _on_ui_picker(event: events.CallbackQuery.Event) -> None:
         toast, alert = "", False
+        acked = False
+
+        async def _ack_early(msg: str = "", show_alert: bool = False) -> None:
+            nonlocal acked
+            if not acked:
+                acked = True
+                await _answer_callback(event, msg, alert=show_alert)
+
         try:
             res = await core.commands.handle_ui_callback(
                 event.data,
                 sender_id=event.sender_id,
                 chat_id=int(event.chat_id),
                 msg_id=int(event.message_id),
+                ack_fn=_ack_early,
             )
             toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
         except Exception as exc:
             toast, alert = _format_cb_error("UI picker callback failed", "面板操作失败", exc)
         finally:
-            await _answer_callback(event, toast, alert=alert)
+            if not acked:
+                await _answer_callback(event, toast, alert=alert)
 
     @bot.on(events.CallbackQuery(pattern=rf"^{WX_AUTH_CALLBACK_PREFIX}"))
     async def _on_wx_auth_control(event: events.CallbackQuery.Event) -> None:

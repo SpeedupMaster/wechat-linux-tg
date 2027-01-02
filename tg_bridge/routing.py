@@ -263,9 +263,10 @@ class RoutingMixin:
         return None
 
     def _configured_forums(self) -> set[int]:
+        oa_forum = self.store.oa_forum_chat if self.config.oa_forum_enabled else None
         return {
             c
-            for c in (self.store.forum_chat, self.store.main_forum_chat, self.store.oa_forum_chat)
+            for c in (self.store.forum_chat, self.store.main_forum_chat, oa_forum)
             if c is not None
         }
 
@@ -475,40 +476,57 @@ class RoutingMixin:
         self,
         thread_id: str,
         *,
+        failed_binding: tuple[int, int] | None = None,
         is_group: bool = False,
         is_official_account: bool = False,
         fallback_name: str = "",
     ) -> tuple[int, int]:
-        """Recreate a deleted Telegram Forum Topic in its active configured forum (preserving Main tier)."""
-        prev = self.store.topic_for_thread(thread_id)
-        is_oa = is_official_account or thread_id.startswith("gh_")
-        oa_forum = self.store.oa_forum_chat if self.config.oa_forum_enabled else None
-        if (
-            prev is not None
-            and prev[1] > 0
-            and prev[0] in self._configured_forums()
-            and not (is_oa and oa_forum and prev[0] == self.store.forum_chat)
-        ):
-            try:
-                moved = await self.move_thread_to_forum_topic(
-                    thread_id,
-                    target_forum=prev[0],
-                    is_group=is_group,
-                    is_official_account=is_official_account,
-                    fallback_name=fallback_name,
-                    force_recreate=True,
-                )
-                return int(moved["tg_chat"]), int(moved["tg_topic"])
-            except Exception:
-                log.warning(
-                    "In-place topic recreation failed for %s in %s; falling back to default target",
-                    thread_id,
-                    prev[0],
-                    exc_info=True,
-                )
-        self.store.unlink_topic(thread_id)
+        """Recreate a deleted Telegram Forum Topic in its active configured forum under route lock."""
+        clean_id = (thread_id or "").strip()
+        lock = self._acquire_route_lock(clean_id)
+        try:
+            async with lock:
+                cur = self.store.topic_for_thread(clean_id)
+                if (
+                    failed_binding is not None
+                    and cur is not None
+                    and cur != (int(failed_binding[0]), int(failed_binding[1]))
+                ):
+                    return cur
+                is_oa = is_official_account or clean_id.startswith("gh_")
+                oa_forum = self.store.oa_forum_chat if self.config.oa_forum_enabled else None
+                if (
+                    cur is not None
+                    and cur[1] > 0
+                    and cur[0] in self._configured_forums()
+                    and not (is_oa and oa_forum and cur[0] == self.store.forum_chat)
+                ):
+                    try:
+                        title = self.format_chat_title(clean_id, is_group=is_group, fallback=fallback_name)
+                        color = (
+                            TOPIC_COLOR_OFFICIAL
+                            if is_oa
+                            else (TOPIC_COLOR_GROUP if is_group else TOPIC_COLOR_DIRECT)
+                        )
+                        new_tid = await self._create_forum_topic(cur[0], title, icon_color=color)
+                        self.store.link_topic(clean_id, cur[0], new_tid, title)
+                        self.on_binding_updated(clean_id)
+                        if _is_unnamed_placeholder_title(clean_id, title):
+                            self._register_pending_unnamed_group(clean_id)
+                        return cur[0], new_tid
+                    except Exception:
+                        log.warning(
+                            "In-place topic recreation failed for %s in %s; falling back to default target",
+                            clean_id,
+                            cur[0],
+                            exc_info=True,
+                        )
+                self.store.unlink_topic(clean_id)
+        finally:
+            self._release_route_lock(clean_id, lock)
+
         return await self.resolve_target(
-            thread_id,
+            clean_id,
             is_group=is_group,
             is_official_account=is_official_account,
             fallback_name=fallback_name,

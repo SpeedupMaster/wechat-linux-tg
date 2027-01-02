@@ -475,11 +475,24 @@ class Store:
         self.set_int(key, 0)
 
     def seed_forum_slot_if_unset(self, key: str, chat_id: int | None) -> None:
-        """Seed a forum slot from config.toml only when the kv key has never been written."""
+        """Seed a forum slot from config.toml only when unset and not colliding with another slot."""
         if chat_id is None or int(chat_id) >= 0:
             return
-        if self.get(key) is None:
-            self.set_int(key, int(chat_id))
+        if self.get(key) is not None:
+            return
+        cid = int(chat_id)
+        for other_key in ("forum_chat", "main_forum_chat", "oa_forum_chat"):
+            if other_key != key and self._get_forum_slot(other_key) == cid:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Skipping config.toml seed [bridge].%s=%s because %s already uses that supergroup ID",
+                    key,
+                    cid,
+                    other_key,
+                )
+                return
+        self.set_int(key, cid)
 
     @property
     def forum_chat(self) -> int | None:
