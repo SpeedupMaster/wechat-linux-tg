@@ -818,3 +818,139 @@ async def test_bridge_core_generic_stt_bailian_cloudflare_status_and_http_lifecy
     store.close()
 
 
+async def test_review_regressions_auto_cf_isolation_and_dashscope_url_and_payload_edges() -> None:
+    from tg_bridge.config import BridgeConfig
+    from tg_bridge.stt import CloudflareWhisperProvider, DashScopeASRProvider, STTError, resolve_stt_provider
+
+    # 1. Critical #1: Under `provider = "auto"`, fallback to Cloudflare must NOT inherit non-CF base_url or model
+    cfg_auto_fallback = BridgeConfig(
+        tg_bot_token="1:t",
+        voice_stt_provider="auto",
+        stt_api_key="",
+        dashscope_api_key="",
+        voice_stt_base_url="https://ws-abc.cn-beijing.maas.aliyuncs.com",
+        voice_stt_model="qwen-audio-4-asr",
+        cf_account_id="cf_acc_safe",
+        cf_api_token="cf_tok_safe",
+    )
+    cf_auto = resolve_stt_provider(cfg_auto_fallback)
+    assert isinstance(cf_auto, CloudflareWhisperProvider)
+    assert (
+        cf_auto.endpoint_url
+        == "https://api.cloudflare.com/client/v4/accounts/cf_acc_safe/ai/run/@cf/openai/whisper-large-v3-turbo"
+    )
+
+    # Explicit `provider = "cloudflare"` DOES honor custom base_url & model overrides
+    cfg_explicit_cf = BridgeConfig(
+        tg_bot_token="1:t",
+        voice_stt_provider="cloudflare",
+        voice_stt_base_url="https://cf-gateway.example.com/v4",
+        voice_stt_model="@cf/openai/whisper",
+        cf_account_id="cf_acc_safe",
+        cf_api_token="cf_tok_safe",
+    )
+    cf_exp = resolve_stt_provider(cfg_explicit_cf)
+    assert isinstance(cf_exp, CloudflareWhisperProvider)
+    assert cf_exp.endpoint_url == "https://cf-gateway.example.com/v4/accounts/cf_acc_safe/ai/run/@cf/openai/whisper"
+
+    # 2. Important #1: DashScope URL normalization across bare workspace hosts, partial paths, and full endpoints
+    url_cases = [
+        (
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com",
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/",
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode",
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services",
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc",
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+    ]
+    for raw_url, want_endpoint in url_cases:
+        p = DashScopeASRProvider(api_key="sk-test", base_url=raw_url)
+        assert p.endpoint_url == want_endpoint, f"base_url={raw_url!r} -> {p.endpoint_url!r} != {want_endpoint!r}"
+
+    # 3. Important #2 & #3: HTTP 200 benign error/code fields, silent speech variants, root sentences, and malformed JSON
+    queue: list[httpx.Response] = [
+        # HTTP 200 with `"error": None` and `"code": 200`
+        httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "error": None,
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "正常返回"}}],
+            },
+        ),
+        # HTTP 200 with `"code": "0"` and root-level `sentences`
+        httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "request_id": "r-sent",
+                "sentences": [{"text": "第一句。"}, {"text": "第二句。"}],
+            },
+        ),
+        # Silent speech omitting `"content"` key in `output.choices[0].message`
+        httpx.Response(
+            200,
+            json={
+                "output": {
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"role": "assistant", "annotations": [{"language": "zh"}]}}
+                    ]
+                }
+            },
+        ),
+        # Silent speech with `content: []`
+        httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": []}}]},
+        ),
+        # Silent speech with `output: {"text": ""}`
+        httpx.Response(200, json={"output": {"text": ""}}),
+        # Silent speech with empty root `sentences: []`
+        httpx.Response(200, json={"request_id": "r-empty", "sentences": []}),
+        # Malformed HTTP 200 empty dict `{}` -> invalid_response
+        httpx.Response(200, json={}),
+        # Malformed HTTP 200 non-JSON body -> invalid_response
+        httpx.Response(200, content=b"<html>bad gateway html</html>", headers={"content-type": "text/html"}),
+    ]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: queue.pop(0))) as http:
+        ds = DashScopeASRProvider(api_key="sk-test", retry_backoff_sec=0.0)
+        ogg = b"OggS-sample"
+        assert await ds.transcribe(ogg, http_client=http) == "正常返回"
+        assert await ds.transcribe(ogg, http_client=http) == "第一句。第二句。"
+        assert await ds.transcribe(ogg, http_client=http) == ""
+        assert await ds.transcribe(ogg, http_client=http) == ""
+        assert await ds.transcribe(ogg, http_client=http) == ""
+        assert await ds.transcribe(ogg, http_client=http) == ""
+
+        with pytest.raises(STTError) as bad_json_exc:
+            await ds.transcribe(ogg, http_client=http)
+        assert bad_json_exc.value.code == "invalid_response"
+
+        with pytest.raises(STTError) as non_json_exc:
+            await ds.transcribe(ogg, http_client=http)
+        assert non_json_exc.value.code == "invalid_response"
+
+
+

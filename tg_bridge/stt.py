@@ -211,20 +211,44 @@ class _BaseHTTPSTTProvider:
         raise STTError("upstream_error", f"{service_label} 转写失败")
 
 
+_BENIGN_SUCCESS_CODES = frozenset({"", "0", "200", "ok", "success"})
+
+
 def _extract_openai_or_dashscope_error(payload: Any) -> tuple[str, str]:
-    """Return `(error_code, error_message)` from OpenAI-compatible or native DashScope error JSON."""
+    """Return `(error_code, error_message)` from OpenAI-compatible or native DashScope HTTP error JSON."""
     if not isinstance(payload, dict):
         return "", ""
     err_obj = payload.get("error")
-    if isinstance(err_obj, dict):
+    if isinstance(err_obj, dict) and err_obj:
         code = str(err_obj.get("code") or err_obj.get("type") or "").strip()
         msg = str(err_obj.get("message") or "").strip()
         return code, msg
     if isinstance(err_obj, str) and err_obj.strip():
         return "", err_obj.strip()
-    code = str(payload.get("code") or "").strip()
+    raw_code = payload.get("code")
+    code = "" if raw_code is None else str(raw_code).strip()
+    if code.lower() in _BENIGN_SUCCESS_CODES:
+        code = ""
     msg = str(payload.get("message") or "").strip()
     return code, msg
+
+
+def _extract_http200_business_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
+    """Detect genuine business error envelopes inside HTTP 200 responses while ignoring `"error": null` or `"code": 200`."""
+    err_obj = payload.get("error")
+    if isinstance(err_obj, dict) and err_obj:
+        code = str(err_obj.get("code") or err_obj.get("type") or "").strip()
+        msg = str(err_obj.get("message") or "").strip()
+        return True, code, msg
+    if isinstance(err_obj, str) and err_obj.strip():
+        return True, "", err_obj.strip()
+    if isinstance(err_obj, bool) and err_obj is True:
+        return True, "", str(payload.get("message") or "").strip()
+    raw_code = payload.get("code")
+    code = "" if raw_code is None else str(raw_code).strip()
+    if code and code.lower() not in _BENIGN_SUCCESS_CODES:
+        return True, code, str(payload.get("message") or "").strip()
+    return False, "", ""
 
 
 def _content_to_text(content: Any) -> str | None:
@@ -295,33 +319,51 @@ class DashScopeASRProvider(_BaseHTTPSTTProvider):
     @property
     def endpoint_url(self) -> str:
         base = self.base_url.rstrip("/")
+        parts = urlsplit(base)
+        path = (parts.path or "").rstrip("/")
         if self._is_native_multimodal_route:
-            if base.endswith("/services/aigc/multimodal-generation/generation"):
-                return base
-            if base.endswith("/services/aigc/multimodal-generation"):
-                return f"{base}/generation"
-            if base.endswith("/api/v1"):
-                return f"{base}/services/aigc/multimodal-generation/generation"
+            if path in (
+                "/api/v1",
+                "/api/v1/services",
+                "/api/v1/services/aigc",
+                "/api/v1/services/aigc/multimodal-generation",
+                "/api/v1/services/aigc/multimodal-generation/generation",
+            ):
+                return f"{parts.scheme}://{parts.netloc}/api/v1/services/aigc/multimodal-generation/generation"
             return base
+        if not path:
+            return f"{base}/compatible-mode/v1/chat/completions"
+        if base.endswith("/compatible-mode"):
+            return f"{base}/v1/chat/completions"
         if base.endswith("/chat/completions"):
             return base
         return f"{base}/chat/completions"
 
     @staticmethod
-    def _extract_transcript(payload: dict[str, Any]) -> str | None:
+    def _extract_choice_text(choice: Any) -> str | None:
+        if not isinstance(choice, dict):
+            return None
+        msg = choice.get("message")
+        if isinstance(msg, dict):
+            if "content" in msg:
+                txt = _content_to_text(msg.get("content"))
+                if txt is not None:
+                    return txt
+            elif "role" in msg or "finish_reason" in choice:
+                return ""
+        if "text" in choice and (choice.get("text") is None or isinstance(choice.get("text"), str)):
+            return str(choice.get("text") or "").strip()
+        return None
+
+    @classmethod
+    def _extract_transcript(cls, payload: dict[str, Any]) -> str | None:
         choices = payload.get("choices")
         if isinstance(choices, list):
             if not choices:
                 return ""
-            first = choices[0]
-            if isinstance(first, dict):
-                msg = first.get("message")
-                if isinstance(msg, dict) and "content" in msg:
-                    txt = _content_to_text(msg.get("content"))
-                    if txt is not None:
-                        return txt
-                if "text" in first and (first.get("text") is None or isinstance(first.get("text"), str)):
-                    return str(first.get("text") or "").strip()
+            txt = cls._extract_choice_text(choices[0])
+            if txt is not None:
+                return txt
 
         output = payload.get("output")
         if isinstance(output, dict):
@@ -331,22 +373,23 @@ class DashScopeASRProvider(_BaseHTTPSTTProvider):
             if isinstance(out_choices, list):
                 if not out_choices:
                     return ""
-                first_out = out_choices[0]
-                if isinstance(first_out, dict):
-                    out_msg = first_out.get("message")
-                    if isinstance(out_msg, dict) and "content" in out_msg:
-                        txt = _content_to_text(out_msg.get("content"))
-                        if txt is not None:
-                            return txt
+                txt = cls._extract_choice_text(out_choices[0])
+                if txt is not None:
+                    return txt
             sentences = output.get("sentences")
             if isinstance(sentences, list):
-                joined = "".join(
+                return "".join(
                     str(s.get("text") or "").strip() for s in sentences if isinstance(s, dict)
                 ).strip()
-                return joined
 
         if "text" in payload and (payload.get("text") is None or isinstance(payload.get("text"), str)):
             return str(payload.get("text") or "").strip()
+
+        root_sentences = payload.get("sentences")
+        if isinstance(root_sentences, list):
+            return "".join(
+                str(s.get("text") or "").strip() for s in root_sentences if isinstance(s, dict)
+            ).strip()
 
         return None
 
@@ -456,8 +499,9 @@ class DashScopeASRProvider(_BaseHTTPSTTProvider):
                     STTError("invalid_response", "阿里云百炼返回格式异常"),
                     False,
                 )
-            if err_code or "error" in parsed:
-                low_code = err_code.lower()
+            has_biz_err, biz_code, biz_msg = _extract_http200_business_error(parsed)
+            if has_biz_err:
+                low_code = biz_code.lower()
                 if any(k in low_code for k in ("apikey", "auth", "accessdenied", "permission")):
                     return (
                         None,
@@ -475,7 +519,7 @@ class DashScopeASRProvider(_BaseHTTPSTTProvider):
                     )
                 return (
                     None,
-                    STTError("upstream_error", f"阿里云百炼转写失败：{err_msg or err_code or '未知错误'}"),
+                    STTError("upstream_error", f"阿里云百炼转写失败：{biz_msg or biz_code or '未知错误'}"),
                     any(k in low_code for k in ("internal", "system", "timeout", "unavailable")),
                 )
 
@@ -850,11 +894,18 @@ def _build_dashscope_from_config(config: Any) -> STTProvider:
 
 
 def _build_cloudflare_from_config(config: Any) -> STTProvider:
+    try:
+        is_explicit_cf = normalize_stt_provider_name(_cfg_str(config, "voice_stt_provider") or "auto") == "cloudflare"
+    except ValueError:
+        is_explicit_cf = False
+    raw_model = _cfg_str(config, "voice_stt_model")
+    cf_model = raw_model if (is_explicit_cf or raw_model.startswith("@cf/")) else ""
+    cf_base_url = _cfg_str(config, "voice_stt_base_url") if is_explicit_cf else ""
     return CloudflareWhisperProvider(
         account_id=_cfg_str(config, "cf_account_id"),
         api_token=_cfg_str(config, "cf_api_token"),
-        model=_cfg_str(config, "voice_stt_model"),
-        base_url=_cfg_str(config, "voice_stt_base_url"),
+        model=cf_model,
+        base_url=cf_base_url,
         language=_cfg_str(config, "voice_stt_language"),
         prompt=_cfg_str(config, "voice_stt_prompt"),
         timeout_sec=float(getattr(config, "voice_stt_timeout_sec", DEFAULT_STT_TIMEOUT_SEC) or DEFAULT_STT_TIMEOUT_SEC),
