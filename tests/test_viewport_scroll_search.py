@@ -265,3 +265,667 @@ def test_window_dp_pass0_generic_media_guard_and_unambiguous_tie_rejection() -> 
     assert unambig_hit is not None
     assert unambig_hit[0] is anchored_rows[1]
     assert unambig_hit[1]["local_id"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Task 2: Sliding-viewport AT-SPI + X11 harness for UIQueue scroll search
+# ---------------------------------------------------------------------------
+
+
+class _SlidingChatHarness:
+    """Simulates a 32-message Qt6 QListView with `button=4` (up) / `button=5` (down) wheel scrolling."""
+
+    VIEWPORT_TOP = 96
+    VIEWPORT_BOTTOM = 680
+
+    def __init__(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        min_loaded_index: int = 0,
+        visible_count: int = 8,
+        clip_top_lid: int | None = None,
+        revoke_menu_enabled: bool = True,
+    ) -> None:
+        self.messages = messages
+        self.min_loaded_index = max(0, min_loaded_index)
+        self.visible_count = visible_count
+        self.max_start = max(self.min_loaded_index, len(messages) - visible_count)
+        self.view_start = self.max_start
+        self.clip_top_lid = clip_top_lid
+        self._clip_nudged = False
+        self.revoke_menu_enabled = revoke_menu_enabled
+
+        self.stage = "chat"  # chat | context_menu
+        self.context_target_lid: int | None = None
+        self.context_is_avatar = False
+        self.quote_attached_for_lid: int | None = None
+        self.revoked_lids: list[int] = []
+        self.downloaded_lids: list[int] = []
+        self.patted_lids: list[int] = []
+        self.pasted_texts: list[str] = []
+        self.sent_texts: list[tuple[str, int | None]] = []
+        self.escape_presses = 0
+        self.wheel_up_clicks = 0
+        self.wheel_down_clicks = 0
+        self._current_clip = ""
+        self._menu_items: list[AtspiNode] = []
+        self._row_bounds_by_lid: dict[int, tuple[int, int, int, int]] = {}
+        self._avatar_bounds_by_lid: dict[int, tuple[int, int, int, int]] = {}
+
+    def _row_text(self, msg: dict[str, Any]) -> str:
+        sender = "我的昵称" if msg.get("is_outbound") else str(msg.get("sender_name") or "爱丽丝")
+        mtype = str(msg.get("msg_type") or "text")
+        if mtype == "file":
+            return f"{sender} [文件] {msg.get('filename') or msg.get('text') or 'file.bin'}"
+        if mtype == "sticker":
+            return f"{sender} [动画表情]"
+        if mtype == "image":
+            return f"{sender} [图片]"
+        if mtype == "video":
+            return f"{sender} [视频]"
+        return f"{sender} {msg.get('text') or ''}".strip()
+
+    def build_root(self) -> AtspiNode:
+        self._row_bounds_by_lid.clear()
+        self._avatar_bounds_by_lid.clear()
+        slice_msgs = self.messages[self.view_start : self.view_start + self.visible_count]
+        row_nodes: list[AtspiNode] = []
+        extra_children: list[AtspiNode] = []
+        y = 112
+        for idx, m in enumerate(slice_msgs):
+            lid = int(m["local_id"])
+            h = 100 if m.get("msg_type") == "file" else 62
+            row_y = y
+            if idx == 0 and self.clip_top_lid == lid and not self._clip_nudged:
+                # Top-clipped 100px file card: starts at y=30 so [96..130] (34px: >=28 listed, <44 nudged!) is visible
+                row_y = 30
+                y = 136
+            else:
+                y += h + 6
+            bounds = (310, row_y, 940, h)
+            self._row_bounds_by_lid[lid] = bounds
+            row_nodes.append(
+                AtspiNode(
+                    role="list item",
+                    name=self._row_text(m),
+                    text=self._row_text(m),
+                    bounds=bounds,
+                )
+            )
+            av_x = 1205 if m.get("is_outbound") else 332
+            av_bounds = (av_x, max(self.VIEWPORT_TOP + 4, row_y + 8), 36, 36)
+            self._avatar_bounds_by_lid[lid] = av_bounds
+            extra_children.append(
+                AtspiNode(
+                    role="image",
+                    name=f"{m.get('sender_name') or '爱丽丝'} 头像",
+                    bounds=av_bounds,
+                )
+            )
+
+        children: list[AtspiNode] = [
+            AtspiNode(
+                role="frame",
+                name="微信",
+                bounds=(0, 0, 1280, 800),
+                states=frozenset({"active", "visible", "showing"}),
+                children=[
+                    AtspiNode(role="push button", name="微信", bounds=(12, 80, 40, 40), actions=["click"]),
+                    AtspiNode(
+                        role="list",
+                        name="会话",
+                        bounds=(60, 80, 240, 700),
+                        children=[
+                            AtspiNode(
+                                role="list item",
+                                name="测试项目群",
+                                text="测试项目群",
+                                bounds=(64, 110, 230, 56),
+                                states=frozenset({"selected", "visible", "showing"}),
+                                actions=["click"],
+                            )
+                        ],
+                    ),
+                    AtspiNode(role="label", name="测试项目群 (8)", text="测试项目群 (8)", bounds=(340, 24, 300, 36)),
+                    AtspiNode(
+                        role="list",
+                        name="消息",
+                        bounds=(310, self.VIEWPORT_TOP, 950, self.VIEWPORT_BOTTOM - self.VIEWPORT_TOP),
+                        children=row_nodes,
+                    ),
+                    *extra_children,
+                    AtspiNode(
+                        role="text",
+                        name="输入",
+                        bounds=(320, 700, 840, 70),
+                        states=frozenset({"editable", "focusable", "focused", "visible", "showing"}),
+                        actions=["click"],
+                    ),
+                    AtspiNode(role="push button", name="发送(S)", bounds=(1170, 735, 80, 32), actions=["click"]),
+                ],
+            )
+        ]
+
+        if self.stage == "context_menu":
+            self._menu_items = []
+            if self.context_is_avatar:
+                self._menu_items.append(
+                    AtspiNode(role="menu item", name="拍一拍", text="拍一拍", bounds=(420, 300, 100, 28), actions=["click"])
+                )
+            else:
+                self._menu_items.append(
+                    AtspiNode(role="menu item", name="引用", text="引用", bounds=(600, 300, 100, 28), actions=["click"])
+                )
+                tgt = next((m for m in self.messages if int(m["local_id"]) == self.context_target_lid), None)
+                if tgt and tgt.get("msg_type") in {"file", "video", "image"}:
+                    self._menu_items.append(
+                        AtspiNode(role="menu item", name="下载", text="下载", bounds=(600, 330, 100, 28), actions=["click"])
+                    )
+                if tgt and tgt.get("is_outbound") and self.revoke_menu_enabled:
+                    self._menu_items.append(
+                        AtspiNode(role="menu item", name="撤回", text="撤回", bounds=(600, 360, 100, 28), actions=["click"])
+                    )
+            children.append(
+                AtspiNode(
+                    role="popup menu",
+                    name="菜单",
+                    bounds=(590, 292, 120, 110),
+                    children=list(self._menu_items),
+                )
+            )
+        return AtspiNode(role="application", name="wechat", bounds=(0, 0, 1280, 800), children=children)
+
+
+class _HarnessAtspi:
+    def __init__(self, h: _SlidingChatHarness) -> None:
+        self._h = h
+
+    def get_wechat_root(self) -> AtspiNode | None:
+        return self._h.build_root()
+
+    def click_node(self, node: AtspiNode) -> bool:
+        if self._h.stage == "context_menu":
+            lbl = (node.display_text or node.name).strip()
+            lid = self._h.context_target_lid
+            if lbl == "引用" and lid is not None:
+                self._h.quote_attached_for_lid = lid
+                self._h.stage = "chat"
+                return True
+            if lbl == "撤回" and lid is not None:
+                self._h.revoked_lids.append(lid)
+                self._h.stage = "chat"
+                return True
+            if lbl == "下载" and lid is not None:
+                self._h.downloaded_lids.append(lid)
+                self._h.stage = "chat"
+                return True
+            if lbl == "拍一拍" and lid is not None:
+                self._h.patted_lids.append(lid)
+                self._h.stage = "chat"
+                return True
+        return False
+
+
+class _HarnessX11:
+    def __init__(self, h: _SlidingChatHarness) -> None:
+        self._h = h
+
+    async def set_clipboard_text(self, text: str) -> None:
+        self._h._current_clip = text
+
+    async def set_clipboard_png(self, png_bytes: bytes) -> None:
+        _ = png_bytes
+
+    async def set_clipboard_files(self, paths: Any) -> None:
+        _ = paths
+
+    async def clear_clipboard(self) -> None:
+        self._h._current_clip = ""
+
+    async def hotkey(self, *keys: str) -> None:
+        kl = tuple(k.lower() for k in keys)
+        if kl == ("ctrl", "v"):
+            self._h.pasted_texts.append(self._h._current_clip)
+
+    async def key_press(self, key: str) -> None:
+        kl = key.lower()
+        if kl in ("escape", "esc"):
+            self._h.escape_presses += 1
+            if self._h.stage == "context_menu":
+                self._h.stage = "chat"
+            else:
+                # Bare Escape when no overlay is open would wipe composer quote chip!
+                self._h.quote_attached_for_lid = None
+        elif kl in ("return", "enter"):
+            body = "".join(self._h.pasted_texts[-1:])
+            self._h.sent_texts.append((body, self._h.quote_attached_for_lid))
+            self._h.quote_attached_for_lid = None
+
+    async def type_text(self, text: str) -> None:
+        self._h.pasted_texts.append(text)
+
+    async def click(self, x: int, y: int, *, button: int = 1, clicks: int = 1) -> None:
+        self._h.build_root()
+        if button == 4:
+            self._h.wheel_up_clicks += clicks
+            if clicks <= 2 and self._h.clip_top_lid is not None:
+                self._h._clip_nudged = True
+            else:
+                # 5 clicks shifts ~4 rows up
+                shift = max(1, (clicks * 4) // 5)
+                self._h.view_start = max(self._h.min_loaded_index, self._h.view_start - shift)
+            return
+        if button == 5:
+            self._h.wheel_down_clicks += clicks
+            shift = max(1, (clicks * 4) // 5)
+            self._h.view_start = min(self._h.max_start, self._h.view_start + shift)
+            return
+        if button == 3:
+            # Must click strictly inside unclipped message viewport!
+            assert self._h.VIEWPORT_TOP < y < self._h.VIEWPORT_BOTTOM, f"Clicked outside viewport y={y}"
+            for lid, (ax, ay, aw, ah) in self._h._avatar_bounds_by_lid.items():
+                if ax <= x <= ax + aw and ay <= y <= ay + ah:
+                    self._h.stage = "context_menu"
+                    self._h.context_target_lid = lid
+                    self._h.context_is_avatar = True
+                    return
+            for lid, (rx, ry, rw, rh) in self._h._row_bounds_by_lid.items():
+                vis_t = max(ry, self._h.VIEWPORT_TOP)
+                vis_b = min(ry + rh, self._h.VIEWPORT_BOTTOM)
+                if rx <= x <= rx + rw and vis_t <= y <= vis_b:
+                    self._h.stage = "context_menu"
+                    self._h.context_target_lid = lid
+                    self._h.context_is_avatar = False
+                    return
+
+    async def mouse_down(self, x: int, y: int, *, button: int = 1) -> None:
+        _ = (x, y, button)
+
+    async def mouse_up(self, *, button: int = 1) -> None:
+        _ = button
+
+    async def key_down(self, key: str) -> None:
+        _ = key
+
+    async def key_up(self, key: str) -> None:
+        _ = key
+
+    async def capture_screen_png(self) -> bytes:
+        return b""
+
+
+class _HarnessWatcher:
+    def __init__(self, messages: list[dict[str, Any]], *, eligible_lids: set[int] | None = None) -> None:
+        self.messages = messages
+        self.self_nickname = "我的昵称"
+        self.eligible_lids = eligible_lids if eligible_lids is not None else {int(m["local_id"]) for m in messages if m.get("is_outbound")}
+        self._next_out_lid = max(int(m["local_id"]) for m in messages) + 1
+        self.media_landed = False
+
+    def resolve_contact_target(self, thread_id: str) -> dict[str, Any] | None:
+        if thread_id == "999@chatroom":
+            return {
+                "wxid": thread_id,
+                "is_group": True,
+                "search_queries": ["测试项目群"],
+                "expected_titles": ["测试项目群"],
+            }
+        return None
+
+    def get_max_local_id(self, thread_id: str) -> int:
+        _ = thread_id
+        return max(int(m["local_id"]) for m in self.messages)
+
+    def _find_msg(self, msg_uid: str = "", svr_id: str = "") -> dict[str, Any] | None:
+        for m in self.messages:
+            if (msg_uid and m.get("msg_uid") == msg_uid) or (svr_id and str(m.get("svr_id")) == str(svr_id)):
+                return dict(m)
+        return None
+
+    def inspect_target_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        max_offset: int = 25,
+    ) -> dict[str, Any] | None:
+        _ = thread_id
+        hit = self._find_msg(msg_uid=msg_uid, svr_id=svr_id)
+        if hit is None:
+            return None
+        hit["total_offset"] = min(int(hit["total_offset"]), max_offset)
+        hit["side_offset"] = min(int(hit["side_offset"]), max_offset)
+        return hit
+
+    def inspect_revocable_message(
+        self,
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        now_ts: float | int | None = None,
+        max_offset: int = 25,
+    ) -> dict[str, Any] | None:
+        _ = (thread_id, now_ts)
+        hit = self._find_msg(msg_uid=msg_uid, svr_id=svr_id)
+        if hit is None:
+            return None
+        lid = int(hit["local_id"])
+        out = dict(hit)
+        out["eligible"] = lid in self.eligible_lids
+        out["reason"] = "" if out["eligible"] else "expired"
+        out["total_offset"] = min(int(hit["total_offset"]), max_offset)
+        out["outbound_offset"] = min(int(hit.get("outbound_offset", hit["side_offset"])), max_offset)
+        out["side_offset"] = out["outbound_offset"]
+        return out
+
+    def list_recent_messages_window(
+        self,
+        thread_id: str,
+        *,
+        min_local_id: int,
+        context_before: int = 4,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        _ = thread_id
+        lo = max(1, min_local_id - context_before)
+        out = [dict(m) for m in self.messages if int(m["local_id"]) >= lo]
+        return out[: context_before + limit]
+
+    async def wait_for_outbound_message(self, thread_id: str, after_local_id: int, timeout: float = 8.0) -> dict[str, Any]:
+        _ = (after_local_id, timeout)
+        lid = self._next_out_lid
+        self._next_out_lid += 1
+        return {"local_id": lid, "svr_id": str(9000 + lid), "msg_uid": f"{thread_id}:{lid}"}
+
+    async def wait_for_revoke_confirm(self, thread_id: str, target_local_id: int, after_local_id: int, **kw: Any) -> dict[str, Any]:
+        _ = (thread_id, after_local_id, kw)
+        return {"confirmed": True, "local_id": target_local_id, "svr_id": str(8000 + target_local_id)}
+
+    async def wait_for_media_landing(self, thread_id: str, *, msg_uid: str = "", svr_id: str = "", timeout: float = 0.0, **kw: Any) -> dict[str, Any] | None:
+        _ = (thread_id, msg_uid, svr_id, timeout, kw)
+        if not self.media_landed:
+            return None
+        return {"size": 4096, "quality": "original", "is_original": True, "msg_uid": msg_uid}
+
+    async def wait_for_pat_confirm(self, thread_id: str, after_local_id: int, *, timeout: float = 4.0) -> dict[str, Any]:
+        _ = (thread_id, after_local_id, timeout)
+        return {"confirmed": True, "local_id": 999, "svr_id": "9999", "text": "我 拍了拍 爱丽丝"}
+
+
+def _build_32_chat_messages() -> list[dict[str, Any]]:
+    total = 32
+    msgs: list[dict[str, Any]] = []
+    for lid in range(1, total + 1):
+        total_off = total - lid
+        if lid == 5:
+            msgs.append(
+                {
+                    "local_id": 5,
+                    "svr_id": "8005",
+                    "msg_uid": "999@chatroom:5",
+                    "msg_type": "file",
+                    "is_outbound": False,
+                    "sender_name": "鲍勃",
+                    "text": "季度数据归档.zip",
+                    "filename": "季度数据归档.zip",
+                    "side_offset": 24,
+                    "total_offset": total_off,
+                }
+            )
+        elif lid == 6:
+            # Self-sent text followed by 26 incoming messages -> outbound_offset=0, total_offset=26!
+            msgs.append(
+                {
+                    "local_id": 6,
+                    "svr_id": "8006",
+                    "msg_uid": "999@chatroom:6",
+                    "msg_type": "text",
+                    "is_outbound": True,
+                    "sender_name": "我的昵称",
+                    "sender_aliases": ["我的昵称"],
+                    "text": "发错群的草稿文本",
+                    "filename": "",
+                    "outbound_offset": 0,
+                    "side_offset": 0,
+                    "total_offset": total_off,
+                }
+            )
+        elif lid == 7:
+            msgs.append(
+                {
+                    "local_id": 7,
+                    "svr_id": "8007",
+                    "msg_uid": "999@chatroom:7",
+                    "msg_type": "text",
+                    "is_outbound": False,
+                    "sender_name": "爱丽丝",
+                    "text": "请确认周五上线窗口",
+                    "filename": "",
+                    "side_offset": 23,
+                    "total_offset": total_off,
+                }
+            )
+        elif lid == 8:
+            msgs.append(
+                {
+                    "local_id": 8,
+                    "svr_id": "8008",
+                    "msg_uid": "999@chatroom:8",
+                    "msg_type": "text",
+                    "is_outbound": False,
+                    "sender_name": "爱丽丝",
+                    "text": "收到请拍一拍我",
+                    "filename": "",
+                    "side_offset": 22,
+                    "total_offset": total_off,
+                }
+            )
+        else:
+            msgs.append(
+                {
+                    "local_id": lid,
+                    "svr_id": str(8000 + lid),
+                    "msg_uid": f"999@chatroom:{lid}",
+                    "msg_type": "text",
+                    "is_outbound": False,
+                    "sender_name": "群友甲" if lid % 2 == 0 else "群友乙",
+                    "text": f"讨论消息-{lid}",
+                    "filename": "",
+                    "side_offset": total_off,
+                    "total_offset": total_off,
+                }
+            )
+    return msgs
+
+
+async def test_native_quote_scrolls_up_without_bare_escape_and_restores_bottom() -> None:
+    from wechat_box.ui.queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    msgs = _build_32_chat_messages()
+    harness = _SlidingChatHarness(msgs)
+    watcher = _HarnessWatcher(msgs)
+    ui = UIQueue(
+        atspi=_HarnessAtspi(harness),
+        x11=_HarnessX11(harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+
+    # Reply to local_id=7 (total_offset=25): scrolls up, attaches quote chip, 0 bare Escape, sends native quote, restores bottom!
+    res = await ui.send_text(
+        "999@chatroom",
+        "确认周五晚十点发布",
+        quote_prefix="「爱丽丝：请确认周五上线窗口」\n- - - - -\n",
+        reply_msg_uid="999@chatroom:7",
+    )
+    assert res["ok"] is True
+    assert res["native_quote"] is True
+    assert harness.wheel_up_clicks > 0
+    assert harness.escape_presses == 0
+    assert harness.sent_texts == [("确认周五晚十点发布", 7)]
+    assert harness.view_start == harness.max_start
+
+    # Stagnation fallback: min_loaded_index=12 so local_id=2 cannot be reached -> degrades to quote_prefix & restores bottom!
+    stagnant_harness = _SlidingChatHarness(msgs, min_loaded_index=12)
+    ui_stag = UIQueue(
+        atspi=_HarnessAtspi(stagnant_harness),
+        x11=_HarnessX11(stagnant_harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    res_fb = await ui_stag.send_text(
+        "999@chatroom",
+        "补充说明",
+        quote_prefix="「群友甲：讨论消息-2」\n- - - - -\n",
+        reply_msg_uid="999@chatroom:2",
+    )
+    assert res_fb["native_quote"] is False
+    assert stagnant_harness.sent_texts == [("「群友甲：讨论消息-2」\n- - - - -\n补充说明", None)]
+    assert stagnant_harness.view_start == stagnant_harness.max_start
+
+
+async def test_revoke_message_scrolls_up_on_group_flood_and_restores_bottom_on_error() -> None:
+    import pytest
+
+    from wechat_box.ui.queue import UIQueue, UIQueueError
+    from wechat_box.x11_input import JitterConfig
+
+    msgs = _build_32_chat_messages()
+    # 1. Success: local_id=6 has outbound_offset=0, total_offset=26 -> scrolls up, revokes, restores bottom!
+    harness = _SlidingChatHarness(msgs)
+    watcher = _HarnessWatcher(msgs)
+    ui = UIQueue(
+        atspi=_HarnessAtspi(harness),
+        x11=_HarnessX11(harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    rev_res = await ui.revoke_message("999@chatroom", msg_uid="999@chatroom:6")
+    assert rev_res["ok"] is True
+    assert rev_res["revoked"] is True
+    assert harness.revoked_lids == [6]
+    assert harness.view_start == harness.max_start
+
+    # 2. Error path (`revoke` item missing in context menu -> recall_window_expired): dismisses menu AND restores bottom!
+    exp_harness = _SlidingChatHarness(msgs, revoke_menu_enabled=False)
+    ui_exp = UIQueue(
+        atspi=_HarnessAtspi(exp_harness),
+        x11=_HarnessX11(exp_harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    with pytest.raises(UIQueueError) as exc_info:
+        await ui_exp.revoke_message("999@chatroom", msg_uid="999@chatroom:6")
+    assert exc_info.value.code == "recall_window_expired"
+    assert exp_harness.stage == "chat"
+    assert exp_harness.view_start == exp_harness.max_start
+
+    # 3. Homogeneous ambiguous stickers (`require_unambiguous=True`): refuses blind recall & restores bottom!
+    homo_msgs = [
+        {
+            "local_id": lid,
+            "svr_id": str(7000 + lid),
+            "msg_uid": f"999@chatroom:{lid}",
+            "msg_type": "sticker",
+            "is_outbound": True,
+            "sender_name": "我的昵称",
+            "sender_aliases": ["我的昵称"],
+            "text": "[动画表情]",
+            "filename": "",
+            "outbound_offset": 24 - lid,
+            "side_offset": 24 - lid,
+            "total_offset": 24 - lid,
+        }
+        for lid in range(1, 25)
+    ]
+    homo_harness = _SlidingChatHarness(homo_msgs)
+    homo_watcher = _HarnessWatcher(homo_msgs)
+    ui_homo = UIQueue(
+        atspi=_HarnessAtspi(homo_harness),
+        x11=_HarnessX11(homo_harness),
+        watcher=homo_watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    with pytest.raises(UIQueueError) as homo_exc:
+        await ui_homo.revoke_message("999@chatroom", msg_uid="999@chatroom:6")
+    assert homo_exc.value.code == "revoke_ui_failed"
+    assert homo_harness.revoked_lids == []
+    assert homo_harness.view_start == homo_harness.max_start
+
+
+async def test_trigger_media_download_and_pat_scroll_up_nudge_top_clip_and_restore_bottom() -> None:
+    import pytest
+
+    from wechat_box.ui.queue import UIQueue, UIQueueError
+    from wechat_box.x11_input import JitterConfig
+
+    msgs = _build_32_chat_messages()
+    # 1. Media download on local_id=5 (total_offset=27) with top-edge clipping requiring clicks=2 micro-nudge!
+    dl_harness = _SlidingChatHarness(msgs, clip_top_lid=5)
+    watcher = _HarnessWatcher(msgs)
+    ui = UIQueue(
+        atspi=_HarnessAtspi(dl_harness),
+        x11=_HarnessX11(dl_harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    trig = await ui.trigger_media_download("999@chatroom", msg_uid="999@chatroom:5")
+    assert trig["ok"] is True
+    assert trig["triggered"] is True
+    assert trig["button_clicked"] is True
+    assert dl_harness._clip_nudged is True
+    assert dl_harness.downloaded_lids == [5]
+    assert dl_harness.view_start == dl_harness.max_start
+
+    # 2. Exceeding history_max_offset or hitting top stagnation raises media_out_of_view (422) and restores bottom!
+    stag_dl = _SlidingChatHarness(msgs, min_loaded_index=12)
+    ui_stag_dl = UIQueue(
+        atspi=_HarnessAtspi(stag_dl),
+        x11=_HarnessX11(stag_dl),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+        history_max_offset=40,
+    )
+    with pytest.raises(UIQueueError) as dl_exc:
+        await ui_stag_dl.trigger_media_download("999@chatroom", msg_uid="999@chatroom:5")
+    assert dl_exc.value.code == "media_out_of_view"
+    assert stag_dl.view_start == stag_dl.max_start
+
+    ui_capped = UIQueue(
+        atspi=_HarnessAtspi(dl_harness),
+        x11=_HarnessX11(dl_harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+        history_max_offset=20,
+    )
+    with pytest.raises(UIQueueError) as cap_exc:
+        await ui_capped.trigger_media_download("999@chatroom", msg_uid="999@chatroom:5")
+    assert cap_exc.value.code == "media_out_of_view"
+
+    # 3. Pat on local_id=8 (total_offset=24): scrolls up, right-clicks avatar -> "拍一拍", restores bottom!
+    pat_harness = _SlidingChatHarness(msgs)
+    ui_pat = UIQueue(
+        atspi=_HarnessAtspi(pat_harness),
+        x11=_HarnessX11(pat_harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    pat_res = await ui_pat.pat_message("999@chatroom", msg_uid="999@chatroom:8")
+    assert pat_res["ok"] is True
+    assert pat_res["patted"] is True
+    assert pat_harness.patted_lids == [8]
+    assert pat_harness.view_start == pat_harness.max_start
+

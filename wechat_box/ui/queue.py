@@ -24,7 +24,8 @@ import struct
 import tempfile
 import time
 import wave
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -406,6 +407,51 @@ MAX_FILES_PER_PASTE = 9
 MAX_BATCH_MEDIA_FILES = 99
 
 
+@dataclass
+class _HistoricalScrollState:
+    """Mutable scroll tracker so `finally:` restores the Messages pane even on mid-scroll errors."""
+
+    viewport: tuple[int, int, int, int]
+    scrolled_up_clicks: int = 0
+    scroll_steps: int = 0
+
+
+@dataclass
+class _HistoricalLocateResult:
+    """Result of Pass-0 + bounded upward-scroll bubble location."""
+
+    root: AtspiNode
+    bubble: AtspiNode | None
+    coords: tuple[int, int] | None
+    click_candidates: list[tuple[int, int]]
+    locator_kind: str
+    viewport: tuple[int, int, int, int]
+
+
+def _clamp_point_to_viewport(
+    pt: tuple[int, int],
+    viewport: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    vp_l, vp_t, vp_r, vp_b = viewport
+    lo_x, hi_x = vp_l + 6, vp_r - 6
+    lo_y, hi_y = vp_t + 10, vp_b - 10
+    cx = max(lo_x, min(hi_x, int(pt[0]))) if hi_x >= lo_x else (vp_l + vp_r) // 2
+    cy = max(lo_y, min(hi_y, int(pt[1]))) if hi_y >= lo_y else (vp_t + vp_b) // 2
+    return (cx, cy)
+
+
+def _visible_row_bounds_in_viewport(
+    row_bounds: tuple[int, int, int, int],
+    viewport: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    rx, ry, rw, rh = row_bounds
+    vis_t = max(ry, viewport[1])
+    vis_b = min(ry + rh, viewport[3])
+    if vis_b - vis_t >= 16:
+        return (rx, vis_t, rw, vis_b - vis_t)
+    return row_bounds
+
+
 class UIQueue:
     """Global single-lock serial UI controller for WeChat 4.x."""
 
@@ -425,6 +471,8 @@ class UIQueue:
         title_verify_interval_ms: float = 200.0,
         send_timeout_s: float = 30.0,
         queue_wait_timeout_s: float = 150.0,
+        history_max_offset: int = 80,
+        history_max_scroll_steps: int = 8,
         voice_pre_roll_sec: float = 0.15,
         voice_post_roll_sec: float = 0.15,
         voice_hold_mode: str = "button",
@@ -445,6 +493,8 @@ class UIQueue:
         self._title_verify_interval_ms = max(0.0, float(title_verify_interval_ms))
         self._send_timeout_s = max(0.05, float(send_timeout_s))
         self._queue_wait_timeout_s = max(0.05, float(queue_wait_timeout_s))
+        self._history_max_offset = max(0, int(history_max_offset))
+        self._history_max_scroll_steps = max(0, int(history_max_scroll_steps))
         self._voice_pre_roll_sec = max(0.0, float(voice_pre_roll_sec))
         self._voice_post_roll_sec = max(0.0, float(voice_post_roll_sec))
         self._voice_hold_mode = voice_hold_mode
@@ -1438,6 +1488,351 @@ class UIQueue:
         )
         return bubble, coords
 
+    def _call_inspect_with_max_offset(
+        self,
+        inspect_fn: Callable[..., dict[str, Any] | None],
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+    ) -> dict[str, Any] | None:
+        eff_limit = max(25, self._history_max_offset + 5)
+        try:
+            return inspect_fn(thread_id, msg_uid=msg_uid, svr_id=svr_id, max_offset=eff_limit)
+        except TypeError:
+            return inspect_fn(thread_id, msg_uid=msg_uid, svr_id=svr_id)
+
+    async def _extract_row_click_candidates(
+        self,
+        target_row: AtspiNode,
+        *,
+        is_outbound: bool,
+        is_group: bool,
+        viewport: tuple[int, int, int, int],
+        kind_prefix: str,
+    ) -> tuple[list[tuple[int, int]], str]:
+        candidates: list[tuple[int, int]] = []
+        loc_kind = "none"
+        vis_bounds = _visible_row_bounds_in_viewport(target_row.bounds, viewport)
+        capture_fn = getattr(self._x11, "capture_screen_png", None)
+        if callable(capture_fn):
+            screen = await capture_fn()
+            if screen:
+                refined = await asyncio.to_thread(
+                    refine_bubble_point_in_rows_pillow,
+                    screen,
+                    [vis_bounds],
+                    is_outbound=is_outbound,
+                    side_offset=0,
+                    total_offset=0,
+                    pane_bounds=viewport,
+                )
+                if refined is not None:
+                    candidates.append(_clamp_point_to_viewport(refined[1], viewport))
+                    loc_kind = f"{kind_prefix}_pillow"
+        anchor_pt = _clamp_point_to_viewport(
+            compute_row_bubble_anchor(
+                vis_bounds,
+                is_outbound=is_outbound,
+                is_group=is_group,
+                pane_bounds=viewport,
+            ),
+            viewport,
+        )
+        if anchor_pt not in candidates:
+            candidates.append(anchor_pt)
+            if loc_kind == "none":
+                loc_kind = f"{kind_prefix}_anchor"
+        return candidates, loc_kind
+
+    async def _locate_historical_chat_bubble(
+        self,
+        root: AtspiNode,
+        *,
+        thread_id: str,
+        meta: dict[str, Any],
+        is_group: bool,
+        scroll_state: _HistoricalScrollState,
+        require_unambiguous: bool = False,
+        pass0_fallback: Callable[
+            [AtspiNode, tuple[int, int, int, int]],
+            Awaitable[tuple[AtspiNode | None, list[tuple[int, int]], str, tuple[int, int, int, int]]],
+        ]
+        | None = None,
+    ) -> _HistoricalLocateResult:
+        """Locate a chat bubble via Pass-0 fast path or bounded upward scrolling + contiguous WCDB window DP."""
+        is_outbound = bool(meta.get("is_outbound"))
+        side_offset = int(meta.get("side_offset") or 0)
+        total_offset = max(int(meta.get("total_offset") or 0), side_offset)
+        viewport = detect_messages_viewport_bounds(root)
+        scroll_state.viewport = viewport
+
+        self_nick = str(getattr(self._watcher, "self_nickname", "") or "")
+        window_messages: list[dict[str, Any]] | None = None
+        target_lid = int(meta.get("local_id") or 0)
+        list_win_fn = getattr(self._watcher, "list_recent_messages_window", None)
+        if callable(list_win_fn) and target_lid > 0:
+            with contextlib.suppress(Exception):
+                win_res = list_win_fn(
+                    thread_id,
+                    min_local_id=target_lid,
+                    context_before=6,
+                    limit=max(80, total_offset + 25),
+                )
+                if isinstance(win_res, list) and win_res:
+                    window_messages = win_res
+
+        async def _maybe_nudge_top_clipped_row(
+            cur_root: AtspiNode,
+            cur_row: AtspiNode,
+            cur_vp: tuple[int, int, int, int],
+            *,
+            at_bottom: bool,
+        ) -> tuple[AtspiNode, AtspiNode, tuple[int, int, int, int]]:
+            if not cur_row.has_bounds:
+                return cur_root, cur_row, cur_vp
+            vis_top = max(cur_row.y, cur_vp[1])
+            vis_bot = min(cur_row.bottom, cur_vp[3])
+            vis_h = vis_bot - vis_top
+            min_vis_h = min(44, max(24, cur_row.height // 2))
+            if cur_row.y >= cur_vp[1] + 4 or vis_h >= min_vis_h:
+                return cur_root, cur_row, cur_vp
+            vp_cx = (cur_vp[0] + cur_vp[2]) // 2
+            vp_cy = (cur_vp[1] + cur_vp[3]) // 2
+            await self._x11.click(vp_cx, vp_cy, button=4, clicks=2)
+            scroll_state.scrolled_up_clicks += 2
+            scroll_state.scroll_steps += 1
+            if self._switch_settle_sec > 0:
+                await self._settle(min(self._switch_settle_sec, 0.10))
+            nudged_root = await self._get_workspace_root(include_messages=True, include_chats_list=False)
+            if nudged_root is None:
+                nudged_root = await self._get_root()
+            if nudged_root is None:
+                return cur_root, cur_row, cur_vp
+            nudged_vp = detect_messages_viewport_bounds(nudged_root)
+            scroll_state.viewport = nudged_vp
+            nudged_rows = list_chat_message_rows(nudged_root)
+            nudged_hit = find_visible_chat_row_for_targets(
+                nudged_rows,
+                [meta],
+                self_nickname=self_nick,
+                at_bottom=at_bottom and scroll_state.scrolled_up_clicks == 0,
+                window_messages=window_messages,
+                require_unambiguous=require_unambiguous,
+            )
+            if nudged_hit is not None:
+                return nudged_root, nudged_hit[0], nudged_vp
+            return nudged_root, cur_row, nudged_vp
+
+        # 1. Pass 0 (`at_bottom=True`, 0 wheel clicks)
+        visible_rows = list_chat_message_rows(root)
+        if visible_rows:
+            direct_hit = find_visible_chat_row_for_targets(
+                visible_rows,
+                [meta],
+                self_nickname=self_nick,
+                at_bottom=True,
+                window_messages=window_messages,
+                require_unambiguous=require_unambiguous,
+            )
+            if direct_hit is not None:
+                target_row = direct_hit[0]
+                root, target_row, viewport = await _maybe_nudge_top_clipped_row(
+                    root,
+                    target_row,
+                    viewport,
+                    at_bottom=True,
+                )
+                cands, loc_kind = await self._extract_row_click_candidates(
+                    target_row,
+                    is_outbound=is_outbound,
+                    is_group=is_group,
+                    viewport=viewport,
+                    kind_prefix="row_direct",
+                )
+                if cands:
+                    return _HistoricalLocateResult(
+                        root=root,
+                        bubble=target_row,
+                        coords=cands[0],
+                        click_candidates=cands,
+                        locator_kind=loc_kind,
+                        viewport=viewport,
+                    )
+
+        if pass0_fallback is not None and total_offset <= 15 and side_offset <= 12:
+            fb_bubble, fb_cands, fb_kind, fb_vp = await pass0_fallback(root, viewport)
+            viewport = fb_vp
+            scroll_state.viewport = fb_vp
+            if fb_cands:
+                return _HistoricalLocateResult(
+                    root=root,
+                    bubble=fb_bubble,
+                    coords=fb_cands[0],
+                    click_candidates=fb_cands,
+                    locator_kind=fb_kind,
+                    viewport=fb_vp,
+                )
+
+        # 2. Bounded upward wheel-scroll search (`step = 1 .. history_max_scroll_steps`)
+        if (
+            not visible_rows
+            or self._history_max_scroll_steps <= 0
+            or total_offset > self._history_max_offset
+        ):
+            return _HistoricalLocateResult(
+                root=root,
+                bubble=None,
+                coords=None,
+                click_candidates=[],
+                locator_kind="none",
+                viewport=viewport,
+            )
+
+        last_sig: tuple[Any, ...] = (
+            visible_rows[0].display_text or visible_rows[0].name,
+            visible_rows[-1].display_text or visible_rows[-1].name,
+            len(visible_rows),
+            visible_rows[0].bounds,
+            visible_rows[-1].bounds,
+        )
+        stagnant_scrolls = 0
+
+        for _step in range(self._history_max_scroll_steps):
+            vp_cx = (viewport[0] + viewport[2]) // 2
+            vp_cy = (viewport[1] + viewport[3]) // 2
+            await self._x11.click(vp_cx, vp_cy, button=4, clicks=5)
+            scroll_state.scrolled_up_clicks += 5
+            scroll_state.scroll_steps += 1
+            if self._switch_settle_sec > 0:
+                await self._settle(min(self._switch_settle_sec, 0.15))
+
+            scrolled_root = await self._get_workspace_root(include_messages=True, include_chats_list=False)
+            if scrolled_root is None:
+                scrolled_root = await self._get_root()
+            if scrolled_root is None:
+                break
+            root = scrolled_root
+            viewport = detect_messages_viewport_bounds(root)
+            scroll_state.viewport = viewport
+            scrolled_rows = list_chat_message_rows(root)
+            if not scrolled_rows:
+                break
+
+            hit = find_visible_chat_row_for_targets(
+                scrolled_rows,
+                [meta],
+                self_nickname=self_nick,
+                at_bottom=False,
+                window_messages=window_messages,
+                require_unambiguous=require_unambiguous,
+            )
+            if hit is not None:
+                target_row = hit[0]
+                root, target_row, viewport = await _maybe_nudge_top_clipped_row(
+                    root,
+                    target_row,
+                    viewport,
+                    at_bottom=False,
+                )
+                cands, loc_kind = await self._extract_row_click_candidates(
+                    target_row,
+                    is_outbound=is_outbound,
+                    is_group=is_group,
+                    viewport=viewport,
+                    kind_prefix="scrolled_row",
+                )
+                if cands:
+                    return _HistoricalLocateResult(
+                        root=root,
+                        bubble=target_row,
+                        coords=cands[0],
+                        click_candidates=cands,
+                        locator_kind=loc_kind,
+                        viewport=viewport,
+                    )
+
+            sig = (
+                scrolled_rows[0].display_text or scrolled_rows[0].name,
+                scrolled_rows[-1].display_text or scrolled_rows[-1].name,
+                len(scrolled_rows),
+                scrolled_rows[0].bounds,
+                scrolled_rows[-1].bounds,
+            )
+            if sig == last_sig:
+                stagnant_scrolls += 1
+                if stagnant_scrolls >= 2:
+                    break
+            else:
+                last_sig = sig
+                stagnant_scrolls = 0
+
+        return _HistoricalLocateResult(
+            root=root,
+            bubble=None,
+            coords=None,
+            click_candidates=[],
+            locator_kind="none",
+            viewport=viewport,
+        )
+
+    async def _restore_messages_scroll_bottom(
+        self,
+        scroll_state: _HistoricalScrollState,
+    ) -> None:
+        """Deterministically scroll the Messages pane back to the bottom after upward scroll search.
+
+        Never sends bare `Escape` when no context menu or media preview overlay is active so an
+        attached native `49/57` quote chip on the composer is preserved intact.
+        """
+        if scroll_state.scrolled_up_clicks <= 0:
+            return
+        with contextlib.suppress(Exception):
+            cur_root = await self._get_root()
+            viewport = scroll_state.viewport
+            if cur_root is not None:
+                viewport = detect_messages_viewport_bounds(cur_root)
+                if is_context_menu_open(cur_root) or find_media_preview_window(cur_root) is not None:
+                    await self._dismiss_overlay_escape(
+                        reason="restore_scroll_bottom_overlay",
+                        allowed_contexts=frozenset({"context_menu", "media_preview_window"}),
+                        root=cur_root,
+                    )
+                    if self._switch_settle_sec > 0:
+                        await self._settle(min(0.10, self._switch_settle_sec))
+
+            vp_l, vp_t, vp_r, vp_b = viewport
+            cx = (vp_l + vp_r) // 2
+            cy = (vp_t + vp_b) // 2
+            target_down_clicks = scroll_state.scrolled_up_clicks + 12
+            max_batches = max(2, scroll_state.scroll_steps + 3)
+            batch_clicks = max(8, (target_down_clicks + max_batches - 1) // max_batches)
+            sent_down = 0
+            prev_bot_sig: tuple[Any, ...] | None = None
+
+            for _ in range(max_batches):
+                await self._x11.click(cx, cy, button=5, clicks=batch_clicks)
+                sent_down += batch_clicks
+                if self._switch_settle_sec > 0:
+                    await self._settle(min(0.14, max(0.05, self._switch_settle_sec)))
+                if sent_down < scroll_state.scrolled_up_clicks:
+                    continue
+                chk_root = await self._get_workspace_root(include_messages=True, include_chats_list=False)
+                if chk_root is None:
+                    chk_root = await self._get_root()
+                chk_rows = list_chat_message_rows(chk_root) if chk_root is not None else []
+                if chk_rows:
+                    bot_sig = (
+                        chk_rows[-1].display_text or chk_rows[-1].name,
+                        chk_rows[-1].bounds,
+                        len(chk_rows),
+                    )
+                    if prev_bot_sig is not None and bot_sig == prev_bot_sig and sent_down >= target_down_clicks:
+                        break
+                    prev_bot_sig = bot_sig
+                elif sent_down >= target_down_clicks:
+                    break
+
     async def _revoke_in_active_chat(
         self,
         clean_tid: str,
@@ -1446,7 +1841,7 @@ class UIQueue:
         clean_svr: str,
         require_text: bool = False,
     ) -> tuple[dict[str, Any], int, str, int]:
-        """Validate revocability, switch chat, right-click '撤回', and confirm in WCDB."""
+        """Validate revocability, switch chat, scroll up if needed, right-click '撤回', and confirm in WCDB."""
         target = self._watcher.resolve_contact_target(clean_tid)
         if target is None:
             raise UIQueueError("target_not_found", f"Unknown contact or chatroom: {clean_tid}")
@@ -1454,7 +1849,12 @@ class UIQueue:
         inspect_fn = getattr(self._watcher, "inspect_revocable_message", None)
         meta: dict[str, Any] | None = None
         if callable(inspect_fn):
-            meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+            meta = self._call_inspect_with_max_offset(
+                inspect_fn,
+                clean_tid,
+                msg_uid=clean_uid,
+                svr_id=clean_svr,
+            )
             if meta is None:
                 raise UIQueueError("not_found", f"Message not found in WCDB: {clean_uid or clean_svr}")
             if require_text and str(meta.get("msg_type") or "text") != "text":
@@ -1469,62 +1869,104 @@ class UIQueue:
         resolved_svr = str((meta or {}).get("svr_id") or clean_svr)
         hint_text = str((meta or {}).get("text") or "")
         outbound_offset = int((meta or {}).get("outbound_offset") or 0)
-        if outbound_offset > 15:
+        total_offset = max(int((meta or {}).get("total_offset") or 0), outbound_offset)
+        if total_offset > self._history_max_offset:
             raise UIQueueError(
                 "revoke_ui_failed",
-                "目标消息已被过多新消息滚出当前可视区，请在手机微信撤回",
+                "目标消息已被过多新消息滚出当前可回溯可视区，请在手机微信撤回",
             )
 
         before_local_id = int(self._watcher.get_max_local_id(clean_tid))
         root = await self._ensure_active_chat(target, include_messages=True)
+        is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
 
-        bubble_node = find_outgoing_message_bubble(
-            root,
-            hint_text=hint_text,
-            outbound_offset=outbound_offset,
-        )
-        coords: tuple[int, int] | None = (
-            bubble_node.center if (bubble_node is not None and bubble_node.has_bounds) else None
-        )
-        if coords is None:
+        loc_meta: dict[str, Any] = dict(meta or {})
+        loc_meta.setdefault("local_id", target_local_id)
+        loc_meta.setdefault("is_outbound", True)
+        loc_meta.setdefault("side_offset", outbound_offset)
+        loc_meta["total_offset"] = total_offset
+        if target_local_id > 0:
+            loc_meta.setdefault("msg_uid", f"{clean_tid}:{target_local_id}")
+
+        async def _revoke_pass0_fallback(
+            cur_root: AtspiNode,
+            cur_vp: tuple[int, int, int, int],
+        ) -> tuple[AtspiNode | None, list[tuple[int, int]], str, tuple[int, int, int, int]]:
+            bubble_node = find_outgoing_message_bubble(
+                cur_root,
+                hint_text=hint_text,
+                outbound_offset=outbound_offset,
+            )
+            if bubble_node is not None and bubble_node.has_bounds:
+                return bubble_node, [bubble_node.center], "atspi_outgoing", cur_vp
             screen = await self._x11.capture_screen_png()
-            coords = await asyncio.to_thread(find_outgoing_bubble_pillow, screen, outbound_offset=outbound_offset)
-        if coords is None:
-            raise UIQueueError(
-                "revoke_ui_failed",
-                "未能在当前聊天可视区定位到目标自发消息气泡，请在手机微信撤回",
+            pt = await asyncio.to_thread(find_outgoing_bubble_pillow, screen, outbound_offset=outbound_offset)
+            if pt is not None:
+                return None, [pt], "pillow_outgoing", cur_vp
+            return None, [], "none", cur_vp
+
+        scroll_state = _HistoricalScrollState(viewport=detect_messages_viewport_bounds(root))
+        try:
+            loc = await self._locate_historical_chat_bubble(
+                root,
+                thread_id=clean_tid,
+                meta=loc_meta,
+                is_group=is_group,
+                scroll_state=scroll_state,
+                require_unambiguous=True,
+                pass0_fallback=_revoke_pass0_fallback,
             )
-
-        if bubble_node is not None and bubble_node.has_bounds:
-            coords = bubble_node.center
-        assert coords is not None
-        await self._x11.click(coords[0], coords[1], button=3)
-        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
-
-        menu_root = await self._get_root()
-        revoke_item = find_context_menu_revoke_item(menu_root)
-        if revoke_item is None:
-            with contextlib.suppress(Exception):
-                await self._dismiss_overlay_escape(
-                    reason="close_revoke_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
+            if not loc.click_candidates:
+                raise UIQueueError(
+                    "revoke_ui_failed",
+                    "未能在当前聊天可视区定位到目标自发消息气泡，请在手机微信撤回",
                 )
-            raise UIQueueError(
-                "recall_window_expired",
-                "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
-            )
 
-        if not await self._click_node_or_coords(revoke_item):
-            with contextlib.suppress(Exception):
-                await self._dismiss_overlay_escape(
-                    reason="close_revoke_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
+            revoke_item: AtspiNode | None = None
+            menu_root: AtspiNode | None = None
+            settle_sec = max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0
+            for idx, cand_pt in enumerate(loc.click_candidates):
+                await self._x11.click(cand_pt[0], cand_pt[1], button=3)
+                await self._settle(settle_sec)
+                menu_root = await self._get_root()
+                revoke_item = find_context_menu_revoke_item(menu_root)
+                if revoke_item is not None:
+                    break
+                if idx + 1 < len(loc.click_candidates):
+                    if is_context_menu_open(menu_root):
+                        with contextlib.suppress(Exception):
+                            await self._dismiss_overlay_escape(
+                                reason="retry_revoke_context_menu",
+                                allowed_contexts=frozenset({"context_menu"}),
+                                root=menu_root,
+                            )
+                        if self._switch_settle_sec > 0:
+                            await self._settle(min(self._switch_settle_sec, 0.08))
+
+            if revoke_item is None:
+                with contextlib.suppress(Exception):
+                    await self._dismiss_overlay_escape(
+                        reason="close_revoke_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                raise UIQueueError(
+                    "recall_window_expired",
+                    "右键菜单无「撤回」选项（可能已超过微信撤回时限）",
                 )
-            raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
 
-        await self._settle(self._switch_settle_sec)
+            if not await self._click_node_or_coords(revoke_item):
+                with contextlib.suppress(Exception):
+                    await self._dismiss_overlay_escape(
+                        reason="close_revoke_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                raise UIQueueError("revoke_ui_failed", "未能点击右键菜单「撤回」项")
+
+            await self._settle(self._switch_settle_sec)
+        finally:
+            await self._restore_messages_scroll_bottom(scroll_state)
 
         wait_fn = getattr(self._watcher, "wait_for_revoke_confirm", None)
         if callable(wait_fn):
@@ -1868,7 +2310,12 @@ class UIQueue:
         inspect_fn = getattr(self._watcher, "inspect_target_message", None)
         if not callable(inspect_fn):
             return False
-        meta = inspect_fn(thread_id, msg_uid=clean_uid, svr_id=clean_svr)
+        meta = self._call_inspect_with_max_offset(
+            inspect_fn,
+            thread_id,
+            msg_uid=clean_uid,
+            svr_id=clean_svr,
+        )
         if not isinstance(meta, dict):
             logger.debug(
                 "Native quote skipped (meta not found): thread=%s uid=%s svr=%s",
@@ -1887,10 +2334,11 @@ class UIQueue:
             return False
 
         side_offset = int(meta.get("side_offset") or 0)
-        total_offset = int(meta.get("total_offset") or 0)
-        if total_offset > 15 or side_offset > 12:
+        total_offset = max(int(meta.get("total_offset") or 0), side_offset)
+        if total_offset > self._history_max_offset:
             logger.debug(
-                "Native quote skipped (out of viewport): thread=%s uid=%s total_offset=%d side_offset=%d",
+                "Native quote skipped (exceeds history_max_offset=%d): thread=%s uid=%s total_offset=%d side_offset=%d",
+                self._history_max_offset,
                 thread_id,
                 clean_uid,
                 total_offset,
@@ -1901,65 +2349,14 @@ class UIQueue:
         is_outbound = bool(meta.get("is_outbound"))
         is_group = thread_id.endswith("@chatroom")
         hint = str(meta.get("text") or meta.get("channels_title") or meta.get("filename") or "").strip()
-        viewport = detect_messages_viewport_bounds(root)
-        click_candidates: list[tuple[int, int]] = []
-        loc_kind = "none"
 
-        # 1. Primary: exact full-width Qt QListView row match (text + sender + contiguous WCDB window DP)
-        visible_rows = list_chat_message_rows(root)
-        if visible_rows:
-            self_nick = str(getattr(self._watcher, "self_nickname", "") or "")
-            window_messages: list[dict[str, Any]] | None = None
-            target_lid = int(meta.get("local_id") or 0)
-            list_win_fn = getattr(self._watcher, "list_recent_messages_window", None)
-            if callable(list_win_fn) and target_lid > 0:
-                win_res = list_win_fn(
-                    thread_id,
-                    min_local_id=target_lid,
-                    context_before=4,
-                    limit=max(40, total_offset + 20),
-                )
-                if isinstance(win_res, list) and win_res:
-                    window_messages = win_res
-            direct_hit = find_visible_chat_row_for_targets(
-                visible_rows,
-                [meta],
-                self_nickname=self_nick,
-                window_messages=window_messages,
-            )
-            if direct_hit is not None:
-                target_row, _matched_meta = direct_hit
-                capture_fn = getattr(self._x11, "capture_screen_png", None)
-                if callable(capture_fn):
-                    screen = await capture_fn()
-                    if screen:
-                        refined = await asyncio.to_thread(
-                            refine_bubble_point_in_rows_pillow,
-                            screen,
-                            [target_row.bounds],
-                            is_outbound=is_outbound,
-                            side_offset=0,
-                            total_offset=0,
-                            pane_bounds=viewport,
-                        )
-                        if refined is not None:
-                            click_candidates.append(refined[1])
-                            loc_kind = "row_direct_pillow"
-                anchor_pt = compute_row_bubble_anchor(
-                    target_row.bounds,
-                    is_outbound=is_outbound,
-                    is_group=is_group,
-                    pane_bounds=viewport,
-                )
-                if anchor_pt not in click_candidates:
-                    click_candidates.append(anchor_pt)
-                    if loc_kind == "none":
-                        loc_kind = "row_direct_anchor"
-
-        # 2. Fallback: narrow AT-SPI bubble / offset-based row & Pillow locator
-        if not click_candidates:
-            _bubble, coords, loc_kind, viewport = await self._locate_chat_bubble_with_diag(
-                root,
+        async def _quote_pass0_fallback(
+            cur_root: AtspiNode,
+            _cur_vp: tuple[int, int, int, int],
+        ) -> tuple[AtspiNode | None, list[tuple[int, int]], str, tuple[int, int, int, int]]:
+            fb_cands: list[tuple[int, int]] = []
+            _bubble, coords, fb_kind, fb_vp = await self._locate_chat_bubble_with_diag(
+                cur_root,
                 is_outbound=is_outbound,
                 side_offset=side_offset,
                 total_offset=total_offset,
@@ -1968,83 +2365,98 @@ class UIQueue:
                 is_group=is_group,
             )
             if coords is not None:
-                click_candidates.append(coords)
+                fb_cands.append(coords)
                 if _bubble is not None and _bubble.has_bounds and _bubble.role in {"list item", "table cell", "tree item"}:
                     alt_pt = compute_row_bubble_anchor(
                         _bubble.bounds,
                         is_outbound=is_outbound,
                         is_group=is_group,
-                        pane_bounds=viewport,
+                        pane_bounds=fb_vp,
                     )
-                    if alt_pt not in click_candidates:
-                        click_candidates.append(alt_pt)
+                    if alt_pt not in fb_cands:
+                        fb_cands.append(alt_pt)
+            return _bubble, fb_cands, fb_kind, fb_vp
 
-        if not click_candidates:
-            logger.info(
-                "Native quote fallback (bubble not located): thread=%s uid=%s svr=%s total_offset=%d side_offset=%d",
-                thread_id,
-                clean_uid,
-                clean_svr,
-                total_offset,
-                side_offset,
+        scroll_state = _HistoricalScrollState(viewport=detect_messages_viewport_bounds(root))
+        try:
+            loc = await self._locate_historical_chat_bubble(
+                root,
+                thread_id=thread_id,
+                meta=meta,
+                is_group=is_group,
+                scroll_state=scroll_state,
+                pass0_fallback=_quote_pass0_fallback,
             )
-            return False
+            click_candidates = loc.click_candidates
+            loc_kind = loc.locator_kind
+            if not click_candidates:
+                logger.info(
+                    "Native quote fallback (bubble not located): thread=%s uid=%s svr=%s total_offset=%d side_offset=%d",
+                    thread_id,
+                    clean_uid,
+                    clean_svr,
+                    total_offset,
+                    side_offset,
+                )
+                return False
 
-        quote_labels = ("引用", "quote", "reply")
-        quote_item: AtspiNode | None = None
-        menu_root: AtspiNode | None = None
-        settle_sec = max(self._switch_settle_sec, 0.08) if self._switch_settle_sec > 0 else 0.0
+            quote_labels = ("引用", "quote", "reply")
+            quote_item: AtspiNode | None = None
+            menu_root: AtspiNode | None = None
+            settle_sec = max(self._switch_settle_sec, 0.08) if self._switch_settle_sec > 0 else 0.0
 
-        for idx, cand_pt in enumerate(click_candidates):
-            await self._x11.click(cand_pt[0], cand_pt[1], button=3)
-            await self._settle(settle_sec)
+            for idx, cand_pt in enumerate(click_candidates):
+                await self._x11.click(cand_pt[0], cand_pt[1], button=3)
+                await self._settle(settle_sec)
 
-            menu_root = await self._get_root()
-            quote_item = find_context_menu_item(menu_root, quote_labels)
-            if quote_item is None and self._switch_settle_sec > 0 and not is_context_menu_open(menu_root):
-                await self._settle(0.08)
                 menu_root = await self._get_root()
                 quote_item = find_context_menu_item(menu_root, quote_labels)
-            if quote_item is not None:
-                break
-            with contextlib.suppress(Exception):
-                await self._dismiss_overlay_escape(
-                    reason="close_quote_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
+                if quote_item is None and self._switch_settle_sec > 0 and not is_context_menu_open(menu_root):
+                    await self._settle(0.08)
+                    menu_root = await self._get_root()
+                    quote_item = find_context_menu_item(menu_root, quote_labels)
+                if quote_item is not None:
+                    break
+                with contextlib.suppress(Exception):
+                    await self._dismiss_overlay_escape(
+                        reason="close_quote_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                if idx + 1 < len(click_candidates) and self._switch_settle_sec > 0:
+                    await self._settle(min(self._switch_settle_sec, 0.08))
+
+            if quote_item is None:
+                logger.info(
+                    "Native quote fallback (context menu item not found): thread=%s uid=%s loc=%s pts=%s menu_open=%s",
+                    thread_id,
+                    clean_uid,
+                    loc_kind,
+                    click_candidates,
+                    is_context_menu_open(menu_root),
                 )
-            if idx + 1 < len(click_candidates) and self._switch_settle_sec > 0:
-                await self._settle(min(self._switch_settle_sec, 0.08))
+                return False
 
-        if quote_item is None:
-            logger.info(
-                "Native quote fallback (context menu item not found): thread=%s uid=%s loc=%s pts=%s menu_open=%s",
-                thread_id,
-                clean_uid,
-                loc_kind,
-                click_candidates,
-                is_context_menu_open(menu_root),
-            )
-            return False
-
-        if not await self._click_node_or_coords(quote_item):
-            with contextlib.suppress(Exception):
-                await self._dismiss_overlay_escape(
-                    reason="close_quote_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
+            if not await self._click_node_or_coords(quote_item):
+                with contextlib.suppress(Exception):
+                    await self._dismiss_overlay_escape(
+                        reason="close_quote_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                logger.info(
+                    "Native quote fallback (failed clicking quote item): thread=%s uid=%s loc=%s",
+                    thread_id,
+                    clean_uid,
+                    loc_kind,
                 )
-            logger.info(
-                "Native quote fallback (failed clicking quote item): thread=%s uid=%s loc=%s",
-                thread_id,
-                clean_uid,
-                loc_kind,
-            )
-            return False
+                return False
 
-        await self._settle(min(self._switch_settle_sec, 0.15))
-        logger.debug("Native quote activated: thread=%s uid=%s loc=%s", thread_id, clean_uid, loc_kind)
-        return True
+            await self._settle(min(self._switch_settle_sec, 0.15))
+            logger.debug("Native quote activated: thread=%s uid=%s loc=%s", thread_id, clean_uid, loc_kind)
+            return True
+        finally:
+            await self._restore_messages_scroll_bottom(scroll_state)
 
     async def send_text(
         self,
@@ -2128,11 +2540,10 @@ class UIQueue:
                 reply_msg_uid=reply_msg_uid,
                 reply_svr_id=reply_svr_id,
             )
-            if native_quoted:
-                root = await self._require_workspace_root(
-                    include_messages=False,
-                    include_chats_list=bool(target.get("is_temporary_title")),
-                )
+            root = await self._require_workspace_root(
+                include_messages=False,
+                include_chats_list=bool(target.get("is_temporary_title")),
+            )
 
         await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
 
@@ -4193,16 +4604,21 @@ class UIQueue:
                 baseline_size = int(existing.get("size") or 0)
                 baseline_quality = str(existing.get("quality") or "unknown")
 
-        meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+        meta = self._call_inspect_with_max_offset(
+            inspect_fn,
+            clean_tid,
+            msg_uid=clean_uid,
+            svr_id=clean_svr,
+        )
         if meta is None:
             raise UIQueueError("not_found", f"Message not found in WCDB: {clean_uid or clean_svr}")
 
         side_offset = int(meta.get("side_offset") or 0)
-        total_offset = int(meta.get("total_offset") or 0)
-        if total_offset > 15 or side_offset > 12:
+        total_offset = max(int(meta.get("total_offset") or 0), side_offset)
+        if total_offset > self._history_max_offset:
             raise UIQueueError(
                 "media_out_of_view",
-                "该文件/媒体已被过多新消息滚出当前聊天可视区，请在手机微信查看",
+                "该文件/媒体已被过多新消息滚出当前可回溯聊天可视区，请在手机微信查看",
             )
 
         target = self._watcher.resolve_contact_target(clean_tid)
@@ -4216,205 +4632,238 @@ class UIQueue:
         root = await self._ensure_active_chat(target, include_messages=True)
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("filename") or meta.get("text") or "").strip()
-        _bubble, coords, locator_kind, viewport = await self._locate_chat_bubble_with_diag(
-            root,
-            is_outbound=is_outbound,
-            side_offset=side_offset,
-            total_offset=total_offset,
-            hint_text=hint,
-            msg_type=msg_type,
-            is_group=is_group,
-        )
-        if coords is None:
-            logger.warning(
-                "Media download locate failed: local_id=%d msg_type=%s viewport=%s side_offset=%d total_offset=%d",
+
+        async def _media_pass0_fallback(
+            cur_root: AtspiNode,
+            _cur_vp: tuple[int, int, int, int],
+        ) -> tuple[AtspiNode | None, list[tuple[int, int]], str, tuple[int, int, int, int]]:
+            fb_b, fb_pt, fb_k, fb_vp = await self._locate_chat_bubble_with_diag(
+                cur_root,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+                total_offset=total_offset,
+                hint_text=hint,
+                msg_type=msg_type,
+                is_group=is_group,
+            )
+            return fb_b, ([fb_pt] if fb_pt is not None else []), fb_k, fb_vp
+
+        scroll_state = _HistoricalScrollState(viewport=detect_messages_viewport_bounds(root))
+        try:
+            loc = await self._locate_historical_chat_bubble(
+                root,
+                thread_id=clean_tid,
+                meta=meta,
+                is_group=is_group,
+                scroll_state=scroll_state,
+                pass0_fallback=_media_pass0_fallback,
+            )
+            _bubble = loc.bubble
+            coords = loc.coords
+            locator_kind = loc.locator_kind
+            viewport = loc.viewport
+            if coords is None:
+                logger.warning(
+                    "Media download locate failed: local_id=%d msg_type=%s viewport=%s side_offset=%d total_offset=%d scrolled_clicks=%d",
+                    local_id,
+                    msg_type or "unknown",
+                    viewport,
+                    side_offset,
+                    total_offset,
+                    scroll_state.scrolled_up_clicks,
+                )
+                if total_offset > 15 or side_offset > 12 or scroll_state.scrolled_up_clicks > 0:
+                    raise UIQueueError(
+                        "media_out_of_view",
+                        "该文件/媒体已超出桌面端当前已同步的聊天可视区，请在手机微信查看",
+                    )
+                raise UIQueueError(
+                    "media_download_ui_failed",
+                    "未能在当前聊天可视区定位到该媒体消息气泡",
+                )
+
+            pane_w = max(200, viewport[2] - viewport[0])
+            narrow_bubble = (
+                _bubble
+                if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
+                else None
+            )
+            coords = (
+                _clamp_point_to_viewport(narrow_bubble.center, viewport)
+                if (narrow_bubble is not None and narrow_bubble.has_bounds)
+                else coords
+            )
+            assert coords is not None
+            logger.info(
+                "Media download target located: local_id=%d msg_type=%s locator=%s viewport=%s bubble_bounds=%s click_coords=%s side_offset=%d total_offset=%d baseline_size=%d baseline_quality=%s",
                 local_id,
                 msg_type or "unknown",
+                locator_kind,
                 viewport,
+                _bubble.bounds if (_bubble is not None and _bubble.has_bounds) else None,
+                coords,
                 side_offset,
                 total_offset,
-            )
-            raise UIQueueError(
-                "media_download_ui_failed",
-                "未能在当前聊天可视区定位到该媒体消息气泡",
+                baseline_size,
+                baseline_quality,
             )
 
-        pane_w = max(200, viewport[2] - viewport[0])
-        narrow_bubble = (
-            _bubble
-            if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
-            else None
-        )
-        coords = narrow_bubble.center if (narrow_bubble is not None and narrow_bubble.has_bounds) else coords
-        assert coords is not None
-        logger.info(
-            "Media download target located: local_id=%d msg_type=%s locator=%s viewport=%s bubble_bounds=%s click_coords=%s side_offset=%d total_offset=%d baseline_size=%d baseline_quality=%s",
-            local_id,
-            msg_type or "unknown",
-            locator_kind,
-            viewport,
-            _bubble.bounds if (_bubble is not None and _bubble.has_bounds) else None,
-            coords,
-            side_offset,
-            total_offset,
-            baseline_size,
-            baseline_quality,
-        )
+            button_clicked = False
+            preview_opened = False
+            trigger_method = "bubble_click_only"
+            matched_control = ""
+            preview_controls: list[str] = []
 
-        button_clicked = False
-        preview_opened = False
-        trigger_method = "bubble_click_only"
-        matched_control = ""
-        preview_controls: list[str] = []
-
-        async def _probe_media_landed(*, force_original: bool = True) -> dict[str, Any] | None:
-            if not callable(wait_land_fn):
-                return None
-            if force_original:
-                try:
-                    return await wait_land_fn(
-                        clean_tid,
-                        msg_uid=clean_uid,
-                        svr_id=clean_svr,
-                        timeout=0.0,
-                        require_original=True,
-                        min_better_than_size=baseline_size,
-                    )
-                except TypeError:
-                    pass
-            return await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
-
-        async def _open_preview_and_click_original() -> None:
-            nonlocal button_clicked, preview_opened, trigger_method, matched_control, preview_controls
-            await self._x11.click(coords[0], coords[1], button=1)
-            open_wait_budget = min(2.4, max(0.60, self._switch_settle_sec * 6.0)) if self._switch_settle_sec > 0 else 0.0
-            post_open_budget = min(1.20, max(0.25, self._switch_settle_sec * 5.0)) if self._switch_settle_sec > 0 else 0.0
-            poll_step = min(0.08, max(0.01, self._switch_settle_sec)) if self._switch_settle_sec > 0 else 0.0
-            deadline = time.monotonic() + open_wait_budget
-
-            if poll_step > 0:
-                await self._settle(min(open_wait_budget, max(0.12, min(self._switch_settle_sec, 0.22))))
-
-            preview_root: AtspiNode | None = None
-            orig_btn: AtspiNode | None = None
-            hovered_preview = False
-            preview_opened_at: float | None = None
-            while True:
-                preview_root = await self._get_root()
-                self._guard_no_exit_confirm(preview_root)
-                preview_win = find_media_preview_window(preview_root)
-                if preview_win is not None:
-                    preview_opened = True
-                    if preview_opened_at is None:
-                        preview_opened_at = time.monotonic()
-                        deadline = min(deadline, preview_opened_at + post_open_budget)
-                    orig_btn = find_media_preview_original_button(preview_root)
-                    if orig_btn is not None:
-                        break
-                    landed_now = await _probe_media_landed(force_original=True)
-                    if landed_now is not None and bool(landed_now.get("is_original", False)):
-                        break
-                    if not hovered_preview and preview_win.has_bounds:
-                        hovered_preview = True
-                        move_fn = getattr(self._x11, "move_mouse", None)
-                        if callable(move_fn):
-                            hx = preview_win.x + (preview_win.width // 2)
-                            hy = preview_win.y + int(preview_win.height * 0.82)
-                            with contextlib.suppress(Exception):
-                                await move_fn(hx, hy)
-                rem = deadline - time.monotonic()
-                if rem <= 0 or poll_step <= 0:
-                    break
-                await asyncio.sleep(min(poll_step, rem))
-
-            if preview_opened:
-                preview_controls = inspect_media_preview_controls(preview_root)
-                if orig_btn is None:
-                    orig_btn = find_media_preview_original_button(preview_root)
-                if orig_btn is not None and await self._click_node_or_coords(orig_btn):
-                    button_clicked = True
-                    trigger_method = "preview_original_button"
-                    raw_matched = (orig_btn.display_text or orig_btn.name).strip()
-                    if not raw_matched:
-                        for desc in orig_btn.iter_descendants(include_self=False):
-                            if desc.is_visible and (desc.display_text or desc.name).strip():
-                                raw_matched = (desc.display_text or desc.name).strip()
-                                break
-                    matched_control = (
-                        raw_matched.splitlines()[0].strip() if raw_matched else orig_btn.role
-                    )[:32]
-                    await self._settle(
-                        min(max(self._switch_settle_sec, 0.30), 0.45) if self._switch_settle_sec > 0 else 0.0
-                    )
-                else:
-                    trigger_method = "preview_opened_no_button"
-
-                if msg_type in {"image", "video"}:
-                    with contextlib.suppress(Exception):
-                        await self._dismiss_overlay_escape(
-                            reason="close_media_preview_window",
-                            allowed_contexts=frozenset({"media_preview_window"}),
-                            refresh_root=True,
+            async def _probe_media_landed(*, force_original: bool = True) -> dict[str, Any] | None:
+                if not callable(wait_land_fn):
+                    return None
+                if force_original:
+                    try:
+                        return await wait_land_fn(
+                            clean_tid,
+                            msg_uid=clean_uid,
+                            svr_id=clean_svr,
+                            timeout=0.0,
+                            require_original=True,
+                            min_better_than_size=baseline_size,
                         )
+                    except TypeError:
+                        pass
+                return await wait_land_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr, timeout=0.0)
 
-        async def _try_context_menu_download(labels: tuple[str, ...], *, settle_after_dismiss: bool) -> bool:
-            nonlocal button_clicked, trigger_method, matched_control
-            await self._x11.click(coords[0], coords[1], button=3)
-            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
-            menu_root = await self._get_root()
-            self._guard_no_exit_confirm(menu_root)
-            dl_item = find_context_menu_item(menu_root, labels) if is_context_menu_open(menu_root) else None
-            if dl_item is not None and await self._click_node_or_coords(dl_item):
-                button_clicked = True
-                trigger_method = "context_menu_button"
-                matched_control = (
-                    dl_item.display_text.splitlines()[0].strip()
-                    if dl_item.display_text
-                    else dl_item.role
-                )[:32]
-                await self._settle(min(self._switch_settle_sec, 0.15))
-                return True
-            dismissed = False
-            with contextlib.suppress(Exception):
-                dismissed = await self._dismiss_overlay_escape(
-                    reason="close_media_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
-                )
-            if dismissed and settle_after_dismiss and self._switch_settle_sec > 0:
-                await self._settle(min(max(self._switch_settle_sec, 0.10), 0.16))
-            return False
+            async def _open_preview_and_click_original() -> None:
+                nonlocal button_clicked, preview_opened, trigger_method, matched_control, preview_controls
+                await self._x11.click(coords[0], coords[1], button=1)
+                open_wait_budget = min(2.4, max(0.60, self._switch_settle_sec * 6.0)) if self._switch_settle_sec > 0 else 0.0
+                post_open_budget = min(1.20, max(0.25, self._switch_settle_sec * 5.0)) if self._switch_settle_sec > 0 else 0.0
+                poll_step = min(0.08, max(0.01, self._switch_settle_sec)) if self._switch_settle_sec > 0 else 0.0
+                deadline = time.monotonic() + open_wait_budget
 
-        if msg_type == "image":
-            # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
-            await _open_preview_and_click_original()
-            if not button_clicked:
-                post_preview_hit = await _probe_media_landed(force_original=True)
-                orig_already_landed = bool(post_preview_hit and post_preview_hit.get("is_original", False))
-                if not orig_already_landed:
-                    if preview_opened and self._switch_settle_sec > 0:
-                        await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
-                    await _try_context_menu_download(
-                        (
-                            "查看原图",
-                            "查看原圖",
-                            "原图",
-                            "下载",
-                            "view full image",
-                            "full image",
-                            "view original image",
-                            "view original",
-                            "original image",
-                            "download",
-                        ),
-                        settle_after_dismiss=False,
+                if poll_step > 0:
+                    await self._settle(min(open_wait_budget, max(0.12, min(self._switch_settle_sec, 0.22))))
+
+                preview_root: AtspiNode | None = None
+                orig_btn: AtspiNode | None = None
+                hovered_preview = False
+                preview_opened_at: float | None = None
+                while True:
+                    preview_root = await self._get_root()
+                    self._guard_no_exit_confirm(preview_root)
+                    preview_win = find_media_preview_window(preview_root)
+                    if preview_win is not None:
+                        preview_opened = True
+                        if preview_opened_at is None:
+                            preview_opened_at = time.monotonic()
+                            deadline = min(deadline, preview_opened_at + post_open_budget)
+                        orig_btn = find_media_preview_original_button(preview_root)
+                        if orig_btn is not None:
+                            break
+                        landed_now = await _probe_media_landed(force_original=True)
+                        if landed_now is not None and bool(landed_now.get("is_original", False)):
+                            break
+                        if not hovered_preview and preview_win.has_bounds:
+                            hovered_preview = True
+                            move_fn = getattr(self._x11, "move_mouse", None)
+                            if callable(move_fn):
+                                hx = preview_win.x + (preview_win.width // 2)
+                                hy = preview_win.y + int(preview_win.height * 0.82)
+                                with contextlib.suppress(Exception):
+                                    await move_fn(hx, hy)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or poll_step <= 0:
+                        break
+                    await asyncio.sleep(min(poll_step, rem))
+
+                if preview_opened:
+                    preview_controls = inspect_media_preview_controls(preview_root)
+                    if orig_btn is None:
+                        orig_btn = find_media_preview_original_button(preview_root)
+                    if orig_btn is not None and await self._click_node_or_coords(orig_btn):
+                        button_clicked = True
+                        trigger_method = "preview_original_button"
+                        raw_matched = (orig_btn.display_text or orig_btn.name).strip()
+                        if not raw_matched:
+                            for desc in orig_btn.iter_descendants(include_self=False):
+                                if desc.is_visible and (desc.display_text or desc.name).strip():
+                                    raw_matched = (desc.display_text or desc.name).strip()
+                                    break
+                        matched_control = (
+                            raw_matched.splitlines()[0].strip() if raw_matched else orig_btn.role
+                        )[:32]
+                        await self._settle(
+                            min(max(self._switch_settle_sec, 0.30), 0.45) if self._switch_settle_sec > 0 else 0.0
+                        )
+                    else:
+                        trigger_method = "preview_opened_no_button"
+
+                    if msg_type in {"image", "video"}:
+                        with contextlib.suppress(Exception):
+                            await self._dismiss_overlay_escape(
+                                reason="close_media_preview_window",
+                                allowed_contexts=frozenset({"media_preview_window"}),
+                                refresh_root=True,
+                            )
+
+            async def _try_context_menu_download(labels: tuple[str, ...], *, settle_after_dismiss: bool) -> bool:
+                nonlocal button_clicked, trigger_method, matched_control
+                await self._x11.click(coords[0], coords[1], button=3)
+                await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+                menu_root = await self._get_root()
+                self._guard_no_exit_confirm(menu_root)
+                dl_item = find_context_menu_item(menu_root, labels) if is_context_menu_open(menu_root) else None
+                if dl_item is not None and await self._click_node_or_coords(dl_item):
+                    button_clicked = True
+                    trigger_method = "context_menu_button"
+                    matched_control = (
+                        dl_item.display_text.splitlines()[0].strip()
+                        if dl_item.display_text
+                        else dl_item.role
+                    )[:32]
+                    await self._settle(min(self._switch_settle_sec, 0.15))
+                    return True
+                dismissed = False
+                with contextlib.suppress(Exception):
+                    dismissed = await self._dismiss_overlay_escape(
+                        reason="close_media_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
                     )
-        else:
-            if not await _try_context_menu_download(
-                ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
-                settle_after_dismiss=True,
-            ):
+                if dismissed and settle_after_dismiss and self._switch_settle_sec > 0:
+                    await self._settle(min(max(self._switch_settle_sec, 0.10), 0.16))
+                return False
+
+            if msg_type == "image":
+                # Open Image Viewer directly via left-click first to avoid QMenu X11 pointer-grab eating Button1
                 await _open_preview_and_click_original()
+                if not button_clicked:
+                    post_preview_hit = await _probe_media_landed(force_original=True)
+                    orig_already_landed = bool(post_preview_hit and post_preview_hit.get("is_original", False))
+                    if not orig_already_landed:
+                        if preview_opened and self._switch_settle_sec > 0:
+                            await self._settle(min(max(self._switch_settle_sec, 0.08), 0.16))
+                        await _try_context_menu_download(
+                            (
+                                "查看原图",
+                                "查看原圖",
+                                "原图",
+                                "下载",
+                                "view full image",
+                                "full image",
+                                "view original image",
+                                "view original",
+                                "original image",
+                                "download",
+                            ),
+                            settle_after_dismiss=False,
+                        )
+            else:
+                if not await _try_context_menu_download(
+                    ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
+                    settle_after_dismiss=True,
+                ):
+                    await _open_preview_and_click_original()
+        finally:
+            await self._restore_messages_scroll_bottom(scroll_state)
 
         after_size = baseline_size
         immediate_file_changed = False
@@ -5839,7 +6288,12 @@ class UIQueue:
         if clean_uid or clean_svr:
             inspect_fn = getattr(self._watcher, "inspect_target_message", None)
             if callable(inspect_fn):
-                meta = inspect_fn(clean_tid, msg_uid=clean_uid, svr_id=clean_svr)
+                meta = self._call_inspect_with_max_offset(
+                    inspect_fn,
+                    clean_tid,
+                    msg_uid=clean_uid,
+                    svr_id=clean_svr,
+                )
         else:
             latest_fn = getattr(self._watcher, "inspect_latest_incoming_message", None)
             if callable(latest_fn):
@@ -5849,70 +6303,100 @@ class UIQueue:
             raise UIQueueError("not_found", "未找到可拍一拍的目标消息（请先回复对方的一条消息）")
 
         side_offset = int(meta.get("side_offset") or 0)
-        total_offset = int(meta.get("total_offset") or 0)
-        if total_offset > 15 or side_offset > 12:
+        total_offset = max(int(meta.get("total_offset") or 0), side_offset)
+        if total_offset > self._history_max_offset:
             raise UIQueueError(
                 "pat_out_of_view",
-                "目标消息已被过多新消息滚出当前可视区，请回复较新的消息再拍一拍",
+                "目标消息已被过多新消息滚出当前可回溯可视区，请回复较新的消息再拍一拍",
             )
 
         before_local_id = int(self._watcher.get_max_local_id(clean_tid))
         root = await self._ensure_active_chat(target, include_messages=True)
-
+        is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")
         is_outbound = bool(meta.get("is_outbound"))
         hint = str(meta.get("text") or meta.get("filename") or "").strip()
-        bubble, b_coords, _loc_kind, vp = await self._locate_chat_bubble_with_diag(
-            root,
-            is_outbound=is_outbound,
-            side_offset=side_offset,
-            total_offset=total_offset,
-            hint_text=hint,
-            msg_type=str(meta.get("msg_type") or ""),
-            is_group=bool(target.get("is_group")) or clean_tid.endswith("@chatroom"),
-        )
-        pane_w = max(200, vp[2] - vp[0])
-        narrow_bubble = (
-            bubble
-            if (bubble is not None and bubble.has_bounds and bubble.width < int(pane_w * 0.72))
-            else None
-        )
 
-        _av_node, av_coords = find_message_avatar_coords(
-            root,
-            bubble_node=narrow_bubble,
-            bubble_coords=b_coords,
-            is_outbound=is_outbound,
-            sender_name=str(meta.get("sender_name") or ""),
-        )
-        if av_coords is None:
-            raise UIQueueError("pat_ui_failed", "未能在当前可视区定位到该消息对应的头像位置")
+        async def _pat_pass0_fallback(
+            cur_root: AtspiNode,
+            _cur_vp: tuple[int, int, int, int],
+        ) -> tuple[AtspiNode | None, list[tuple[int, int]], str, tuple[int, int, int, int]]:
+            fb_b, fb_pt, fb_k, fb_vp = await self._locate_chat_bubble_with_diag(
+                cur_root,
+                is_outbound=is_outbound,
+                side_offset=side_offset,
+                total_offset=total_offset,
+                hint_text=hint,
+                msg_type=str(meta.get("msg_type") or ""),
+                is_group=is_group,
+            )
+            return fb_b, ([fb_pt] if fb_pt is not None else []), fb_k, fb_vp
 
-        av_coords = _av_node.center if (_av_node is not None and _av_node.has_bounds) else av_coords
-        assert av_coords is not None
-        await self._x11.click(av_coords[0], av_coords[1], button=3)
-        await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
-
-        menu_root = await self._get_root()
-        pat_item = find_context_menu_item(menu_root, ("拍一拍", "tickle", "pat", "nudge"))
-        if pat_item is None:
-            with contextlib.suppress(Exception):
-                await self._dismiss_overlay_escape(
-                    reason="close_pat_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
+        scroll_state = _HistoricalScrollState(viewport=detect_messages_viewport_bounds(root))
+        try:
+            loc = await self._locate_historical_chat_bubble(
+                root,
+                thread_id=clean_tid,
+                meta=meta,
+                is_group=is_group,
+                scroll_state=scroll_state,
+                pass0_fallback=_pat_pass0_fallback,
+            )
+            root = loc.root
+            bubble = loc.bubble
+            b_coords = loc.coords
+            vp = loc.viewport
+            if b_coords is None and (total_offset > 15 or side_offset > 12 or scroll_state.scrolled_up_clicks > 0):
+                raise UIQueueError(
+                    "pat_out_of_view",
+                    "目标消息已超出桌面端当前已同步的聊天可视区，请回复较新的消息再拍一拍",
                 )
-            raise UIQueueError("pat_ui_failed", "右键头像菜单未找到「拍一拍」选项")
 
-        if not await self._click_node_or_coords(pat_item):
-            with contextlib.suppress(Exception):
-                await self._dismiss_overlay_escape(
-                    reason="close_pat_context_menu",
-                    allowed_contexts=frozenset({"context_menu"}),
-                    root=menu_root,
-                )
-            raise UIQueueError("pat_ui_failed", "未能点击右键菜单「拍一拍」项")
+            pane_w = max(200, vp[2] - vp[0])
+            narrow_bubble = (
+                bubble
+                if (bubble is not None and bubble.has_bounds and bubble.width < int(pane_w * 0.72))
+                else None
+            )
 
-        await self._settle(self._switch_settle_sec)
+            _av_node, av_coords = find_message_avatar_coords(
+                root,
+                bubble_node=narrow_bubble,
+                bubble_coords=b_coords,
+                is_outbound=is_outbound,
+                sender_name=str(meta.get("sender_name") or ""),
+            )
+            if av_coords is None:
+                raise UIQueueError("pat_ui_failed", "未能在当前可视区定位到该消息对应的头像位置")
+
+            av_coords = _av_node.center if (_av_node is not None and _av_node.has_bounds) else av_coords
+            assert av_coords is not None
+            av_coords = _clamp_point_to_viewport(av_coords, vp)
+            await self._x11.click(av_coords[0], av_coords[1], button=3)
+            await self._settle(max(self._switch_settle_sec, 0.05) if self._switch_settle_sec > 0 else 0.0)
+
+            menu_root = await self._get_root()
+            pat_item = find_context_menu_item(menu_root, ("拍一拍", "tickle", "pat", "nudge"))
+            if pat_item is None:
+                with contextlib.suppress(Exception):
+                    await self._dismiss_overlay_escape(
+                        reason="close_pat_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                raise UIQueueError("pat_ui_failed", "右键头像菜单未找到「拍一拍」选项")
+
+            if not await self._click_node_or_coords(pat_item):
+                with contextlib.suppress(Exception):
+                    await self._dismiss_overlay_escape(
+                        reason="close_pat_context_menu",
+                        allowed_contexts=frozenset({"context_menu"}),
+                        root=menu_root,
+                    )
+                raise UIQueueError("pat_ui_failed", "未能点击右键菜单「拍一拍」项")
+
+            await self._settle(self._switch_settle_sec)
+        finally:
+            await self._restore_messages_scroll_bottom(scroll_state)
 
         wait_pat_fn = getattr(self._watcher, "wait_for_pat_confirm", None)
         confirmed: dict[str, Any] | None = None
@@ -5994,8 +6478,7 @@ class UIQueue:
                 reply_msg_uid=reply_msg_uid,
                 reply_svr_id=reply_svr_id,
             )
-            if native_quoted:
-                root = await self._require_root()
+            root = await self._require_root()
 
         await self._focus_chat_input(root, expected_titles=target.get("expected_titles"), target=target)
         is_group = bool(target.get("is_group")) or clean_tid.endswith("@chatroom")

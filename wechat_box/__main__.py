@@ -103,6 +103,8 @@ class WeChatBoxDaemon:
             title_verify_interval_ms=config.title_verify_interval_ms,
             send_timeout_s=config.send_timeout_s,
             queue_wait_timeout_s=config.queue_wait_timeout_s,
+            history_max_offset=config.history_max_offset,
+            history_max_scroll_steps=config.history_max_scroll_steps,
             wechat_running_fn=lambda: self.supervisor.is_wechat_running,
         )
         self._vis_win_cache: tuple[float, tuple[set[int], list[str]] | None] = (0.0, None)
