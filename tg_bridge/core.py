@@ -142,6 +142,9 @@ class BridgeCore(
     ) -> None:
         self.config = config
         self.store = store
+        self.store.seed_forum_slot_if_unset("forum_chat", config.forum_chat)
+        self.store.seed_forum_slot_if_unset("main_forum_chat", config.main_forum_chat)
+        self.store.seed_forum_slot_if_unset("oa_forum_chat", config.oa_forum_chat)
         self.wechat = wechat
         self.bot = bot
         self.user = user

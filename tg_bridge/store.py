@@ -466,9 +466,24 @@ class Store:
         self._history_sig_salt = new_salt
         return new_salt
 
+    def _get_forum_slot(self, key: str) -> int | None:
+        val = self.get_int(key)
+        return val if (val is not None and val < 0) else None
+
+    def disable_forum_slot(self, key: str) -> None:
+        """Mark a forum slot explicitly disabled ('0') so config.toml does not re-seed it on restart."""
+        self.set_int(key, 0)
+
+    def seed_forum_slot_if_unset(self, key: str, chat_id: int | None) -> None:
+        """Seed a forum slot from config.toml only when the kv key has never been written."""
+        if chat_id is None or int(chat_id) >= 0:
+            return
+        if self.get(key) is None:
+            self.set_int(key, int(chat_id))
+
     @property
     def forum_chat(self) -> int | None:
-        return self.get_int("forum_chat")
+        return self._get_forum_slot("forum_chat")
 
     @forum_chat.setter
     def forum_chat(self, chat_id: int | None) -> None:
@@ -478,8 +493,19 @@ class Store:
             self.set_int("forum_chat", chat_id)
 
     @property
+    def main_forum_chat(self) -> int | None:
+        return self._get_forum_slot("main_forum_chat")
+
+    @main_forum_chat.setter
+    def main_forum_chat(self, chat_id: int | None) -> None:
+        if chat_id is None:
+            self.delete("main_forum_chat")
+        else:
+            self.set_int("main_forum_chat", chat_id)
+
+    @property
     def oa_forum_chat(self) -> int | None:
-        return self.get_int("oa_forum_chat")
+        return self._get_forum_slot("oa_forum_chat")
 
     @oa_forum_chat.setter
     def oa_forum_chat(self, chat_id: int | None) -> None:
@@ -655,18 +681,30 @@ class Store:
         ).fetchone()
         return str(row[0]) if row else None
 
+    def count_topics_by_chat(self) -> dict[int, int]:
+        return {
+            int(r[0]): int(r[1])
+            for r in self.db.execute(
+                "SELECT tg_chat, COUNT(*) FROM topics WHERE tg_topic > 0 GROUP BY tg_chat"
+            ).fetchall()
+        }
+
     def link_title(
         self,
         wx_thread: str,
         *,
         topics: bool,
         forum_chat: int | None = None,
+        main_forum_chat: int | None = None,
         oa_forum_chat: int | None = None,
         is_official_account: bool = False,
     ) -> str:
+        eff_main = self.main_forum_chat if main_forum_chat is None else main_forum_chat
         active_forums: set[int] = set()
         if topics and forum_chat:
             active_forums.add(forum_chat)
+        if topics and eff_main:
+            active_forums.add(eff_main)
         if oa_forum_chat:
             active_forums.add(oa_forum_chat)
         if active_forums or topics:

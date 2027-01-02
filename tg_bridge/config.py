@@ -64,6 +64,9 @@ class BridgeConfig:
     tg_bot_token: str
     tg_proxy: str = ""
     bridge_mode: str = "groups"
+    forum_chat: int | None = None
+    main_forum_chat: int | None = None
+    oa_forum_chat: int | None = None
     wechatd_sock: str = "/run/wxbridge/wechatd.sock"
     wechatd_url: str = ""
     wechatd_token: str = ""
@@ -229,6 +232,35 @@ def load_config(
     if mode not in ("groups", "topics"):
         mode = "groups"
 
+    def _parse_toml_forum_chat(key_name: str, raw_val: Any) -> int | None:
+        if raw_val in (None, ""):
+            return None
+        if isinstance(raw_val, bool):
+            raise ValueError(f"[bridge].{key_name} must be a negative Telegram supergroup ID, got {raw_val!r}")
+        try:
+            cid = int(str(raw_val).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"[bridge].{key_name} must be an integer supergroup ID, got {raw_val!r}") from exc
+        if cid == 0:
+            return None
+        if cid > 0:
+            raise ValueError(
+                f"[bridge].{key_name} must be a negative Telegram supergroup ID (e.g. -100...), got {cid}"
+            )
+        return cid
+
+    forum_chat_cfg = _parse_toml_forum_chat("forum_chat", br_sec.get("forum_chat"))
+    main_forum_chat_cfg = _parse_toml_forum_chat("main_forum_chat", br_sec.get("main_forum_chat"))
+    oa_forum_chat_cfg = _parse_toml_forum_chat("oa_forum_chat", br_sec.get("oa_forum_chat"))
+    if (
+        forum_chat_cfg is not None
+        and main_forum_chat_cfg is not None
+        and forum_chat_cfg == main_forum_chat_cfg
+    ):
+        raise ValueError(
+            f"[bridge].main_forum_chat ({main_forum_chat_cfg}) cannot be identical to [bridge].forum_chat"
+        )
+
     data_dir_raw = merged_env.get("BRIDGE_DATA_DIR") or merged_env.get("DATA_DIR") or str(br_sec.get("data_dir") or "data")
     db_path_raw = merged_env.get("BRIDGE_DB_PATH") or str(br_sec.get("db_path") or "")
 
@@ -265,6 +297,9 @@ def load_config(
         tg_bot_token=bot_token,
         tg_proxy=_get("TG_PROXY", tg_sec.get("proxy"), ""),
         bridge_mode=mode,
+        forum_chat=forum_chat_cfg,
+        main_forum_chat=main_forum_chat_cfg,
+        oa_forum_chat=oa_forum_chat_cfg,
         wechatd_sock=_get("WECHATD_SOCK", _first_val(wx_sec.get("sock"), wxb_sec.get("sock_path")), "/run/wxbridge/wechatd.sock"),
         wechatd_url=_get("WECHATD_URL", wx_sec.get("url"), ""),
         wechatd_token=_get("WECHATD_TOKEN", wx_sec.get("token"), ""),

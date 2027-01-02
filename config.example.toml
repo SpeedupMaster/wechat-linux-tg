@@ -5,8 +5,15 @@
 # ==============================================================================
 
 [bridge]
-# 路由模式："groups"（独立普通群，默认）或 "topics"（单超级群多话题，亦可用 /mode 切换）
+# 路由模式："groups"（独立普通群，默认）或 "topics"（超级群多话题，亦可用 /mode 切换）
 mode = "groups"
+# 可选：topics 模式下的话题超级群 ID（亦可在对应超级群内发 /mainforum、/forum、/oaforum 绑定）：
+# - main_forum_chat：主话题群（开启通知，配合 /linkmany 或 /tomain 放入核心好友与工作群）
+# - forum_chat：默认/归档话题群（建议静音，自动兜底其余所有未精挑微信会话）
+# - oa_forum_chat：公众号 (gh_*) 聚合话题群
+# main_forum_chat = -1001234567890
+# forum_chat = -1009876543210
+# oa_forum_chat = -1001122334455
 # 私聊 / 群聊对应的 Telegram 群名或话题名模板（{name} = 微信备注名/昵称/群名）
 title_direct = "{name}"
 title_group = "👥 {name}"
