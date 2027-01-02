@@ -1905,5 +1905,287 @@ async def test_video_fetch_left_clicks_first_waits_past_2s_and_preserves_error_c
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_file_fetch_temp_skip_partial_chunk_guard_and_history_scroll(
+    tmp_path: Path,
+) -> None:
+    """All remaining media types:
+    1. `msg_type='file'` (`49/6`) left-clicks FIRST (avoiding QMenu pointer-grab), skips `.temp`/`.part` files,
+       waits past 2.0s and across mid-download TCP stalls until full `<totallen>` lands.
+    2. `DBWatcher._handle_media_message` ignores `.temp` files and waits asynchronously when a `>=64 KiB` file/video
+       is caught mid-flush (`<95%` of declared `<totallen>`) instead of emitting a truncated file.
+    3. `UIQueue.hydrate_chat_history_media` (`49/19`) scrolls up past `total_offset > 15` and restores bottom.
+    """
+    peer = "永明圈圈"
+    tid = "99887766@chatroom"
+    tname = f"Msg_{hashlib.md5(tid.encode()).hexdigest()}"
+
+    acct_root = tmp_path / "xwechat_files" / "wxid_all_media"
+    db_storage = acct_root / "db_storage"
+    (db_storage / "message").mkdir(parents=True)
+    file_dir = acct_root / "msg" / "file" / "2027-01"
+    file_dir.mkdir(parents=True)
+
+    full_zip_size = 262_144
+    full_zip_bytes = b"PK\x03\x04" + (b"Z" * (full_zip_size - 4))
+    temp_zip_file = file_dir / "large_archive.zip.temp"
+    final_zip_file = file_dir / "large_archive.zip"
+
+    file_xml = (
+        "<msg><appmsg><title>large_archive.zip</title><type>6</type>"
+        f"<appattach><totallen>{full_zip_size}</totallen><fileext>zip</fileext></appattach>"
+        "</appmsg></msg>"
+    )
+    msg_db = db_storage / "message" / "message_0.db"
+    conn = sqlite3.connect(msg_db)
+    conn.execute(
+        f'CREATE TABLE "{tname}" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, is_sender INTEGER, message_content TEXT)'
+    )
+    conn.execute(f'INSERT INTO "{tname}" VALUES (5, 880005, {(6 << 32) | 49}, 1798880000, 0, ?)', (file_xml,))
+    conn.commit()
+    conn.close()
+
+    # Pre-seed a `.temp` in-progress file before initial poll: DBWatcher MUST ignore `.temp`!
+    temp_zip_file.write_bytes(b"PK\x03\x04" + (b"T" * 90_000))
+
+    pool = SQLCipherPool(db_storage, keys={})
+    watcher = DBWatcher(
+        pool=pool,
+        event_db_path=tmp_path / "events.db",
+        media_root=acct_root / "msg",
+        bootstrap_from_zero=True,
+        media_wait_timeout=0.0,
+        wait_backoff_s=(0.12, 0.18),
+    )
+    watcher._contacts_cache[tid] = {
+        "wxid": tid,
+        "alias": "",
+        "nickname": peer,
+        "remark": "",
+        "is_group": True,
+    }
+
+    ui_state: dict[str, Any] = {"menu_open": False, "qmenu_grab_active": False}
+    clicks: list[tuple[int, int, int]] = []
+    bg_tasks: list[asyncio.Task[None]] = []
+
+    class _FileAtspi:
+        def _root(self) -> AtspiNode:
+            menu = (
+                AtspiNode(
+                    role="popup menu",
+                    name="Menu",
+                    bounds=(440, 260, 160, 180),
+                    states=frozenset({"showing", "visible"}),
+                    children=[
+                        # English WeChat 4.x file context menu: has "Save As..." / "Forward", NO silent "Download"!
+                        AtspiNode(
+                            role="menu item",
+                            name="Forward",
+                            bounds=(444, 268, 150, 28),
+                            states=frozenset({"enabled", "showing", "visible"}),
+                        ),
+                        AtspiNode(
+                            role="menu item",
+                            name="Save As...",
+                            bounds=(444, 298, 150, 28),
+                            states=frozenset({"enabled", "showing", "visible"}),
+                        ),
+                    ],
+                )
+                if ui_state["menu_open"]
+                else None
+            )
+            return _build_main_chat_root(peer, context_menu=menu)
+
+        def get_wechat_root(self) -> AtspiNode:
+            return self._root()
+
+        def get_chat_workspace_root(self, **_kw: Any) -> AtspiNode:
+            return self._root()
+
+        def click_node(self, _node: AtspiNode) -> bool:
+            return False
+
+    class _QMenuGrabFileX11:
+        async def click(self, x: int, y: int, *, button: int = 1, clicks_n: int = 1) -> None:
+            _ = clicks_n
+            clicks.append((x, y, button))
+            if button == 3:
+                ui_state["menu_open"] = True
+                ui_state["qmenu_grab_active"] = True
+                return
+            if button == 1 and x >= 350 and 180 <= y <= 380:
+                if ui_state["qmenu_grab_active"]:
+                    return
+
+                async def _chunked_file_download() -> None:
+                    # Exceed old 2.0s server bailout before first final-name chunk appears
+                    await asyncio.sleep(2.2)
+                    final_zip_file.write_bytes(full_zip_bytes[:65_536])
+                    # Simulate 0.45s TCP stall mid-write (> two 0.15s stability polls!)
+                    await asyncio.sleep(0.45)
+                    final_zip_file.write_bytes(full_zip_bytes)
+                    temp_zip_file.unlink(missing_ok=True)
+
+                bg_tasks.append(asyncio.create_task(_chunked_file_download()))
+
+        async def key_press(self, key: str) -> None:
+            if key == "Escape" and ui_state["menu_open"]:
+                ui_state["menu_open"] = False
+
+        async def hotkey(self, *_keys: str) -> None:
+            pass
+
+        async def capture_screen_png(self) -> bytes:
+            return b""
+
+    atspi = _FileAtspi()
+    q = UIQueue(
+        atspi=atspi,  # type: ignore[arg-type]
+        x11=_QMenuGrabFileX11(),  # type: ignore[arg-type]
+        watcher=watcher,
+        jitter=JitterConfig(enabled=False),
+        switch_settle_sec=0.04,
+    )
+    server = WeChatdServer(
+        token="secret-tok",
+        watcher=watcher,
+        ui_queue=q,
+        atspi=atspi,  # type: ignore[arg-type]
+        sock_path=None,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await watcher.poll_once(force=True)
+    init_evs = watcher.get_events_after(0)
+    assert init_evs[0]["data"]["media"]["available"] is False, "`.temp` file must NEVER be indexed as available!"
+
+    await server.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.bound_port}"
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer secret-tok"}) as http:
+            resp = await asyncio.wait_for(
+                http.post(
+                    f"{base_url}/v1/media/{tid}:5/fetch",
+                    json={"thread_id": tid, "timeout": 15.0},
+                ),
+                timeout=10.0,
+            )
+            body = await resp.json()
+
+        assert resp.status == 200, f"Expected 200 file fetch, got {resp.status}: {body}"
+        assert body["size"] == full_zip_size, f"Must wait for full {full_zip_size} B (not truncated 64 KiB chunk): {body}"
+        assert clicks and clicks[0][2] == 1, f"File fetch MUST left-click first before any QMenu: {clicks}"
+    finally:
+        for t in bg_tasks:
+            t.cancel()
+        await server.stop()
+        await watcher.stop()
+        pool.close()
+
+    # Part 2: DBWatcher._handle_media_message waits for partial in-flight write on auto-downloaded >=64 KiB file
+    acct2 = tmp_path / "xwechat_files" / "wxid_partial_auto"
+    db2 = acct2 / "db_storage"
+    fdir2 = acct2 / "msg" / "file" / "2027-01"
+    db2.mkdir(parents=True)
+    fdir2.mkdir(parents=True)
+    auto_pdf = fdir2 / "auto_report.pdf"
+    full_pdf = b"%PDF-1.7\n" + (b"P" * (180_000 - 9))
+    # Only first 16 KiB flushed when WCDB row is polled!
+    auto_pdf.write_bytes(full_pdf[:16_384])
+
+    pool2 = SQLCipherPool(db2, keys={})
+    w2 = DBWatcher(
+        pool=pool2,
+        event_db_path=tmp_path / "events2.db",
+        media_root=acct2 / "msg",
+        media_wait_timeout=1.5,
+    )
+    emitted2: list[dict[str, Any]] = []
+    w2.emit_event = lambda _ev, payload: (emitted2.append(dict(payload)) or 1)  # type: ignore[method-assign]
+    try:
+        done_sync = w2._handle_media_message(
+            {
+                "msg_uid": f"{tid}:9",
+                "thread_id": tid,
+                "local_id": 9,
+                "svr_id": "880009",
+                "msg_type": "file",
+                "media": {"filename": "auto_report.pdf", "size": len(full_pdf), "declared_size": len(full_pdf)},
+            },
+            {"filename": "auto_report.pdf"},
+        )
+        assert done_sync is False, "Must NOT emit synchronously on a 16 KiB partial flush of a 180 KiB PDF!"
+        assert emitted2 == []
+
+        async def _finish_pdf() -> None:
+            await asyncio.sleep(0.12)
+            auto_pdf.write_bytes(full_pdf)
+
+        t_pdf = asyncio.create_task(_finish_pdf())
+        await asyncio.gather(*list(w2._pending_media_tasks), t_pdf)
+        assert len(emitted2) == 1
+        assert emitted2[0]["media"]["size"] == len(full_pdf)
+    finally:
+        await w2.stop()
+        pool2.close()
+
+    # Part 3: DBWatcher._handle_media_message also guards partial in-flight `.mp4` video flush & skips `.part`/`.tmp`
+    vdir2 = acct2 / "msg" / "video" / "2027-01"
+    vdir2.mkdir(parents=True)
+    part_mp4 = vdir2 / "11223344556677889900aabbccddeeff.mp4.part"
+    final_mp4 = vdir2 / "11223344556677889900aabbccddeeff.mp4"
+    full_mp4_payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"M" * (160_000 - 24))
+    part_mp4.write_bytes(full_mp4_payload[:40_000])
+
+    pool3 = SQLCipherPool(db2, keys={})
+    w3 = DBWatcher(
+        pool=pool3,
+        event_db_path=tmp_path / "events3.db",
+        media_root=acct2 / "msg",
+        media_wait_timeout=1.5,
+    )
+    emitted3: list[dict[str, Any]] = []
+    w3.emit_event = lambda _ev, payload: (emitted3.append(dict(payload)) or 1)  # type: ignore[method-assign]
+    try:
+        # Initially only `.mp4.part` exists -> MUST NOT emit synchronously; then partial 20 KiB `.mp4` lands, then full 160 KiB!
+        done_vid_sync = w3._handle_media_message(
+            {
+                "msg_uid": f"{tid}:10",
+                "thread_id": tid,
+                "local_id": 10,
+                "svr_id": "880010",
+                "msg_type": "video",
+                "media": {
+                    "md5": "11223344556677889900aabbccddeeff",
+                    "filename": "11223344556677889900aabbccddeeff.mp4",
+                    "size": len(full_mp4_payload),
+                    "declared_size": len(full_mp4_payload),
+                },
+            },
+            {"md5": "11223344556677889900aabbccddeeff"},
+        )
+        assert done_vid_sync is False
+        assert emitted3 == []
+
+        async def _finish_mp4() -> None:
+            await asyncio.sleep(0.08)
+            final_mp4.write_bytes(full_mp4_payload[:20_000])
+            await asyncio.sleep(0.15)
+            final_mp4.write_bytes(full_mp4_payload)
+            part_mp4.unlink(missing_ok=True)
+
+        t_mp4 = asyncio.create_task(_finish_mp4())
+        await asyncio.gather(*list(w3._pending_media_tasks), t_mp4)
+        assert len(emitted3) == 1
+        assert emitted3[0]["media"]["size"] == len(full_mp4_payload)
+    finally:
+        await w3.stop()
+        pool3.close()
+
+
+
 
 

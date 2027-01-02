@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from wechat_box.dat_decrypt import detect_media_mime
 from wechat_box.parser import parse_wcdb_message
 from wechat_box.sqlcipher_pool import decompress_wcdb_field
-from wechat_box.watcher.media_locator import evaluate_landed_media_quality
+from wechat_box.watcher.media_locator import (
+    evaluate_landed_media_quality,
+    is_likely_incomplete_stream_write,
+)
 
 if TYPE_CHECKING:
     from wechat_box.watcher.core import DBWatcher
@@ -1865,26 +1868,43 @@ class MessageInspector:
                 return False
             return True
 
+        def _is_incomplete_stream(hit: dict[str, Any] | None) -> bool:
+            if hit is None:
+                return False
+            return is_likely_incomplete_stream_write(
+                int(hit.get("size") or 0),
+                int(hit.get("declared_size") or 0),
+                msg_type=str(hit.get("msg_type") or ""),
+            )
+
         # Fast-path: check current disk state (forcing mtime refresh when caller actively waits)
         immediate = _probe_once(force_refresh=(timeout > 0 or require_original or min_better_than_size > 0))
         if timeout <= 0:
             return immediate
-        if _satisfies_goal(immediate):
+        if _satisfies_goal(immediate) and not _is_incomplete_stream(immediate):
             return immediate
 
         last_seen_size = -1
+        last_size_changed_at = time.monotonic()
+        stall_grace_s = min(1.5, max(0.65, float(timeout) * 0.15))
 
         def _stable_probe() -> dict[str, Any] | None:
-            nonlocal last_seen_size
+            nonlocal last_seen_size, last_size_changed_at
             hit = _probe_once(force_refresh=True)
             if not _satisfies_goal(hit):
                 return None
             assert hit is not None
             cur_size = int(hit.get("size") or 0)
-            if last_seen_size == cur_size or timeout <= 0.2:
-                return hit
-            last_seen_size = cur_size
-            return None
+            now_m = time.monotonic()
+            if cur_size != last_seen_size:
+                last_seen_size = cur_size
+                last_size_changed_at = now_m
+                if timeout <= 0.2 and not _is_incomplete_stream(hit):
+                    return hit
+                return None
+            if _is_incomplete_stream(hit) and timeout > 0.2 and (now_m - last_size_changed_at) < stall_grace_s:
+                return None
+            return hit
 
         res = await self.poll_until(
             _stable_probe,

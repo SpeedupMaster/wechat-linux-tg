@@ -4764,9 +4764,9 @@ class UIQueue:
                         orig_btn = find_media_preview_original_button(preview_root)
                         if orig_btn is not None:
                             break
-                        landed_now = await _probe_media_landed(force_original=(msg_type != "video"))
+                        landed_now = await _probe_media_landed(force_original=(msg_type == "image"))
                         if landed_now is not None and (
-                            msg_type == "video" or bool(landed_now.get("is_original", False))
+                            msg_type != "image" or bool(landed_now.get("is_original", False))
                         ):
                             break
                         if not hovered_preview and preview_win.has_bounds:
@@ -4777,7 +4777,7 @@ class UIQueue:
                                 hy = preview_win.y + int(preview_win.height * 0.82)
                                 with contextlib.suppress(Exception):
                                     await move_fn(hx, hy)
-                    elif msg_type == "video":
+                    elif msg_type in {"video", "file"}:
                         landed_in_bubble = await _probe_media_landed(force_original=False)
                         if landed_in_bubble is not None and int(landed_in_bubble.get("size") or 0) > baseline_size:
                             break
@@ -4808,7 +4808,7 @@ class UIQueue:
                     else:
                         trigger_method = "preview_opened_no_button"
 
-                    should_close_preview = msg_type == "image"
+                    should_close_preview = msg_type in {"image", "file"}
                     if msg_type == "video":
                         vid_hit = await _probe_media_landed(force_original=False)
                         should_close_preview = bool(vid_hit and int(vid_hit.get("size") or 0) > 0)
@@ -4877,11 +4877,17 @@ class UIQueue:
                 # because WeChat 4.x QMenu has no video download item and its X11 pointer grab swallows Button1).
                 await _open_preview_and_click_original()
             else:
-                if not await _try_context_menu_download(
-                    ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
-                    settle_after_dismiss=True,
-                ):
-                    await _open_preview_and_click_original()
+                # For `file` cards, left-click FIRST so Qt6 QMenu X11 pointer grab never swallows Button1
+                # (in WeChat 4.x, left-clicking an unlanded file card starts silent in-card download);
+                # only fall back to right-click menu ("下载"/"接收文件") if no preview opened and file hasn't landed yet.
+                await _open_preview_and_click_original()
+                if not button_clicked and not preview_opened:
+                    post_file_hit = await _probe_media_landed(force_original=False)
+                    if not (post_file_hit and int(post_file_hit.get("size") or 0) > baseline_size):
+                        await _try_context_menu_download(
+                            ("下载", "接收文件", "接收", "查看原图", "download", "receive", "view full image"),
+                            settle_after_dismiss=False,
+                        )
         finally:
             await self._restore_messages_scroll_bottom(scroll_state)
 
@@ -6252,7 +6258,11 @@ class UIQueue:
                 if (_bubble is not None and _bubble.has_bounds and _bubble.width < int(pane_w * 0.72))
                 else None
             )
-            coords = narrow_bubble.center if (narrow_bubble is not None and narrow_bubble.has_bounds) else coords
+            coords = (
+                _clamp_point_to_viewport(narrow_bubble.center, viewport)
+                if (narrow_bubble is not None and narrow_bubble.has_bounds)
+                else coords
+            )
             if coords is None:
                 return None
 

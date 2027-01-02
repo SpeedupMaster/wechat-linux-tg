@@ -704,33 +704,48 @@ class WeChatdServer:
         if already_ready:
             download_started = False
             info = await wait_fn(thread_id, **_make_wait_kw(0.0, req_orig=False))
-        elif trig_msg_type == "video" and ui_triggered:
-            # Left-clicking a WeChat video bubble IS the download/play trigger (no separate "查看原图" button):
-            # WeChat downloads `<md5>.mp4` asynchronously in-bubble or inside Video Player, then auto-opens player.
+        elif trig_msg_type in {"video", "file"} and ui_triggered:
+            # Left-clicking a WeChat video/file bubble IS the native download trigger (often with no AT-SPI menu item):
+            # wait past 2.0s for CDN bytes to land, extending up to `wait_timeout` while bytes grow on disk.
             preview_was_open = bool(trig.get("preview_opened", False))
-            video_wait = wait_timeout if (button_clicked or preview_was_open) else min(wait_timeout, 30.0)
+            initial_stream_wait = wait_timeout if (button_clicked or preview_was_open) else min(wait_timeout, 30.0)
             try:
-                info = await wait_fn(thread_id, **_make_wait_kw(video_wait, req_orig=False))
+                info = await wait_fn(thread_id, **_make_wait_kw(initial_stream_wait, req_orig=False))
+                prev_sz = max(baseline_size, immediate_after_size)
+                landed_size = int((info or {}).get("size") or 0)
+                while landed_size > prev_sz and (time.monotonic() - t_start) < wait_timeout:
+                    media_decl = int((info or {}).get("declared_size") or 0)
+                    if media_decl <= 0 or landed_size >= int(media_decl * 0.95):
+                        break
+                    prev_sz = landed_size
+                    rem_budget = max(0.0, wait_timeout - (time.monotonic() - t_start))
+                    if rem_budget <= 0:
+                        break
+                    info = await wait_fn(thread_id, **_make_wait_kw(min(15.0, rem_budget), req_orig=False))
+                    landed_size = int((info or {}).get("size") or 0)
             finally:
-                dismiss_fn = getattr(self._ui_queue, "dismiss_media_preview_window", None)
-                if callable(dismiss_fn):
-                    with contextlib.suppress(Exception):
-                        await dismiss_fn()
+                if trig_msg_type == "video" or preview_was_open:
+                    dismiss_fn = getattr(self._ui_queue, "dismiss_media_preview_window", None)
+                    if callable(dismiss_fn):
+                        with contextlib.suppress(Exception):
+                            await dismiss_fn()
             landed_size = int((info or {}).get("size") or 0)
             download_started = landed_size > baseline_size or immediate_changed
             if info is None:
                 elapsed_ms = int((time.monotonic() - t_start) * 1000)
                 logger.warning(
-                    "Video media download did not land: method=%s preview_opened=%s baseline_size=%d elapsed_ms=%d",
+                    "%s media download did not land: method=%s preview_opened=%s baseline_size=%d elapsed_ms=%d",
+                    trig_msg_type.capitalize(),
                     trigger_method,
                     preview_was_open,
                     baseline_size,
                     elapsed_ms,
                 )
                 if not preview_was_open and not button_clicked:
+                    label_zh = "视频" if trig_msg_type == "video" else "文件"
                     return _error_response(
                         "media_download_ui_failed",
-                        "未能在微信界面触发视频下载（可能视频已过期或未在可视区加载），请在手机微信查看",
+                        f"未能在微信界面触发{label_zh}下载（可能已过期或未在可视区加载），请在手机微信查看",
                         422,
                     )
         elif button_clicked:

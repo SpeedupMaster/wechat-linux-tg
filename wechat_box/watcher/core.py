@@ -43,6 +43,7 @@ from wechat_box.watcher.media_locator import (
     _strip_variant_stem,
     classify_media_candidate,
     evaluate_landed_media_quality,
+    is_likely_incomplete_stream_write,
     media_candidate_rank,
 )
 
@@ -1916,6 +1917,20 @@ class DBWatcher:
         )
         return bool(is_original)
 
+    def _is_partial_file_or_video(self, data: dict[str, Any], full_path: Path | None) -> bool:
+        if full_path is None:
+            return False
+        msg_type = str(data.get("msg_type") or "").strip().lower()
+        if msg_type not in {"file", "video"}:
+            return False
+        media = data.get("media") if isinstance(data.get("media"), dict) else {}
+        decl = int(media.get("declared_size") or media.get("size") or 0)
+        try:
+            loc = int(full_path.stat().st_size)
+        except OSError:
+            return False
+        return is_likely_incomplete_stream_write(loc, decl, msg_type=msg_type)
+
     def _handle_media_message(
         self,
         data: dict[str, Any],
@@ -1932,7 +1947,12 @@ class DBWatcher:
             and has_non_preview
             and not self._is_confirmed_original_image(data, full_path, thumb_path)
         )
-        if (has_non_preview and not want_original_grace) or (
+        want_flush_wait = (
+            self.media_wait_timeout > 0
+            and has_non_preview
+            and self._is_partial_file_or_video(data, full_path)
+        )
+        if (has_non_preview and not want_original_grace and not want_flush_wait) or (
             not has_non_preview and self.media_wait_timeout <= 0
         ):
             self._finalize_media_event(data, full_path, thumb_path)
@@ -1971,6 +1991,8 @@ class DBWatcher:
         base_deadline = time.monotonic() + eff_wait_timeout
         first_attach_at: float | None = None
         last_confirmed_sig: tuple[Path, int] | None = None
+        partial_last_sz: int = -1
+        partial_stable_since: float | None = None
         delay = 0.05
         full_path: Path | None = None
         thumb_path: Path | None = None
@@ -1985,7 +2007,25 @@ class DBWatcher:
             now = time.monotonic()
             if full_path is not None and classify_media_candidate(full_path) != "preview":
                 if not use_original_grace:
-                    break
+                    if not self._is_partial_file_or_video(data, full_path):
+                        break
+                    try:
+                        cur_partial_sz = int(full_path.stat().st_size)
+                    except OSError:
+                        cur_partial_sz = 0
+                    if cur_partial_sz != partial_last_sz:
+                        partial_last_sz = cur_partial_sz
+                        partial_stable_since = now
+                        delay = 0.05
+                    elif partial_stable_since is not None and (now - partial_stable_since) >= 0.65:
+                        break
+                    active_deadline = base_deadline
+                    remaining = active_deadline - now
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(delay, remaining))
+                    delay = min(delay * 1.4, 0.20)
+                    continue
                 if self._is_confirmed_original_image(data, full_path, thumb_path):
                     try:
                         cur_sz = int(full_path.stat().st_size)

@@ -10,7 +10,22 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-_SKIP_EXTENSIONS = frozenset({".db", ".db-wal", ".db-shm", ".sqlite", ".json"})
+_SKIP_EXTENSIONS = frozenset(
+    {
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".sqlite",
+        ".json",
+        ".temp",
+        ".tmp",
+        ".part",
+        ".crdownload",
+        ".downloading",
+        ".aria2",
+        ".dl",
+    }
+)
 _HEX32_RE = re.compile(r"[0-9a-f]{32}")
 _RECENT_DIR_WINDOW_NS = 50_000_000  # 50ms guard for coarse-clock filesystems
 
@@ -124,6 +139,8 @@ def classify_media_candidate(path: Path, *, roots: Sequence[Path] = ()) -> str:
 
 def media_candidate_rank(path: Path, *, roots: Sequence[Path] = ()) -> tuple[int, int, int]:
     """Return `(tier_rank, byte_size, mtime_ns)` for non-empty files, or `(-1, 0, 0)` if invalid."""
+    if path.suffix.lower() in _SKIP_EXTENSIONS:
+        return (-1, 0, 0)
     try:
         st = path.stat()
     except OSError:
@@ -132,6 +149,21 @@ def media_candidate_rank(path: Path, *, roots: Sequence[Path] = ()) -> tuple[int
         return (-1, 0, 0)
     tier = classify_media_candidate(path, roots=roots)
     return (_QUALITY_TIER_RANK.get(tier, 1), int(st.st_size), int(st.st_mtime_ns))
+
+
+def is_likely_incomplete_stream_write(
+    local_size: int,
+    declared_size: int,
+    *,
+    msg_type: str,
+) -> bool:
+    """Return True when a `>=64 KiB` file/video on disk is still clearly mid-flush (`<95%` of declared bytes)."""
+    norm_type = (msg_type or "").strip().lower()
+    if norm_type not in {"file", "video"}:
+        return False
+    decl = int(declared_size or 0)
+    loc = int(local_size or 0)
+    return decl >= 65_536 and 0 < loc < int(decl * 0.95)
 
 
 def evaluate_landed_media_quality(
