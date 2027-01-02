@@ -12,7 +12,7 @@ from telethon import Button
 from telethon.tl import types
 
 from .client import format_wechatd_unreachable_notice, is_wechatd_unreachable_error
-from .commands_forums import ForumCommandsMixin
+from .commands_forums import LINKMANY_CALLBACK_SUBPREFIX, ForumCommandsMixin
 from .formatting import escape_html, format_telegram_jump_url
 from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
 from .pinyin import match_contact_score, search_contacts_ranked
@@ -304,6 +304,7 @@ class CommandRouter(ForumCommandsMixin):
             "/forum": self._cmd_forum,
             "/oaforum": self._cmd_oaforum,
             "/link": self._cmd_link,
+            "/linkmany": self._cmd_linkmany,
             "/unlink": self._cmd_unlink,
             "/tomain": self._cmd_tomain,
             "/toarchive": self._cmd_toarchive,
@@ -339,6 +340,15 @@ class CommandRouter(ForumCommandsMixin):
         raw = callback_data.decode("utf-8", errors="ignore") if isinstance(callback_data, bytes) else str(callback_data)
         if not raw.startswith(UI_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
+
+        sub_raw = raw[len(UI_CALLBACK_PREFIX) :].strip()
+        if sub_raw.startswith(LINKMANY_CALLBACK_SUBPREFIX):
+            return await self._handle_linkmany_callback(
+                sub_raw[len(LINKMANY_CALLBACK_SUBPREFIX) :],
+                sender_id=sender_id,
+                chat_id=chat_id,
+                msg_id=msg_id,
+            )
 
         if sender_id is None or not self._is_owner(int(sender_id)):
             return {"status": "forbidden", "toast": "⛔ 无权操作此面板"}

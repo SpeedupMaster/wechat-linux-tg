@@ -1,16 +1,32 @@
 """Dual-forum (`Main` + `Archive`) commands (`/mainforum`, `/tomain`, `/toarchive`) & `/linkmany` mixin."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import secrets
 from typing import TYPE_CHECKING, Any
 
 from telethon import Button
 
 from .formatting import escape_html
 from .pinyin import search_contacts_ranked
+from .utils.cache import BoundedLRUCache
+from .webapp.auth import is_strict_owner
 
 if TYPE_CHECKING:
     from .core import BridgeCore
+
+LINKMANY_CALLBACK_SUBPREFIX = "lm:"
+LINKMANY_PAGE_SIZE = 8
+LINKMANY_MAX_SELECTED = 50
+LINKMANY_FLOOD_RETRY_MAX_SEC = 30.0
+
+
+def _extract_flood_wait_seconds(exc: BaseException) -> float | None:
+    secs = getattr(exc, "seconds", None)
+    if isinstance(secs, (int, float)) and float(secs) > 0:
+        return float(secs)
+    return None
 
 
 def _forum_contact_badge(contact: dict[str, Any]) -> str:
@@ -380,3 +396,490 @@ class ForumCommandsMixin:
             topic_id=topic_id,
             is_private=is_private,
         )
+
+    # --- /linkmany interactive multi-select batch topic picker ------------
+    def _ensure_linkmany_state(self) -> BoundedLRUCache[str, dict[str, Any]]:
+        cache = getattr(self, "_linkmany_sessions", None)
+        if cache is None:
+            cache = BoundedLRUCache(max_items=32, ttl_sec=1800.0)
+            self._linkmany_sessions = cache  # type: ignore[attr-defined]
+        if not hasattr(self, "_linkmany_step_delay_sec"):
+            self._linkmany_step_delay_sec = 0.35  # type: ignore[attr-defined]
+        return cache
+
+    def _resolve_linkmany_target(
+        self,
+        *,
+        chat_id: int,
+        is_private: bool,
+        is_forum: bool,
+    ) -> tuple[int | None, str, str | None]:
+        if self.core.mode != "topics":
+            return (
+                None,
+                "",
+                "ℹ️ 当前为 <code>groups</code> 模式，请先发送 <code>/mode topics</code> 切换为话题模式后再使用 <code>/linkmany</code>。",
+            )
+        store = self.core.store
+        if is_private or chat_id > 0:
+            if store.main_forum_chat:
+                return store.main_forum_chat, "Main 主话题群", None
+            if store.forum_chat:
+                return store.forum_chat, "默认话题群", None
+            return (
+                None,
+                "",
+                "ℹ️ 尚未配置目标话题超级群，请先在主话题超级群发送 <code>/mainforum</code>（或在默认超级群发送 <code>/forum</code>）。",
+            )
+
+        known_forums = {c for c in (store.main_forum_chat, store.forum_chat, store.oa_forum_chat) if c is not None}
+        if not is_forum and chat_id not in known_forums:
+            return (
+                None,
+                "",
+                "⚠️ 当前群组未开启话题（Forum），请在机器人私聊或开启话题的超级群内执行 <code>/linkmany</code>。",
+            )
+        if store.main_forum_chat and chat_id == store.main_forum_chat:
+            return chat_id, "Main 主话题群", None
+        if store.forum_chat and chat_id == store.forum_chat:
+            return chat_id, "Archive 话题群", None
+        if store.oa_forum_chat and chat_id == store.oa_forum_chat:
+            return chat_id, "公众号话题群", None
+        return chat_id, f"本话题超级群 ({chat_id})", None
+
+    async def _build_linkmany_pool(self, query: str, target_chat: int) -> list[dict[str, Any]]:
+        contacts = await self._load_searchable_contacts()  # type: ignore[attr-defined]
+        by_wxid: dict[str, dict[str, Any]] = {}
+        for c in contacts:
+            w = str(c.get("wxid") or "").strip()
+            if w:
+                by_wxid[w] = dict(c)
+
+        store = self.core.store
+        for wx_thread, _tg_c, _tg_t, title, _ts in store.list_all_topics():
+            if wx_thread and wx_thread not in self.core.config.skip_threads and wx_thread not in by_wxid:
+                by_wxid[wx_thread] = {
+                    "wxid": wx_thread,
+                    "nickname": title or wx_thread,
+                    "is_group": wx_thread.endswith(("@chatroom", "@im.chatroom")),
+                    "is_official_account": wx_thread.startswith("gh_"),
+                }
+
+        all_items = list(by_wxid.values())
+        if query:
+            return search_contacts_ranked(all_items, query, limit=200)
+
+        arc_chat = store.forum_chat
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, str]:
+            w = str(item.get("wxid") or "")
+            is_oa = bool(item.get("is_official_account")) or w.startswith("gh_")
+            dest = self._existing_destination(w)  # type: ignore[attr-defined]
+            if dest is not None and dest[0] == target_chat and dest[1] > 0:
+                bucket = 3
+            elif is_oa:
+                bucket = 4
+            elif arc_chat and dest is not None and dest[0] == arc_chat and dest[1] > 0 and arc_chat != target_chat:
+                bucket = 0
+            elif dest is None:
+                bucket = 1
+            else:
+                bucket = 2
+            disp = str(item.get("remark") or item.get("nickname") or w)
+            return bucket, disp
+
+        return sorted(all_items, key=_sort_key)[:200]
+
+    def _filter_linkmany_indices(self, session: dict[str, Any]) -> list[int]:
+        pool: list[dict[str, Any]] = session["pool"]
+        tab = str(session.get("tab") or "all")
+        has_query = bool(session.get("query"))
+        target_chat = int(session["target_chat"])
+        arc_chat = self.core.store.forum_chat
+        indices: list[int] = []
+
+        for idx, item in enumerate(pool):
+            w = str(item.get("wxid") or "")
+            is_group = bool(item.get("is_group")) or w.endswith(("@chatroom", "@im.chatroom"))
+            is_oa = bool(item.get("is_official_account")) or w.startswith("gh_")
+            if tab == "direct":
+                if not is_group and not is_oa:
+                    indices.append(idx)
+            elif tab == "group":
+                if is_group:
+                    indices.append(idx)
+            elif tab == "archive":
+                dest = self._existing_destination(w)  # type: ignore[attr-defined]
+                if (
+                    dest is not None
+                    and dest[1] > 0
+                    and dest[0] != target_chat
+                    and (arc_chat is None or dest[0] == arc_chat)
+                ):
+                    indices.append(idx)
+            else:
+                if has_query or not is_oa:
+                    indices.append(idx)
+        return indices
+
+    def _render_linkmany_panel(
+        self,
+        sid: str,
+        session: dict[str, Any],
+    ) -> tuple[str, list[list[Any]]]:
+        from .commands import UI_CALLBACK_PREFIX
+
+        target_chat = int(session["target_chat"])
+        target_label = str(session["target_label"])
+        query = str(session.get("query") or "")
+        tab = str(session.get("tab") or "all")
+        selected: set[str] = session["selected"]
+        pool: list[dict[str, Any]] = session["pool"]
+
+        filtered = self._filter_linkmany_indices(session)
+        total_items = len(filtered)
+        total_pages = max(1, (total_items + LINKMANY_PAGE_SIZE - 1) // LINKMANY_PAGE_SIZE)
+        page = max(0, min(int(session.get("page") or 0), total_pages - 1))
+        session["page"] = page
+
+        start = page * LINKMANY_PAGE_SIZE
+        page_indices = filtered[start : start + LINKMANY_PAGE_SIZE]
+        pfx = f"{UI_CALLBACK_PREFIX}{LINKMANY_CALLBACK_SUBPREFIX}{sid}:"
+
+        tab_defs = (
+            ("all", "全部"),
+            ("direct", "👤好友"),
+            ("group", "👥群聊"),
+            ("archive", "📥归档"),
+        )
+        tab_row = [
+            Button.inline(f"•{lbl}•" if tab == key else lbl, f"{pfx}f:{key}")
+            for key, lbl in tab_defs
+        ]
+        rows: list[list[Any]] = [tab_row]
+
+        for idx in page_indices:
+            item = pool[idx]
+            w = str(item.get("wxid") or "")
+            name = str(item.get("remark") or item.get("nickname") or w)
+            badge = _forum_contact_badge(item)
+            dest = self._existing_destination(w)  # type: ignore[attr-defined]
+            in_target = dest is not None and dest[0] == target_chat and dest[1] > 0
+            check = "✅" if in_target else ("☑️" if w in selected else "⬜")
+            tag = self._short_binding_tag(w, target_chat=target_chat)
+            rows.append([Button.inline(f"{check} {badge} {name[:20]}{tag}", f"{pfx}t:{idx}")])
+
+        nav_row: list[Any] = []
+        if page > 0:
+            nav_row.append(Button.inline("⬅️ 上页", f"{pfx}p:{page - 1}"))
+        if page_indices:
+            nav_row.append(Button.inline("☑️ 本页全选", f"{pfx}a:{page}"))
+        if selected:
+            nav_row.append(Button.inline("🧹 清空", f"{pfx}clr"))
+        if page + 1 < total_pages:
+            nav_row.append(Button.inline("下页 ➡️", f"{pfx}p:{page + 1}"))
+        if nav_row:
+            rows.append(nav_row)
+
+        rows.append(
+            [
+                Button.inline(f"✅ 批量绑定 ({len(selected)})", f"{pfx}ok"),
+                Button.inline("✖️ 取消", f"{pfx}x"),
+            ]
+        )
+
+        q_note = f" · 搜索：<code>{escape_html(query)}</code>" if query else ""
+        empty_note = "\n\n<i>当前筛选分类下暂无候选会话，可点击上方标签切换分类。</i>" if not page_indices else ""
+        header = (
+            f"🗂 <b>批量绑定会话至 {escape_html(target_label)}</b>\n"
+            f"目标群：<code>{target_chat}</code>{q_note}\n"
+            f"候选：共 <code>{total_items}</code> 项（第 <code>{page + 1}/{total_pages}</code> 页） · "
+            f"已勾选：<b>{len(selected)}</b> 项"
+            f"{empty_note}"
+        )
+        return header, rows
+
+    async def _cmd_linkmany(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        is_forum: bool = False,
+        **_kw: Any,
+    ) -> str:
+        target_chat, target_label, err = self._resolve_linkmany_target(
+            chat_id=chat_id,
+            is_private=is_private,
+            is_forum=is_forum,
+        )
+        if err or target_chat is None:
+            return await self._reply(chat_id, err or "❌ 未找到目标话题超级群。", topic_id=topic_id)  # type: ignore[attr-defined]
+
+        query = arg.strip()
+        pool = await self._build_linkmany_pool(query, target_chat)
+        if not pool:
+            hint = (
+                f"未找到匹配 <code>{escape_html(query)}</code> 的微信联系人或群聊。"
+                if query
+                else "暂未加载到可用的微信联系人列表，请确认微信已在线后重试。"
+            )
+            return await self._reply(chat_id, hint, topic_id=topic_id)  # type: ignore[attr-defined]
+
+        cache = self._ensure_linkmany_state()
+        sid = secrets.token_hex(3)
+        session: dict[str, Any] = {
+            "target_chat": target_chat,
+            "target_label": target_label,
+            "query": query,
+            "tab": "all",
+            "page": 0,
+            "pool": pool,
+            "selected": set(),
+            "busy": False,
+        }
+        cache[sid] = session
+        text, buttons = self._render_linkmany_panel(sid, session)
+        return await self._reply(chat_id, text, topic_id=topic_id, buttons=buttons)  # type: ignore[attr-defined]
+
+    async def _handle_linkmany_callback(
+        self,
+        sub_data: str,
+        *,
+        sender_id: int | None,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        if not is_strict_owner(self.core.store.owner, sender_id):
+            return {"status": "forbidden", "toast": "⛔ 无权操作此面板", "alert": True}
+
+        parts = sub_data.split(":")
+        if len(parts) < 2:
+            return {"status": "ignored", "toast": ""}
+        sid, op = parts[0], parts[1]
+        arg = parts[2] if len(parts) > 2 else ""
+
+        cache = self._ensure_linkmany_state()
+        session = cache.get(sid)
+        if session is None:
+            return {"status": "expired", "toast": "⚠️ 该批量选择面板已过期，请重新发送 /linkmany", "alert": True}
+
+        if session.get("busy"):
+            return {"status": "busy", "toast": "⏳ 正在批量创建话题，请稍候..."}
+
+        target_chat = int(session["target_chat"])
+        pool: list[dict[str, Any]] = session["pool"]
+        selected: set[str] = session["selected"]
+
+        if op == "x":
+            cache.pop(sid, None)
+            await self._edit_or_send(chat_id, msg_id, "已取消批量绑定。")  # type: ignore[attr-defined]
+            return {"status": "cancelled", "toast": "已取消"}
+
+        if op == "f" and arg in ("all", "direct", "group", "archive"):
+            session["tab"] = arg
+            session["page"] = 0
+            cache[sid] = session
+            text, buttons = self._render_linkmany_panel(sid, session)
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)  # type: ignore[attr-defined]
+            return {"status": "tab_switched", "toast": ""}
+
+        if op == "p" and arg.lstrip("-").isdigit():
+            session["page"] = max(0, int(arg))
+            cache[sid] = session
+            text, buttons = self._render_linkmany_panel(sid, session)
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)  # type: ignore[attr-defined]
+            return {"status": "page_switched", "toast": ""}
+
+        if op == "clr":
+            selected.clear()
+            cache[sid] = session
+            text, buttons = self._render_linkmany_panel(sid, session)
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)  # type: ignore[attr-defined]
+            return {"status": "cleared", "toast": "已清空勾选"}
+
+        if op == "t" and arg.isdigit():
+            idx = int(arg)
+            if idx < 0 or idx >= len(pool):
+                return {"status": "ignored", "toast": ""}
+            w = str(pool[idx].get("wxid") or "")
+            dest = self._existing_destination(w)  # type: ignore[attr-defined]
+            if dest is not None and dest[0] == target_chat and dest[1] > 0:
+                return {"status": "already_bound", "toast": "ℹ️ 该会话已绑定在目标群内，无需重复添加"}
+            if w in selected:
+                selected.discard(w)
+                toast = "已取消勾选"
+            else:
+                if len(selected) >= LINKMANY_MAX_SELECTED:
+                    return {
+                        "status": "cap_reached",
+                        "toast": f"⚠️ 单次最多勾选 {LINKMANY_MAX_SELECTED} 个会话，请先提交本批",
+                        "alert": True,
+                    }
+                selected.add(w)
+                toast = f"已勾选 ({len(selected)})"
+            cache[sid] = session
+            text, buttons = self._render_linkmany_panel(sid, session)
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)  # type: ignore[attr-defined]
+            return {"status": "toggled", "toast": toast, "selected_count": len(selected)}
+
+        if op == "a" and arg.isdigit():
+            page_num = max(0, int(arg))
+            filtered = self._filter_linkmany_indices(session)
+            slice_indices = filtered[page_num * LINKMANY_PAGE_SIZE : (page_num + 1) * LINKMANY_PAGE_SIZE]
+            added = 0
+            for idx in slice_indices:
+                if len(selected) >= LINKMANY_MAX_SELECTED:
+                    break
+                w = str(pool[idx].get("wxid") or "")
+                dest = self._existing_destination(w)  # type: ignore[attr-defined]
+                if dest is not None and dest[0] == target_chat and dest[1] > 0:
+                    continue
+                if w not in selected:
+                    selected.add(w)
+                    added += 1
+            cache[sid] = session
+            text, buttons = self._render_linkmany_panel(sid, session)
+            await self._edit_or_send(chat_id, msg_id, text, buttons=buttons)  # type: ignore[attr-defined]
+            return {"status": "selected_page", "toast": f"本页新增勾选 {added} 项（共 {len(selected)} 项）"}
+
+        if op == "ok":
+            if not selected:
+                return {"status": "empty", "toast": "ℹ️ 请先点击列表勾选至少 1 个会话", "alert": True}
+            return await self._execute_linkmany_commit(sid, session, chat_id=chat_id, msg_id=msg_id)
+
+        return {"status": "ignored", "toast": ""}
+
+    async def _execute_linkmany_commit(
+        self,
+        sid: str,
+        session: dict[str, Any],
+        *,
+        chat_id: int,
+        msg_id: int,
+    ) -> dict[str, Any]:
+        cache = self._ensure_linkmany_state()
+        session["busy"] = True
+        cache[sid] = session
+
+        target_chat = int(session["target_chat"])
+        target_label = str(session["target_label"])
+        pool: list[dict[str, Any]] = session["pool"]
+        selected: set[str] = session["selected"]
+        ordered_items = [item for item in pool if str(item.get("wxid") or "") in selected]
+        step_delay = max(0.0, float(getattr(self, "_linkmany_step_delay_sec", 0.35)))
+
+        await self._edit_or_send(  # type: ignore[attr-defined]
+            chat_id,
+            msg_id,
+            f"⏳ <b>正在批量创建并绑定 {len(ordered_items)} 个话题至 {escape_html(target_label)}</b>，请稍候...",
+            buttons=None,
+        )
+
+        moved = 0
+        skipped = 0
+        moved_links: list[str] = []
+        errors: list[str] = []
+        aborted_flood_sec: float | None = None
+
+        for idx, item in enumerate(ordered_items):
+            wxid = str(item.get("wxid") or "")
+            is_group = bool(item.get("is_group")) or wxid.endswith(("@chatroom", "@im.chatroom"))
+            is_oa = bool(item.get("is_official_account")) or wxid.startswith("gh_")
+            fallback_name = str(item.get("remark") or item.get("nickname") or wxid)
+
+            res: dict[str, Any] | None = None
+            for attempt in range(2):
+                try:
+                    res = await self.core.move_thread_to_forum_topic(
+                        wxid,
+                        target_forum=target_chat,
+                        is_group=is_group,
+                        is_official_account=is_oa,
+                        fallback_name=fallback_name,
+                    )
+                    break
+                except Exception as exc:
+                    fw_sec = _extract_flood_wait_seconds(exc)
+                    if fw_sec is not None:
+                        if attempt == 0 and fw_sec <= LINKMANY_FLOOD_RETRY_MAX_SEC:
+                            await asyncio.sleep(fw_sec)
+                            continue
+                        aborted_flood_sec = fw_sec
+                        break
+                    errors.append(f"{fallback_name}: {str(exc)[:60]}")
+                    break
+
+            if aborted_flood_sec is not None:
+                break
+            if res is None:
+                continue
+
+            if res.get("status") == "already_in_forum":
+                skipped += 1
+                continue
+
+            moved += 1
+            t_tid = int(res["tg_topic"])
+            title = str(res.get("title") or fallback_name)
+            jump = res.get("jump_url")
+            if len(moved_links) < 10:
+                if jump:
+                    moved_links.append(f'• <a href="{jump}"><b>{escape_html(title)}</b></a>')
+                else:
+                    moved_links.append(f"• <b>{escape_html(title)}</b> (<code>{target_chat}:{t_tid}</code>)")
+
+            with contextlib.suppress(Exception):
+                await self._reply(  # type: ignore[attr-defined]
+                    target_chat,
+                    f"📌 <b>已批量迁入 {escape_html(target_label)}</b>\n"
+                    f"• 会话：<b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>)",
+                    topic_id=t_tid,
+                )
+
+            old_binding = res.get("old_binding")
+            if old_binding is not None:
+                old_chat, old_tid = int(old_binding[0]), int(old_binding[1])
+                if old_tid > 0 and old_chat != target_chat:
+                    btns = [[Button.url(f"↗️ 打开{target_label}话题", jump)]] if jump else None
+                    notice = (
+                        f"📦 <b>{escape_html(title)}</b> (<code>{escape_html(wxid)}</code>) 已迁入 "
+                        f"{escape_html(target_label)} <code>{target_chat}:{t_tid}</code>，本话题已自动关闭以保留历史记录。"
+                    )
+                    with contextlib.suppress(Exception):
+                        await self._reply(old_chat, notice, topic_id=old_tid, buttons=btns)  # type: ignore[attr-defined]
+                    await self.core._close_forum_topic(old_chat, old_tid)
+
+            if step_delay > 0 and idx + 1 < len(ordered_items):
+                await asyncio.sleep(step_delay)
+
+        cache.pop(sid, None)
+        remaining = max(0, len(ordered_items) - moved - skipped - len(errors))
+        is_partial = aborted_flood_sec is not None or bool(errors)
+        header_icon = "⚠️" if is_partial else "✅"
+        summary_lines = [
+            f"{header_icon} <b>批量绑定至 {escape_html(target_label)} {'部分完成' if is_partial else '完成'}</b>",
+            f"• 成功新建/迁移：<b>{moved}</b> 个",
+        ]
+        if skipped:
+            summary_lines.append(f"• 原已在目标群跳过：<code>{skipped}</code> 个")
+        if aborted_flood_sec is not None:
+            summary_lines.append(
+                f"• 触发 Telegram 建话题限流（需等待 <code>{int(round(aborted_flood_sec))}s</code>），"
+                f"剩余 <code>{remaining}</code> 个未处理，请稍后再次执行 <code>/linkmany</code>。"
+            )
+        if errors:
+            summary_lines.append(f"• 失败：<code>{len(errors)}</code> 个（{escape_html(errors[0])}）")
+        if moved_links:
+            summary_lines.append("\n<b>已绑定话题直达：</b>\n" + "\n".join(moved_links))
+
+        await self._edit_or_send(chat_id, msg_id, "\n".join(summary_lines), buttons=None)  # type: ignore[attr-defined]
+        return {
+            "status": "linkmany_partial" if is_partial else "linkmany_done",
+            "moved": moved,
+            "skipped": skipped,
+            "errors": len(errors),
+            "remaining": remaining,
+            "toast": f"{'⚠️ 部分完成' if is_partial else '✅ 批量绑定完成'} ({moved})",
+        }

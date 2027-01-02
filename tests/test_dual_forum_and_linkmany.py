@@ -442,3 +442,247 @@ async def test_status_and_chats_display_dual_forum_tiers_and_counts(tmp_path: Pa
         assert "公众号话题" in chats_txt
     finally:
         store.close()
+
+
+
+def _extract_inline_buttons(msg: dict[str, Any]) -> list[tuple[str, bytes]]:
+    out: list[tuple[str, bytes]] = []
+    for row in msg.get("buttons") or []:
+        for btn in row:
+            lbl = str(getattr(btn, "text", "") or "")
+            raw = getattr(getattr(btn, "type", None), "data", None) or getattr(btn, "data", None)
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            if isinstance(raw, bytes):
+                out.append((lbl, raw))
+    return out
+
+
+@pytest.mark.asyncio
+async def test_linkmany_filter_tabs_pagination_selection_persistence_and_callback_byte_cap(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "linkmany.db")
+    store.owner = 7001
+    bot = _FakeForumBot()
+
+    contacts_fixture: list[dict[str, Any]] = [
+        {"wxid": f"wxid_friend_{i}", "remark": f"好友{i:02d}", "nickname": f"Friend{i}"}
+        for i in range(1, 8)
+    ] + [
+        {"wxid": f"team_{j}@chatroom", "nickname": f"核心群{j:02d}", "is_group": True}
+        for j in range(1, 6)
+    ] + [
+        {"wxid": "gh_noise_oa", "nickname": "营销订阅号", "is_official_account": True},
+    ]
+
+    class _FakeWechat:
+        async def contacts(self) -> list[dict[str, Any]]:
+            return contacts_fixture
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        bridge_mode="topics",
+        data_dir=tmp_path,
+        forum_chat=-100100,
+        main_forum_chat=-100200,
+        oa_forum_chat=-100300,
+    )
+    core = BridgeCore(cfg, store, wechat=_FakeWechat(), bot=bot)  # type: ignore[arg-type]
+    store.set_mode("topics")
+    core.commands._linkmany_step_delay_sec = 0.0
+
+    try:
+        # Pre-bind friend_1 in Archive (-100100, 11) and friend_2 already in Main (-100200, 21)
+        store.link_topic("wxid_friend_1", -100100, 11, "好友01")
+        store.link_topic("wxid_friend_2", -100200, 21, "好友02")
+
+        await core.commands.handle_command(
+            text="/linkmany",
+            chat_id=7001,
+            sender_id=7001,
+            is_private=True,
+        )
+        assert bot.sent_messages, "Expected /linkmany panel"
+        panel = bot.sent_messages[-1]
+        panel_id = int(panel["id"])
+        btns = _extract_inline_buttons(panel)
+        assert btns
+        # Every callback_data MUST stay <= 24 bytes (well under Telegram's 64-byte hard cap)
+        assert all(len(cb) <= 24 for _, cb in btns)
+        # Noisy gh_* OA excluded by default when no keyword is provided
+        assert all("营销订阅号" not in lbl for lbl, _ in btns)
+
+        # 1. Select `好友01` (currently in Archive -> sorted to top of Page 1!)
+        f1_cb = next(cb for lbl, cb in btns if "好友01" in lbl)
+        await core.commands.handle_ui_callback(f1_cb, sender_id=7001, chat_id=7001, msg_id=panel_id)
+        latest = bot.edited_messages[-1]
+
+        # 2. Flip to Page 2: already-in-Main `好友02` is sorted to the tail on Page 2; clicking it does NOT select it
+        p2_cb = next(cb for _lbl, cb in _extract_inline_buttons(latest) if b":p:1" in cb)
+        await core.commands.handle_ui_callback(p2_cb, sender_id=7001, chat_id=7001, msg_id=panel_id)
+        p2_panel = bot.edited_messages[-1]
+        already_cb = next(cb for lbl, cb in _extract_inline_buttons(p2_panel) if "好友02" in lbl)
+        r_already = await core.commands.handle_ui_callback(
+            already_cb,
+            sender_id=7001,
+            chat_id=7001,
+            msg_id=panel_id,
+        )
+        assert r_already["status"] == "already_bound"
+
+        p2_item_cb = next(
+            cb for lbl, cb in _extract_inline_buttons(p2_panel) if b":t:" in cb and "⬜" in lbl
+        )
+        await core.commands.handle_ui_callback(p2_item_cb, sender_id=7001, chat_id=7001, msg_id=panel_id)
+
+        # 3. Switch to `群聊` filter tab and ensure selection count (2) persisted, then select one more group if unchecked
+        grp_tab_cb = next(
+            cb for _lbl, cb in _extract_inline_buttons(bot.edited_messages[-1]) if b":f:group" in cb
+        )
+        await core.commands.handle_ui_callback(grp_tab_cb, sender_id=7001, chat_id=7001, msg_id=panel_id)
+        grp_panel = bot.edited_messages[-1]
+        unchecked_grp_cb = next(
+            cb for lbl, cb in _extract_inline_buttons(grp_panel) if b":t:" in cb and "⬜" in lbl
+        )
+        await core.commands.handle_ui_callback(unchecked_grp_cb, sender_id=7001, chat_id=7001, msg_id=panel_id)
+
+        # Verify commit button shows 3 selected items
+        commit_panel = bot.edited_messages[-1]
+        commit_lbl, commit_cb = next(
+            (lbl, cb) for lbl, cb in _extract_inline_buttons(commit_panel) if b":ok" in cb
+        )
+        assert "3" in commit_lbl
+
+        # 4. Execute batch commit!
+        res = await core.commands.handle_ui_callback(commit_cb, sender_id=7001, chat_id=7001, msg_id=panel_id)
+        assert res["status"] == "linkmany_done"
+        assert res["moved"] == 3
+
+        # `wxid_friend_1` moved from Archive (-100100, 11) -> Main (-100200, >0), and old topic (11) closed!
+        f1_new = store.topic_for_thread("wxid_friend_1")
+        assert f1_new is not None and f1_new[0] == -100200 and f1_new[1] > 0
+        assert (-100100, 11) in bot.closed_topics
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_linkmany_in_custom_supergroup_floodwait_retry_and_fail_closed_auth(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "linkmany_fw.db")
+    store.owner = 7001
+
+    class _FakeFloodError(Exception):
+        def __init__(self, seconds: float) -> None:
+            super().__init__(f"FloodWait {seconds}s")
+            self.seconds = seconds
+
+    class _FloodBot(_FakeForumBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_schedule: list[float] = []
+
+        async def create_forum_topic(self, forum_chat: int, *, title: str, icon_color: int) -> int:
+            if self.fail_schedule:
+                wait_s = self.fail_schedule.pop(0)
+                if wait_s > 0:
+                    raise _FakeFloodError(wait_s)
+            return await super().create_forum_topic(forum_chat, title=title, icon_color=icon_color)
+
+    bot = _FloodBot()
+
+    class _FakeWechat:
+        async def contacts(self) -> list[dict[str, Any]]:
+            return [
+                {"wxid": "rd_1@chatroom", "nickname": "研发一组", "is_group": True},
+                {"wxid": "rd_2@chatroom", "nickname": "研发二组", "is_group": True},
+                {"wxid": "rd_3@chatroom", "nickname": "研发三组", "is_group": True},
+            ]
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token="1:A",
+        bridge_mode="topics",
+        data_dir=tmp_path,
+        forum_chat=-100100,
+        main_forum_chat=-100200,
+    )
+    core = BridgeCore(cfg, store, wechat=_FakeWechat(), bot=bot)  # type: ignore[arg-type]
+    store.set_mode("topics")
+    core.commands._linkmany_step_delay_sec = 0.0
+
+    try:
+        # Invoke `/linkmany 研发` inside a third-party custom Forum Supergroup (-100555)
+        await core.commands.handle_command(
+            text="/linkmany 研发",
+            chat_id=-100555,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        panel = bot.sent_messages[-1]
+        panel_id = int(panel["id"])
+        btns = _extract_inline_buttons(panel)
+
+        # Fail-closed auth: non-owner & None sender_id strictly rejected
+        any_cb = btns[0][1]
+        assert (
+            await core.commands.handle_ui_callback(any_cb, sender_id=9999, chat_id=-100555, msg_id=panel_id)
+        )["status"] == "forbidden"
+        assert (
+            await core.commands.handle_ui_callback(any_cb, sender_id=None, chat_id=-100555, msg_id=panel_id)
+        )["status"] == "forbidden"
+
+        # Select all on current page (`a:0`)
+        sel_all_cb = next(cb for _lbl, cb in btns if b":a:" in cb)
+        await core.commands.handle_ui_callback(sel_all_cb, sender_id=7001, chat_id=-100555, msg_id=panel_id)
+        commit_cb = next(
+            cb for _lbl, cb in _extract_inline_buttons(bot.edited_messages[-1]) if b":ok" in cb
+        )
+
+        # Schedule a short recoverable FloodWait (0.02s <= 30s) on item 2 -> auto-retried & all 3 succeed in -100555!
+        bot.fail_schedule = [0.0, 0.02]
+        res_ok = await core.commands.handle_ui_callback(
+            commit_cb,
+            sender_id=7001,
+            chat_id=-100555,
+            msg_id=panel_id,
+        )
+        assert res_ok["status"] == "linkmany_done"
+        assert res_ok["moved"] == 3
+        for gid in ("rd_1@chatroom", "rd_2@chatroom", "rd_3@chatroom"):
+            hit = store.topic_for_thread(gid)
+            assert hit is not None and hit[0] == -100555 and hit[1] > 0
+
+        # Now open `/linkmany 研发` in Main (-100200) with a long FloodWait (45s > 30s) on item 2 -> stops cleanly!
+        await core.commands.handle_command(
+            text="/linkmany 研发",
+            chat_id=-100200,
+            sender_id=7001,
+            is_private=False,
+            is_forum=True,
+        )
+        panel2 = bot.sent_messages[-1]
+        pid2 = int(panel2["id"])
+        sel_all2 = next(cb for _lbl, cb in _extract_inline_buttons(panel2) if b":a:" in cb)
+        await core.commands.handle_ui_callback(sel_all2, sender_id=7001, chat_id=-100200, msg_id=pid2)
+        commit2 = next(
+            cb for _lbl, cb in _extract_inline_buttons(bot.edited_messages[-1]) if b":ok" in cb
+        )
+        bot.fail_schedule = [0.0, 45.0]
+        res_partial = await core.commands.handle_ui_callback(
+            commit2,
+            sender_id=7001,
+            chat_id=-100200,
+            msg_id=pid2,
+        )
+        assert res_partial["status"] == "linkmany_partial"
+        assert res_partial["moved"] == 1
+        assert "45" in bot.edited_messages[-1]["text"]
+    finally:
+        store.close()
