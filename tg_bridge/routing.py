@@ -15,7 +15,6 @@ from telethon.errors import (
     ChatIdInvalidError,
     ChatNotModifiedError,
     ChatWriteForbiddenError,
-    FloodWaitError,
 )
 from telethon.tl import functions, types
 
@@ -312,6 +311,15 @@ class RoutingMixin:
             cached = cache.get(cid)
             if cached:
                 return cached
+
+        bot_exporter = getattr(self.bot, "export_chat_invite_link", None) if self.bot is not None else None
+        if callable(bot_exporter):
+            with contextlib.suppress(Exception):
+                bot_link = self._normalize_tg_invite_link(await bot_exporter(cid))
+                if bot_link:
+                    if cache is not None:
+                        cache.set(cid, bot_link, ttl_sec=3600.0)
+                    return bot_link
 
         clients: list[Any] = []
         if self.user is not None and getattr(self, "user_ready", True):
@@ -1377,7 +1385,8 @@ class RoutingMixin:
                         updated += 1
                 except Exception as exc:
                     st["fail_attempts"] = int(st.get("fail_attempts", 0)) + 1
-                    flood_s = float(getattr(exc, "seconds", 0.0)) if isinstance(exc, FloodWaitError) else 0.0
+                    raw_flood = getattr(exc, "seconds", None)
+                    flood_s = float(raw_flood) if isinstance(raw_flood, (int, float)) and raw_flood > 0 else 0.0
                     backoff = min(
                         300.0,
                         max(flood_s + 1.0, 15.0 * (2 ** min(st["fail_attempts"] - 1, 5))),

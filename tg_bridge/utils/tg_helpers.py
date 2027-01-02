@@ -25,6 +25,7 @@ _TRANSIENT_TELETHON_NAMES = frozenset(
         "RpcMcgetFailError",
         "InterdcCallErrorError",
         "FloodWaitError",
+        "BotApiFloodWaitError",
     }
 )
 _TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -221,6 +222,7 @@ def is_photo_rejected_error(exc: BaseException) -> bool:
         tok in msg
         for tok in (
             "PHOTO_INVALID_DIMENSIONS",
+            "PHOTO_DIMENSIONS",
             "PHOTO_SAVE_FILE_INVALID",
             "PHOTO_EXT_INVALID",
             "PHOTO_CROP_SIZE_SMALL",
@@ -301,7 +303,7 @@ def is_transient_error(exc: BaseException) -> bool:
         return True
     if isinstance(exc, RPCError):
         code = int(getattr(exc, "code", 0) or 0)
-        if code >= 500 or code == 420:
+        if code >= 500 or code in (420, 429):
             return True
     return False
 
@@ -312,7 +314,7 @@ def is_topic_deleted_error(exc: BaseException) -> bool:
     if cls_name == "TopicDeletedError":
         return True
     msg = str(getattr(exc, "message", "") or str(exc) or "").upper()
-    if any(tok in msg for tok in ("TOPIC_DELETED", "TOPIC_ID_INVALID", "MESSAGE THREAD NOT FOUND")):
+    if any(tok in msg for tok in ("TOPIC_DELETED", "TOPIC_ID_INVALID", "TOPIC_CLOSED", "MESSAGE THREAD NOT FOUND")):
         return True
     return isinstance(exc, RPCError) and getattr(exc, "code", 0) == 400 and "TOPIC" in msg and "DELETED" in msg
 

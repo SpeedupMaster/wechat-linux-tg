@@ -7,8 +7,6 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from telethon.errors import FloodWaitError
-
 from ..formatting import escape_html
 from ..utils.tg_helpers import is_topic_deleted_error, is_transient_error
 from .watermark import CursorWatermark
@@ -174,7 +172,8 @@ class SSEDispatcher:
                     thread_id = str(data.get("thread_id") or data.get("momentId") or ev_type or "default")
                     msg_uid = str(data.get("msg_uid") or data.get("svr_id") or data.get("id") or "")
                     dedupe = f"{ev_type}:{thread_id}:{msg_uid}" if msg_uid else ""
-                    delay = float(getattr(exc, "seconds", 5.0)) if isinstance(exc, FloodWaitError) else 5.0
+                    flood_secs = getattr(exc, "seconds", None)
+                    delay = float(flood_secs) if isinstance(flood_secs, (int, float)) and flood_secs > 0 else 5.0
                     self.core.store.enqueue_outbox(
                         session_key=thread_id,
                         kind=ev_type,
