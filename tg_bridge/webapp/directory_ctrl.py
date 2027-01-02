@@ -176,6 +176,12 @@ class DirectoryWebController:
     def resolve_entry(eid: str) -> str | None:
         return eid if eid in _DIR_TABS else None
 
+    @property
+    def _sig_salt(self) -> str:
+        store = getattr(self.core, "store", None)
+        fn = getattr(store, "get_webview_sig_salt", None)
+        return str(fn() or "") if callable(fn) else ""
+
     def directory_link(
         self,
         *,
@@ -187,7 +193,7 @@ class DirectoryWebController:
         bot_clean = self._cached_bot_username(bot_username)
         if not signed and self.web_app_name and bot_clean:
             return f"https://t.me/{bot_clean}/{quote(self.web_app_name)}?startapp={DIRECTORY_PREFIX}{eid}"
-        sig = make_directory_sig(eid, self._bot_token)
+        sig = make_directory_sig(eid, self._bot_token, salt=self._sig_salt)
         return f"{self.public_url}/directory/{quote(eid)}?sig={sig}"
 
     def render_shell(self, eid: str, *, sig: str = "") -> web.Response:
@@ -225,6 +231,7 @@ class DirectoryWebController:
         if self.resolve_entry(eid) is None:
             return "通讯录链接无效或已过期"
         bot_token = self._bot_token
+        salt = self._sig_salt
         owner = self.core.store.owner
         if init_data:
             uid = verify_init_data(init_data, bot_token)
@@ -232,14 +239,14 @@ class DirectoryWebController:
                 if not owner or int(uid) != int(owner):
                     return "只有桥接账号本人可以查看通讯录"
                 return ""
-            if not (ticket and verify_handoff_ticket(ticket, f"d:{eid}", bot_token)) and not (
-                sig and verify_directory_sig(sig, eid, bot_token)
+            if not (ticket and verify_handoff_ticket(ticket, f"d:{eid}", bot_token, salt=salt)) and not (
+                sig and verify_directory_sig(sig, eid, bot_token, salt=salt)
             ):
                 return "Telegram 身份校验失败，请从机器人消息重新打开"
             return ""
-        if ticket and verify_handoff_ticket(ticket, f"d:{eid}", bot_token):
+        if ticket and verify_handoff_ticket(ticket, f"d:{eid}", bot_token, salt=salt):
             return ""
-        if sig and verify_directory_sig(sig, eid, bot_token):
+        if sig and verify_directory_sig(sig, eid, bot_token, salt=salt):
             return ""
         return "请从 Telegram 机器人消息中的按钮打开通讯录"
 
@@ -593,7 +600,7 @@ class DirectoryWebController:
                 headers={"Cache-Control": "no-store"},
             )
 
-        ticket = make_stable_handoff_ticket(f"d:{eid}", self._bot_token, ticket_in)
+        ticket = make_stable_handoff_ticket(f"d:{eid}", self._bot_token, ticket_in, salt=self._sig_salt)
         use_signed = should_sign_inapp_nav(init_data, sig_in, self._bot_token)
         action = str(payload.get("action") or "get").strip()
 
@@ -763,7 +770,7 @@ class DirectoryWebController:
         ticket = request.query.get("ticket", "")
         if self.resolve_entry(eid) is None:
             return web.Response(status=404)
-        if not verify_handoff_ticket(ticket, f"d:{eid}", self._bot_token):
+        if not verify_handoff_ticket(ticket, f"d:{eid}", self._bot_token, salt=self._sig_salt):
             return web.Response(status=403)
         if wx_id not in self._allowed_avatar_uids and wx_id not in self.core._contacts:
             return web.Response(status=403)

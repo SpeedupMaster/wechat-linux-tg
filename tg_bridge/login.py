@@ -493,7 +493,7 @@ class TelegramLoginFlow:
         expected_owner = self.session.owner_id
         if not expected_owner and callable(self.owner_id_provider):
             expected_owner = int(self.owner_id_provider() or 0)
-        if sender_id is not None and expected_owner and int(sender_id) != int(expected_owner):
+        if not expected_owner or sender_id is None or int(sender_id) != int(expected_owner):
             return "无权操作此登录会话。", None
 
         action = raw[len(self.prefix) :]
@@ -1050,8 +1050,10 @@ class WeChatLoginFlow:
         if not raw.startswith(WX_AUTH_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
 
+        from .webapp.auth import is_strict_owner
+
         owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        if not is_strict_owner(owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 无权操作此登录按钮", "alert": True}
 
         action = raw[len(WX_AUTH_CALLBACK_PREFIX) :].strip()

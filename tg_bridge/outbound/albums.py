@@ -418,8 +418,9 @@ class OutboundAlbumMixin:
         if not raw.startswith(_core_mod.ALBUM_RETRY_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
 
-        owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        from ..webapp.auth import is_strict_owner
+
+        if not is_strict_owner(self.store.owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 无权操作此重试按钮", "alert": True}
 
         tok = raw[len(_core_mod.ALBUM_RETRY_CALLBACK_PREFIX) :].strip()

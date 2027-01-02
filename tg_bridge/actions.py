@@ -378,8 +378,9 @@ class ActionsMixin:
         if not raw.startswith(_core_mod.VOICE_STT_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
 
-        owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        from .webapp.auth import is_strict_owner
+
+        if not is_strict_owner(self.store.owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 仅主人账号可使用语音转文字"}
 
         action = raw[len(_core_mod.VOICE_STT_CALLBACK_PREFIX) :].strip()
@@ -778,8 +779,9 @@ class ActionsMixin:
         if not raw.startswith(_core_mod.PAY_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
 
-        owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        from .webapp.auth import is_strict_owner
+
+        if not is_strict_owner(self.store.owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 无权操作此收款/红包按钮"}
 
         tok = raw[len(_core_mod.PAY_CALLBACK_PREFIX) :].strip()
@@ -1286,8 +1288,9 @@ class ActionsMixin:
         if not raw_cb.startswith(_core_mod.MEDIA_FETCH_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
 
-        owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        from .webapp.auth import is_strict_owner
+
+        if not is_strict_owner(self.store.owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 仅主人账号可操作此下载按钮", "alert": True}
 
         action = raw_cb[len(_core_mod.MEDIA_FETCH_CALLBACK_PREFIX) :].strip()
@@ -1799,8 +1802,9 @@ class ActionsMixin:
         if not raw_cb.startswith(_core_mod.FRIEND_REQ_CALLBACK_PREFIX):
             return {"status": "ignored", "toast": ""}
 
-        owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        from .webapp.auth import is_strict_owner
+
+        if not is_strict_owner(self.store.owner, sender_id):
             return {"status": "forbidden", "toast": "⛔ 无权操作好友验证面板", "alert": True}
 
         body = raw_cb[len(_core_mod.FRIEND_REQ_CALLBACK_PREFIX) :].strip()
@@ -1820,11 +1824,13 @@ class ActionsMixin:
             return {"status": "already_accepted", "toast": "✅ 该好友申请已通过"}
 
         if action == "ok":
-            self._pending_friend_remark.pop(int(sender_id or owner or 0), None)
+            assert sender_id is not None
+            self._pending_friend_remark.pop(int(sender_id), None)
             return await self._execute_friend_accept(tok, rec, remark="", chat_id=chat_id, card_msg_id=msg_id)
 
         if action == "rmk":
-            uid = int(sender_id or owner or 0)
+            assert sender_id is not None
+            uid = int(sender_id)
             self._pending_friend_remark[uid] = (tok, int(chat_id), int(msg_id))
             nick = escape_html(str(rec.get("nickname") or rec.get("wxid") or "新朋友"))
             await self.bot.send_message(
@@ -1984,8 +1990,9 @@ class ActionsMixin:
         """Trigger WeChat native '拍一拍' when owner adds a `👋` Emoji Reaction to a bridged message."""
         if not self.config.pat_on_reaction or emoji != "👋":
             return {"status": "ignored"}
-        owner = self.store.owner
-        if owner is not None and (sender_id is None or int(sender_id) != int(owner)):
+        from .webapp.auth import is_strict_owner
+
+        if not is_strict_owner(self.store.owner, sender_id):
             return {"status": "forbidden"}
         if not self._claim_bounded_pair(self._handled_reaction_pats, tg_chat, tg_msg_id):
             return {"status": "duplicate"}

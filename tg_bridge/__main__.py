@@ -44,6 +44,20 @@ def _configure_logging(level: str) -> None:
         logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+def _extract_reaction_user_id(reaction_item: Any) -> int | None:
+    """Return positive Telegram user ID for a reaction update item, or None for anonymous/channel/chat peers."""
+    p_id = getattr(reaction_item, "peer_id", None)
+    if p_id is None or isinstance(p_id, (types.PeerChannel, types.PeerChat)):
+        return None
+    from telethon import utils as tl_utils
+
+    try:
+        uid = int(tl_utils.get_peer_id(p_id))
+    except Exception:
+        return None
+    return uid if uid > 0 else None
+
+
 async def run_bridge(config: BridgeConfig) -> None:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(config.resolved_db_path)
@@ -520,18 +534,15 @@ async def run_bridge(config: BridgeConfig) -> None:
             r_val = getattr(r_item, "reaction", None)
             emoticon = str(getattr(r_val, "emoticon", "") or "")
             if emoticon == "👋":
-                p_id = getattr(r_item, "peer_id", None)
-                try:
-                    actor_id = int(tl_utils.get_peer_id(p_id)) if p_id is not None else core.store.owner
-                except Exception:
-                    actor_id = core.store.owner
-                await core.handle_tg_reaction(
+                actor_id = _extract_reaction_user_id(r_item)
+                res = await core.handle_tg_reaction(
                     tg_chat=tg_chat,
                     tg_msg_id=msg_id,
                     emoji=emoticon,
                     sender_id=actor_id,
                 )
-                return
+                if res.get("status") != "forbidden":
+                    return
 
     @user.on(events.Raw(types.UpdateMessageReactions))
     async def _on_user_reaction(upd: Any) -> None:

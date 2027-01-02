@@ -26,6 +26,15 @@ DEFAULT_JSON_MAX_BYTES = 256 * 1024
 _MINIAPP_FRAME_ANCESTORS = "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
 
 
+def is_strict_owner(owner: int | None, sender_id: int | None) -> bool:
+    """Fail-closed owner authorization check: rejects missing `owner`, missing `sender_id`, or mismatch."""
+    return owner is not None and sender_id is not None and int(sender_id) == int(owner)
+
+
+def _salted_bot_token(bot_token: str, salt: str = "") -> str:
+    return f"{bot_token}:{salt}" if salt else bot_token
+
+
 def verify_init_data(
     init_data: str,
     bot_token: str,
@@ -67,10 +76,12 @@ def make_handoff_ticket(
     *,
     ttl: float = HANDOFF_TICKET_TTL,
     now: float | None = None,
+    salt: str = "",
 ) -> str:
     exp = int((time.time() if now is None else now) + ttl)
     payload = f"{token}:{exp}"
-    secret = hmac.new(b"CallHandoff", bot_token.encode(), hashlib.sha256).digest()
+    key_material = _salted_bot_token(bot_token, salt)
+    secret = hmac.new(b"CallHandoff", key_material.encode(), hashlib.sha256).digest()
     sig = hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
@@ -81,6 +92,7 @@ def verify_handoff_ticket(
     bot_token: str,
     *,
     now: float | None = None,
+    salt: str = "",
 ) -> bool:
     if not ticket or not token or not bot_token:
         return False
@@ -92,7 +104,8 @@ def verify_handoff_ticket(
     if cur > exp:
         return False
     payload = f"{token}:{exp}"
-    secret = hmac.new(b"CallHandoff", bot_token.encode(), hashlib.sha256).digest()
+    key_material = _salted_bot_token(bot_token, salt)
+    secret = hmac.new(b"CallHandoff", key_material.encode(), hashlib.sha256).digest()
     expected = hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig)
 
@@ -106,12 +119,13 @@ def make_stable_handoff_ticket(
     min_remain: float = STABLE_TICKET_MIN_REMAIN,
     ttl: float = HANDOFF_TICKET_TTL,
     now: float | None = None,
+    salt: str = "",
 ) -> str:
     cur = time.time() if now is None else now
-    if incoming and verify_handoff_ticket(incoming, token, bot_token, now=cur + min_remain):
+    if incoming and verify_handoff_ticket(incoming, token, bot_token, now=cur + min_remain, salt=salt):
         return incoming
     bucket_now = float((int(cur) // bucket_secs) * bucket_secs)
-    return make_handoff_ticket(token, bot_token, ttl=ttl, now=bucket_now)
+    return make_handoff_ticket(token, bot_token, ttl=ttl, now=bucket_now, salt=salt)
 
 
 def make_moments_sig(
@@ -120,13 +134,15 @@ def make_moments_sig(
     *,
     expires_in: int | None = None,
     now: float | None = None,
+    salt: str = "",
 ) -> str:
     """Create a Moments fallback browser signature.
 
     - 2-arg `make_moments_sig(eid, bot_token)` remains backward-compatible (legacy 24-hex HMAC).
     - Passing `expires_in` (e.g. `MOMENTS_SIG_TTL` = 24h) emits a timestamped `<exp>.<hmac>` token.
     """
-    secret = hmac.new(b"MomentsLink", bot_token.encode(), hashlib.sha256).digest()
+    key_material = _salted_bot_token(bot_token, salt)
+    secret = hmac.new(b"MomentsLink", key_material.encode(), hashlib.sha256).digest()
     if expires_in is None:
         return hmac.new(secret, eid.encode(), hashlib.sha256).hexdigest()[:24]
     exp = int((time.time() if now is None else float(now)) + int(expires_in))
@@ -141,11 +157,13 @@ def verify_moments_sig(
     *,
     now: float | None = None,
     allow_legacy: bool = True,
+    salt: str = "",
 ) -> bool:
     """Verify either an expiring `<exp>.<hmac>` signature or a legacy 24-hex signature."""
     if not sig or not eid or not bot_token:
         return False
-    secret = hmac.new(b"MomentsLink", bot_token.encode(), hashlib.sha256).digest()
+    key_material = _salted_bot_token(bot_token, salt)
+    secret = hmac.new(b"MomentsLink", key_material.encode(), hashlib.sha256).digest()
     if "." in sig:
         exp_s, _, mac = sig.partition(".")
         if not exp_s.isdigit() or not mac:
@@ -169,8 +187,10 @@ def _make_scoped_link_sig(
     *,
     expires_in: int | None = None,
     now: float | None = None,
+    salt: str = "",
 ) -> str:
-    secret = hmac.new(purpose, bot_token.encode(), hashlib.sha256).digest()
+    key_material = _salted_bot_token(bot_token, salt)
+    secret = hmac.new(purpose, key_material.encode(), hashlib.sha256).digest()
     if expires_in is None:
         return hmac.new(secret, eid.encode(), hashlib.sha256).hexdigest()[:24]
     exp = int((time.time() if now is None else float(now)) + int(expires_in))
@@ -186,10 +206,12 @@ def _verify_scoped_link_sig(
     *,
     now: float | None = None,
     allow_legacy: bool = True,
+    salt: str = "",
 ) -> bool:
     if not sig or not eid or not bot_token:
         return False
-    secret = hmac.new(purpose, bot_token.encode(), hashlib.sha256).digest()
+    key_material = _salted_bot_token(bot_token, salt)
+    secret = hmac.new(purpose, key_material.encode(), hashlib.sha256).digest()
     if "." in sig:
         exp_s, _, mac = sig.partition(".")
         if not exp_s.isdigit() or not mac:
@@ -212,8 +234,9 @@ def make_contact_sig(
     *,
     expires_in: int | None = CONTACT_SIG_TTL,
     now: float | None = None,
+    salt: str = "",
 ) -> str:
-    return _make_scoped_link_sig(b"ContactLink", eid, bot_token, expires_in=expires_in, now=now)
+    return _make_scoped_link_sig(b"ContactLink", eid, bot_token, expires_in=expires_in, now=now, salt=salt)
 
 
 def verify_contact_sig(
@@ -223,8 +246,9 @@ def verify_contact_sig(
     *,
     now: float | None = None,
     allow_legacy: bool = True,
+    salt: str = "",
 ) -> bool:
-    return _verify_scoped_link_sig(b"ContactLink", sig, eid, bot_token, now=now, allow_legacy=allow_legacy)
+    return _verify_scoped_link_sig(b"ContactLink", sig, eid, bot_token, now=now, allow_legacy=allow_legacy, salt=salt)
 
 
 def make_directory_sig(
@@ -233,8 +257,9 @@ def make_directory_sig(
     *,
     expires_in: int | None = DIRECTORY_SIG_TTL,
     now: float | None = None,
+    salt: str = "",
 ) -> str:
-    return _make_scoped_link_sig(b"DirectoryLink", eid, bot_token, expires_in=expires_in, now=now)
+    return _make_scoped_link_sig(b"DirectoryLink", eid, bot_token, expires_in=expires_in, now=now, salt=salt)
 
 
 def verify_directory_sig(
@@ -244,8 +269,11 @@ def verify_directory_sig(
     *,
     now: float | None = None,
     allow_legacy: bool = True,
+    salt: str = "",
 ) -> bool:
-    return _verify_scoped_link_sig(b"DirectoryLink", sig, eid, bot_token, now=now, allow_legacy=allow_legacy)
+    return _verify_scoped_link_sig(
+        b"DirectoryLink", sig, eid, bot_token, now=now, allow_legacy=allow_legacy, salt=salt
+    )
 
 
 def should_sign_inapp_nav(init_data: str, sig: str, bot_token: str) -> bool:

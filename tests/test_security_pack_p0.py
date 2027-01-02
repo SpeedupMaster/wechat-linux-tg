@@ -370,3 +370,235 @@ async def test_ssrf_pinning_backend_dials_literal_public_ip_and_blocks_dial_time
     with pytest.raises(httpcore.ConnectError):
         await backend.connect_unix_socket("/run/wxbridge/wechatd.sock")
 
+
+@pytest.mark.asyncio
+async def test_revoke_web_rotates_miniapp_and_optional_history_salts_with_zero_breakage_upgrade(
+    tmp_path: Path,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from telethon.tl import types
+
+    from tg_bridge.commands import CommandRouter
+    from tg_bridge.config import BridgeConfig
+    from tg_bridge.core import BridgeCore
+    from tg_bridge.history_web import make_history_sig
+    from tg_bridge.store import Store
+    from tg_bridge.webapp.auth import make_contact_sig, make_directory_sig, make_moments_sig
+
+    bot_token = "999888:TEST_REVOKE_WEB_SECRET_TOKEN"
+    store = Store(tmp_path / "revoke.db")
+    store.owner = 777
+
+    sent_markups: list[Any] = []
+
+    class _FakeBot:
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> Any:
+            if "buttons" in kw and kw["buttons"] is not None:
+                sent_markups.append(kw["buttons"])
+            return type("Msg", (), {"id": 10})()
+
+    cfg = BridgeConfig(
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_bot_token=bot_token,
+        data_dir=tmp_path,
+        web_app_url="https://bridge.example.com",
+    )
+    core = BridgeCore(cfg, store, wechat=None, bot=_FakeBot())  # type: ignore[arg-type]
+    router = CommandRouter(core)
+
+    import json as std_json
+
+    hid = store.history_id(
+        wx_msg="m_hist_1",
+        wx_thread="room@chatroom",
+        wx_server="svr_1",
+        source_json=std_json.dumps({"title": "群聊的聊天记录", "items": [{"sender": "A", "type": "text", "content": "hi"}]}),
+    )
+
+    try:
+        # 1. Zero-breakage upgrade: empty salts accept pre-existing unsalted signatures
+        assert store.get_webview_sig_salt() == ""
+        assert store.get_history_sig_salt() == ""
+
+        legacy_m_sig = make_moments_sig("feed", bot_token, expires_in=None)
+        legacy_d_sig = make_directory_sig("main", bot_token, expires_in=None)
+        c_eid = core.reader.contacts.make_entry_id("wxid_friend")
+        legacy_c_sig = make_contact_sig(c_eid, bot_token)
+        legacy_h_sig = make_history_sig(hid, bot_token)
+
+        assert core.reader.moments.authorize("feed", sig=legacy_m_sig) == ""
+        assert core.reader.directory._authorize("main", sig=legacy_d_sig) == ""
+        assert core.reader.contacts._authorize(c_eid, sig=legacy_c_sig) == ""
+        rec, h_err = core.reader.history._authorize(hid, sig=legacy_h_sig)
+        assert rec is not None and h_err == ""
+
+        old_m_ticket = core.reader.moments._stable_ticket("feed")
+        old_h_ticket = core.reader.history._stable_ticket(hid)
+        assert core.reader.moments.authorize("feed", ticket=old_m_ticket) == ""
+        rec_t, _ = core.reader.history._authorize(hid, ticket=old_h_ticket)
+        assert rec_t is not None
+
+        # 2. `/revoke_web` rotates Mini App salt, invalidates legacy Mini App sigs & tickets,
+        #    re-pushes fresh Reply Keyboard, while keeping historical `/history/{hid}` button working
+        reply = await router.handle_command(text="/revoke_web", chat_id=777, sender_id=777, is_private=True)
+        assert reply is not None
+        salt1 = store.get_webview_sig_salt()
+        assert len(salt1) == 32
+        assert store.get_history_sig_salt() == ""
+
+        assert core.reader.moments.authorize("feed", sig=legacy_m_sig) != ""
+        assert core.reader.moments.authorize("feed", ticket=old_m_ticket) != ""
+        assert core.reader.directory._authorize("main", sig=legacy_d_sig) != ""
+        assert core.reader.contacts._authorize(c_eid, sig=legacy_c_sig) != ""
+
+        # Historical chat-history link remains valid after plain `/revoke_web`
+        rec_still_ok, _ = core.reader.history._authorize(hid, sig=legacy_h_sig)
+        assert rec_still_ok is not None
+
+        # Newly pushed Reply Keyboard carries freshly salted signatures that authorize cleanly
+        assert any(isinstance(m, types.ReplyKeyboardMarkup) for m in sent_markups)
+        new_urls = core.reader.miniapp_keyboard_urls()
+        assert new_urls is not None
+        new_m_sig = parse_qs(urlsplit(new_urls[0]).query)["sig"][0]
+        new_d_sig = parse_qs(urlsplit(new_urls[1]).query)["sig"][0]
+        assert new_m_sig != legacy_m_sig
+        assert core.reader.moments.authorize("feed", sig=new_m_sig) == ""
+        assert core.reader.directory._authorize("main", sig=new_d_sig) == ""
+
+        # 3. `/revoke_web all` rotates BOTH Mini App salt AND History salt
+        await router.handle_command(text="/revoke_web all", chat_id=777, sender_id=777, is_private=True)
+        assert store.get_webview_sig_salt() != salt1
+        assert len(store.get_history_sig_salt()) == 32
+
+        assert core.reader.moments.authorize("feed", sig=new_m_sig) != ""
+        rec_revoked, _ = core.reader.history._authorize(hid, sig=legacy_h_sig)
+        assert rec_revoked is None
+        rec_t_revoked, _ = core.reader.history._authorize(hid, ticket=old_h_ticket)
+        assert rec_t_revoked is None
+
+        fresh_h_url = core.reader.history.history_link(hid, signed=True)
+        assert fresh_h_url is not None
+        fresh_h_sig = parse_qs(urlsplit(fresh_h_url).query)["sig"][0]
+        rec_fresh, _ = core.reader.history._authorize(hid, sig=fresh_h_sig)
+        assert rec_fresh is not None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_callbacks_fail_closed_when_owner_uninitialized_or_sender_missing(tmp_path: Path) -> None:
+    from tg_bridge.config import BridgeConfig
+    from tg_bridge.core import (
+        ALBUM_RETRY_CALLBACK_PREFIX,
+        FRIEND_REQ_CALLBACK_PREFIX,
+        MEDIA_FETCH_CALLBACK_PREFIX,
+        PAY_CALLBACK_PREFIX,
+        VOICE_STT_CALLBACK_PREFIX,
+        BridgeCore,
+    )
+    from tg_bridge.login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
+    from tg_bridge.store import Store
+
+    store = Store(tmp_path / "failclosed.db")
+    # Leave `store.owner` as `None` (uninitialized / unpaired edge case)
+    assert store.owner is None
+
+    pat_calls = 0
+
+    class _FakeWechat:
+        async def pat_message(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal pat_calls
+            pat_calls += 1
+            return {"ok": True}
+
+    class _FakeBot:
+        async def send_message(self, *args: Any, **kwargs: Any) -> Any:
+            return type("Msg", (), {"id": 1})()
+
+    cfg = BridgeConfig(tg_api_id=1, tg_api_hash="h", tg_bot_token="123:ABC", data_dir=tmp_path)
+    core = BridgeCore(cfg, store, wechat=_FakeWechat(), bot=_FakeBot())  # type: ignore[arg-type]
+
+    try:
+        for attacker_id in (None, 999999):
+            r_stt = await core.handle_voice_stt_callback(
+                f"{VOICE_STT_CALLBACK_PREFIX}go",
+                sender_id=attacker_id,
+                chat_id=-1001,
+                msg_id=1,
+            )
+            assert r_stt["status"] == "forbidden"
+
+            r_pay = await core.handle_pay_callback(
+                f"{PAY_CALLBACK_PREFIX}tok1",
+                sender_id=attacker_id,
+                chat_id=-1001,
+                msg_id=1,
+            )
+            assert r_pay["status"] == "forbidden"
+
+            r_fetch = await core.handle_media_fetch_callback(
+                f"{MEDIA_FETCH_CALLBACK_PREFIX}go",
+                sender_id=attacker_id,
+                chat_id=-1001,
+                msg_id=1,
+            )
+            assert r_fetch["status"] == "forbidden"
+
+            r_fr = await core.handle_friend_request_callback(
+                f"{FRIEND_REQ_CALLBACK_PREFIX}ok:tok1",
+                sender_id=attacker_id,
+                chat_id=100,
+                msg_id=1,
+            )
+            assert r_fr["status"] == "forbidden"
+
+            r_alb = await core.handle_album_retry_callback(
+                f"{ALBUM_RETRY_CALLBACK_PREFIX}tok1",
+                sender_id=attacker_id,
+                chat_id=-1001,
+                msg_id=1,
+            )
+            assert r_alb["status"] == "forbidden"
+
+            r_wxa = await core.wx_login.handle_callback(
+                f"{WX_AUTH_CALLBACK_PREFIX}manual",
+                sender_id=attacker_id,
+                chat_id=100,
+                msg_id=1,
+            )
+            assert r_wxa["status"] == "forbidden"
+
+            txt_tg, btns_tg = await core.tg_login.handle_callback(
+                f"{NUMPAD_PREFIX}phone",
+                sender_id=attacker_id,
+            )
+            assert "无权" in txt_tg and btns_tg is None
+
+            r_pat = await core.handle_tg_reaction(
+                tg_chat=-1001,
+                tg_msg_id=1,
+                emoji="👋",
+                sender_id=attacker_id,
+            )
+            assert r_pat["status"] == "forbidden"
+            assert pat_calls == 0
+    finally:
+        store.close()
+
+
+def test_anonymous_reaction_extract_user_id_rejects_missing_and_channel_peers() -> None:
+    from types import SimpleNamespace
+
+    from telethon.tl import types
+
+    from tg_bridge.__main__ import _extract_reaction_user_id
+
+    assert _extract_reaction_user_id(SimpleNamespace(peer_id=None)) is None
+    assert _extract_reaction_user_id(SimpleNamespace(peer_id=types.PeerChannel(123456))) is None
+    assert _extract_reaction_user_id(SimpleNamespace(peer_id=types.PeerChat(654321))) is None
+    assert _extract_reaction_user_id(SimpleNamespace(peer_id=object())) is None
+    assert _extract_reaction_user_id(SimpleNamespace(peer_id=types.PeerUser(424242))) == 424242
+
+

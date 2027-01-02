@@ -737,7 +737,7 @@ class MomentsWebController:
         bot_clean = (bot_username or "").strip().lstrip("@")
         if not signed and self.app_name and bot_clean:
             return f"https://t.me/{bot_clean}/{quote(self.app_name)}?startapp={MOMENTS_PREFIX}{eid}"
-        sig = make_moments_sig(eid, self.bot_token, expires_in=MOMENTS_SIG_TTL)
+        sig = make_moments_sig(eid, self.bot_token, expires_in=MOMENTS_SIG_TTL, salt=self._sig_salt)
         return f"{self.base_url}/moments/{quote(eid)}?sig={sig}"
 
     def moments_share_link(self, draft_id: str, *, bot_username: str = "") -> str | None:
@@ -747,7 +747,7 @@ class MomentsWebController:
         bot_clean = (bot_username or "").strip().lstrip("@")
         if self.app_name and bot_clean:
             return f"https://t.me/{bot_clean}/{quote(self.app_name)}?startapp={MOMENTS_PREFIX}{eid}"
-        sig = make_moments_sig(eid, self.bot_token, expires_in=MOMENTS_SIG_TTL)
+        sig = make_moments_sig(eid, self.bot_token, expires_in=MOMENTS_SIG_TTL, salt=self._sig_salt)
         return f"{self.base_url}/moments/{quote(eid)}?sig={sig}"
 
     def reader_page_url(self, target_url: str) -> str:
@@ -976,10 +976,17 @@ class MomentsWebController:
     async def handle_page(self, request: web.Request) -> web.Response:
         return self.render_shell(request.match_info["eid"], sig=request.query.get("sig", ""))
 
+    @property
+    def _sig_salt(self) -> str:
+        store = getattr(self.core, "store", None)
+        fn = getattr(store, "get_webview_sig_salt", None)
+        return str(fn() or "") if callable(fn) else ""
+
     def authorize(self, eid: str, *, init_data: str = "", ticket: str = "", sig: str = "") -> str:
         if self.resolve_entry(eid) is None:
             return "朋友圈链接无效或已过期"
         bot_token = self.bot_token
+        salt = self._sig_salt
         owner_id = self.core.store.owner
         if init_data:
             uid = verify_init_data(init_data, bot_token)
@@ -987,19 +994,19 @@ class MomentsWebController:
                 if not owner_id or int(uid) != int(owner_id):
                     return "只有桥接账号本人可以浏览朋友圈"
                 return ""
-            if not (ticket and verify_handoff_ticket(ticket, f"m:{eid}", bot_token)) and not (
-                sig and verify_moments_sig(sig, eid, bot_token)
+            if not (ticket and verify_handoff_ticket(ticket, f"m:{eid}", bot_token, salt=salt)) and not (
+                sig and verify_moments_sig(sig, eid, bot_token, salt=salt)
             ):
                 return "Telegram 身份校验失败，请从机器人消息重新打开"
             return ""
-        if ticket and verify_handoff_ticket(ticket, f"m:{eid}", bot_token):
+        if ticket and verify_handoff_ticket(ticket, f"m:{eid}", bot_token, salt=salt):
             return ""
-        if sig and verify_moments_sig(sig, eid, bot_token):
+        if sig and verify_moments_sig(sig, eid, bot_token, salt=salt):
             return ""
         return "请从 Telegram 机器人消息中的按钮打开朋友圈"
 
     def _stable_ticket(self, eid: str, incoming: str = "") -> str:
-        return make_stable_handoff_ticket(f"m:{eid}", self.bot_token, incoming)
+        return make_stable_handoff_ticket(f"m:{eid}", self.bot_token, incoming, salt=self._sig_salt)
 
     def _note_allowed(self, eid: str, uids: set[str], pids: set[str]) -> None:
         av = self._moments_allowed_avatars.get(eid)
@@ -2251,7 +2258,7 @@ class MomentsWebController:
         eid = request.match_info["eid"]
         uid = request.match_info["uid"]
         ticket = request.query.get("ticket", "")
-        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token):
+        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token, salt=self._sig_salt):
             return web.Response(status=403, text="forbidden")
         allowed = self._moments_allowed_avatars.get(eid)
         self_id = self.core.moments.self_wxid
@@ -2265,7 +2272,7 @@ class MomentsWebController:
     async def handle_cover(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
         ticket = request.query.get("ticket", "")
-        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token):
+        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token, salt=self._sig_salt):
             return web.Response(status=403, text="forbidden")
         wxid = (request.query.get("wxid") or "").strip()
         got = await self._get_cover_cached(wxid)
@@ -2293,7 +2300,7 @@ class MomentsWebController:
         eid = request.match_info["eid"]
         did = request.match_info["did"]
         ticket = request.query.get("ticket", "")
-        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token):
+        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token, salt=self._sig_salt):
             return web.Response(status=403, text="forbidden")
         draft = self._get_share_draft(did)
         if draft is None or not draft.get("coverBytes"):
@@ -2311,7 +2318,7 @@ class MomentsWebController:
         if not re.fullmatch(r"[0-9a-f]{16}", cid):
             return web.Response(status=404, text="not found")
         ticket = request.query.get("ticket", "")
-        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token):
+        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token, salt=self._sig_salt):
             return web.Response(status=403, text="forbidden")
         allowed = self._oa_cover_allowed.get(f"m:{eid}")
         if not allowed or cid not in allowed:
@@ -2513,7 +2520,7 @@ class MomentsWebController:
         pid = request.match_info["pid"]
         idx_s = request.match_info["index"]
         ticket = request.query.get("ticket", "")
-        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token):
+        if not verify_handoff_ticket(ticket, f"m:{eid}", self.bot_token, salt=self._sig_salt):
             return web.Response(status=403, text="forbidden")
         if not _MOMENT_ID_RE.fullmatch(pid) or not idx_s.isdigit():
             return web.Response(status=404, text="not found")

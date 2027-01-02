@@ -116,15 +116,16 @@ def load_history_html_bytes() -> bytes:
     return _HISTORY_HTML_BYTES
 
 
-def make_history_sig(hid: str, bot_token: str) -> str:
-    secret = hmac.new(b"HistoryLink", bot_token.encode(), hashlib.sha256).digest()
+def make_history_sig(hid: str, bot_token: str, *, salt: str = "") -> str:
+    key_material = f"{bot_token}:{salt}" if salt else bot_token
+    secret = hmac.new(b"HistoryLink", key_material.encode(), hashlib.sha256).digest()
     return hmac.new(secret, hid.encode(), hashlib.sha256).hexdigest()[:24]
 
 
-def verify_history_sig(sig: str, hid: str, bot_token: str) -> bool:
+def verify_history_sig(sig: str, hid: str, bot_token: str, *, salt: str = "") -> bool:
     if not sig or not hid or not bot_token:
         return False
-    return hmac.compare_digest(make_history_sig(hid, bot_token), sig)
+    return hmac.compare_digest(make_history_sig(hid, bot_token, salt=salt), sig)
 
 
 def _extract_wxgf_payload(raw: bytes, mime: str = "") -> bytes | None:
@@ -330,6 +331,12 @@ class HistoryWebController:
     def bot_token(self) -> str:
         return self.core.config.tg_bot_token
 
+    @property
+    def _sig_salt(self) -> str:
+        store = getattr(self.core, "store", None)
+        fn = getattr(store, "get_history_sig_salt", None)
+        return str(fn() or "") if callable(fn) else ""
+
     def register_routes(self, app: web.Application) -> None:
         prefixes = [self.prefix] if self.prefix else [""]
         if self.prefix:
@@ -389,7 +396,7 @@ class HistoryWebController:
         if not signed and self.app_name and bot_clean:
             return f"https://t.me/{bot_clean}/{quote(self.app_name)}?startapp={HISTORY_PREFIX}{hid}"
         if self.bot_token:
-            sig = make_history_sig(hid, self.bot_token)
+            sig = make_history_sig(hid, self.bot_token, salt=self._sig_salt)
             return f"{self.base_url}/history/{quote(hid)}?sig={sig}"
         return f"{self.base_url}/history/{quote(hid)}"
 
@@ -437,6 +444,7 @@ class HistoryWebController:
         if not bot_token:
             return record, ""
 
+        salt = self._sig_salt
         owner_id = self.core.store.owner
         if init_data:
             uid = verify_init_data(init_data, bot_token)
@@ -444,21 +452,21 @@ class HistoryWebController:
                 if not owner_id or int(uid) != int(owner_id):
                     return None, "只有桥接账号本人可以查看聊天记录"
                 return record, ""
-            if not (ticket and verify_handoff_ticket(ticket, f"h:{hid}", bot_token)) and not (
-                sig and verify_history_sig(sig, hid, bot_token)
+            if not (ticket and verify_handoff_ticket(ticket, f"h:{hid}", bot_token, salt=salt)) and not (
+                sig and verify_history_sig(sig, hid, bot_token, salt=salt)
             ):
                 return None, "Telegram 身份校验失败，请从机器人消息重新打开"
             return record, ""
 
-        if ticket and verify_handoff_ticket(ticket, f"h:{hid}", bot_token):
+        if ticket and verify_handoff_ticket(ticket, f"h:{hid}", bot_token, salt=salt):
             return record, ""
-        if sig and verify_history_sig(sig, hid, bot_token):
+        if sig and verify_history_sig(sig, hid, bot_token, salt=salt):
             return record, ""
         return None, "请从 Telegram 机器人消息中的按钮打开聊天记录"
 
     def _stable_ticket(self, hid: str, incoming: str = "") -> str:
         tok = self.bot_token or "local-dev-token"
-        return make_stable_handoff_ticket(f"h:{hid}", tok, incoming)
+        return make_stable_handoff_ticket(f"h:{hid}", tok, incoming, salt=self._sig_salt)
 
     def _register_ext_avatar(self, raw_url: str, *, key: str | None = None) -> str:
         clean = _safe_http_url(raw_url)
@@ -1043,7 +1051,7 @@ class HistoryWebController:
         key = request.match_info.get("key", "")
         ticket = request.query.get("ticket", "")
         tok = self.bot_token or "local-dev-token"
-        if not verify_handoff_ticket(ticket, f"h:{hid}", tok):
+        if not verify_handoff_ticket(ticket, f"h:{hid}", tok, salt=self._sig_salt):
             return web.Response(status=403, text="forbidden")
         allowed = self._allowed.get(hid)
         if allowed is None or key not in allowed[0]:
@@ -1204,7 +1212,7 @@ class HistoryWebController:
             return web.json_response({"error": "无效的附件请求"}, status=404, headers={"Cache-Control": "no-store"})
         ticket = request.query.get("ticket", "")
         tok = self.bot_token or "local-dev-token"
-        if not verify_handoff_ticket(ticket, f"h:{hid}", tok):
+        if not verify_handoff_ticket(ticket, f"h:{hid}", tok, salt=self._sig_salt):
             return web.json_response({"error": "凭证无效或已过期"}, status=403, headers={"Cache-Control": "no-store"})
 
         record = self.core.store.get_history_record(hid)

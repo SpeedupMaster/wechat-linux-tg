@@ -235,6 +235,8 @@ class Store:
         self._prune_interval = max(0, int(prune_interval))
         self._write_count = 0
         self._prune_skip: dict[str, tuple[int, int]] = {}
+        self._webview_sig_salt: str | None = None
+        self._history_sig_salt: str | None = None
 
     def close(self) -> None:
         if self._closed:
@@ -437,6 +439,32 @@ class Store:
     @owner.setter
     def owner(self, user_id: int) -> None:
         self.set_int("owner", user_id)
+
+    def get_webview_sig_salt(self) -> str:
+        """Return rotatable salt for Moments/Directory/Contact WebView signatures ('' if never rotated)."""
+        if self._webview_sig_salt is None:
+            self._webview_sig_salt = self.get("webview_sig_salt") or ""
+        return self._webview_sig_salt
+
+    def rotate_webview_sig_salt(self) -> str:
+        """Generate and persist a fresh 128-bit hex salt for Mini App WebView signatures."""
+        new_salt = secrets.token_hex(16)
+        self.set("webview_sig_salt", new_salt)
+        self._webview_sig_salt = new_salt
+        return new_salt
+
+    def get_history_sig_salt(self) -> str:
+        """Return rotatable salt for 49/19 combined chat history web links ('' if never rotated)."""
+        if self._history_sig_salt is None:
+            self._history_sig_salt = self.get("history_sig_salt") or ""
+        return self._history_sig_salt
+
+    def rotate_history_sig_salt(self) -> str:
+        """Generate and persist a fresh 128-bit hex salt for 49/19 combined chat history web links."""
+        new_salt = secrets.token_hex(16)
+        self.set("history_sig_salt", new_salt)
+        self._history_sig_salt = new_salt
+        return new_salt
 
     @property
     def forum_chat(self) -> int | None:

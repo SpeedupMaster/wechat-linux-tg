@@ -33,6 +33,7 @@ PRIVATE_BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("contacts", "打开微信通讯录 Mini App（别名 /txl）"),
     ("moments", "浏览与发表微信朋友圈 Mini App（别名 /pyq）"),
     ("menu", "显示或隐藏输入框下方的朋友圈/通讯录快捷按钮"),
+    ("revoke_web", "一键吊销并轮换 WebView 签名链接（/revoke_web all 含历史记录）"),
     ("find", "搜索微信联系人/群聊（支持拼音首字母）并一键打开会话"),
     ("open", "主动为好友或微信群创建/打开 Telegram 会话"),
     ("chats", "查看已绑定的微信会话列表与跳转链接"),
@@ -74,6 +75,7 @@ HELP_TEXT = """🤖 <b>wechat-linux-tg 桥接命令</b>
 • /contacts — 打开仿微信通讯录 Mini App 浏览好友、群聊、标签、企微、公众号与新朋友（别名 /txl）
 • /moments [好友|me|动态ID|help] — 打开微信朋友圈 Mini App 浏览或发动态（别名 /pyq）
 • /menu [off] — 在 Bot 私聊输入框下方显示或隐藏「朋友圈 / 通讯录」常驻 Mini App 快捷按钮
+• /revoke_web [all] — 轮换签名秘钥，立即作废已泄露的朋友圈/通讯录 WebView 链接（加 <code>all</code> 连同历史合并聊天记录页一并作废）
 • /pyq https://... [配文] — 分享链接/公众号文章到朋友圈（群/话题内也可直接回复链接发送 <code>/pyq</code>）
 • /find [关键词] — 搜索联系人/群聊（支持拼音首字母如 <code>zs</code>），一键打开会话（别名 /search）
 • /open &lt;关键词|wxid&gt; — 主动为未发来消息的好友/群创建 Telegram 群或话题
@@ -265,6 +267,7 @@ class CommandRouter:
             "/help": self._cmd_help,
             "/menu": self._cmd_menu,
             "/keyboard": self._cmd_menu,
+            "/revoke_web": self._cmd_revoke_web,
             "/login": self._cmd_login,
             "/wxlogin": self._cmd_wxlogin,
             "/screen": self._cmd_screen,
@@ -525,9 +528,36 @@ class CommandRouter:
             )
         return await self._reply(
             chat_id,
-            "⌨️ <b>已显示底部 Mini App 快捷按钮</b>\n点击输入框下方的「📸 朋友圈」或「📒 通讯录」即可直接进入 Mini App（发 <code>/menu off</code> 可隐藏）。",
+            "⌨️ <b>已显示底部 Mini App 快捷按钮</b>\n点击输入框下方的「📸 朋友圈」或「📒 通讯录」即可直接进入 Mini App（发 <code>/menu off</code> 可隐藏，发 <code>/revoke_web</code> 可随时吊销旧链接）。",
             buttons=kb,
         )
+
+    async def _cmd_revoke_web(
+        self,
+        *,
+        arg: str,
+        chat_id: int,
+        topic_id: int = 0,
+        is_private: bool = True,
+        **_kw: Any,
+    ) -> str:
+        sub = arg.strip().lower()
+        rotate_all = sub in ("all", "history", "full", "*")
+        self.core.store.rotate_webview_sig_salt()
+        if rotate_all:
+            self.core.store.rotate_history_sig_salt()
+            scope_note = "• 已同步作废所有历史合并转发聊天记录（<code>/history/*</code>）旧链接。"
+        else:
+            scope_note = "• 群/话题内的历史合并聊天记录按钮仍保持可用（如需一并吊销请发 <code>/revoke_web all</code>）。"
+
+        kb = self._miniapp_reply_keyboard() if (is_private and chat_id > 0) else None
+        kb_note = "\n• 已为你自动刷新私聊底部的「朋友圈 / 通讯录」快捷按钮签名。" if kb is not None else ""
+        msg = (
+            "🔐 <b>已吊销并轮换 WebView 访问凭证</b>\n"
+            "• 此前生成的常驻底部键盘链接、朋友圈/通讯录/好友资料签名链接及临时会话票据均已立即失效。\n"
+            f"{scope_note}{kb_note}"
+        )
+        return await self._reply(chat_id, msg, topic_id=topic_id, buttons=kb)
 
     async def _cmd_help(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         return await self._reply(chat_id, HELP_TEXT, topic_id=topic_id)

@@ -473,8 +473,11 @@ class ReaderServer:
         bot_token = self.moments.bot_token
         if not bot_token:
             return None
-        m_sig = make_moments_sig("feed", bot_token, expires_in=None)
-        d_sig = make_directory_sig("main", bot_token, expires_in=None)
+        store = getattr(self.core, "store", None)
+        salt_fn = getattr(store, "get_webview_sig_salt", None)
+        salt = str(salt_fn() or "") if callable(salt_fn) else ""
+        m_sig = make_moments_sig("feed", bot_token, expires_in=None, salt=salt)
+        d_sig = make_directory_sig("main", bot_token, expires_in=None, salt=salt)
         return (
             f"{self.public_url}/moments/feed?sig={m_sig}",
             f"{self.public_url}/directory/main?sig={d_sig}",
