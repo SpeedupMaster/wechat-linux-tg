@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+import httpcore
 import httpx
 
 _FETCH_UA = (
@@ -134,6 +136,151 @@ def _pin_url_to_ip(url: str, pinned_ip: str) -> tuple[str, str, str]:
     return pinned_url, host_hdr, orig_host
 
 
+class PublicIPPinningBackend(httpcore.AsyncNetworkBackend):
+    """Dial-layer SSRF & DNS-rebinding guard that preserves per-hostname TLS SNI & connection pools.
+
+    Validates every resolved A/AAAA record against `_is_public_ip` right inside `connect_tcp`
+    and dials the validated literal IP directly so the OS kernel never performs a second
+    unvalidated lookup while `httpcore` keeps `(scheme, real_hostname, port)` pool keys intact.
+    """
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        if inner is None:
+            inner = httpx.AsyncHTTPTransport(trust_env=False)._pool._network_backend
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        clean_host = (host or "").strip().strip("[]").lower().rstrip(".")
+        if not clean_host or clean_host == "localhost" or clean_host.endswith(_BLOCKED_HOST_SUFFIXES):
+            raise httpcore.ConnectError(f"Blocked non-public host: {clean_host!r}")
+
+        try:
+            lit_ip = ipaddress.ip_address(clean_host)
+        except ValueError:
+            lit_ip = None
+
+        if lit_ip is not None:
+            if not _is_public_ip(lit_ip):
+                raise httpcore.ConnectError(f"Blocked non-public IP address: {clean_host!r}")
+            return await self._inner.connect_tcp(
+                str(lit_ip),
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        if "." not in clean_host:
+            raise httpcore.ConnectError(f"Blocked single-label host: {clean_host!r}")
+
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise httpcore.ConnectError(f"DNS resolution failed for {clean_host!r}: {exc}") from exc
+        if not infos:
+            raise httpcore.ConnectError(f"No DNS records returned for {clean_host!r}")
+
+        v4_targets: list[str] = []
+        v6_targets: list[str] = []
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            try:
+                ip_obj = ipaddress.ip_address(addr)
+            except ValueError as exc:
+                raise httpcore.ConnectError(f"Invalid DNS record {addr!r} for {clean_host!r}") from exc
+            if not _is_public_ip(ip_obj):
+                raise httpcore.ConnectError(
+                    f"Blocked non-public DNS resolution {ip_obj} for {clean_host!r}"
+                )
+            ip_s = str(ip_obj)
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                if ip_s not in v4_targets:
+                    v4_targets.append(ip_s)
+            elif ip_s not in v6_targets:
+                v6_targets.append(ip_s)
+
+        candidates = [*v4_targets, *v6_targets]
+        if not candidates:
+            raise httpcore.ConnectError(f"No usable public IP for {clean_host!r}")
+
+        last_exc: Exception | None = None
+        for target_ip in candidates:
+            try:
+                return await self._inner.connect_tcp(
+                    target_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        _ = (path, timeout, socket_options)
+        raise httpcore.ConnectError("Unix socket connections are disallowed on public HTTP client")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def build_public_http_client(
+    *,
+    timeout: float | httpx.Timeout = 15.0,
+    follow_redirects: bool = False,
+) -> httpx.AsyncClient:
+    """Build an `httpx.AsyncClient` with `trust_env=False` and dial-layer `PublicIPPinningBackend`."""
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool._network_backend = PublicIPPinningBackend(transport._pool._network_backend)
+    transport._public_ip_pinned = True  # type: ignore[attr-defined]
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        trust_env=False,
+    )
+
+
+def _is_mock_http_client(client: httpx.AsyncClient | None) -> bool:
+    if client is None:
+        return False
+    if not isinstance(client, httpx.AsyncClient):
+        return True
+    transport = getattr(client, "_transport", None)
+    if isinstance(transport, httpx.MockTransport):
+        return True
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict) and mounts:
+        non_null = [t for t in mounts.values() if t is not None]
+        if non_null and all(isinstance(t, httpx.MockTransport) for t in non_null):
+            return True
+    return False
+
+
+def _has_public_ip_pinning(client: httpx.AsyncClient | None) -> bool:
+    if not isinstance(client, httpx.AsyncClient):
+        return False
+    transport = getattr(client, "_transport", None)
+    if getattr(transport, "_public_ip_pinned", False):
+        return True
+    pool = getattr(transport, "_pool", None)
+    return isinstance(getattr(pool, "_network_backend", None), PublicIPPinningBackend)
+
+
 async def _fetch_public_bytes(
     url: str,
     *,
@@ -209,52 +356,60 @@ async def stream_public_http(
 
     - Validates initial URL and every redirect `Location` target against private/loopback/link-local/
       cloud-metadata hosts before issuing requests.
-    - When `http_client` is externally supplied (e.g. `httpx.MockTransport` in tests), validates literal
-      IPs and hostnames statically without failing offline DNS resolution.
-    - When `http_client` is `None`, additionally resolves DNS and pins the target IP.
+    - When `http_client` uses `httpx.MockTransport` in unit tests, validates literal IPs and hostnames
+      statically without failing offline DNS resolution.
+    - For all real HTTP clients (including shared `BridgeCore._get_http_client()`), resolves DNS against
+      `_is_public_ip` on every hop and enforces dial-layer `PublicIPPinningBackend` (`trust_env=False`)
+      while keeping original hostnames intact for Keep-Alive origin isolation and TLS SNI verification.
     - Streams chunks via `client.stream("GET", ...)` + `resp.aiter_bytes()`, aborting immediately when
       accumulated bytes exceed `max_bytes`.
 
     Returns `(body_bytes, content_type, charset, final_url)` or `None` on error/rejection/overflow.
     """
-    use_external = http_client is not None
-    if use_external:
-        cur_url, err, pinned_ip = validate_public_url(url)
+    is_mock = _is_mock_http_client(http_client)
+    if is_mock:
+        cur_url, err, _ = validate_public_url(url)
     else:
-        cur_url, err, pinned_ip = await _resolve_public_url(url)
+        cur_url, err, _ = await _resolve_public_url(url)
     if err:
         return None
 
     req_base_headers = dict(headers or {})
-    client = http_client or httpx.AsyncClient(follow_redirects=False, timeout=timeout)
+    if is_mock:
+        assert http_client is not None
+        client = http_client
+        owns_client = False
+    elif _has_public_ip_pinning(http_client):
+        assert http_client is not None
+        client = http_client
+        owns_client = False
+    else:
+        client = build_public_http_client(timeout=timeout, follow_redirects=False)
+        owns_client = True
+
+    stream_extra: dict[str, Any] = {}
+    if isinstance(client, httpx.AsyncClient):
+        stream_extra["timeout"] = timeout
+
     try:
         for _ in range(max_redirects + 1):
-            req_url = cur_url
             req_headers = dict(req_base_headers)
-            req_extensions: dict[str, Any] | None = None
-            if not use_external and pinned_ip:
-                req_url, host_hdr, orig_host = _pin_url_to_ip(cur_url, pinned_ip)
-                if host_hdr:
-                    req_headers["Host"] = host_hdr
-                if orig_host and urlsplit(cur_url).scheme.lower() == "https":
-                    req_extensions = {"sni_hostname": orig_host}
-
             async with client.stream(
                 "GET",
-                req_url,
+                cur_url,
                 headers=req_headers,
-                extensions=req_extensions,
                 follow_redirects=False,
+                **stream_extra,
             ) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = (resp.headers.get("location") or "").strip()
                     if not loc:
                         return None
                     nxt = urljoin(cur_url, loc)
-                    if use_external:
-                        cur_url, err, pinned_ip = validate_public_url(nxt)
+                    if is_mock:
+                        cur_url, err, _ = validate_public_url(nxt)
                     else:
-                        cur_url, err, pinned_ip = await _resolve_public_url(nxt)
+                        cur_url, err, _ = await _resolve_public_url(nxt)
                     if err:
                         return None
                     continue
@@ -281,11 +436,11 @@ async def stream_public_http(
                             buf.extend(chunk[:remain])
                         break
                     buf.extend(chunk)
-                final_url = cur_url if (not use_external and pinned_ip) else str(resp.url or cur_url)
+                final_url = str(resp.url or cur_url)
                 return bytes(buf), ct, charset, final_url
         return None
     except Exception:
         return None
     finally:
-        if not use_external:
+        if owns_client:
             await client.aclose()

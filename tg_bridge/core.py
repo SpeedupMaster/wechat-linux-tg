@@ -311,11 +311,13 @@ class BridgeCore(
         await self._supervisor.drain(timeout=timeout)
 
     def _get_http_client(self) -> httpx.AsyncClient:
-        """Return injected `link_http_client` or lazily-created shared `httpx.AsyncClient`."""
+        """Return injected `link_http_client` or lazily-created SSRF-pinned shared `httpx.AsyncClient`."""
         if self.link_http_client is not None:
             return self.link_http_client
         if self._shared_http_client is None:
-            self._shared_http_client = httpx.AsyncClient(
+            from .webapp.net import build_public_http_client
+
+            self._shared_http_client = build_public_http_client(
                 follow_redirects=True,
                 timeout=httpx.Timeout(15.0, connect=8.0),
             )
