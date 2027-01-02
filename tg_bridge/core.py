@@ -142,6 +142,8 @@ class BridgeCore(
     ) -> None:
         self.config = config
         self.store = store
+        if config.bot_only and self.store.get("mode") is None:
+            self.store.set_mode(config.bridge_mode)
         self.store.seed_forum_slot_if_unset("forum_chat", config.forum_chat)
         self.store.seed_forum_slot_if_unset("main_forum_chat", config.main_forum_chat)
         self.store.seed_forum_slot_if_unset("oa_forum_chat", config.oa_forum_chat)
@@ -181,6 +183,7 @@ class BridgeCore(
             store,
             bot_token=config.tg_bot_token,
             proxy=config.tg_proxy,
+            api_url=config.bot_api_base_url,
             ffmpeg_bin=ffmpeg_bin,
         )
         self.social = SocialLinkFetcher(

@@ -1263,6 +1263,8 @@ class CommandRouter(ForumCommandsMixin):
                 topic_id=topic_id,
             )
         self.core.store.forum_chat = chat_id
+        if self.core.mode == "topics" and self.core.store.get("mode") is None:
+            self.core.store.set_mode("topics")
         return await self._reply(
             chat_id,
             f"✅ 已将当前超级群 (<code>{chat_id}</code>) 设为默认/Archive 话题群。",

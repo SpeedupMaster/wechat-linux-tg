@@ -102,7 +102,7 @@ def test_env_and_config_examples() -> None:
     ):
         assert forbidden_dup not in flat_toml_keys, f"Duplicate setting {forbidden_dup} found in config.example.toml"
 
-    assert cfg["bridge"]["mode"] == "groups"
+    assert cfg["bridge"]["mode"] == "auto"
     assert cfg["bridge"]["voice_stt_auto"] == "non_muted"
     assert cfg["bridge"]["auto_relogin"] is False
     assert "voip_video_quality" not in cfg["media"]

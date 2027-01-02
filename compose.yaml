@@ -101,8 +101,8 @@ services:
           memory: 768M
     command: ["python", "-m", "tg_bridge"]
     environment:
-      TG_API_ID: ${TG_API_ID:?TG_API_ID is required}
-      TG_API_HASH: ${TG_API_HASH:?TG_API_HASH is required}
+      TG_API_ID: ${TG_API_ID:-}
+      TG_API_HASH: ${TG_API_HASH:-}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
       TG_PROXY: ${TG_PROXY:-}
       CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}

@@ -132,6 +132,8 @@ class ForumCommandsMixin:
             )
 
         store.main_forum_chat = chat_id
+        if self.core.mode == "topics" and store.get("mode") is None:
+            store.set_mode("topics")
         mode_hint = (
             "\n💡 当前路由模式为 <code>groups</code>，请发送 <code>/mode topics</code> 启用话题分流。"
             if self.core.mode != "topics"

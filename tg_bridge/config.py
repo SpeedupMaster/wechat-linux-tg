@@ -59,10 +59,13 @@ def parse_proxy_url(proxy_url: str) -> tuple[Any, ...] | dict[str, Any] | None:
 
 @dataclass
 class BridgeConfig:
-    tg_api_id: int
-    tg_api_hash: str
-    tg_bot_token: str
+    tg_api_id: int = 0
+    tg_api_hash: str = ""
+    tg_bot_token: str = ""
     tg_proxy: str = ""
+    tg_transport: str = "mtproto"
+    bot_api_base_url: str = "https://api.telegram.org"
+    bot_api_max_upload_mb: int = 50
     bridge_mode: str = "groups"
     forum_chat: int | None = None
     main_forum_chat: int | None = None
@@ -139,6 +142,10 @@ class BridgeConfig:
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def bot_only(self) -> bool:
+        return self.tg_transport == "bot_api"
+
+    @property
     def resolved_db_path(self) -> Path:
         return self.db_path if self.db_path is not None else (self.data_dir / "bridge.db")
 
@@ -183,9 +190,7 @@ def load_config(
             with resolved_toml.open("rb") as fh:
                 toml_data = tomllib.load(fh)
         except PermissionError as exc:
-            has_env_creds = bool(
-                merged_env.get("TG_API_ID") and merged_env.get("TG_API_HASH") and merged_env.get("TG_BOT_TOKEN")
-            )
+            has_env_creds = bool(str(merged_env.get("TG_BOT_TOKEN") or "").strip())
             if not has_env_creds:
                 raise PermissionError(
                     f"Cannot read {resolved_toml} after privilege drop ({exc}). "
@@ -222,15 +227,83 @@ def load_config(
             return str(toml_val)
         return default
 
-    raw_api_id = _get("TG_API_ID", tg_sec.get("api_id"), "")
-    api_hash = _get("TG_API_HASH", tg_sec.get("api_hash"), "")
-    bot_token = _get("TG_BOT_TOKEN", tg_sec.get("bot_token"), "")
-    if not raw_api_id or not api_hash or not bot_token:
-        raise ValueError("TG_API_ID, TG_API_HASH, and TG_BOT_TOKEN are all required (Telethon MTProto mode).")
+    raw_api_id = _get("TG_API_ID", tg_sec.get("api_id"), "").strip()
+    api_hash = _get("TG_API_HASH", tg_sec.get("api_hash"), "").strip()
+    bot_token = _get("TG_BOT_TOKEN", tg_sec.get("bot_token"), "").strip()
+    if not bot_token:
+        raise ValueError("TG_BOT_TOKEN is required.")
 
-    mode = _get("BRIDGE_MODE", br_sec.get("mode"), "groups").strip().lower()
-    if mode not in ("groups", "topics"):
-        mode = "groups"
+    raw_transport = str(tg_sec.get("transport") or "auto").strip().lower()
+    if raw_transport not in ("auto", "bot_api", "mtproto"):
+        raise ValueError(f"[telegram].transport must be 'auto', 'bot_api', or 'mtproto', got {raw_transport!r}")
+
+    parsed_api_id = 0
+    if raw_api_id:
+        try:
+            parsed_api_id = int(raw_api_id)
+        except ValueError as exc:
+            raise ValueError(f"TG_API_ID must be an integer, got {raw_api_id!r}") from exc
+        if parsed_api_id < 0:
+            raise ValueError(f"TG_API_ID must be a positive integer, got {parsed_api_id}")
+
+    has_id = parsed_api_id > 0
+    has_hash = bool(api_hash)
+
+    if raw_transport == "bot_api":
+        resolved_transport = "bot_api"
+        final_api_id = parsed_api_id if has_id else 0
+        final_api_hash = api_hash
+    elif raw_transport == "mtproto":
+        if not (has_id and has_hash):
+            raise ValueError("TG_API_ID and TG_API_HASH are both required when [telegram].transport = 'mtproto'.")
+        resolved_transport = "mtproto"
+        final_api_id = parsed_api_id
+        final_api_hash = api_hash
+    else:
+        if has_id and has_hash:
+            resolved_transport = "mtproto"
+            final_api_id = parsed_api_id
+            final_api_hash = api_hash
+        elif not has_id and not has_hash:
+            resolved_transport = "bot_api"
+            final_api_id = 0
+            final_api_hash = ""
+        else:
+            raise ValueError(
+                "Partial Telegram credentials: provide both TG_API_ID and TG_API_HASH for MTProto mode, "
+                "or leave both empty for pure HTTP Bot API mode."
+            )
+
+    raw_bot_api_url = str(tg_sec.get("bot_api_base_url") or "https://api.telegram.org").strip().rstrip("/")
+    parsed_bot_url = urlparse(raw_bot_api_url)
+    if (parsed_bot_url.scheme or "").lower() not in ("http", "https") or not parsed_bot_url.netloc:
+        raise ValueError(
+            f"[telegram].bot_api_base_url must be a valid http:// or https:// URL, got {raw_bot_api_url!r}"
+        )
+
+    raw_max_upload = tg_sec.get("bot_api_max_upload_mb")
+    if raw_max_upload in (None, ""):
+        bot_api_max_upload_mb = 50
+    else:
+        if isinstance(raw_max_upload, bool):
+            raise ValueError(f"[telegram].bot_api_max_upload_mb must be an integer in 1..2000, got {raw_max_upload!r}")
+        try:
+            bot_api_max_upload_mb = int(str(raw_max_upload).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"[telegram].bot_api_max_upload_mb must be an integer in 1..2000, got {raw_max_upload!r}"
+            ) from exc
+        if not (1 <= bot_api_max_upload_mb <= 2000):
+            raise ValueError(
+                f"[telegram].bot_api_max_upload_mb must be between 1 and 2000 MB, got {bot_api_max_upload_mb}"
+            )
+
+    default_auto_mode = "topics" if resolved_transport == "bot_api" else "groups"
+    raw_mode = _get("BRIDGE_MODE", br_sec.get("mode"), "auto").strip().lower()
+    if raw_mode in ("groups", "topics"):
+        mode = raw_mode
+    else:
+        mode = default_auto_mode
 
     def _parse_toml_forum_chat(key_name: str, raw_val: Any) -> int | None:
         if raw_val in (None, ""):
@@ -292,10 +365,13 @@ def load_config(
         voice_stt_auto = "off"
 
     return BridgeConfig(
-        tg_api_id=int(raw_api_id),
-        tg_api_hash=api_hash,
+        tg_api_id=final_api_id,
+        tg_api_hash=final_api_hash,
         tg_bot_token=bot_token,
         tg_proxy=_get("TG_PROXY", tg_sec.get("proxy"), ""),
+        tg_transport=resolved_transport,
+        bot_api_base_url=raw_bot_api_url,
+        bot_api_max_upload_mb=bot_api_max_upload_mb,
         bridge_mode=mode,
         forum_chat=forum_chat_cfg,
         main_forum_chat=main_forum_chat_cfg,

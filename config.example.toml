@@ -4,9 +4,15 @@
 # 均已内置合理默认值（如需微调仍可按对应键名或环境变量手动覆盖）。
 # ==============================================================================
 
+# 可选：Telegram 传输层进阶参数（默认无需开启，按 .env 是否填写 TG_API_ID 自动识别）
+# [telegram]
+# transport = "auto"                          # "auto"（默认）| "bot_api"（强制纯 HTTP 免 API_ID）| "mtproto"
+# bot_api_base_url = "https://api.telegram.org" # 可指向自建 telegram-bot-api 服务以解锁 2000 MB 大文件收发
+# bot_api_max_upload_mb = 50                  # Bot API 单文件上传体积上限（官方 50，自建可调至 2000）
+
 [bridge]
-# 路由模式："groups"（独立普通群，默认）或 "topics"（超级群多话题，亦可用 /mode 切换）
-mode = "groups"
+# 路由模式："auto"（默认：配置了 API_ID 时为 groups，纯 Bot API 模式下自动为 topics）、"groups" 或 "topics"（亦可用 /mode 切换）
+mode = "auto"
 # 可选：topics 模式下的话题超级群 ID（亦可在对应超级群内发 /mainforum、/forum、/oaforum 绑定）：
 # - main_forum_chat：主话题群（开启通知，配合 /linkmany 或 /tomain 放入核心好友与工作群）
 # - forum_chat：默认/归档话题群（建议静音，自动兜底其余所有未精挑微信会话）
