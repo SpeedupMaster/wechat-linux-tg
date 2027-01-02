@@ -54,6 +54,7 @@ class WeChatBoxDaemon:
                 vnc_depth=config.vnc_depth,
                 novnc_host=config.novnc_host,
                 novnc_port=config.novnc_port,
+                novnc_token=config.novnc_token,
                 wechat_bin=config.wechat_bin,
                 wechat_home=config.wechat_home,
                 wechat_proxy=config.wechat_proxy,

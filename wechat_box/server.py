@@ -405,6 +405,7 @@ class WeChatdServer:
             "ui_queue_depth": self._ui_queue.queue_depth,
             "virtual_mic_ready": bool(getattr(sup, "virtual_mic_ready", False)) if sup is not None else False,
             "vnc_listen": str(getattr(sup, "vnc_listen", "127.0.0.1:6080")) if sup is not None else "127.0.0.1:6080",
+            "novnc_token": str(getattr(sup, "novnc_token", "") or "") if sup is not None else "",
             "proxy_mode": str(getattr(sup, "proxy_mode", "direct")) if sup is not None else "direct",
             "uptime_sec": (
                 float(getattr(sup, "uptime_sec", 0.0))

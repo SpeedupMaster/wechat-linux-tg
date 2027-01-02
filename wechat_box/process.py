@@ -14,6 +14,7 @@ import ipaddress
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -587,6 +588,7 @@ class SupervisorConfig:
     vnc_depth: int = 24
     novnc_host: str = "127.0.0.1"
     novnc_port: int = 6080
+    novnc_token: str = ""
     vnc_port: int = 5901
     wechat_bin: str = "/opt/wechat/wechat"
     wechat_home: Path = field(default_factory=lambda: Path("/var/lib/wechat"))
@@ -1012,6 +1014,7 @@ class ProcessSupervisor:
         self._xdg_runtime_dir: str | None = None
         self._pulse_server: str | None = None
         self._novnc_server: Any = None
+        self._novnc_token: str = (self.config.novnc_token or "").strip() or secrets.token_urlsafe(24)
 
     def is_healthy(self) -> tuple[bool, list[str]]:
         """Report whether all active supervised daemons are running cleanly."""
@@ -1048,6 +1051,10 @@ class ProcessSupervisor:
     @property
     def vnc_listen(self) -> str:
         return f"{self.config.novnc_host}:{self.config.novnc_port}"
+
+    @property
+    def novnc_token(self) -> str:
+        return self._novnc_token
 
     @property
     def uptime_sec(self) -> float:
@@ -1513,6 +1520,7 @@ class ProcessSupervisor:
                 vnc_host="127.0.0.1",
                 vnc_port=self.config.vnc_port,
                 web_dir=self.config.novnc_web_dir,
+                auth_token=self._novnc_token,
             )
             try:
                 await novnc.start()

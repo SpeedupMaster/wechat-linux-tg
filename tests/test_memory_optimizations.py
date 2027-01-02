@@ -277,8 +277,14 @@ async def test_builtin_novnc_server_static_traversal_and_ws_tcp_proxy(tmp_path: 
     await novnc.start()
     try:
         base_url = f"http://127.0.0.1:{novnc.bound_port}"
-        async with aiohttp.ClientSession() as sess:
-            # Root redirects to vnc.html
+        jar = aiohttp.CookieJar(unsafe=True)
+        async with aiohttp.ClientSession(cookie_jar=jar) as sess:
+            # Root with token sets session cookie and redirects to vnc.html
+            async with sess.get(f"{base_url}/?token={novnc.auth_token}", allow_redirects=False) as resp:
+                assert resp.status in (301, 302, 307)
+                assert "vnc.html" in resp.headers.get("Location", "")
+
+            # Authenticated root redirects to vnc.html
             async with sess.get(f"{base_url}/", allow_redirects=False) as resp:
                 assert resp.status in (301, 302, 307)
                 assert "vnc.html" in resp.headers.get("Location", "")
@@ -294,7 +300,11 @@ async def test_builtin_novnc_server_static_traversal_and_ws_tcp_proxy(tmp_path: 
                 assert "TOP_SECRET" not in await resp.text()
 
             # Binary WebSocket proxy on /websockify negotiates `binary` subprotocol & proxies TCP
-            async with sess.ws_connect(f"{base_url}/websockify", protocols=("binary",)) as ws:
+            async with sess.ws_connect(
+                f"{base_url}/websockify",
+                headers={"Origin": base_url},
+                protocols=("binary",),
+            ) as ws:
                 assert ws.protocol == "binary"
                 greeting = await ws.receive_bytes()
                 assert greeting == b"RFB 003.008\n"

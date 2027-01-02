@@ -26,6 +26,7 @@ class DaemonConfig:
     vnc_depth: int = 24
     novnc_host: str = "127.0.0.1"
     novnc_port: int = 6080
+    novnc_token: str = ""
     wechat_bin: str = "/opt/wechat/wechat"
     wechat_home: Path = Path("/var/lib/wechat")
     wechat_proxy: str = ""
@@ -238,6 +239,7 @@ def load_daemon_config(
         vnc_depth=int(source.get("VNC_DEPTH", "24")),
         novnc_host=source.get("NOVNC_HOST", "127.0.0.1"),
         novnc_port=int(source.get("NOVNC_PORT", "6080")),
+        novnc_token=str(source.get("NOVNC_TOKEN") or box_cfg.get("novnc_token") or "").strip(),
         wechat_bin=source.get("WECHAT_BIN", str(box_cfg.get("wechat_bin") or "/opt/wechat/wechat")),
         wechat_home=wechat_home,
         wechat_proxy=source.get("WECHAT_PROXY", "").strip(),

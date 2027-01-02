@@ -588,19 +588,27 @@ class CommandRouter:
     async def _cmd_vnc(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
         port = self.core.config.novnc_port
         vnc_listen = f"127.0.0.1:{port}"
+        novnc_token = ""
         try:
             st = await self.core.wechat.status()
             if st.get("vnc_listen"):
                 vnc_listen = str(st["vnc_listen"])
+            if st.get("novnc_token"):
+                novnc_token = str(st["novnc_token"]).strip()
         except Exception:
             pass
+        browser_url = (
+            f"http://127.0.0.1:{port}/?token={escape_html(novnc_token)}"
+            if novnc_token
+            else f"http://127.0.0.1:{port}/vnc.html"
+        )
         text = (
             "🖥️ <b>noVNC 本地安全访问指引</b>\n"
-            f"监听地址：<code>{escape_html(vnc_listen)}</code>（仅绑定本机回环，不对外暴露）\n\n"
+            f"监听地址：<code>{escape_html(vnc_listen)}</code>（仅绑定本机回环 + 一次性鉴权 Token）\n\n"
             "1. 在本地终端建立 SSH 端口转发：\n"
             f"<code>ssh -L {port}:127.0.0.1:{port} root@&lt;vps&gt;</code>\n\n"
             "2. 浏览器打开：\n"
-            f"<code>http://127.0.0.1:{port}/vnc.html</code>"
+            f"<code>{browser_url}</code>"
         )
         return await self._reply(chat_id, text, topic_id=topic_id)
 
