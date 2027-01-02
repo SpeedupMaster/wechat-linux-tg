@@ -132,10 +132,16 @@ async def _run_bot_only_bridge(config: BridgeConfig, store: Store, wechat: WeCha
     finally:
         log.info("Shutting down tg-bridge (Bot-only mode)...")
         stop_ev.set()
-        with contextlib.suppress(TimeoutError, Exception):
+        poller.stop_polling()
+        poller_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await poller_task
+        try:
             await asyncio.wait_for(poller.drain(), timeout=10.0)
+        except (TimeoutError, Exception):
+            await poller.cancel_all()
         await core.stop()
-        for t in (poller_task, sse_task, outbox_task, title_poll_task, memory_hygiene_task):
+        for t in (sse_task, outbox_task, title_poll_task, memory_hygiene_task):
             t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await t

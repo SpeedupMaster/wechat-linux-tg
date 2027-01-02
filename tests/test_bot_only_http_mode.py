@@ -1323,3 +1323,451 @@ async def test_run_bridge_in_bot_only_mode_never_instantiates_telethon_client(
     assert not list(tmp_path.glob("*.session"))
 
 
+@pytest.mark.asyncio
+async def test_review_fix_1_unbound_topic_root_and_unbound_general_reply_to_disambiguation(tmp_path: Path) -> None:
+    """Important #1: Commands in unbound forum topics T > 1 and unbound General topic (1) must not emit reply_parameters."""
+    import json
+
+    import httpx
+
+    from tg_bridge.bot_api import BotApiPoller, HttpBotClient
+
+    send_payloads: list[dict[str, object]] = []
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        raw = await request.aread()
+        method = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(raw.decode("utf-8")) if ("application/json" in request.headers.get("content-type", "") and raw) else {}
+        if method == "getMe":
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9001, "is_bot": True, "username": "b"}})
+        if method == "sendMessage":
+            send_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"message_id": 800 + len(send_payloads), "date": 1700000700, "chat": {"id": int(body["chat_id"])}, "text": body.get("text", "")}},
+            )
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    store = Store(tmp_path / "rev1.db")
+    store.owner = 7777
+    cfg = BridgeConfig(tg_bot_token="1:T", tg_transport="bot_api", bridge_mode="topics", data_dir=tmp_path)
+    bot = HttpBotClient(bot_token="1:T", store=store, transport=httpx.MockTransport(_tg_handler))
+    await bot.start()
+    core = BridgeCore(cfg, store, wechat=SimpleNamespace(contacts=lambda: []), bot=bot, user=None, user_authorized=False)  # type: ignore[arg-type]
+    poller = BotApiPoller(bot, core)
+
+    try:
+        # 1. Command inside manually created unbound topic 77 (not in Store.topics)
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 301,
+                        "date": 1700000701,
+                        "chat": {"id": -100555, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 77,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False},
+                        "reply_to_message": {
+                            "message_id": 77,
+                            "date": 1700000700,
+                            "chat": {"id": -100555, "type": "supergroup", "is_forum": True},
+                            "forum_topic_created": {"name": "手动话题", "icon_color": 7322096},
+                        },
+                        "text": "/mode",
+                    },
+                },
+                # 2. Command inside unbound General topic (message_thread_id=1) without Store.topics row
+                {
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 302,
+                        "date": 1700000702,
+                        "chat": {"id": -100555, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 1,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False},
+                        "text": "/mode",
+                    },
+                },
+            ]
+        )
+        await poller.drain()
+        assert len(send_payloads) == 2
+        assert send_payloads[0].get("message_thread_id") == 77
+        assert "reply_parameters" not in send_payloads[0]
+        assert "message_thread_id" not in send_payloads[1]
+        assert "reply_parameters" not in send_payloads[1]
+    finally:
+        await core.stop()
+        await bot.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review_fix_2_3_4_album_combined_size_413_partial_oversize_preservation_and_webp_type(
+    tmp_path: Path,
+) -> None:
+    """Important #2, #3, #4: Album combined size / 413 handling, sibling preservation + 1:1 msgmap length, and .webp typing."""
+    import io
+    import json
+
+    import httpx
+
+    from tg_bridge.bot_api import HttpBotClient
+
+    calls: list[tuple[str, dict[str, object], bytes]] = []
+    force_413_on_group = False
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        raw = await request.aread()
+        method = request.url.path.rsplit("/", 1)[-1]
+        body: dict[str, object] = {}
+        if "application/json" in request.headers.get("content-type", "") and raw:
+            body = json.loads(raw.decode("utf-8"))
+        calls.append((method, body, raw))
+
+        if method == "sendMediaGroup":
+            if force_413_on_group:
+                return httpx.Response(413, text="Request Entity Too Large")
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {"message_id": 910, "date": 1700000800, "chat": {"id": -100200}, "document": {"file_id": "d1", "file_unique_id": "u1"}},
+                        {"message_id": 911, "date": 1700000800, "chat": {"id": -100200}, "document": {"file_id": "d2", "file_unique_id": "u2"}},
+                    ],
+                },
+            )
+        mid = 920 + len(calls)
+        return httpx.Response(
+            200,
+            json={"ok": True, "result": {"message_id": mid, "date": 1700000801, "chat": {"id": -100200}, "text": body.get("text", "")}},
+        )
+
+    store = Store(tmp_path / "rev234.db")
+    bot = HttpBotClient(bot_token="1:T", store=store, max_upload_mb=1, transport=httpx.MockTransport(_tg_handler))
+    try:
+        # #4: Album containing a .webp image must NOT send .webp as type=="photo"
+        p_jpg = io.BytesIO(b"jpg_bytes")
+        p_jpg.name = "a.jpg"
+        p_webp = io.BytesIO(b"RIFFxxxxWEBPVP8 ")
+        p_webp.name = "b.webp"
+        res_webp = await bot.send_file(-100200, [p_jpg, p_webp], caption="混合贴图")
+        assert len(res_webp) == 2
+        raw_group = next(r for m, _, r in calls if m == "sendMediaGroup")
+        assert b'"type":"photo"' not in raw_group
+
+        # #3: Album [small_valid.jpg, huge_2mb.zip, small_valid2.jpg] preserves valid siblings AND returns 3 messages
+        calls.clear()
+        s1 = io.BytesIO(b"small_1")
+        s1.name = "ok1.jpg"
+        huge = io.BytesIO(b"X" * (1400 * 1024))
+        huge.name = "too_big.bin"
+        s2 = io.BytesIO(b"small_2")
+        s2.name = "ok2.jpg"
+        partial_res = await bot.send_file(-100200, [s1, huge, s2], caption="首条说明")
+        assert len(partial_res) == 3
+        methods = [m for m, _, _ in calls]
+        assert methods.count("sendPhoto") == 2
+        assert methods.count("sendMessage") == 1
+        assert partial_res[1].oversize_degraded is True
+
+        # #2: Combined size > 1 MiB (2 x 700 KiB) or HTTP 413 on sendMediaGroup splits/degrades cleanly without raising
+        calls.clear()
+        m1 = io.BytesIO(b"A" * (700 * 1024))
+        m1.name = "part1.mp4"
+        m2 = io.BytesIO(b"B" * (700 * 1024))
+        m2.name = "part2.mp4"
+        split_res = await bot.send_file(-100200, [m1, m2], caption="合集超单次上限")
+        assert len(split_res) == 2
+        assert "sendMediaGroup" not in [m for m, _, _ in calls]
+        assert [m for m, _, _ in calls] == ["sendVideo", "sendVideo"]
+
+        calls.clear()
+        force_413_on_group = True
+        a1 = io.BytesIO(b"small_a")
+        a1.name = "a1.jpg"
+        a2 = io.BytesIO(b"small_b")
+        a2.name = "a2.jpg"
+        res_413 = await bot.send_file(-100200, [a1, a2])
+        assert len(res_413) == 2
+    finally:
+        await bot.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review_fix_5_6_sticker_rejection_fallback_and_media_fetch_oversize_preserves_placeholder(
+    tmp_path: Path,
+) -> None:
+    """Important #5 & #6: Rejected .webp sendSticker falls back to sendDocument; oversize wxmf:run keeps placeholder."""
+    import json
+
+    import httpx
+
+    from tg_bridge.bot_api import HttpBotClient
+
+    called_methods: list[str] = []
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        raw = await request.aread()
+        method = request.url.path.rsplit("/", 1)[-1]
+        called_methods.append(method)
+        body = json.loads(raw.decode("utf-8")) if ("application/json" in request.headers.get("content-type", "") and raw) else {}
+        if method == "getMe":
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9001, "is_bot": True, "username": "b"}})
+        if method == "sendSticker":
+            return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "Bad Request: STICKER_PNG_DIMENSIONS"})
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {"message_id": 950 + len(called_methods), "date": 1700000900, "chat": {"id": int(body.get("chat_id") or -100200)}, "text": body.get("text", "")},
+            },
+        )
+
+    class _WeChat:
+        async def download_media(self, msg_uid: str, **_kw: object) -> tuple[bytes, str]:
+            if msg_uid == "uid_stk":
+                # Valid 1x1 PNG so normalize_static_sticker_webp produces a 512px WebP
+                import io as _io
+
+                from PIL import Image
+
+                buf = _io.BytesIO()
+                Image.new("RGBA", (64, 64), (255, 0, 0, 255)).save(buf, format="PNG")
+                return buf.getvalue(), "image/png"
+            return b"Z" * (1500 * 1024), "application/zip"
+
+        async def fetch_media(self, msg_uid: str, **_kw: object) -> dict[str, object]:
+            return {"msg_uid": msg_uid, "is_original": True, "actual_size": 1500 * 1024, "filename": "big_raw.zip"}
+
+    store = Store(tmp_path / "rev56.db")
+    store.owner = 7777
+    store.link_topic("wxid_u", -100200, 33, "User")
+    cfg = BridgeConfig(tg_bot_token="1:T", tg_transport="bot_api", bridge_mode="topics", bot_api_max_upload_mb=1, data_dir=tmp_path)
+    bot = HttpBotClient(bot_token="1:T", store=store, max_upload_mb=1, transport=httpx.MockTransport(_tg_handler))
+    await bot.start()
+    core = BridgeCore(cfg, store, wechat=_WeChat(), bot=bot, user=None, user_authorized=False)  # type: ignore[arg-type]
+
+    try:
+        # #5: Sticker rejected by sendSticker must fall back to sendDocument (NOT call sendSticker twice!)
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "wxid_u",
+                    "msg_uid": "uid_stk",
+                    "svr_id": "svr_stk",
+                    "msg_type": "sticker",
+                    "is_sender": False,
+                    "sender_name": "User",
+                    "media": {"filename": "emo.webp"},
+                },
+            }
+        )
+        assert called_methods.count("sendSticker") == 1
+        assert "sendDocument" in called_methods
+
+        # #6: Oversize wxmf:run callback must NOT delete placeholder or falsely toast "✅ 原文件已回传"
+        called_methods.clear()
+        store.map_message(-100200, "bot", 404, "wxid_u", "uid_big", "svr_big")
+        core._remember_unlanded_media(
+            -100200,
+            404,
+            msg_type="file",
+            filename="big_raw.zip",
+            base_text="📎 big_raw.zip",
+            has_media=False,
+            delivered_size=0,
+        )
+        res_cb = await core.handle_media_fetch_callback(
+            "wxmf:run",
+            sender_id=7777,
+            chat_id=-100200,
+            msg_id=404,
+        )
+        assert res_cb.get("status") == "oversize"
+        assert "原文件已回传" not in str(res_cb.get("toast") or "")
+        assert "deleteMessage" not in called_methods
+        assert "deleteMessages" not in called_methods
+    finally:
+        await core.stop()
+        await bot.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_review_fix_7_8_9_poller_close_no_respawn_addsticker_owner_gate_and_album_forward_20mb_notice(
+    tmp_path: Path,
+) -> None:
+    """Important #7, #8, #9: Closing drain timeout kills lane without respawn; non-owner /addsticker skips download; >20MB album/forward warns."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from tg_bridge.bot_api import BotApiPoller, HttpBotClient
+
+    get_file_calls: list[str] = []
+    sent_notices: list[str] = []
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        raw = await request.aread()
+        method = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(raw.decode("utf-8")) if ("application/json" in request.headers.get("content-type", "") and raw) else {}
+        if method == "getMe":
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9001, "is_bot": True, "username": "b"}})
+        if method == "getFile":
+            fid = str(body.get("file_id") or "")
+            get_file_calls.append(fid)
+            return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "Bad Request: file is too big"})
+        if method == "sendMessage":
+            txt = str(body.get("text") or "")
+            sent_notices.append(txt)
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"message_id": 990 + len(sent_notices), "date": 1700000950, "chat": {"id": int(body["chat_id"])}, "text": txt}},
+            )
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    store = Store(tmp_path / "rev789.db")
+    store.owner = 7777
+    store.link_topic("wxid_room@chatroom", -100200, 12, "群聊")
+    cfg = BridgeConfig(
+        tg_bot_token="1:T",
+        tg_transport="bot_api",
+        bridge_mode="topics",
+        tg_album_window_sec=0.02,
+        tg_forward_window_sec=0.02,
+        data_dir=tmp_path,
+    )
+    bot = HttpBotClient(bot_token="1:T", store=store, transport=httpx.MockTransport(_tg_handler))
+    await bot.start()
+    core = BridgeCore(cfg, store, wechat=SimpleNamespace(staging_dir=None), bot=bot, user=None, user_authorized=False)  # type: ignore[arg-type]
+    poller = BotApiPoller(bot, core)
+
+    try:
+        # #8: Non-owner (uid=8888 != owner 7777) sending /addsticker on a replied file must NOT trigger getFile download!
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 701,
+                        "date": 1700000951,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 12,
+                        "is_topic_message": True,
+                        "from": {"id": 8888, "is_bot": False, "first_name": "Attacker"},
+                        "reply_to_message": {
+                            "message_id": 700,
+                            "date": 1700000950,
+                            "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                            "document": {"file_id": "fid_attacker_payload", "file_unique_id": "uq_att", "file_name": "bomb.png"},
+                        },
+                        "text": "/addsticker",
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        assert "fid_attacker_payload" not in get_file_calls
+
+        # #9a: Outgoing album with >20 MB item emits 20 MB warning notice instead of silent drop
+        sent_notices.clear()
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 710,
+                        "date": 1700000952,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 12,
+                        "is_topic_message": True,
+                        "media_group_id": "alb_big_1",
+                        "from": {"id": 7777, "is_bot": False},
+                        "video": {"file_id": "fid_alb_big1", "file_unique_id": "uqb1", "file_name": "clip1.mp4"},
+                    },
+                },
+                {
+                    "update_id": 3,
+                    "message": {
+                        "message_id": 711,
+                        "date": 1700000952,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 12,
+                        "is_topic_message": True,
+                        "media_group_id": "alb_big_1",
+                        "from": {"id": 7777, "is_bot": False},
+                        "video": {"file_id": "fid_alb_big2", "file_unique_id": "uqb2", "file_name": "clip2.mp4"},
+                    },
+                },
+            ]
+        )
+        await poller.drain()
+        await core.flush_tg_outgoing_album(-100200, 12)
+        assert any("20 MB" in t for t in sent_notices)
+
+        # #9b: Forwarded external >20 MB attachment emits 20 MB warning notice instead of silent drop
+        sent_notices.clear()
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 4,
+                    "message": {
+                        "message_id": 720,
+                        "date": 1700000955,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 12,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False},
+                        "forward_origin": {"type": "hidden_user", "date": 1700000900, "sender_user_name": "External"},
+                        "document": {"file_id": "fid_fwd_big", "file_unique_id": "uqfb", "file_name": "fwd_movie.mkv"},
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        await core.flush_tg_forwards(-100200, 12)
+        assert any("20 MB" in t and "fwd_movie.mkv" in t for t in sent_notices)
+
+        # #7: Closing poller and timing out drain() + cancel_all() must NOT respawn orphan lane workers!
+        lane_entered = asyncio.Event()
+        never_finish = asyncio.Event()
+        ran_second_msg = False
+
+        async def _blocking_msg_handler(raw_m: dict[str, object]) -> None:
+            nonlocal ran_second_msg
+            if int(raw_m.get("message_id") or 0) == 801:
+                lane_entered.set()
+                await never_finish.wait()
+            else:
+                ran_second_msg = True
+
+        poller._handle_message_dict = _blocking_msg_handler  # type: ignore[method-assign]
+        await poller.process_updates(
+            [
+                {"update_id": 10, "message": {"message_id": 801, "date": 1, "chat": {"id": -100200}}},
+                {"update_id": 11, "message": {"message_id": 802, "date": 2, "chat": {"id": -100200}}},
+            ]
+        )
+        await asyncio.wait_for(lane_entered.wait(), timeout=2.0)
+        poller.stop_polling()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(poller.drain(), timeout=0.05)
+        await poller.cancel_all()
+        await asyncio.sleep(0.05)
+        assert not poller._chat_workers
+        assert ran_second_msg is False
+    finally:
+        await core.stop()
+        await bot.close()
+        store.close()
+
+

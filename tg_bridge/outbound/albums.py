@@ -215,12 +215,29 @@ class OutboundAlbumMixin:
         if not entries:
             return None
 
+        async def _warn_file_too_big(tg_mid: int, fname: str) -> None:
+            safe_name = escape_html(fname or "文件")
+            with contextlib.suppress(Exception):
+                await self.bot.send_message(
+                    buf.tg_chat,
+                    f"⚠️ 无法下载相册附件 <code>{safe_name}</code>：该文件超过 Telegram 官方 Bot API 的 <b>20 MB</b> 下载上限，未能发往微信。\n"
+                    "• 请拆分为较小文件，或在 <code>config.toml</code> 配置自建 Local Bot API（<code>[telegram].bot_api_base_url</code>）。",
+                    reply_to=tg_mid if tg_mid > 0 else (buf.tg_topic if buf.tg_topic > 0 else None),
+                    parse_mode="html",
+                )
+
         # Single-item fallback: send through standard single-item media path
         if len(entries) == 1:
             one = entries[0]
             raw_bytes = one.media_bytes
             if raw_bytes is None and one.download_fn is not None:
-                raw_bytes = await one.download_fn()
+                try:
+                    raw_bytes = await one.download_fn()
+                except Exception as exc:
+                    if type(exc).__name__ == "BotApiFileTooBigError":
+                        await _warn_file_too_big(one.tg_msg_id, one.media_filename)
+                        return None
+                    raise
             return await self.handle_tg_outgoing(
                 tg_chat=buf.tg_chat,
                 tg_msg_id=one.tg_msg_id,
@@ -238,15 +255,22 @@ class OutboundAlbumMixin:
             )
 
         sem = asyncio.Semaphore(4)
+        too_big_warned = False
 
         async def _prepare_entry(entry: _TgOutAlbumEntry) -> tuple[_TgOutAlbumEntry, dict[str, Any]] | None:
+            nonlocal too_big_warned
             async with sem:
                 raw = entry.media_bytes
                 if raw is None and entry.download_fn is not None:
                     try:
                         raw = await entry.download_fn()
                     except Exception as exc:
-                        log.warning("Failed downloading TG album item %s: %s", entry.tg_msg_id, exc)
+                        if type(exc).__name__ == "BotApiFileTooBigError":
+                            if not too_big_warned:
+                                too_big_warned = True
+                                await _warn_file_too_big(entry.tg_msg_id, entry.media_filename)
+                        else:
+                            log.warning("Failed downloading TG album item %s: %s", entry.tg_msg_id, exc)
                         return None
                 if raw is None:
                     return None

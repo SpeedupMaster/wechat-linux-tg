@@ -845,10 +845,28 @@ class ForwardAggregator:
                 "wcdb_item": None,
             }
 
+        async def _download_entry_or_warn() -> bytes | None:
+            if entry.download_fn is None:
+                return None
+            try:
+                return await entry.download_fn()
+            except Exception as exc:
+                if type(exc).__name__ == "BotApiFileTooBigError":
+                    tgt_chat = getattr(entry.msg, "chat_id", None)
+                    if tgt_chat:
+                        safe_n = escape_html(entry.tg_media_filename or "文件")
+                        with contextlib.suppress(Exception):
+                            await self.core.bot.send_message(
+                                int(tgt_chat),
+                                f"⚠️ 无法下载转发文件 <code>{safe_n}</code>：该文件超过 Telegram 官方 Bot API 的 <b>20 MB</b> 下载上限。\n"
+                                "• 请拆分为较小文件，或在 <code>config.toml</code> 配置自建 Local Bot API（<code>[telegram].bot_api_base_url</code>）。",
+                                reply_to=entry.tg_msg_id if entry.tg_msg_id > 0 else None,
+                                parse_mode="html",
+                            )
+                return None
+
         if entry.tg_media_kind == "gif" and entry.download_fn is not None:
-            raw_gif: bytes | None = None
-            with contextlib.suppress(Exception):
-                raw_gif = await entry.download_fn()
+            raw_gif = await _download_entry_or_warn()
             if raw_gif:
                 eff_mime = (entry.tg_media_mime or "video/mp4").split(";", 1)[0].strip().lower()
                 conv_g = await _stickers_mod.gif_to_wechat_sticker(
@@ -885,9 +903,7 @@ class ForwardAggregator:
                 }
 
         if entry.tg_media_kind in ("photo", "video", "document") and entry.download_fn is not None:
-            raw_dl: bytes | None = None
-            with contextlib.suppress(Exception):
-                raw_dl = await entry.download_fn()
+            raw_dl = await _download_entry_or_warn()
             if raw_dl:
                 wx_kind, fname = self.core._classify_outgoing_wx_media(
                     entry.tg_media_kind,
@@ -907,9 +923,7 @@ class ForwardAggregator:
                 }
 
         if entry.tg_media_kind == "sticker" and entry.download_fn is not None:
-            raw_stk2: bytes | None = None
-            with contextlib.suppress(Exception):
-                raw_stk2 = await entry.download_fn()
+            raw_stk2 = await _download_entry_or_warn()
             if raw_stk2:
                 with contextlib.suppress(Exception):
                     c_bytes, c_name, c_kind = await self._prepare_sticker_bytes(

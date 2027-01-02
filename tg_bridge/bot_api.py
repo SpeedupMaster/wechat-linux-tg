@@ -248,6 +248,7 @@ class BotApiMessage:
         self._file_id: str = ""
         self._thumb_file_id: str = ""
         self._media_uid: str = ""
+        self.oversize_degraded: bool = False
         self._populate_media(raw)
 
     @classmethod
@@ -674,6 +675,7 @@ class HttpBotClient:
         self._me: BotApiUser | None = None
 
         self._known_topics: set[tuple[int, int]] = set()
+        self._forum_chats: set[int] = set()
         self._msg_threads: BoundedLRUCache[tuple[int, int], int] = BoundedLRUCache(max_items=4000)
         self._msg_cache: BoundedLRUCache[tuple[int, int], BotApiMessage] = BoundedLRUCache(max_items=2000)
 
@@ -706,15 +708,26 @@ class HttpBotClient:
         await self.close()
 
     def remember_message(self, msg: BotApiMessage) -> BotApiMessage:
-        if msg.chat_id and msg.id > 0:
-            key = (int(msg.chat_id), int(msg.id))
-            self._msg_cache[key] = msg
-            if msg.message_thread_id > 1:
-                self._msg_threads[key] = int(msg.message_thread_id)
+        if msg.chat_id:
+            cid = int(msg.chat_id)
+            if msg.chat.forum or msg.message_thread_id > 0:
+                self._forum_chats.add(cid)
+            if msg.message_thread_id > 0:
+                self._known_topics.add((cid, int(msg.message_thread_id)))
+            if msg.id > 0:
+                key = (cid, int(msg.id))
+                self._msg_cache[key] = msg
+                if msg.message_thread_id > 1:
+                    self._msg_threads[key] = int(msg.message_thread_id)
         if msg.reply_to_message is not None and msg.reply_to_message.id > 0:
             r_msg = msg.reply_to_message
-            r_key = (int(r_msg.chat_id or msg.chat_id), int(r_msg.id))
-            if r_key[0]:
+            r_cid = int(r_msg.chat_id or msg.chat_id)
+            if r_cid:
+                if r_msg.chat.forum or r_msg.message_thread_id > 0:
+                    self._forum_chats.add(r_cid)
+                if r_msg.message_thread_id > 0:
+                    self._known_topics.add((r_cid, int(r_msg.message_thread_id)))
+                r_key = (r_cid, int(r_msg.id))
                 self._msg_cache[r_key] = r_msg
                 if r_msg.message_thread_id > 1:
                     self._msg_threads[r_key] = int(r_msg.message_thread_id)
@@ -798,8 +811,23 @@ class HttpBotClient:
             return None, None
         cid = int(chat_id)
 
-        is_topic_root = (cid, rid) in self._known_topics or (
-            self.store is not None and self.store.thread_for_topic(cid, rid) is not None
+        is_forum_chat = cid in self._forum_chats or (
+            self.store is not None
+            and cid
+            in {
+                c
+                for c in (
+                    self.store.forum_chat,
+                    self.store.main_forum_chat,
+                    self.store.oa_forum_chat,
+                )
+                if c is not None
+            }
+        )
+        is_topic_root = (
+            (cid, rid) in self._known_topics
+            or (rid == 1 and is_forum_chat)
+            or (self.store is not None and self.store.thread_for_topic(cid, rid) is not None)
         )
         if is_topic_root:
             # General topic (`topic_id == 1`) posts cleanly when `message_thread_id` is omitted
@@ -985,7 +1013,7 @@ class HttpBotClient:
             f"请在微信端查看原文件，或{limit_hint}。"
         )
         full_html = f"{caption}\n{notice}" if (caption and caption.strip()) else notice
-        return await self.send_message(
+        sent_notice = await self.send_message(
             chat_id,
             full_html,
             parse_mode="html",
@@ -993,6 +1021,8 @@ class HttpBotClient:
             silent=silent,
             link_preview=False,
         )
+        sent_notice.oversize_degraded = True
+        return sent_notice
 
     @staticmethod
     def _classify_bot_api_upload_method(
@@ -1012,10 +1042,7 @@ class HttpBotClient:
         video_attr = next((a for a in attrs if isinstance(a, types.DocumentAttributeVideo)), None)
         ext = Path(file_name).suffix.lower()
 
-        if not force_document and (
-            has_sticker_attr
-            or (caption is None and ext in (".webp", ".tgs") and mime_type in ("image/webp", "application/x-tgsticker"))
-        ):
+        if not force_document and has_sticker_attr:
             return "sendSticker", "sticker", {}
 
         if not force_document and (voice_note or (audio_attr is not None and getattr(audio_attr, "voice", False))):
@@ -1079,19 +1106,38 @@ class HttpBotClient:
             return [single] if not isinstance(single, list) else single
 
         inspected: list[tuple[Any, str, int, str]] = []
+        total_bytes = 0
+        has_single_oversize = False
         for idx, item in enumerate(items):
             fname, sz, mime = _inspect_local_file(item, default_name=f"item_{idx + 1}.bin")
+            total_bytes += sz
             if sz > self.max_upload_bytes:
-                fallback_msg = await self._send_oversize_fallback_notice(
-                    cid,
-                    file_name=fname,
-                    byte_size=sz,
-                    caption=caption,
-                    reply_to=reply_to,
-                    silent=silent,
-                )
-                return [fallback_msg]
+                has_single_oversize = True
             inspected.append((item, fname, sz, mime))
+
+        async def _deliver_items_individually() -> list[BotApiMessage]:
+            results: list[BotApiMessage] = []
+            for idx, (item, _fname, _sz, _mime) in enumerate(inspected):
+                item_cap = caption if idx == 0 else None
+                sent_one = await self.send_file(
+                    cid,
+                    item,
+                    caption=item_cap,
+                    parse_mode=parse_mode,
+                    force_document=force_document,
+                    reply_to=reply_to,
+                    silent=silent if idx == 0 else True,
+                )
+                if isinstance(sent_one, list):
+                    results.extend(sent_one)
+                else:
+                    results.append(sent_one)
+            return results
+
+        # When any single item or combined album payload exceeds the per-request upload limit,
+        # deliver item-by-item so valid siblings still arrive and msgmap preserves 1:1 alignment.
+        if has_single_oversize or total_bytes > self.max_upload_bytes:
+            return await _deliver_items_individually()
 
         thread_id, reply_params = self._resolve_thread_and_reply(cid, reply_to)
         types_in_group: list[str] = []
@@ -1099,7 +1145,11 @@ class HttpBotClient:
             ext = Path(fname).suffix.lower()
             if force_document:
                 types_in_group.append("document")
-            elif ext in _IMAGE_EXTENSIONS or (mime.startswith("image/") and ext != ".gif"):
+            elif ext in _IMAGE_EXTENSIONS or (
+                mime.startswith("image/")
+                and ext not in (".gif", ".webp", ".svg")
+                and mime not in ("image/gif", "image/webp", "image/svg+xml")
+            ):
                 types_in_group.append("photo")
             elif ext in _VIDEO_EXTENSIONS or mime.startswith("video/"):
                 types_in_group.append("video")
@@ -1113,6 +1163,8 @@ class HttpBotClient:
         media_json: list[dict[str, Any]] = []
         files_dict: dict[str, Any] = {}
         opened: list[io.BufferedReader] = []
+        hit_413 = False
+        res: Any = None
         try:
             for idx, ((item, fname, _sz, mime), mtype) in enumerate(zip(inspected, types_in_group, strict=True)):
                 attach_key = f"file{idx}"
@@ -1141,11 +1193,17 @@ class HttpBotClient:
             if reply_params is not None:
                 form["reply_parameters"] = reply_params
 
-            res = await self._call("sendMediaGroup", data=form, files=files_dict)
+            try:
+                res = await self._call("sendMediaGroup", data=form, files=files_dict)
+            except BotApiPayloadTooLargeError:
+                hit_413 = True
         finally:
             for fh in opened:
                 with contextlib.suppress(Exception):
                     fh.close()
+
+        if hit_413:
+            return await _deliver_items_individually()
 
         out_msgs: list[BotApiMessage] = []
         for raw_m in res if isinstance(res, list) else []:
@@ -1636,13 +1694,41 @@ class BotApiPoller:
         self._chat_queues: dict[int, asyncio.Queue[tuple[str, dict[str, Any]]]] = {}
         self._chat_workers: dict[int, asyncio.Task[None]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._closing: bool = False
+
+    def stop_polling(self) -> None:
+        """Freeze new update enqueueing and disable worker respawns during shutdown."""
+        self._closing = True
+
+    async def cancel_all(self) -> None:
+        """Cancel and await all active lane workers and callback/reaction tasks immediately."""
+        self._closing = True
+        for q in self._chat_queues.values():
+            while not q.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+                    q.task_done()
+        tasks = list(self._chat_workers.values()) + list(self._bg_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._chat_workers.clear()
+        self._bg_tasks.clear()
+        self._chat_queues.clear()
 
     def _spawn_bg(self, coro: Any, *, name: str) -> None:
+        if self._closing:
+            if hasattr(coro, "close"):
+                coro.close()
+            return
         task = asyncio.create_task(coro, name=name)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
     def _enqueue_chat_item(self, chat_id: int, kind: str, payload: dict[str, Any]) -> None:
+        if self._closing:
+            return
         cid = int(chat_id)
         queue = self._chat_queues.get(cid)
         if queue is None:
@@ -1660,7 +1746,7 @@ class BotApiPoller:
         queue: asyncio.Queue[tuple[str, dict[str, Any]]],
     ) -> None:
         try:
-            while not queue.empty():
+            while not queue.empty() and not self._closing:
                 kind, payload = await queue.get()
                 try:
                     if kind == "message":
@@ -1676,14 +1762,16 @@ class BotApiPoller:
         finally:
             if self._chat_workers.get(chat_id) is asyncio.current_task():
                 self._chat_workers.pop(chat_id, None)
-            if queue.empty() and self._chat_queues.get(chat_id) is queue:
+            if (queue.empty() or self._closing) and self._chat_queues.get(chat_id) is queue:
                 self._chat_queues.pop(chat_id, None)
-            elif not queue.empty() and chat_id not in self._chat_workers:
+            elif not self._closing and not queue.empty() and chat_id not in self._chat_workers:
                 t = asyncio.create_task(self._run_chat_lane(chat_id, queue), name=f"botapi-lane-{chat_id}")
                 self._chat_workers[chat_id] = t
 
     async def process_updates(self, updates: Sequence[dict[str, Any]]) -> int:
         """Claim a batch of Bot API updates, persist at-most-once offset immediately, and dispatch concurrently."""
+        if self._closing:
+            return 0
         dispatched = 0
         ordered = sorted(
             (u for u in updates if isinstance(u, dict) and isinstance(u.get("update_id"), int)),
@@ -1764,7 +1852,9 @@ class BotApiPoller:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
         finally:
-            await self.drain()
+            # Leave active lane/callback draining to the caller so cancelling the HTTP long-poll
+            # stops accepting new batches immediately without aborting already-claimed updates.
+            pass
 
     async def _handle_message_dict(self, raw_msg: dict[str, Any]) -> None:
         from .utils.tg_helpers import extract_topic_and_reply
@@ -1824,7 +1914,14 @@ class BotApiPoller:
 
             reply_media_bytes: bytes | None = None
             reply_media_mime = ""
-            if cmd_token == "/addsticker" and reply_msg_id:
+            owner = self.core.store.owner
+            if (
+                cmd_token == "/addsticker"
+                and reply_msg_id
+                and owner is not None
+                and msg.sender_id is not None
+                and int(msg.sender_id) == int(owner)
+            ):
                 cached = self.core._recent_stickers.get((msg.chat_id, int(reply_msg_id)))
                 if cached is None:
                     replied = await event.get_reply_message()

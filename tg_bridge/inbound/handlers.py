@@ -3866,6 +3866,8 @@ class InboundHandlersMixin:
                     fb_kw = dict(send_kw)
                     if "reply_to" in sticker_send_kw:
                         fb_kw["reply_to"] = sticker_send_kw["reply_to"]
+                    if out_filename.lower().endswith((".webp", ".tgs")):
+                        fb_kw["force_document"] = True
                     sent = await send_media_with_safe_caption(
                         self.bot,
                         tg_chat,

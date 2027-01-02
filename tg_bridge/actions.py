@@ -1356,10 +1356,29 @@ class ActionsMixin:
                 )
                 effective_uid = str(fetch_res.get("msg_uid") or msg_uid)
                 fname = str(fetch_res.get("filename") or orig_fname or f"{effective_uid.rsplit(':', 1)[-1]}.bin")
-                fetched_size = int(fetch_res.get("size") or 0)
+                fetched_size = int(fetch_res.get("size") or fetch_res.get("actual_size") or 0)
                 declared_size = int(fetch_res.get("declared_size") or 0)
                 is_original = bool(fetch_res.get("is_original", True))
                 untriggered_reason = str(fetch_res.get("untriggered_reason") or "").strip()
+                max_bot_upload = int(getattr(self.bot, "max_upload_bytes", 0) or 0)
+                if max_bot_upload > 0 and fetched_size > max_bot_upload:
+                    max_mb = int(getattr(self.bot, "max_upload_mb", max_bot_upload // (1024 * 1024)) or 50)
+                    human_sz = format_human_bytes(fetched_size)
+                    over_note = (
+                        f"⚠️ <b>文件已在微信落盘（{escape_html(human_sz)}），但超过当前 Bot API 上传上限（{max_mb} MB），"
+                        "请在微信端查看或配置自建 Local Bot API。</b>"
+                    )
+                    over_line = f"{base_text}\n{over_note}".strip() if base_text else over_note
+                    if callable(edit_fn):
+                        with contextlib.suppress(Exception):
+                            await edit_fn(chat_id, msg_id, over_line, buttons=run_buttons, parse_mode="html")
+                    return {
+                        "status": "oversize",
+                        "is_original": is_original,
+                        "filename": fname,
+                        "toast": f"⚠️ 文件 {human_sz} 超过 Bot API {max_mb}MB 上传上限",
+                        "alert": True,
+                    }
                 if (
                     fetched_size > STREAM_MEDIA_THRESHOLD_BYTES
                     and callable(getattr(self.wechat, "download_media_to_file", None))
@@ -1394,6 +1413,25 @@ class ActionsMixin:
                     )
 
             actual_size = streamed_path.stat().st_size if streamed_path is not None else len(raw_bytes or b"")
+            max_bot_upload = int(getattr(self.bot, "max_upload_bytes", 0) or 0)
+            if max_bot_upload > 0 and actual_size > max_bot_upload:
+                max_mb = int(getattr(self.bot, "max_upload_mb", max_bot_upload // (1024 * 1024)) or 50)
+                human_sz = format_human_bytes(actual_size)
+                over_note = (
+                    f"⚠️ <b>文件已在微信落盘（{escape_html(human_sz)}），但超过当前 Bot API 上传上限（{max_mb} MB），"
+                    "请在微信端查看或配置自建 Local Bot API。</b>"
+                )
+                over_line = f"{base_text}\n{over_note}".strip() if base_text else over_note
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(chat_id, msg_id, over_line, buttons=run_buttons, parse_mode="html")
+                return {
+                    "status": "oversize",
+                    "is_original": is_original,
+                    "filename": fname,
+                    "toast": f"⚠️ 文件 {human_sz} 超过 Bot API {max_mb}MB 上传上限",
+                    "alert": True,
+                }
             dims = (
                 await asyncio.to_thread(probe_image_dimensions, streamed_path or raw_bytes)
                 if msg_type == "image"
