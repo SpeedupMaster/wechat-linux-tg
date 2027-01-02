@@ -524,8 +524,15 @@ class ActionsMixin:
         return buf
 
     async def _handle_message_updated(self, data: dict[str, Any]) -> None:
-        """Handle passive `message.updated` events (e.g. `payment_status_changed` from `general.db`)."""
+        """Handle passive `message.updated` events (`svr_id_assigned` & `payment_status_changed`)."""
         change = str(data.get("change") or "").strip()
+        if change == "svr_id_assigned":
+            self.store.backfill_wx_server(
+                str(data.get("thread_id") or "").strip(),
+                str(data.get("msg_uid") or "").strip() or None,
+                str(data.get("svr_id") or "").strip() or None,
+            )
+            return
         if change != "payment_status_changed":
             return
         kind = str(data.get("kind") or "").strip().lower()

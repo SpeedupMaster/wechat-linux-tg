@@ -643,15 +643,19 @@ class DBWatcher:
             type_col = next((c for c in ("local_type", "type", "Type") if c in cols), None)
             if type_col is None:
                 return 0
+            svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
+            svr_sel = f', "{svr_col}" AS _raw_svr' if svr_col is not None else ""
+            tid_sel = ', "thread_id" AS _raw_tid' if (not thread_id and "thread_id" in cols) else ""
             light_rows = self.pool.query(
                 db_rel,
-                f'SELECT local_id, "{type_col}" AS _raw_type FROM "{table_name}" '
+                f'SELECT local_id, "{type_col}" AS _raw_type{svr_sel}{tid_sel} FROM "{table_name}" '
                 "WHERE local_id <= ? ORDER BY local_id DESC LIMIT 16",
                 (int(cursor),),
             )
         except Exception:
             return 0
 
+        emitted = 0
         mutated_lids: list[tuple[int, bool, bool, str]] = []
         for lrow in reversed(light_rows):
             lid = int(lrow.get("local_id", 0))
@@ -661,6 +665,8 @@ class DBWatcher:
             prev_ev, prev_mtype, prev_svr = prev
             raw_type = int(lrow.get("_raw_type") or 0)
             base_type = raw_type & 0xFFFFFFFF
+            raw_svr_val = lrow.get("_raw_svr")
+            curr_svr = "" if raw_svr_val is None else str(raw_svr_val).strip()
 
             check_file_upgrade = prev_mtype == "file_pending" and base_type == 49
             check_inplace_revoke = (
@@ -670,11 +676,23 @@ class DBWatcher:
             )
             if check_file_upgrade or check_inplace_revoke:
                 mutated_lids.append((lid, check_file_upgrade, check_inplace_revoke, prev_svr))
+            elif prev_svr in ("", "0") and curr_svr not in ("", "0"):
+                eff_thread = str(lrow.get("_raw_tid") or "") or thread_id or table_name
+                self._record_tail_state(db_rel, table_name, lid, prev_ev, prev_mtype, curr_svr)
+                self.emit_event(
+                    "message.updated",
+                    {
+                        "change": "svr_id_assigned",
+                        "thread_id": eff_thread,
+                        "local_id": lid,
+                        "msg_uid": f"{eff_thread}:{lid}",
+                        "svr_id": curr_svr,
+                    },
+                )
+                emitted += 1
 
         if not mutated_lids:
-            return 0
-
-        emitted = 0
+            return emitted
         for lid, check_file_upgrade, check_inplace_revoke, prev_svr in mutated_lids:
             try:
                 full_rows = self.pool.query(
@@ -962,6 +980,9 @@ class DBWatcher:
                                     incoming_ts_by_thread.get(effective_thread, 0),
                                     msg_ts,
                                 )
+
+                        if event_type == "message.created" and isinstance(data.get("quote"), dict):
+                            self._enrich_quote_target_from_wcdb(db_rel, table_name, effective_thread, data)
 
                         if event_type == "message.created" and data.get("msg_type") in _MEDIA_MSG_TYPES:
                             self._enrich_sticker_cdn_meta(data, media_hints)
@@ -1549,14 +1570,48 @@ class DBWatcher:
         is_int = (clean[0] == "-" and len(clean) > 1 and clean[1:].isdigit()) or clean.isdigit()
         if is_int:
             val = int(clean, 10)
-            if val >= (1 << 63):
-                _add(u64_to_signed64(val))
+            if (1 << 63) <= val < (1 << 64):
+                s64 = u64_to_signed64(val)
+                _add(s64)
+                _add(str(s64))
             elif -(1 << 63) <= val < (1 << 63):
                 _add(val)
-            if val < 0:
+            if -(1 << 63) <= val < 0:
                 _add(str(tid_to_u64(val)))
         _add(clean)
         return cands
+
+    def _enrich_quote_target_from_wcdb(
+        self,
+        db_rel: str,
+        table_name: str,
+        effective_thread: str,
+        data: dict[str, Any],
+    ) -> None:
+        quote = data.get("quote")
+        if not isinstance(quote, dict) or quote.get("msg_uid") or not effective_thread:
+            return
+        q_svr = str(quote.get("svr_id") or "").strip()
+        cands = self._build_svr_id_sql_candidates(q_svr)
+        if not cands:
+            return
+        try:
+            cols = self._table_columns(db_rel, table_name)
+            svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
+            if svr_col is None:
+                return
+            ph = ", ".join("?" for _ in cands)
+            rows = self.pool.query(
+                db_rel,
+                f'SELECT local_id FROM "{table_name}" WHERE "{svr_col}" IN ({ph}) ORDER BY local_id DESC LIMIT 1',
+                tuple(cands),
+            )
+        except Exception:
+            return
+        if rows and rows[0].get("local_id") is not None:
+            q_lid = int(rows[0]["local_id"])
+            if q_lid > 0:
+                quote["msg_uid"] = f"{effective_thread}:{q_lid}"
 
     @staticmethod
     def _reassemble_voice_rows(rows: list[dict[str, Any]], blob_col: str) -> bytes | None:
@@ -1956,6 +2011,15 @@ class DBWatcher:
             await asyncio.sleep(min(delay, remaining))
             max_step = 0.25 if first_attach_at is not None else 0.4
             delay = min(delay * 1.6, max_step)
+
+        if str(data.get("svr_id") or "").strip() in ("", "0"):
+            tid_q = str(data.get("thread_id") or "").strip()
+            raw_lid_q = data.get("local_id")
+            lid_q = int(raw_lid_q) if isinstance(raw_lid_q, (int, float)) else 0
+            if tid_q and lid_q > 0:
+                fresh_svr = await asyncio.to_thread(self.query_outbound_server_id, tid_q, lid_q)
+                if isinstance(fresh_svr, str) and fresh_svr.strip() not in ("", "0"):
+                    data["svr_id"] = fresh_svr.strip()
 
         self._finalize_media_event(data, full_path, thumb_path)
 

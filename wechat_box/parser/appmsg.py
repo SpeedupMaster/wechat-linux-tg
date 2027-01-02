@@ -681,12 +681,6 @@ def _summarize_referred_message(ref_type_num: int, ref_content: str) -> tuple[st
     raw = (ref_content or "").strip()
     if ref_type_num == 1:
         return "text", raw
-    if not raw.startswith("<"):
-        _, stripped = split_group_sender_prefix(raw, is_group=True)
-        if not stripped.startswith("<"):
-            return ref_type, raw
-        raw = stripped
-
     if ref_type_num == 3:
         return "image", "[图片]"
     if ref_type_num == 34:
@@ -695,61 +689,86 @@ def _summarize_referred_message(ref_type_num: int, ref_content: str) -> tuple[st
         return "video", "[视频]"
     if ref_type_num == 47:
         return "sticker", "[动画表情]"
+    if ref_type_num == 50:
+        return "call", "[通话]"
 
-    ref_xml = safe_parse_xml(raw)
+    xml_cand = raw
+    if "<" not in xml_cand and "&" in xml_cand:
+        xml_cand = _unescape_xml_value(xml_cand)
+    if not xml_cand.startswith("<"):
+        _, stripped = split_group_sender_prefix(xml_cand, is_group=True)
+        if "<" not in stripped and "&" in stripped:
+            stripped = _unescape_xml_value(stripped)
+        xml_cand = stripped
+
+    ref_xml = safe_parse_xml(xml_cand) if "<" in xml_cand else None
+    if ref_xml is None and "&" in xml_cand:
+        unesc = _unescape_xml_value(xml_cand)
+        if "<" in unesc:
+            ref_xml = safe_parse_xml(unesc)
+
     if ref_type_num == 48:
-        lnode = ref_xml.find("location") if ref_xml is not None else None
+        lnode = None
+        if ref_xml is not None:
+            lnode = ref_xml if ref_xml.tag == "location" else ref_xml.find("location")
         poi = (lnode.attrib.get("poiname") or lnode.attrib.get("label") or "").strip() if lnode is not None else ""
         return "location", f"[位置] {poi}".strip()
     if ref_type_num in (42, 66, 67):
         nick = (ref_xml.attrib.get("nickname") or "").strip() if ref_xml is not None else ""
         return "card", f"[名片] {nick}".strip()
 
-    if ref_type_num == 49 and ref_xml is not None:
-        inner_app = ref_xml.find("appmsg")
-        if inner_app is None and ref_xml.tag == "appmsg":
-            inner_app = ref_xml
-        if inner_app is not None:
-            sub = _safe_int(_xml_text(inner_app, "type"), 0)
-            t = _xml_text(inner_app, "title")
-            d = _xml_text(inner_app, "des")
-            if sub == 57:
-                return "text", t or "[引用]"
-            if sub in (6, 130):
-                return "file", f"[文件] {t}".strip()
-            if sub == 8:
-                return "sticker", "[动画表情]"
-            if sub in (19, 40):
-                return "chat_history", f"[聊天记录] {t}".strip()
-            if sub == 51:
-                feed = inner_app.find("finderFeed")
-                author = _xml_text(feed, "nickname")
-                fdesc = _xml_text(feed, "desc") or t
-                detail = f"{author}：{fdesc}" if (author and fdesc) else (fdesc or author)
-                return "channels", f"[视频号] {detail}".strip()
-            if sub == 63:
-                live = inner_app.find("finderLive")
-                host = _xml_text(live, "nickname")
-                ldesc = _xml_text(live, "desc") or t
-                detail = f"{host}：{ldesc}" if (host and ldesc) else (ldesc or host)
-                return "channels_live", f"[视频号直播] {detail}".strip()
-            if sub in (33, 36):
-                return "miniprogram", f"[小程序] {t}".strip()
-            if sub == 24:
-                return "note", f"[收藏笔记] {t or d}".strip()
-            if sub == 53:
-                return "group_note", f"[群接龙] {t.splitlines()[0] if t else ''}".strip()
-            if sub == 87:
-                return "group_announcement", f"[群公告] {(d or t).splitlines()[0] if (d or t) else ''}".strip()
-            if sub == 2000:
-                fee = _xml_text(inner_app, "wcpayinfo/feedesc")
-                return "transfer", f"[转账] {fee}".strip()
-            if sub == 2001:
-                rpt = _xml_text(inner_app, "wcpayinfo/sendertitle") or t
-                return "red_packet", f"[红包] {rpt}".strip()
-            if sub in (3, 76, 92):
-                return "music", f"[音乐] {t}".strip()
-            return "link", f"[链接] {t}".strip() if t else "[链接]"
+    if ref_type_num == 49:
+        if ref_xml is not None:
+            inner_app = ref_xml.find("appmsg")
+            if inner_app is None and ref_xml.tag == "appmsg":
+                inner_app = ref_xml
+            if inner_app is not None:
+                sub = _safe_int(_xml_text(inner_app, "type"), 0)
+                t = _xml_text(inner_app, "title")
+                d = _xml_text(inner_app, "des")
+                if sub == 57:
+                    return "text", t or "[引用]"
+                if sub in (6, 130):
+                    return "file", f"[文件] {t}".strip()
+                if sub == 8:
+                    return "sticker", "[动画表情]"
+                if sub in (19, 40):
+                    return "chat_history", f"[聊天记录] {t}".strip()
+                if sub == 51:
+                    feed = inner_app.find("finderFeed")
+                    author = _xml_text(feed, "nickname")
+                    fdesc = _xml_text(feed, "desc") or t
+                    detail = f"{author}：{fdesc}" if (author and fdesc) else (fdesc or author)
+                    return "channels", f"[视频号] {detail}".strip()
+                if sub == 63:
+                    live = inner_app.find("finderLive")
+                    host = _xml_text(live, "nickname")
+                    ldesc = _xml_text(live, "desc") or t
+                    detail = f"{host}：{ldesc}" if (host and ldesc) else (ldesc or host)
+                    return "channels_live", f"[视频号直播] {detail}".strip()
+                if sub in (33, 36):
+                    return "miniprogram", f"[小程序] {t}".strip()
+                if sub == 24:
+                    return "note", f"[收藏笔记] {t or d}".strip()
+                if sub == 53:
+                    return "group_note", f"[群接龙] {t.splitlines()[0] if t else ''}".strip()
+                if sub == 87:
+                    return "group_announcement", f"[群公告] {(d or t).splitlines()[0] if (d or t) else ''}".strip()
+                if sub == 2000:
+                    fee = _xml_text(inner_app, "wcpayinfo/feedesc")
+                    return "transfer", f"[转账] {fee}".strip()
+                if sub == 2001:
+                    rpt = _xml_text(inner_app, "wcpayinfo/sendertitle") or t
+                    return "red_packet", f"[红包] {rpt}".strip()
+                if sub in (3, 76, 92):
+                    return "music", f"[音乐] {t}".strip()
+                return "link", f"[链接] {t}".strip() if t else "[链接]"
+        if xml_cand and "<" not in xml_cand:
+            return "link", f"[链接] {xml_cand}".strip()
+        return "link", "[链接]"
+
+    if ref_xml is None and xml_cand and "<" not in xml_cand:
+        return ref_type, xml_cand
 
     return ref_type, f"[{ref_type}]"
 

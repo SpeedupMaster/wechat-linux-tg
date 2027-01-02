@@ -778,6 +778,23 @@ class Store:
                 return int(r[0]), str(r[1]), r[2], r[3]
         return None
 
+    @classmethod
+    def _svr_id_variants(cls, value: str | int | None) -> tuple[str, ...]:
+        norm = cls._norm_id(value)
+        if not norm:
+            return ()
+        is_int = (norm[0] == "-" and len(norm) > 1 and norm[1:].isdigit()) or norm.isdigit()
+        if not is_int:
+            return (norm,)
+        val = int(norm, 10)
+        if (1 << 63) <= val < (1 << 64):
+            alt = str(val - (1 << 64))
+            return (norm, alt) if alt != norm else (norm,)
+        if -(1 << 63) <= val < 0:
+            alt = str(val + (1 << 64))
+            return (norm, alt) if alt != norm else (norm,)
+        return (norm,)
+
     def tg_msgs_for_wx(
         self,
         wx_thread: str,
@@ -787,22 +804,28 @@ class Store:
         tg_chat: int | None = None,
     ) -> tuple[int, list[int]] | None:
         in_chat, chat_args = ("", ()) if tg_chat is None else (" AND tg_chat=?", (int(tg_chat),))
-        for col, val in (("wx_server", self._norm_id(wx_server)), ("wx_msg", self._norm_id(wx_msg))):
-            if not val:
+        norm_msg = self._norm_id(wx_msg)
+        lookup_groups: list[tuple[str, tuple[str, ...]]] = [
+            ("wx_server", self._svr_id_variants(wx_server)),
+            ("wx_msg", (norm_msg,) if norm_msg else ()),
+        ]
+        for col, vals in lookup_groups:
+            if not vals:
                 continue
+            where_col = f"{col}=?" if len(vals) == 1 else f"{col} IN ({','.join('?' for _ in vals)})"
             rows = self.db.execute(
-                f"SELECT tg_chat, tg_msg FROM msgmap WHERE wx_thread=? AND {col}=? AND side=?{in_chat} "
+                f"SELECT tg_chat, tg_msg FROM msgmap WHERE wx_thread=? AND {where_col} AND side=?{in_chat} "
                 "ORDER BY tg_msg",
-                (wx_thread, val, side, *chat_args),
+                (wx_thread, *vals, side, *chat_args),
             ).fetchall()
             if rows:
                 target_chat = int(rows[0][0])
                 return target_chat, [int(r[1]) for r in rows if int(r[0]) == target_chat]
             if side == "bot":
                 rows = self.db.execute(
-                    f"SELECT tg_chat, tg_msg FROM msgmap WHERE wx_thread=? AND {col}=? AND side='user' "
+                    f"SELECT tg_chat, tg_msg FROM msgmap WHERE wx_thread=? AND {where_col} AND side='user' "
                     f"AND tg_chat < -1000000000000{in_chat} ORDER BY tg_msg",
-                    (wx_thread, val, *chat_args),
+                    (wx_thread, *vals, *chat_args),
                 ).fetchall()
                 if rows:
                     target_chat = int(rows[0][0])
@@ -837,16 +860,17 @@ class Store:
 
     def find_tg_msgs_by_wx_server(self, wx_server: str | None, *, limit: int = 8) -> list[tuple[int, str, int]]:
         """Find `(tg_chat, side, tg_msg)` mappings matching a WeChat `svr_id` across `msgmap` and `tg_fwd_index`."""
-        norm = self._norm_id(wx_server)
-        if not norm:
+        variants = self._svr_id_variants(wx_server)
+        if not variants:
             return []
+        where_col = "wx_server=?" if len(variants) == 1 else f"wx_server IN ({','.join('?' for _ in variants)})"
         seen: set[tuple[int, str, int]] = set()
         out: list[tuple[int, str, int]] = []
         for sql in (
-            "SELECT tg_chat, side, tg_msg FROM msgmap WHERE wx_server=? ORDER BY rowid DESC LIMIT ?",
-            "SELECT tg_chat, side, tg_msg FROM tg_fwd_index WHERE wx_server=? ORDER BY rowid DESC LIMIT ?",
+            f"SELECT tg_chat, side, tg_msg FROM msgmap WHERE {where_col} ORDER BY rowid DESC LIMIT ?",
+            f"SELECT tg_chat, side, tg_msg FROM tg_fwd_index WHERE {where_col} ORDER BY rowid DESC LIMIT ?",
         ):
-            for row in self.db.execute(sql, (norm, max(1, int(limit)))).fetchall():
+            for row in self.db.execute(sql, (*variants, max(1, int(limit)))).fetchall():
                 item = (int(row[0]), str(row[1]), int(row[2]))
                 if item not in seen:
                     seen.add(item)
@@ -940,6 +964,34 @@ class Store:
                 return False
             return True
         return False
+
+    def backfill_wx_server(
+        self,
+        wx_thread: str,
+        wx_msg: str | None,
+        wx_server: str | int | None,
+    ) -> bool:
+        """Backfill server-assigned `wx_server` onto rows initially recorded with pending `svr_id='0'`."""
+        norm_msg = self._norm_id(wx_msg)
+        norm_srv = self._norm_id(wx_server)
+        if not wx_thread or not norm_msg or not norm_srv:
+            return False
+        was_sent = self.is_sent(wx_thread, None, norm_msg)
+        with self._tx():
+            if was_sent:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO sent(wx_thread,wx_server) VALUES(?,?)",
+                    (wx_thread, norm_srv),
+                )
+            cur1 = self.db.execute(
+                "UPDATE msgmap SET wx_server=? WHERE wx_thread=? AND wx_msg=? AND wx_server IS NULL",
+                (norm_srv, wx_thread, norm_msg),
+            )
+            cur2 = self.db.execute(
+                "UPDATE tg_fwd_index SET wx_server=? WHERE wx_thread=? AND wx_msg=? AND (wx_server IS NULL OR wx_server='')",
+                (norm_srv, wx_thread, norm_msg),
+            )
+        return bool(was_sent or cur1.rowcount > 0 or cur2.rowcount > 0)
 
     def claim_echo(self, wx_thread: str, wx_server: str | int | None, wx_msg: str | None = None) -> bool:
         """Return True if this outgoing WeChat message originated from Telegram (by `svr_id` or `msg_uid`)."""

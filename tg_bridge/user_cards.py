@@ -266,8 +266,12 @@ class UserCardsMixin:
         """
         if int(tg_chat) < -1000000000000:
             return bot_reply_to, bot_quote_mapped
-        if quote and quote.get("svr_id"):
-            hit = self.store.tg_for_wx(thread_id, None, str(quote["svr_id"]), side="user", tg_chat=tg_chat)
+        if quote and (quote.get("svr_id") or quote.get("msg_uid")):
+            q_uid = str(quote.get("msg_uid") or "").strip() or None
+            q_svr = str(quote.get("svr_id") or "").strip() or None
+            if q_uid and q_svr:
+                self.store.backfill_wx_server(thread_id, q_uid, q_svr)
+            hit = self.store.tg_for_wx(thread_id, q_uid, q_svr, side="user", tg_chat=tg_chat)
             if hit:
                 return int(hit[1]), True
         if tg_topic > 0:

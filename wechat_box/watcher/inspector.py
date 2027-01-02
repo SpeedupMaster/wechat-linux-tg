@@ -226,22 +226,18 @@ class MessageInspector:
         if clean_svr:
             svr_col = next((c for c in ("server_id", "svr_id", "MsgSvrID") if c in cols), None)
             if svr_col is not None:
-                # Bind typed integer / string directly without wrapping column in `CAST(...)`
-                # so SQLite can utilize indexes on `server_id` / `svr_id` / `MsgSvrID`.
-                if _is_int_string(clean_svr):
+                # Bind typed signed64 / string candidates directly without wrapping column in `CAST(...)`
+                # so SQLite can utilize indexes on `server_id` / `svr_id` / `MsgSvrID` without int64 overflow.
+                cands = self._w._build_svr_id_sql_candidates(clean_svr)
+                if cands:
+                    ph = ", ".join("?" for _ in cands)
                     rows = self._w.pool.query(
                         db_rel,
-                        f'SELECT * FROM "{table_name}" WHERE "{svr_col}" IN (?, ?) ORDER BY local_id DESC LIMIT 1',
-                        (int(clean_svr, 10), clean_svr),
+                        f'SELECT * FROM "{table_name}" WHERE "{svr_col}" IN ({ph}) ORDER BY local_id DESC LIMIT 1',
+                        tuple(cands),
                     )
-                else:
-                    rows = self._w.pool.query(
-                        db_rel,
-                        f'SELECT * FROM "{table_name}" WHERE "{svr_col}" = ? ORDER BY local_id DESC LIMIT 1',
-                        (clean_svr,),
-                    )
-                if rows:
-                    return dict(rows[0])
+                    if rows:
+                        return dict(rows[0])
         return None
 
     def is_row_outbound(
@@ -760,6 +756,9 @@ class MessageInspector:
             self.enrich_chat_history_links_from_wcdb(data)
             if media_hints.get("paths"):
                 data["_packed_paths"] = list(media_hints["paths"])
+
+        if isinstance(data.get("quote"), dict):
+            self._w._enrich_quote_target_from_wcdb(db_rel, table_name, clean_tid, data)
 
         return data
 
