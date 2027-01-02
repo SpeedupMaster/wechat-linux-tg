@@ -349,7 +349,7 @@ def serialized_ui_op[T](
     *,
     urgent: bool = False,
 ) -> Any:
-    """Serialize a UIQueue method under `self._lock`, tracking queue depth, urgent waiters, and active-op start time."""
+    """Serialize a UIQueue method under `self._lock`, enforcing `queue_wait_timeout_s` and post-op clipboard scrubbing."""
 
     def _decorate(func: Callable[..., Coroutine[Any, Any, T]]) -> Callable[..., Coroutine[Any, Any, T]]:
         @functools.wraps(func)
@@ -359,17 +359,35 @@ def serialized_ui_op[T](
             if urgent:
                 self._urgent_waiters += 1
                 urgent_waiting = True
+            locked = False
+            wait_budget = max(0.01, float(getattr(self, "_queue_wait_timeout_s", 150.0)))
             try:
-                async with self._lock:
-                    if urgent_waiting:
-                        self._urgent_waiters = max(0, self._urgent_waiters - 1)
-                        urgent_waiting = False
-                    self._active_op_started_at = time.monotonic()
-                    try:
-                        return await func(self, *args, **kwargs)
-                    finally:
-                        self._active_op_started_at = None
+                try:
+                    async with asyncio.timeout(wait_budget):
+                        await self._lock.acquire()
+                        locked = True
+                except TimeoutError:
+                    raise UIQueueError(
+                        "ui_timeout",
+                        f"{func.__name__} expired while queued after {wait_budget:.1f}s",
+                    ) from None
+
+                if urgent_waiting:
+                    self._urgent_waiters = max(0, self._urgent_waiters - 1)
+                    urgent_waiting = False
+                self._active_op_started_at = time.monotonic()
+                op_ok = False
+                try:
+                    res = await func(self, *args, **kwargs)
+                    op_ok = True
+                    return res
+                finally:
+                    if getattr(self, "_clipboard_pasted_at", None) is not None:
+                        await self._scrub_clipboard(confirmed=op_ok)
+                    self._active_op_started_at = None
             finally:
+                if locked:
+                    self._lock.release()
                 if urgent_waiting:
                     self._urgent_waiters = max(0, self._urgent_waiters - 1)
                 self._queued_count -= 1
@@ -403,6 +421,7 @@ class UIQueue:
         title_verify_retries: int = 3,
         title_verify_interval_ms: float = 200.0,
         send_timeout_s: float = 30.0,
+        queue_wait_timeout_s: float = 150.0,
         voice_pre_roll_sec: float = 0.15,
         voice_post_roll_sec: float = 0.15,
         voice_hold_mode: str = "button",
@@ -421,7 +440,8 @@ class UIQueue:
         self._strict_title_verify = bool(strict_title_verify)
         self._title_verify_retries = max(1, int(title_verify_retries))
         self._title_verify_interval_ms = max(0.0, float(title_verify_interval_ms))
-        self._send_timeout_s = max(1.0, float(send_timeout_s))
+        self._send_timeout_s = max(0.05, float(send_timeout_s))
+        self._queue_wait_timeout_s = max(0.05, float(queue_wait_timeout_s))
         self._voice_pre_roll_sec = max(0.0, float(voice_pre_roll_sec))
         self._voice_post_roll_sec = max(0.0, float(voice_post_roll_sec))
         self._voice_hold_mode = voice_hold_mode
@@ -438,6 +458,7 @@ class UIQueue:
         self._last_root_at: float = 0.0
         self._last_locate_screen: bytes | None = None
         self._voice_click_to_record_learned: bool = False
+        self._clipboard_pasted_at: float | None = None
 
         set_ch_hooks = getattr(self._watcher, "set_channels_recovery_hooks", None)
         if callable(set_ch_hooks) and getattr(self._watcher, "_channels_ui_key_recover_fn", None) is None:
@@ -450,6 +471,31 @@ class UIQueue:
     @property
     def last_root(self) -> AtspiNode | None:
         return self._last_root
+
+    async def _set_clipboard_text(self, text: str) -> None:
+        await self._x11.set_clipboard_text(text)
+        self._clipboard_pasted_at = time.monotonic()
+
+    async def _set_clipboard_png(self, png_bytes: bytes) -> None:
+        await self._x11.set_clipboard_png(png_bytes)
+        self._clipboard_pasted_at = time.monotonic()
+
+    async def _set_clipboard_files(self, paths: Sequence[Path | str]) -> None:
+        await self._x11.set_clipboard_files(paths)
+        self._clipboard_pasted_at = time.monotonic()
+
+    async def _scrub_clipboard(self, *, confirmed: bool) -> None:
+        pasted_at = self._clipboard_pasted_at
+        self._clipboard_pasted_at = None
+        clear_fn = getattr(self._x11, "clear_clipboard", None)
+        if not callable(clear_fn):
+            return
+        if not confirmed and pasted_at is not None and self._switch_settle_sec > 0:
+            rem = 0.35 - (time.monotonic() - pasted_at)
+            if rem > 0:
+                await asyncio.sleep(rem)
+        with contextlib.suppress(Exception):
+            await clear_fn()
 
     def is_wedged(self, max_age_sec: float | None = None) -> bool:
         """Return True when the active serialized UI operation has held the lock too long."""
@@ -951,7 +997,7 @@ class UIQueue:
                     sx, sy = search_box.center
                     await self._x11.click(sx, sy)
 
-                await self._x11.set_clipboard_text(cur_term)
+                await self._set_clipboard_text(cur_term)
                 await self._x11.hotkey("ctrl", "a")
                 await self._x11.hotkey("ctrl", "v")
 
@@ -1943,14 +1989,7 @@ class UIQueue:
         reply_msg_uid: str = "",
         reply_svr_id: str = "",
     ) -> dict[str, Any]:
-        remaining = self._send_timeout_s
-        if enqueued_at is not None:
-            remaining = self._send_timeout_s - (time.monotonic() - enqueued_at)
-            if remaining <= 0:
-                raise UIQueueError(
-                    "ui_timeout",
-                    f"send_text expired while queued after {self._send_timeout_s:.1f}s on {thread_id}",
-                )
+        _ = enqueued_at
         try:
             return await asyncio.wait_for(
                 self._do_send_text(
@@ -1961,7 +2000,7 @@ class UIQueue:
                     reply_msg_uid=reply_msg_uid,
                     reply_svr_id=reply_svr_id,
                 ),
-                timeout=remaining,
+                timeout=self._send_timeout_s,
             )
         except TimeoutError:
             raise UIQueueError(
@@ -2087,16 +2126,22 @@ class UIQueue:
             else:
                 body = f"{quote_prefix}\n{body}"
 
-        if body:
-            await self._x11.set_clipboard_text(body)
-            await self._x11.hotkey("ctrl", "v")
+        confirmed: dict[str, Any] | None = None
+        try:
+            if body:
+                await self._set_clipboard_text(body)
+                await self._x11.hotkey("ctrl", "v")
 
-        await self._trigger_send_key(root)
-        return await self._watcher.wait_for_outbound_message(
-            thread_id,
-            before_local_id,
-            timeout=self._db_confirm_timeout,
-        )
+            await self._trigger_send_key(root)
+            confirmed = await self._watcher.wait_for_outbound_message(
+                thread_id,
+                before_local_id,
+                timeout=self._db_confirm_timeout,
+            )
+            return confirmed
+        finally:
+            if self._clipboard_pasted_at is not None:
+                await self._scrub_clipboard(confirmed=confirmed is not None)
 
     async def send_media_batch(
         self,
@@ -2153,7 +2198,7 @@ class UIQueue:
 
         for start in range(0, len(resolved_paths), MAX_FILES_PER_PASTE):
             chunk = resolved_paths[start : start + MAX_FILES_PER_PASTE]
-            await self._x11.set_clipboard_files(chunk)
+            await self._set_clipboard_files(chunk)
             await self._x11.hotkey("ctrl", "v")
             await self._trigger_send_key(root)
 
@@ -2164,11 +2209,16 @@ class UIQueue:
                 len(chunk),
                 timeout=chunk_timeout,
             )
+            await self._scrub_clipboard(confirmed=len(chunk_hits) == len(chunk))
             for hit in chunk_hits:
                 lid = int(hit["local_id"])
                 sid = str(hit["svr_id"])
                 uid = str(hit.get("msg_uid") or f"{thread_id}:{lid}")
-                confirmed_items.append({"local_id": lid, "svr_id": sid, "msg_uid": uid})
+                item_rec: dict[str, Any] = {"local_id": lid, "svr_id": sid, "msg_uid": uid}
+                mtype = str(hit.get("msg_type") or hit.get("type") or "").strip()
+                if mtype:
+                    item_rec["msg_type"] = mtype
+                confirmed_items.append(item_rec)
                 cursor_local_id = max(cursor_local_id, lid)
 
             if len(chunk_hits) < len(chunk):
@@ -2183,22 +2233,41 @@ class UIQueue:
         caption_result: dict[str, Any] | None = None
         caption_clean = caption.strip()
         has_trailing_text = bool(caption_clean or quote_prefix.strip() or mentions)
+        caption_status = "unconfirmed" if has_trailing_text else "not_requested"
         if confirmed_items and not partial and has_trailing_text:
             is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
-            cap_hit = await self._paste_and_send_text_in_active_chat(
-                root,
-                thread_id=thread_id,
-                is_group=is_group,
-                before_local_id=cursor_local_id,
-                text=caption_clean,
-                quote_prefix=quote_prefix,
-                mentions=mentions,
-            )
-            if cap_hit is not None:
-                c_lid = int(cap_hit["local_id"])
-                c_sid = str(cap_hit["svr_id"])
-                c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
-                caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
+            try:
+                fresh_root = await self._require_workspace_root(
+                    include_messages=False,
+                    include_chats_list=bool(target.get("is_temporary_title")),
+                )
+                await self._focus_chat_input(
+                    fresh_root,
+                    expected_titles=target.get("expected_titles"),
+                    target=target,
+                )
+                cap_hit = await self._paste_and_send_text_in_active_chat(
+                    fresh_root,
+                    thread_id=thread_id,
+                    is_group=is_group,
+                    before_local_id=cursor_local_id,
+                    text=caption_clean,
+                    quote_prefix=quote_prefix,
+                    mentions=mentions,
+                )
+                if cap_hit is not None:
+                    c_lid = int(cap_hit["local_id"])
+                    c_sid = str(cap_hit["svr_id"])
+                    c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
+                    caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
+                    caption_status = "confirmed"
+            except UIQueueError:
+                logger.warning(
+                    "Outbound media batch succeeded on %s (%d items), but trailing caption focus/send failed",
+                    thread_id,
+                    len(confirmed_items),
+                    exc_info=True,
+                )
 
         return {
             "ok": True,
@@ -2207,6 +2276,7 @@ class UIQueue:
             "confirmed_count": len(confirmed_items),
             "partial": partial,
             "items": confirmed_items,
+            "caption_status": caption_status,
             "caption_result": caption_result,
         }
 
@@ -2244,18 +2314,11 @@ class UIQueue:
         enqueued_at: float | None = None,
         caption: str = "",
     ) -> dict[str, Any]:
-        remaining = self._send_timeout_s
-        if enqueued_at is not None:
-            remaining = self._send_timeout_s - (time.monotonic() - enqueued_at)
-            if remaining <= 0:
-                raise UIQueueError(
-                    "ui_timeout",
-                    f"send_media expired while queued after {self._send_timeout_s:.1f}s on {thread_id}",
-                )
+        _ = enqueued_at
         try:
             return await asyncio.wait_for(
                 self._do_send_media(thread_id, norm_kind, path, caption=caption),
-                timeout=remaining,
+                timeout=self._send_timeout_s,
             )
         except TimeoutError:
             raise UIQueueError(
@@ -2283,40 +2346,71 @@ class UIQueue:
         if norm_kind == "sticker" and not await asyncio.to_thread(_is_gif_file, path):
             png_bytes = await asyncio.to_thread(_is_static_image_to_png, path)
 
-        if png_bytes is not None:
-            await self._x11.set_clipboard_png(png_bytes)
-        else:
-            await self._x11.set_clipboard_files([path.resolve()])
+        confirmed: dict[str, Any] | None = None
+        try:
+            if png_bytes is not None:
+                await self._set_clipboard_png(png_bytes)
+            else:
+                await self._set_clipboard_files([path.resolve()])
 
-        await self._x11.hotkey("ctrl", "v")
-        await self._trigger_send_key(root)
+            await self._x11.hotkey("ctrl", "v")
+            await self._trigger_send_key(root)
 
-        confirmed = await self._watcher.wait_for_outbound_message(
-            thread_id,
-            before_local_id,
-            timeout=self._db_confirm_timeout,
-        )
-        if confirmed is None:
-            raise UIQueueError(
-                "db_confirm_timeout",
-                f"Timed out waiting for outbound media DB confirmation on {thread_id}",
+            confirmed = await self._watcher.wait_for_outbound_message(
+                thread_id,
+                before_local_id,
+                timeout=self._db_confirm_timeout,
             )
+            if confirmed is None:
+                raise UIQueueError(
+                    "db_confirm_timeout",
+                    f"Timed out waiting for outbound media DB confirmation on {thread_id}",
+                )
+        finally:
+            if self._clipboard_pasted_at is not None:
+                await self._scrub_clipboard(confirmed=confirmed is not None)
 
         local_id = int(confirmed["local_id"])
         svr_id = str(confirmed["svr_id"])
         msg_uid = str(confirmed.get("msg_uid") or f"{thread_id}:{local_id}")
 
         caption_clean = caption.strip()
+        caption_status = "not_requested"
+        caption_result: dict[str, Any] | None = None
         if caption_clean:
+            caption_status = "unconfirmed"
             after_media_local_id = max(before_local_id, local_id)
-            await self._x11.set_clipboard_text(caption_clean)
-            await self._x11.hotkey("ctrl", "v")
-            await self._trigger_send_key(root)
-            await self._watcher.wait_for_outbound_message(
-                thread_id,
-                after_media_local_id,
-                timeout=self._db_confirm_timeout,
-            )
+            is_group = bool(target.get("is_group")) or thread_id.endswith("@chatroom")
+            try:
+                fresh_root = await self._require_workspace_root(
+                    include_messages=False,
+                    include_chats_list=bool(target.get("is_temporary_title")),
+                )
+                await self._focus_chat_input(
+                    fresh_root,
+                    expected_titles=target.get("expected_titles"),
+                    target=target,
+                )
+                cap_hit = await self._paste_and_send_text_in_active_chat(
+                    fresh_root,
+                    thread_id=thread_id,
+                    is_group=is_group,
+                    before_local_id=after_media_local_id,
+                    text=caption_clean,
+                )
+                if cap_hit is not None:
+                    c_lid = int(cap_hit["local_id"])
+                    c_sid = str(cap_hit["svr_id"])
+                    c_uid = str(cap_hit.get("msg_uid") or f"{thread_id}:{c_lid}")
+                    caption_result = {"local_id": c_lid, "svr_id": c_sid, "msg_uid": c_uid}
+                    caption_status = "confirmed"
+            except UIQueueError:
+                logger.warning(
+                    "Outbound media succeeded on %s (local_id=%d), but caption focus/send failed",
+                    thread_id,
+                    local_id,
+                    exc_info=True,
+                )
 
         return {
             "ok": True,
@@ -2324,6 +2418,8 @@ class UIQueue:
             "local_id": local_id,
             "svr_id": svr_id,
             "msg_uid": msg_uid,
+            "caption_status": caption_status,
+            "caption_result": caption_result,
         }
 
     async def send_voice(
@@ -3029,7 +3125,7 @@ class UIQueue:
 
         if len(files) == 1:
             await self._x11.hotkey("ctrl", "l")
-            await self._x11.set_clipboard_text(str(files[0].resolve()))
+            await self._set_clipboard_text(str(files[0].resolve()))
             await self._jitter_sleep()
             await self._x11.hotkey("ctrl", "v")
             await self._x11.key_press("Return")
@@ -3038,7 +3134,7 @@ class UIQueue:
         batch_dir = await asyncio.to_thread(_stage_moment_batch_files, files)
 
         await self._x11.hotkey("ctrl", "l")
-        await self._x11.set_clipboard_text(str(batch_dir.resolve()))
+        await self._set_clipboard_text(str(batch_dir.resolve()))
         await self._jitter_sleep()
         await self._x11.hotkey("ctrl", "v")
         await self._x11.key_press("Return")
@@ -3227,7 +3323,7 @@ class UIQueue:
                 if input_node is not None and input_node.has_bounds:
                     mx, my = input_node.center
                     await self._x11.click(mx, my)
-                await self._x11.set_clipboard_text(body_text)
+                await self._set_clipboard_text(body_text)
                 await self._jitter_sleep()
                 await self._x11.hotkey("ctrl", "v")
                 comp_root = await self._require_root()
@@ -3606,7 +3702,7 @@ class UIQueue:
                 input_click_pt = (cm_bounds[0] + int(cm_bounds[2] * 0.45), cm_bounds[1] + max(24, cm_bounds[3] - 68))
 
             await self._x11.click(input_click_pt[0], input_click_pt[1], button=1)
-            await self._x11.set_clipboard_text(clean_text)
+            await self._set_clipboard_text(clean_text)
             await self._jitter_sleep()
             await self._hotkey_audited("ctrl", "v", reason="paste_moment_comment", root=after_root)
             await self._settle(min(0.22, max(0.0, self._switch_settle_sec)))
@@ -3772,7 +3868,7 @@ class UIQueue:
                 if remark_box.has_bounds:
                     rx, ry = remark_box.center
                     await self._x11.click(rx, ry)
-                await self._x11.set_clipboard_text(clean_remark)
+                await self._set_clipboard_text(clean_remark)
                 await self._jitter_sleep()
                 await self._x11.hotkey("ctrl", "a")
                 await self._x11.hotkey("ctrl", "v")
@@ -5877,7 +5973,7 @@ class UIQueue:
             await self._click_node_or_coords(picker["search_input"])
             await self._x11.hotkey("ctrl", "a")
             await self._x11.key_press("BackSpace")
-            await self._x11.set_clipboard_text(term)
+            await self._set_clipboard_text(term)
             await self._x11.hotkey("ctrl", "v")
             await self._settle(max(self._switch_settle_sec, 0.12) if self._switch_settle_sec > 0 else 0.0)
 

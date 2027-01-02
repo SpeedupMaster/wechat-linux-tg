@@ -582,6 +582,20 @@ class OutboundSenderMixin:
                     svr_id=svr_id,
                     text=text,
                 )
+                cap_res = res.get("caption_result")
+                if isinstance(cap_res, dict) and (cap_res.get("svr_id") or cap_res.get("msg_uid")):
+                    self.store.add_sent(
+                        thread_id,
+                        str(cap_res.get("svr_id") or ""),
+                        wx_msg=str(cap_res.get("msg_uid") or "") or None,
+                    )
+                if str(res.get("caption_status") or "") == "unconfirmed":
+                    await self.bot.send_message(
+                        tg_chat,
+                        "⚠️ 媒体已发送到微信，但附带说明文字未能确认落库，请检查微信窗口避免漏发（无需重发媒体本身）。",
+                        reply_to=tg_msg_id,
+                        parse_mode="html",
+                    )
             return res
         except TargetMismatchError as exc:
             await self.bot.send_message(

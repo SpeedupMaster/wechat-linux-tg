@@ -48,7 +48,7 @@ class _TgOutAlbumBuffer:
 
 def album_retry_entry_bytes(rec: dict[str, Any]) -> int:
     """Compute approximate RAM byte size of a cached album retry record for `BoundedLRUCache`."""
-    total = 0
+    total = len(str(rec.get("caption") or "").encode("utf-8"))
     for item in rec.get("batch_items") or ():
         data = item.get("data") if isinstance(item, dict) else None
         if isinstance(data, (bytes, bytearray, memoryview)):
@@ -57,6 +57,31 @@ def album_retry_entry_bytes(rec: dict[str, Any]) -> int:
             with contextlib.suppress(OSError):
                 total += data.stat().st_size
     return total
+
+
+def _normalize_album_media_kind(raw: object) -> str:
+    k = str(raw or "").strip().lower()
+    if k in ("photo", "image", "sticker", "animation"):
+        return "image"
+    if k in ("video",):
+        return "video"
+    if k in ("file", "document", "audio"):
+        return "file"
+    return ""
+
+
+def _has_album_kind_order_mismatch(
+    batch_items: list[dict[str, Any]],
+    confirmed_hits: list[dict[str, Any]],
+) -> bool:
+    for item, hit in zip(batch_items, confirmed_hits, strict=False):
+        if not isinstance(item, dict) or not isinstance(hit, dict):
+            continue
+        exp = _normalize_album_media_kind(item.get("kind"))
+        got = _normalize_album_media_kind(hit.get("msg_type") or hit.get("type") or hit.get("kind"))
+        if exp and got and exp != got:
+            return True
+    return False
 
 
 class OutboundAlbumMixin:
@@ -323,10 +348,20 @@ class OutboundAlbumMixin:
 
             confirmed_n = len(confirmed)
             total_n = len(entries)
+            has_trailing_text = bool(caption.strip() or quote_prefix.strip() or mentions)
+            cap_unconfirmed = (
+                str(res.get("caption_status") or "") == "unconfirmed"
+                or (has_trailing_text and not cap_res and not bool(res.get("partial")) and confirmed_n >= total_n)
+            )
             if bool(res.get("partial")) or confirmed_n < total_n:
                 rem_entries = entries[confirmed_n:]
                 rem_items = batch_items[confirmed_n:]
                 rem_count = len(rem_items)
+                order_warn = (
+                    "\n⚠️ <i>检测到微信端落库类型顺序与发送顺序不一致，点击补发前请先核对微信聊天窗口以免重发或漏发。</i>"
+                    if _has_album_kind_order_mismatch(batch_items[:confirmed_n], confirmed)
+                    else ""
+                )
                 tok = self._register_album_retry(
                     tg_chat=tg_chat,
                     tg_topic=tg_topic,
@@ -339,10 +374,30 @@ class OutboundAlbumMixin:
                 )
                 await self.bot.send_message(
                     tg_chat,
-                    f"⚠️ <b>相册批量发送部分完成</b>：成功 {confirmed_n} 项，未确认 {rem_count} 项。",
+                    f"⚠️ <b>相册批量发送部分完成</b>：成功 {confirmed_n} 项，未确认 {rem_count} 项。{order_warn}",
                     reply_to=rem_entries[0].tg_msg_id if rem_entries else first_msg_id,
                     buttons=[
                         [Button.inline(f"🔄 重试未发送项 ({rem_count})", f"{_core_mod.ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]
+                    ],
+                    parse_mode="html",
+                )
+            elif cap_unconfirmed:
+                tok = self._register_album_retry(
+                    tg_chat=tg_chat,
+                    tg_topic=tg_topic,
+                    thread_id=thread_id,
+                    entries=[],
+                    batch_items=[],
+                    caption=caption,
+                    quote_prefix=quote_prefix,
+                    mentions=mentions,
+                )
+                await self.bot.send_message(
+                    tg_chat,
+                    f"⚠️ <b>相册媒体已全部发出</b>（共 {confirmed_n} 项），但<b>附带配文未能确认落库</b>，请核对微信窗口或点击仅补发配文。",
+                    reply_to=first_msg_id,
+                    buttons=[
+                        [Button.inline("🔄 仅补发配文", f"{_core_mod.ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]
                     ],
                     parse_mode="html",
                 )
@@ -441,6 +496,35 @@ class OutboundAlbumMixin:
             mentions = list(rec.get("mentions") or [])
 
             inflight_ev = self._begin_inflight_send(thread_id)
+            edit_fn = getattr(self.bot, "edit_message", None)
+            if not batch_items:
+                try:
+                    txt_res = await self.wechat.send_text(
+                        thread_id,
+                        caption,
+                        quote_prefix=quote_prefix,
+                        mentions=mentions,
+                    )
+                finally:
+                    self._end_inflight_send(thread_id, inflight_ev)
+                if isinstance(txt_res, dict) and (txt_res.get("svr_id") or txt_res.get("msg_uid")):
+                    self.store.add_sent(
+                        thread_id,
+                        str(txt_res.get("svr_id") or ""),
+                        wx_msg=str(txt_res.get("msg_uid") or "") or None,
+                    )
+                self._album_retries.pop(tok, None)
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(
+                            chat_id,
+                            msg_id,
+                            "✅ <b>相册附带配文已补发成功</b>",
+                            buttons=None,
+                            parse_mode="html",
+                        )
+                return {"status": "retried_ok", "toast": "✅ 配文已补发成功"}
+
             self.mark_recent_tg_media_out(thread_id)
             try:
                 res = await self.wechat.send_media_batch(
@@ -475,14 +559,35 @@ class OutboundAlbumMixin:
 
             confirmed_n = len(confirmed)
             total_n = len(entries)
-            edit_fn = getattr(self.bot, "edit_message", None)
-            if not bool(res.get("partial")) and confirmed_n >= total_n:
+            has_trailing_text = bool(caption.strip() or quote_prefix.strip() or mentions)
+            cap_unconfirmed = (
+                str(res.get("caption_status") or "") == "unconfirmed"
+                or (has_trailing_text and not cap_res and not bool(res.get("partial")) and confirmed_n >= total_n)
+            )
+            if not bool(res.get("partial")) and confirmed_n >= total_n and not cap_unconfirmed:
                 self._album_retries.pop(tok, None)
                 done_text = f"✅ <b>剩余 {confirmed_n} 项相册媒体已补发成功</b>"
                 if callable(edit_fn):
                     with contextlib.suppress(Exception):
                         await edit_fn(chat_id, msg_id, done_text, buttons=None, parse_mode="html")
                 return {"status": "retried_ok", "toast": "✅ 相册已补发成功"}
+
+            if not bool(res.get("partial")) and confirmed_n >= total_n and cap_unconfirmed:
+                rec["entries"] = []
+                rec["batch_items"] = []
+                self._album_retries[tok] = rec
+                if callable(edit_fn):
+                    with contextlib.suppress(Exception):
+                        await edit_fn(
+                            chat_id,
+                            msg_id,
+                            f"⚠️ <b>剩余 {confirmed_n} 项相册媒体已发出</b>，但<b>附带配文仍未确认落库</b>。",
+                            buttons=[
+                                [Button.inline("🔄 仅补发配文", f"{_core_mod.ALBUM_RETRY_CALLBACK_PREFIX}{tok}")]
+                            ],
+                            parse_mode="html",
+                        )
+                return {"status": "partial_caption", "toast": "⚠️ 媒体已齐，配文待补发"}
 
             rec["entries"] = entries[confirmed_n:]
             rec["batch_items"] = batch_items[confirmed_n:]

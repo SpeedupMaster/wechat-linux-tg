@@ -871,6 +871,12 @@ class LinuxX11Backend:
         await self._set_xclip("x-special/gnome-copied-files", payloads["x-special/gnome-copied-files"], selection="primary")
         await self._set_xclip("text/uri-list", payloads["text/uri-list"], selection="clipboard")
 
+    async def clear_clipboard(self) -> None:
+        """Overwrite both X11 `primary` and `clipboard` selections with empty UTF8_STRING."""
+        for sel in ("primary", "clipboard"):
+            with contextlib.suppress(Exception):
+                await self._set_xclip("UTF8_STRING", b"", selection=sel)
+
     async def hotkey(self, *keys: str) -> None:
         clean = [normalize_key_name(k) for k in keys if k.strip()]
         if not clean:

@@ -48,6 +48,7 @@ class DaemonConfig:
     title_verify_interval_ms: float = 200.0
     db_confirm_timeout: float = 12.0
     send_timeout_s: float = 30.0
+    queue_wait_timeout_s: float = 150.0
     media_wait_timeout: float = 15.0
     media_original_grace_s: float = 0.0
     wait_backoff_s: tuple[float, ...] = DEFAULT_MEDIA_WAIT_BACKOFF_S
@@ -201,6 +202,15 @@ def load_daemon_config(
             )
         ),
     )
+    queue_wait_timeout_s = max(
+        1.0,
+        float(
+            source.get(
+                "UI_QUEUE_WAIT_TIMEOUT_S",
+                _pick_first(ui_cfg, ("queue_wait_timeout_s", "queue_wait_timeout"), 150.0),
+            )
+        ),
+    )
     media_wait_timeout = float(
         source.get(
             "MEDIA_WAIT_TIMEOUT",
@@ -264,6 +274,7 @@ def load_daemon_config(
         title_verify_interval_ms=title_verify_interval_ms,
         db_confirm_timeout=db_confirm_timeout,
         send_timeout_s=send_timeout_s,
+        queue_wait_timeout_s=queue_wait_timeout_s,
         media_wait_timeout=media_wait_timeout,
         media_original_grace_s=media_original_grace_s,
         wait_backoff_s=wait_backoff_s,

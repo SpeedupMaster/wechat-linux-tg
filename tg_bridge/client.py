@@ -562,7 +562,7 @@ class WeChatdClient:
             body["reply_msg_uid"] = reply_msg_uid
         if reply_svr_id:
             body["reply_svr_id"] = reply_svr_id
-        return await self._request_json("POST", "/v1/send/text", json_body=body, timeout=60.0)
+        return await self._request_json("POST", "/v1/send/text", json_body=body, timeout=195.0)
 
     def _can_use_staging(self) -> bool:
         if self.staging_dir is None:
@@ -653,7 +653,7 @@ class WeChatdClient:
                     "filename": safe_name,
                     "caption": caption,
                 }
-                return await self._request_json("POST", "/v1/send/media", json_body=body, timeout=120.0)
+                return await self._request_json("POST", "/v1/send/media", json_body=body, timeout=210.0)
 
         # Fallback: multipart/form-data when staging_dir is unavailable
         raw = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else data
@@ -667,7 +667,7 @@ class WeChatdClient:
                 "caption": caption,
             },
             files={"file": (safe_name, raw, "application/octet-stream")},
-            timeout=120.0,
+            timeout=210.0,
         )
 
     async def send_media_batch(
@@ -709,7 +709,7 @@ class WeChatdClient:
                     "quote_prefix": quote_prefix,
                     "mentions": mentions or [],
                 }
-                return await self._request_json("POST", "/v1/send/media_batch", json_body=body, timeout=180.0)
+                return await self._request_json("POST", "/v1/send/media_batch", json_body=body, timeout=240.0)
 
         meta_files: list[dict[str, str]] = []
         mp_files: list[tuple[str, tuple[str, bytes, str]]] = []
@@ -733,7 +733,7 @@ class WeChatdClient:
             "/v1/send/media_batch",
             data={"meta": meta_json},
             files=mp_files,
-            timeout=180.0,
+            timeout=240.0,
         )
 
     async def send_voice(
@@ -756,7 +756,7 @@ class WeChatdClient:
                 }
                 if hold_mode:
                     body["hold_mode"] = hold_mode
-                return await self._request_json("POST", "/v1/send/voice", json_body=body, timeout=120.0)
+                return await self._request_json("POST", "/v1/send/voice", json_body=body, timeout=275.0)
 
         raw = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else data
         form_data: dict[str, Any] = {"thread_id": thread_id}
@@ -767,7 +767,7 @@ class WeChatdClient:
             "/v1/send/voice",
             data=form_data,
             files={"file": (safe_name, raw, "audio/wav")},
-            timeout=120.0,
+            timeout=275.0,
         )
 
     async def claim_payment(
@@ -785,7 +785,7 @@ class WeChatdClient:
             "svr_id": svr_id,
             "hint_texts": hint_texts or [],
         }
-        return await self._request_json("POST", "/v1/pay/claim", json_body=body, timeout=45.0)
+        return await self._request_json("POST", "/v1/pay/claim", json_body=body, timeout=195.0)
 
     async def revoke_message(
         self,
@@ -800,7 +800,7 @@ class WeChatdClient:
             "msg_uid": msg_uid,
             "svr_id": svr_id,
         }
-        return await self._request_json("POST", "/v1/revoke", json_body=body, timeout=45.0)
+        return await self._request_json("POST", "/v1/revoke", json_body=body, timeout=195.0)
 
     async def forward_native(
         self,
@@ -817,7 +817,7 @@ class WeChatdClient:
             "mode": mode,
             "messages": messages,
         }
-        return await self._request_json("POST", "/v1/forward/native", json_body=body, timeout=90.0)
+        return await self._request_json("POST", "/v1/forward/native", json_body=body, timeout=240.0)
 
     async def accept_friend(
         self,
@@ -836,7 +836,7 @@ class WeChatdClient:
             "greeting": greeting,
             "remark": remark,
         }
-        return await self._request_json("POST", "/v1/friends/accept", json_body=body, timeout=45.0)
+        return await self._request_json("POST", "/v1/friends/accept", json_body=body, timeout=195.0)
 
     async def pat_message(
         self,
@@ -851,7 +851,7 @@ class WeChatdClient:
             "msg_uid": msg_uid,
             "svr_id": svr_id,
         }
-        return await self._request_json("POST", "/v1/pat", json_body=body, timeout=45.0)
+        return await self._request_json("POST", "/v1/pat", json_body=body, timeout=195.0)
 
     async def replace_text(
         self,
@@ -878,7 +878,7 @@ class WeChatdClient:
             body["reply_msg_uid"] = reply_msg_uid
         if reply_svr_id:
             body["reply_svr_id"] = reply_svr_id
-        return await self._request_json("POST", "/v1/replace_text", json_body=body, timeout=60.0)
+        return await self._request_json("POST", "/v1/replace_text", json_body=body, timeout=210.0)
 
     # --- Moments (朋友圈) -------------------------------------------------
     async def moments(
@@ -1013,7 +1013,7 @@ class WeChatdClient:
                         "kind": kind,
                         "mime": mime,
                     },
-                    timeout=90.0,
+                    timeout=210.0,
                 )
 
         raw = await asyncio.to_thread(data.read_bytes) if isinstance(data, Path) else data
@@ -1022,7 +1022,7 @@ class WeChatdClient:
             "/v1/moments/uploads",
             data={"kind": kind, "filename": safe_name, "mime": mime},
             files={"file": (safe_name, raw, mime or "application/octet-stream")},
-            timeout=90.0,
+            timeout=210.0,
         )
 
     async def post_moment(
@@ -1037,19 +1037,19 @@ class WeChatdClient:
             body["visibility"] = visibility
         if mentions:
             body["mentions"] = mentions
-        return await self._request_json("POST", "/v1/moments", json_body=body, timeout=120.0)
+        return await self._request_json("POST", "/v1/moments", json_body=body, timeout=240.0)
 
     async def like_moment(self, moment_id: str) -> dict[str, Any]:
-        return await self._request_json("POST", f"/v1/moments/{moment_id}/like", timeout=60.0)
+        return await self._request_json("POST", f"/v1/moments/{moment_id}/like", timeout=195.0)
 
     async def unlike_moment(self, moment_id: str) -> dict[str, Any]:
-        return await self._request_json("DELETE", f"/v1/moments/{moment_id}/like", timeout=60.0)
+        return await self._request_json("DELETE", f"/v1/moments/{moment_id}/like", timeout=195.0)
 
     async def comment_moment(self, moment_id: str, text: str) -> dict[str, Any]:
         return await self._request_json(
             "POST",
             f"/v1/moments/{moment_id}/comments",
             json_body={"text": text},
-            timeout=60.0,
+            timeout=195.0,
         )
 
