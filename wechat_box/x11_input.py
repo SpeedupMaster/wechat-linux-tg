@@ -297,7 +297,7 @@ class _XTestDriver:
             max(0, min(vp[0] - 1, target_x + random.choice((-28, -18, 18, 28)))),
             max(0, min(vp[1] - 1, target_y + random.choice((-22, -14, 14, 22)))),
         )
-        steps = random.randint(2, 4)
+        steps = random.randint(3, 5)
         for i in range(1, steps):
             frac = i / float(steps)
             ix = int(round(start_x + (target_x - start_x) * frac + random.randint(-2, 2)))
