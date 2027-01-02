@@ -11,6 +11,7 @@ from typing import Any
 from telethon import TelegramClient, events
 from telethon.tl import types
 
+from .bot_api import BotApiPoller, HttpBotClient
 from .client import WeChatdClient, format_wechatd_unreachable_notice, is_wechatd_unreachable_error
 from .commands import UI_CALLBACK_PREFIX
 from .core import (
@@ -58,9 +59,107 @@ def _extract_reaction_user_id(reaction_item: Any) -> int | None:
     return uid if uid > 0 else None
 
 
+async def _run_bridge_common_startup(core: BridgeCore, *, bot_me: Any, user_authorized: bool) -> None:
+    if core.store.owner is None:
+        core.start_pairing(bot_username=str(getattr(bot_me, "username", "") or ""))
+    elif not core.config.bot_only and not user_authorized:
+        log.warning(
+            "Telegram user session is not authorized yet. Send `/login tg` or `/login tg qr` to your bot in private chat."
+        )
+
+    try:
+        await core.register_bot_commands()
+    except Exception as exc:
+        log.warning("Bot command registration failed on startup: %s", exc)
+
+    if core.reader.enabled:
+        await core.reader.start()
+
+    core.moments.resume_notice_cleanups()
+
+    try:
+        await core.refresh_contacts()
+    except Exception as exc:
+        log.warning("Initial contact cache warmup failed on startup: %s", exc)
+
+    await maybe_trim_memory_async(min_interval=0.0, collect=True)
+
+
+async def _run_bot_only_bridge(config: BridgeConfig, store: Store, wechat: WeChatdClient) -> None:
+    bot = HttpBotClient(
+        bot_token=config.tg_bot_token,
+        store=store,
+        base_url=config.bot_api_base_url,
+        proxy=config.tg_proxy,
+        max_upload_mb=config.bot_api_max_upload_mb,
+    )
+    bot_me = await bot.start()
+    core = BridgeCore(
+        config=config,
+        store=store,
+        wechat=wechat,
+        bot=bot,
+        user=None,
+        user_authorized=False,
+    )
+    await _run_bridge_common_startup(core, bot_me=bot_me, user_authorized=False)
+
+    stop_ev = asyncio.Event()
+
+    def _request_stop() -> None:
+        stop_ev.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, _request_stop)
+
+    poller = BotApiPoller(bot, core)
+    poller_task = asyncio.create_task(poller.run_forever(stop_ev), name="bot-api-poller")
+    sse_task = asyncio.create_task(core.run_sse_loop(), name="wechatd-sse")
+    outbox_task = asyncio.create_task(core.run_outbox_loop(), name="tg-outbox")
+    title_poll_task = asyncio.create_task(core.run_unnamed_group_poll_loop(), name="unnamed-group-poll")
+    memory_hygiene_task = asyncio.create_task(core.run_memory_hygiene_loop(), name="memory-hygiene")
+    log.info(
+        "tg-bridge started in pure HTTP Bot-only mode (mode=%s, base_url=%s, db=%s)",
+        core.mode,
+        config.bot_api_base_url,
+        config.resolved_db_path,
+    )
+
+    try:
+        await stop_ev.wait()
+    finally:
+        log.info("Shutting down tg-bridge (Bot-only mode)...")
+        stop_ev.set()
+        with contextlib.suppress(TimeoutError, Exception):
+            await asyncio.wait_for(poller.drain(), timeout=10.0)
+        await core.stop()
+        for t in (poller_task, sse_task, outbox_task, title_poll_task, memory_hygiene_task):
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
+        await wechat.close()
+        with contextlib.suppress(Exception):
+            await bot.close()
+        store.close()
+
+
 async def run_bridge(config: BridgeConfig) -> None:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(config.resolved_db_path)
+
+    wechat = WeChatdClient(
+        uds_path=config.wechatd_sock if not config.wechatd_url else None,
+        base_url=config.wechatd_url or None,
+        token=config.wechatd_token,
+        token_file=config.wechatd_token_file,
+        staging_dir=config.wechatd_staging_dir,
+    )
+
+    if config.bot_only:
+        await _run_bot_only_bridge(config, store, wechat)
+        return
 
     proxy = parse_proxy_url(config.tg_proxy) if config.tg_proxy else None
     bot = TelegramClient(
@@ -78,14 +177,6 @@ async def run_bridge(config: BridgeConfig) -> None:
         entity_cache_limit=1000,
     )
 
-    wechat = WeChatdClient(
-        uds_path=config.wechatd_sock if not config.wechatd_url else None,
-        base_url=config.wechatd_url or None,
-        token=config.wechatd_token,
-        token_file=config.wechatd_token_file,
-        staging_dir=config.wechatd_staging_dir,
-    )
-
     await bot.start(bot_token=config.tg_bot_token)
     bot_me = await bot.get_me()
     await user.connect()
@@ -99,36 +190,7 @@ async def run_bridge(config: BridgeConfig) -> None:
         user=user,
         user_authorized=user_authorized,
     )
-
-    # Arm one-time security pairing code when no owner is bound yet
-    if store.owner is None:
-        core.start_pairing(bot_username=str(getattr(bot_me, "username", "") or ""))
-    elif not user_authorized:
-        log.warning(
-            "Telegram user session is not authorized yet. Send `/login tg` or `/login tg qr` to your bot in private chat."
-        )
-
-    # Register scoped `/` command menus for private chat & groups/forums (best-effort)
-    try:
-        await core.register_bot_commands()
-    except Exception as exc:
-        log.warning("Bot command registration failed on startup: %s", exc)
-
-    # Start optional localhost web reader / video embed player / Moments Mini App when WEB_APP_URL is configured
-    if core.reader.enabled:
-        await core.reader.start()
-
-    # Re-schedule TTL auto-cleanup for any pending Moments notices from before restart
-    core.moments.resume_notice_cleanups()
-
-    # Pre-warm contacts cache (best-effort)
-    try:
-        await core.refresh_contacts()
-    except Exception as exc:
-        log.warning("Initial contact cache warmup failed on startup: %s", exc)
-
-    # Immediately reclaim startup import/warmup heap pages instead of waiting for the 5-minute hygiene cycle
-    await maybe_trim_memory_async(min_interval=0.0, collect=True)
+    await _run_bridge_common_startup(core, bot_me=bot_me, user_authorized=user_authorized)
 
     async def _answer_callback(event: Any, toast: str = "", *, alert: bool = False) -> None:
         with contextlib.suppress(Exception):

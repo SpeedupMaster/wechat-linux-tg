@@ -33,6 +33,12 @@ TOPIC_COLOR_DIRECT = 0x6FB9F0
 TOPIC_COLOR_GROUP = 0x8EEE98
 TOPIC_COLOR_OFFICIAL = 0xCB86DB
 
+_BOT_ONLY_GROUP_CREATE_HINT = (
+    "纯 Bot API 模式下机器人无法自动新建 Telegram 群组："
+    "推荐发送 /mode topics 并在话题超级群执行 /mainforum 与 /forum 开启话题分流，"
+    "或手动建群将机器人设为管理员后在群内发送 /link 绑定。"
+)
+
 UNNAMED_GROUP_MAX_POLL_AGE_SEC = 3600.0
 
 
@@ -415,6 +421,7 @@ class RoutingMixin:
         is_group: bool = False,
         is_official_account: bool = False,
         fallback_name: str = "",
+        allow_owner_fallback: bool = True,
     ) -> tuple[int, int]:
         """Resolve `(tg_chat, tg_topic)` for a WeChat `thread_id`, creating group/topic as needed.
 
@@ -457,9 +464,11 @@ class RoutingMixin:
                     default_forum = self.store.forum_chat or self.store.main_forum_chat
                     if not default_forum:
                         owner = self.store.owner
-                        if owner:
+                        if allow_owner_fallback and owner:
                             return owner, 0
-                        raise RuntimeError("topics mode requires /forum or /mainforum to be configured first")
+                        raise RuntimeError(
+                            "topics 模式尚未绑定话题总群：请先在开启话题的超级群内将机器人设为管理员并发送 /mainforum 或 /forum。"
+                        )
                     color = TOPIC_COLOR_OFFICIAL if is_oa else (TOPIC_COLOR_GROUP if is_group else TOPIC_COLOR_DIRECT)
                     topic_id = await self._create_forum_topic(default_forum, title, icon_color=color)
                     self.store.link_topic(thread_id, default_forum, topic_id, title)
@@ -471,6 +480,13 @@ class RoutingMixin:
                 existing_chat = self.store.chat_for_thread(thread_id)
                 if existing_chat is not None:
                     return existing_chat, 0
+
+                if self.config.bot_only and self.user is None:
+                    owner = self.store.owner
+                    if allow_owner_fallback and owner:
+                        await self._maybe_notify_bot_only_groups_fallback(int(owner))
+                        return int(owner), 0
+                    raise RuntimeError(_BOT_ONLY_GROUP_CREATE_HINT)
 
                 chat_id = await self._create_bridge_group(thread_id, title)
                 self.store.link(thread_id, chat_id, title)
@@ -625,6 +641,8 @@ class RoutingMixin:
                     }
 
                 if self.user is None or not self.user_ready:
+                    if self.config.bot_only:
+                        raise RuntimeError(_BOT_ONLY_GROUP_CREATE_HINT)
                     raise RuntimeError(
                         "自动创建独立群需要已登录 Telegram 个人号（请先私聊发送 /login tg），"
                         "或者你也可以手动新建群组拉入机器人后在群内发送 /link 绑定。"
@@ -760,8 +778,26 @@ class RoutingMixin:
             chats = getattr(inner, "chats", None)
         return chats[0] if chats else None
 
+    async def _maybe_notify_bot_only_groups_fallback(self, owner_id: int) -> None:
+        now_m = time.monotonic()
+        last_ts = float(getattr(self, "_last_bot_only_groups_hint_ts", 0.0) or 0.0)
+        if last_ts > 0.0 and (now_m - last_ts) < 3600.0:
+            return
+        self._last_bot_only_groups_hint_ts = now_m
+        with contextlib.suppress(Exception):
+            await self.bot.send_message(
+                int(owner_id),
+                "💡 当前为<b>纯 HTTP Bot API + groups 模式</b>，机器人无法自动新建群组，未绑定会话的新消息已临时投递至本私聊。\n"
+                "• 推荐发送 <code>/mode topics</code> 并在话题超级群执行 <code>/mainforum</code> / <code>/forum</code> 开启自动话题分流；\n"
+                "• 或手动新建群组将机器人设为管理员后在群内发送 <code>/link</code> 绑定。",
+                parse_mode="html",
+                silent=True,
+            )
+
     async def _create_bridge_group(self, thread_id: str, title: str) -> int:
         if self.user is None:
+            if self.config.bot_only:
+                raise RuntimeError(_BOT_ONLY_GROUP_CREATE_HINT)
             raise RuntimeError("groups mode auto-creation requires an authenticated Telethon `user` client")
 
         async with self._group_create_lock:

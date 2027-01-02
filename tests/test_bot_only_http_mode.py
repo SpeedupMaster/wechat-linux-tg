@@ -646,3 +646,680 @@ async def test_http_bot_client_media_album_oversize_edit_fallback_download_and_f
         await client.close()
         store.close()
 
+
+@pytest.mark.asyncio
+async def test_bot_api_poller_end_to_end_pairing_forums_linkmany_outgoing_forward_edit_recall_and_reaction(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import httpx
+
+    from tg_bridge.bot_api import BotApiPoller, HttpBotClient
+
+    api_calls: list[tuple[str, dict[str, object]]] = []
+    sent_texts: list[tuple[int, str, int | None]] = []
+    callback_acks: list[tuple[str, str]] = []
+    next_mid = 1000
+    next_tid = 40
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_mid, next_tid
+        raw = await request.aread()
+        method = request.url.path.rsplit("/", 1)[-1]
+        body: dict[str, object] = {}
+        if "application/json" in request.headers.get("content-type", "") and raw:
+            body = json.loads(raw.decode("utf-8"))
+        api_calls.append((method, body))
+
+        if method == "getMe":
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"id": 9001, "is_bot": True, "username": "wx_bot", "first_name": "WX"}},
+            )
+        if method in ("deleteWebhook", "setMyCommands", "deleteMessage", "deleteMessages", "closeForumTopic"):
+            return httpx.Response(200, json={"ok": True, "result": True})
+        if method == "answerCallbackQuery":
+            callback_acks.append((str(body.get("callback_query_id") or ""), str(body.get("text") or "")))
+            return httpx.Response(200, json={"ok": True, "result": True})
+        if method == "createForumTopic":
+            next_tid += 1
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"message_thread_id": next_tid, "name": body.get("name", "Topic")}},
+            )
+        if method == "getFile":
+            fid = str(body.get("file_id") or "")
+            if fid == "fid_over_20mb":
+                return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "Bad Request: file is too big"})
+            return httpx.Response(200, json={"ok": True, "result": {"file_id": fid, "file_path": "docs/a.bin"}})
+        if method in ("sendMessage", "editMessageText", "editMessageCaption"):
+            next_mid += 1
+            cid = int(body.get("chat_id") or 0)
+            txt = str(body.get("text") or body.get("caption") or "")
+            tid = int(body["message_thread_id"]) if "message_thread_id" in body else None
+            if method == "sendMessage":
+                sent_texts.append((cid, txt, tid))
+            msg_id = int(body.get("message_id") or next_mid)
+            res: dict[str, object] = {
+                "message_id": msg_id,
+                "date": 1700000500,
+                "chat": {"id": cid, "type": "private" if cid > 0 else "supergroup"},
+                "from": {"id": 9001, "is_bot": True, "first_name": "WX"},
+                "text": txt,
+            }
+            if tid is not None:
+                res["message_thread_id"] = tid
+                res["is_topic_message"] = True
+            if "reply_markup" in body:
+                res["reply_markup"] = body["reply_markup"]
+            return httpx.Response(200, json={"ok": True, "result": res})
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    wx_calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    class _FakeWeChat:
+        staging_dir = None
+
+        async def contacts(self) -> list[dict[str, object]]:
+            return [
+                {"wxid": "wxid_vip", "nickname": "VIP好友", "remark": "核心伙伴", "is_group": False},
+                {"wxid": "wxid_peer", "nickname": "同事乙", "remark": "", "is_group": False},
+            ]
+
+        async def status(self) -> dict[str, object]:
+            return {"login_state": "online", "wxid": "wxid_me", "nickname": "我", "db_ready": True}
+
+        async def send_text(self, thread_id: str, text: str, **kw: object) -> dict[str, object]:
+            wx_calls.append(("send_text", (thread_id, text), dict(kw)))
+            return {"thread_id": thread_id, "msg_uid": f"out_uid_{len(wx_calls)}", "svr_id": f"out_svr_{len(wx_calls)}"}
+
+        async def replace_text(self, thread_id: str, text: str, **kw: object) -> dict[str, object]:
+            wx_calls.append(("replace_text", (thread_id, text), dict(kw)))
+            return {"thread_id": thread_id, "msg_uid": "rep_uid_1", "svr_id": "rep_svr_1"}
+
+        async def revoke_message(self, thread_id: str, **kw: object) -> dict[str, object]:
+            wx_calls.append(("revoke_message", (thread_id,), dict(kw)))
+            return {"status": "revoked"}
+
+        async def pat_message(self, thread_id: str, **kw: object) -> dict[str, object]:
+            wx_calls.append(("pat_message", (thread_id,), dict(kw)))
+            return {"svr_id": "pat_svr_1", "text": "我拍了拍核心伙伴"}
+
+        async def get_message_item(self, thread_id: str, **kw: object) -> dict[str, object]:
+            return {
+                "thread_id": thread_id,
+                "msg_uid": kw.get("msg_uid") or "u_link_1",
+                "svr_id": kw.get("svr_id") or "s_link_1",
+                "msg_type": "link",
+                "is_sender": False,
+                "sender_name": "核心伙伴",
+                "create_time": 1700000500,
+                "link": {"title": "季度财报", "description": "内部摘要", "url": "https://example.com/report"},
+            }
+
+    store = Store(tmp_path / "poller_e2e.db")
+    cfg = BridgeConfig(
+        tg_api_id=0,
+        tg_api_hash="",
+        tg_bot_token="123456:TOKEN",
+        tg_transport="bot_api",
+        bridge_mode="topics",
+        render_image_cards=False,
+        tg_forward_window_sec=0.02,
+        data_dir=tmp_path,
+    )
+    bot = HttpBotClient(bot_token=cfg.tg_bot_token, store=store, transport=httpx.MockTransport(_tg_handler))
+    await bot.start()
+    core = BridgeCore(cfg, store, wechat=_FakeWeChat(), bot=bot, user=None, user_authorized=False)  # type: ignore[arg-type]
+    core.commands._linkmany_step_delay_sec = 0.0
+    poller = BotApiPoller(bot, core)
+
+    try:
+        pair_code = core.start_pairing(bot_username="wx_bot")
+
+        # 1. Pair owner + check Bot-only /status, /login tg, /recall hint
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 11,
+                        "date": 1700000400,
+                        "chat": {"id": 7777, "type": "private"},
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": f"/login {pair_code}",
+                    },
+                },
+                {
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 12,
+                        "date": 1700000401,
+                        "chat": {"id": 7777, "type": "private"},
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": "/status",
+                    },
+                },
+                {
+                    "update_id": 3,
+                    "message": {
+                        "message_id": 13,
+                        "date": 1700000402,
+                        "chat": {"id": 7777, "type": "private"},
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": "/login tg",
+                    },
+                },
+            ]
+        )
+        await poller.drain()
+        assert store.owner == 7777
+        assert store.get("bot_api_update_offset") == "4"
+        # Pairing welcome card must NOT contain personal-account QR/numpad login buttons in bot_only mode
+        pair_send = next(b for m, b in api_calls if m == "sendMessage" and "已绑定主人账号" in str(b.get("text", "")))
+        markup_str = json.dumps(pair_send.get("reply_markup") or {}, ensure_ascii=False)
+        assert "扫码登录微信" in markup_str
+        assert "个人号" not in markup_str
+        assert any("Bot API" in txt for _, txt, _ in sent_texts)
+        assert any("无需也无法登录 Telegram 个人号" in txt or "纯 HTTP Bot API" in txt for _, txt, _ in sent_texts)
+
+        # 2. Configure /mainforum (-100200) & /forum (-100100), then run /linkmany and commit via callback_query
+        sent_texts.clear()
+        api_calls.clear()
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 4,
+                    "message": {
+                        "message_id": 21,
+                        "date": 1700000410,
+                        "chat": {"id": -100200, "type": "supergroup", "title": "Main", "is_forum": True},
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": "/mainforum",
+                    },
+                },
+                {
+                    "update_id": 5,
+                    "message": {
+                        "message_id": 22,
+                        "date": 1700000411,
+                        "chat": {"id": -100100, "type": "supergroup", "title": "Archive", "is_forum": True},
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": "/forum",
+                    },
+                },
+            ]
+        )
+        await poller.drain()
+        assert store.main_forum_chat == -100200
+        assert store.forum_chat == -100100
+
+        api_calls.clear()
+        lm_expected_mid = next_mid + 1
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 6,
+                    "message": {
+                        "message_id": 23,
+                        "date": 1700000412,
+                        "chat": {"id": 7777, "type": "private"},
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": "/linkmany 核心",
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        lm_call = next(b for m, b in api_calls if m == "sendMessage" and "reply_markup" in b)
+        lm_msg_id = lm_expected_mid
+        lm_kb = lm_call["reply_markup"]["inline_keyboard"]  # type: ignore[index]
+        toggle_cb = next(
+            btn["callback_data"]
+            for row in lm_kb
+            for btn in row
+            if str(btn.get("callback_data", "")).startswith("wxui:lm:") and ":t:" in str(btn["callback_data"])
+        )
+        sid = toggle_cb.split(":")[2]
+
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 7,
+                    "callback_query": {
+                        "id": "cb_toggle_1",
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "message": {"message_id": lm_msg_id, "date": 1700000412, "chat": {"id": 7777, "type": "private"}},
+                        "data": toggle_cb,
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 8,
+                    "callback_query": {
+                        "id": "cb_commit_1",
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "message": {"message_id": lm_msg_id, "date": 1700000412, "chat": {"id": 7777, "type": "private"}},
+                        "data": f"wxui:lm:{sid}:ok",
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        vip_binding = store.topic_for_thread("wxid_vip")
+        assert vip_binding is not None and vip_binding[0] == -100200
+        vip_tid = vip_binding[1]
+        assert any(cid == "cb_commit_1" for cid, _ in callback_acks)
+
+        # Also bind wxid_peer in Archive (-100100:88) for native forward destination
+        store.link_topic("wxid_peer", -100100, 88, "同事乙")
+
+        # 3. Inbound WeChat link message -> TG topic -> Outgoing reply + edit + reaction pat + recall + native forward
+        await core.handle_event(
+            {
+                "id": 1,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "wxid_vip",
+                    "msg_uid": "u_link_1",
+                    "svr_id": "s_link_1",
+                    "msg_type": "link",
+                    "is_sender": False,
+                    "sender_name": "核心伙伴",
+                    "text": "季度财报",
+                    "link": {"title": "季度财报", "description": "内部摘要", "url": "https://example.com/report"},
+                },
+            }
+        )
+        tg_hit = store.tg_for_wx("wxid_vip", "u_link_1", "s_link_1", side="bot")
+        assert tg_hit is not None and tg_hit[0] == -100200
+        inbound_tg_mid = tg_hit[1]
+        cached_in = await bot.get_messages(-100200, ids=inbound_tg_mid)
+        assert cached_in is not None
+
+        # Outgoing quote reply in topic `vip_tid`
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 9,
+                    "message": {
+                        "message_id": 5001,
+                        "date": 1700000510,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": vip_tid,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "reply_to_message": {
+                            "message_id": inbound_tg_mid,
+                            "date": 1700000500,
+                            "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                            "message_thread_id": vip_tid,
+                            "is_topic_message": True,
+                            "from": {"id": 9001, "is_bot": True, "first_name": "WX"},
+                            "text": cached_in.raw_text,
+                        },
+                        "text": "收到，马上看",
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        assert any(
+            kind == "send_text" and args == ("wxid_vip", "收到，马上看") and kw.get("reply_svr_id") == "s_link_1"
+            for kind, args, kw in wx_calls
+        )
+
+        # Edit outgoing message -> replace_text
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 10,
+                    "edited_message": {
+                        "message_id": 5001,
+                        "date": 1700000510,
+                        "edit_date": 1700000515,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": vip_tid,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "text": "收到，已审阅完毕",
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        assert any(kind == "replace_text" and args == ("wxid_vip", "收到，已审阅完毕") for kind, args, _ in wx_calls)
+
+        # Emoji reaction 👋 -> pat_message
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 11,
+                    "message_reaction": {
+                        "chat": {"id": -100200, "type": "supergroup"},
+                        "message_id": inbound_tg_mid,
+                        "user": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "date": 1700000520,
+                        "old_reaction": [],
+                        "new_reaction": [{"type": "emoji", "emoji": "👋"}],
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        assert any(kind == "pat_message" and args == ("wxid_vip",) for kind, args, _ in wx_calls)
+
+        # /recall reply command -> recall_message
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 12,
+                    "message": {
+                        "message_id": 5002,
+                        "date": 1700000525,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": vip_tid,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "reply_to_message": {
+                            "message_id": 5001,
+                            "date": 1700000510,
+                            "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                            "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                            "text": "收到，已审阅完毕",
+                        },
+                        "text": "/recall",
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        assert any(kind == "revoke_message" and args == ("wxid_vip",) for kind, args, _ in wx_calls)
+
+        # Native forward of bridged link message into wxid_peer topic (-100100:88) -> restores WCDB URL!
+        wx_calls.clear()
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 13,
+                    "message": {
+                        "message_id": 6001,
+                        "date": 1700000530,
+                        "chat": {"id": -100100, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 88,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "forward_origin": {
+                            "type": "user",
+                            "date": 1700000500,
+                            "sender_user": {"id": 9001, "is_bot": True, "first_name": "WX"},
+                        },
+                        "text": cached_in.raw_text,
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        await core.flush_tg_forwards(-100100, 88)
+        assert any(
+            kind == "send_text" and args[0] == "wxid_peer" and "https://example.com/report" in str(args[1])
+            for kind, args, _ in wx_calls
+        )
+
+        # 4. Outgoing >20 MB file rejected by Bot API getFile -> clear warning reply in TG
+        sent_texts.clear()
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 14,
+                    "message": {
+                        "message_id": 6002,
+                        "date": 1700000540,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": vip_tid,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False, "first_name": "Owner"},
+                        "document": {
+                            "file_id": "fid_over_20mb",
+                            "file_unique_id": "uq_over_20mb",
+                            "file_name": "4k_raw.mov",
+                            "file_size": 35 * 1024 * 1024,
+                        },
+                    },
+                }
+            ]
+        )
+        await poller.drain()
+        assert any("20 MB" in txt and "4k_raw.mov" in txt for _, txt, _ in sent_texts)
+    finally:
+        await core.stop()
+        await bot.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_api_poller_per_chat_concurrency_and_at_most_once_offset(tmp_path: Path) -> None:
+    import asyncio
+
+    import httpx
+
+    from tg_bridge.bot_api import BotApiPoller, HttpBotClient
+
+    cb_entered = asyncio.Event()
+    release_cb = asyncio.Event()
+    wx_sent: list[str] = []
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "getMe":
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9001, "is_bot": True, "username": "b"}})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1, "date": 1700000000, "chat": {"id": -1001}}})
+
+    class _WeChat:
+        staging_dir = None
+
+        async def send_text(self, thread_id: str, text: str, **_kw: object) -> dict[str, object]:
+            wx_sent.append(f"{thread_id}:{text}")
+            return {"thread_id": thread_id, "msg_uid": "u1", "svr_id": "s1"}
+
+    store = Store(tmp_path / "conc.db")
+    store.owner = 7777
+    store.link_topic("wxid_fast", -100200, 10, "Fast")
+    cfg = BridgeConfig(tg_bot_token="1:T", tg_transport="bot_api", bridge_mode="topics", data_dir=tmp_path)
+    bot = HttpBotClient(bot_token="1:T", store=store, transport=httpx.MockTransport(_tg_handler))
+    await bot.start()
+    core = BridgeCore(cfg, store, wechat=_WeChat(), bot=bot, user=None, user_authorized=False)  # type: ignore[arg-type]
+
+    async def _slow_media_fetch(*_a: object, **_kw: object) -> dict[str, object]:
+        cb_entered.set()
+        await release_cb.wait()
+        return {"status": "ok", "toast": "done"}
+
+    core.handle_media_fetch_callback = _slow_media_fetch  # type: ignore[method-assign]
+    poller = BotApiPoller(bot, core)
+
+    try:
+        # Update 100 triggers a slow callback; Update 101 is an outgoing message in chat -100200
+        await poller.process_updates(
+            [
+                {
+                    "update_id": 100,
+                    "callback_query": {
+                        "id": "cb_slow",
+                        "from": {"id": 7777, "is_bot": False},
+                        "message": {"message_id": 50, "date": 1700000000, "chat": {"id": -100100, "type": "supergroup"}},
+                        "data": "wxmf:run",
+                    },
+                },
+                {
+                    "update_id": 101,
+                    "message": {
+                        "message_id": 88,
+                        "date": 1700000001,
+                        "chat": {"id": -100200, "type": "supergroup", "is_forum": True},
+                        "message_thread_id": 10,
+                        "is_topic_message": True,
+                        "from": {"id": 7777, "is_bot": False},
+                        "text": "不被慢回调阻塞",
+                    },
+                },
+            ]
+        )
+        await asyncio.wait_for(cb_entered.wait(), timeout=2.0)
+        # Offset 102 is ALREADY committed at-most-once even while Update 100 is still in flight!
+        assert store.get("bot_api_update_offset") == "102"
+        for _ in range(40):
+            if wx_sent:
+                break
+            await asyncio.sleep(0.02)
+        assert wx_sent == ["wxid_fast:不被慢回调阻塞"]
+
+        release_cb.set()
+        await asyncio.wait_for(poller.drain(), timeout=2.0)
+    finally:
+        release_cb.set()
+        await core.stop()
+        await bot.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_only_groups_mode_inbound_falls_back_to_owner_dm_while_open_and_togroup_show_guidance(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import httpx
+
+    from tg_bridge.bot_api import HttpBotClient
+
+    sent: list[tuple[int, str]] = []
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        raw = await request.aread()
+        method = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+        if method == "getMe":
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9001, "is_bot": True, "username": "b"}})
+        if method == "sendMessage":
+            cid = int(body["chat_id"])
+            txt = str(body.get("text") or "")
+            sent.append((cid, txt))
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"message_id": 700 + len(sent), "date": 1700000600, "chat": {"id": cid}, "text": txt}},
+            )
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    class _WeChat:
+        async def contacts(self) -> list[dict[str, object]]:
+            return [{"wxid": "wxid_unlinked", "nickname": "新联系人", "is_group": False}]
+
+    store = Store(tmp_path / "groups_fb.db")
+    store.owner = 7777
+    store.set_mode("groups")
+    cfg = BridgeConfig(tg_bot_token="1:T", tg_transport="bot_api", bridge_mode="groups", data_dir=tmp_path)
+    bot = HttpBotClient(bot_token="1:T", store=store, transport=httpx.MockTransport(_tg_handler))
+    await bot.start()
+    core = BridgeCore(cfg, store, wechat=_WeChat(), bot=bot, user=None, user_authorized=False)  # type: ignore[arg-type]
+
+    try:
+        # 1. Interactive /open must NOT link owner DM; must return clear Chinese Bot-only guidance
+        open_reply = await core.commands.handle_command(
+            text="/open wxid_unlinked",
+            chat_id=7777,
+            sender_id=7777,
+            is_private=True,
+        )
+        assert open_reply is not None
+        assert "/mode topics" in open_reply or "/link" in open_reply
+        assert store.chat_for_thread("wxid_unlinked") is None
+
+        # 2. Interactive /togroup in topics mode also explains Bot-only limitation clearly
+        store.set_mode("topics")
+        togroup_reply = await core.commands.handle_command(
+            text="/togroup wxid_unlinked",
+            chat_id=7777,
+            sender_id=7777,
+            is_private=True,
+        )
+        assert togroup_reply is not None
+        assert "纯 Bot API" in togroup_reply or "/link" in togroup_reply
+
+        # 3. Inbound WeChat SSE in bot_only + groups mode falls back safely to owner DM (zero message loss!)
+        store.set_mode("groups")
+        sent.clear()
+        await core.handle_event(
+            {
+                "id": 99,
+                "type": "message.created",
+                "data": {
+                    "thread_id": "wxid_unlinked",
+                    "msg_uid": "u_99",
+                    "svr_id": "s_99",
+                    "msg_type": "text",
+                    "is_sender": False,
+                    "sender_name": "新联系人",
+                    "text": "重要验证码 8848",
+                },
+            }
+        )
+        assert any(cid == 7777 and "8848" in txt for cid, txt in sent)
+        assert store.chat_for_thread("wxid_unlinked") is None
+    finally:
+        await core.stop()
+        await bot.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_bridge_in_bot_only_mode_never_instantiates_telethon_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import tg_bridge.__main__ as main_mod
+    import tg_bridge.bot_api as bot_api_mod
+
+    def _forbid_telethon_client(*_a: object, **_kw: object) -> object:
+        raise AssertionError("TelegramClient must never be instantiated when config.bot_only is True")
+
+    monkeypatch.setattr(main_mod, "TelegramClient", _forbid_telethon_client)
+
+    poller_started = asyncio.Event()
+
+    async def _fake_start(self: bot_api_mod.HttpBotClient) -> bot_api_mod.BotApiUser:
+        self._me = bot_api_mod.BotApiUser(id=9001, bot=True, username="wx_bot", first_name="WX")
+        return self._me
+
+    async def _fake_set_cmds(self: bot_api_mod.HttpBotClient, _scopes: object) -> bool:
+        return True
+
+    async def _fake_run_forever(self: bot_api_mod.BotApiPoller, stop_event: asyncio.Event) -> None:
+        poller_started.set()
+        stop_event.set()
+
+    monkeypatch.setattr(bot_api_mod.HttpBotClient, "start", _fake_start)
+    monkeypatch.setattr(bot_api_mod.HttpBotClient, "set_bot_commands", _fake_set_cmds)
+    monkeypatch.setattr(bot_api_mod.BotApiPoller, "run_forever", _fake_run_forever, raising=False)
+
+    cfg = BridgeConfig(
+        tg_api_id=0,
+        tg_api_hash="",
+        tg_bot_token="123456:TOKEN",
+        tg_transport="bot_api",
+        bridge_mode="topics",
+        wechatd_url="http://127.0.0.1:59999",
+        data_dir=tmp_path,
+    )
+    await asyncio.wait_for(main_mod.run_bridge(cfg), timeout=5.0)
+    assert poller_started.is_set()
+    assert not list(tmp_path.glob("*.session"))
+
+

@@ -218,6 +218,8 @@ class SSEDispatcher:
                 thread_id,
                 is_official_account=self.core.is_official_account_thread(thread_id, data),
             )
+            if target is None and self.core.store.owner is not None:
+                target = (int(self.core.store.owner), 0)
             if target is None:
                 return
             tg_chat, tg_topic = target

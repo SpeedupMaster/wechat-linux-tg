@@ -471,7 +471,7 @@ class CommandRouter(ForumCommandsMixin):
 
     def _onboarding_buttons(self) -> list[list[Any]]:
         rows: list[list[Any]] = []
-        if not self.core.user_ready:
+        if not self.core.config.bot_only and not self.core.user_ready:
             rows.append([Button.inline("📷 扫码登录 Telegram 个人号（推荐）", f"{NUMPAD_PREFIX}qr")])
             rows.append([Button.inline("🔢 数字键盘登录 Telegram 个人号", f"{NUMPAD_PREFIX}phone")])
             rows.append([Button.inline("📱 跳过，直接扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")])
@@ -485,11 +485,16 @@ class CommandRouter(ForumCommandsMixin):
             return await self._reply(chat_id, notice)
         self.core.store.owner = sender_id
         self.core.store.set("greeted", "1")
-        next_step = (
-            "点击下方按钮（或发送 <code>/login tg qr</code> / <code>/login tg</code>）登录 Telegram 个人号，随后扫码登录微信。"
-            if not self.core.user_ready
-            else "点击下方按钮或发送 <code>/login</code> 获取微信二维码完成登录。"
-        )
+        if self.core.config.bot_only:
+            next_step = (
+                "点击下方按钮或发送 <code>/login</code> 获取微信二维码；"
+                "推荐创建两个开启话题的超级群（将机器人设为管理员并开启管理话题权限），"
+                "分别在群内发送 <code>/mainforum</code> 与 <code>/forum</code> 启用双群分流。"
+            )
+        elif not self.core.user_ready:
+            next_step = "点击下方按钮（或发送 <code>/login tg qr</code> / <code>/login tg</code>）登录 Telegram 个人号，随后扫码登录微信。"
+        else:
+            next_step = "点击下方按钮或发送 <code>/login</code> 获取微信二维码完成登录。"
         msg = (
             f"{notice}\n"
             f"👋 已绑定主人账号：<code>{sender_id}</code>（当前模式：<code>{self.core.mode}</code>）\n"
@@ -512,20 +517,22 @@ class CommandRouter(ForumCommandsMixin):
             return ""
         self.core.store.set("greeted", "1")
         mode = self.core.mode
-        tg_badge = "✅ 已登录" if self.core.user_ready else "⏳ 未登录"
+        if self.core.config.bot_only:
+            tg_line = "• TG 接入模式：<code>HTTP Bot API（免 API_ID）</code>"
+            need_onboarding = not bool(self.core.store.get("self_wxid"))
+        else:
+            tg_badge = "✅ 已登录" if self.core.user_ready else "⏳ 未登录"
+            tg_line = f"• Telegram 个人号：{tg_badge}"
+            need_onboarding = not self.core.user_ready or not bool(self.core.store.get("self_wxid"))
         wx_badge = "✅ 已绑定" if self.core.store.get("self_wxid") else "⏳ 待扫码"
         msg = (
             "👋 <b>wechat-linux-tg 已就绪</b>\n"
             f"• 路由模式：<code>{mode}</code>\n"
-            f"• Telegram 个人号：{tg_badge}\n"
+            f"{tg_line}\n"
             f"• 微信账号：{wx_badge}\n"
             "发送 /login 扫码登录微信，/find 搜索联系人，/status 查看状态，/help 查看全部命令。"
         )
-        inline_buttons = (
-            self._onboarding_buttons()
-            if (is_private and (not self.core.user_ready or not self.core.store.get("self_wxid")))
-            else None
-        )
+        inline_buttons = self._onboarding_buttons() if (is_private and need_onboarding) else None
         kb = self._miniapp_reply_keyboard() if is_private else None
         if inline_buttons is not None:
             out = await self._reply(chat_id, msg, buttons=inline_buttons)
@@ -608,6 +615,12 @@ class CommandRouter(ForumCommandsMixin):
         return await self._reply(chat_id, HELP_TEXT, topic_id=topic_id)
 
     async def _cmd_recall_private_hint(self, *, chat_id: int, topic_id: int = 0, **_kw: Any) -> str:
+        if self.core.config.bot_only:
+            return await self._reply(
+                chat_id,
+                "请在已绑定微信会话的群组或话题中，<b>回复</b>要撤回的消息发送 <code>/recall</code>（纯 Bot API 模式下 Telegram 不推送删消息事件）。",
+                topic_id=topic_id,
+            )
         return await self._reply(
             chat_id,
             "请在已绑定微信会话的群组或话题中，回复要撤回的消息发送 <code>/recall</code>（也可以直接删除该条消息自动联动撤回）。",
@@ -620,6 +633,15 @@ class CommandRouter(ForumCommandsMixin):
 
     async def _cmd_login(self, *, arg: str, chat_id: int, sender_id: int, **_kw: Any) -> str:
         tokens = [t.lower() for t in arg.split() if t.strip()]
+        if (tokens and tokens[0] in ("tg", "telegram", "user")) or tokens == ["qr"]:
+            if self.core.config.bot_only:
+                return await self._reply(
+                    chat_id,
+                    "ℹ️ 当前运行在<b>纯 HTTP Bot API 模式</b>（未配置 <code>TG_API_ID</code> / <code>TG_API_HASH</code>），无需也无法登录 Telegram 个人号。\n"
+                    "• 直接发送 <code>/login</code> 即可获取<b>微信登录二维码</b>；\n"
+                    "• 如需解锁个人号增强功能（自动建独立群、手机自发消息右对齐、删消息联动撤回），请在 <code>.env</code> 补充 <code>TG_API_ID</code> 与 <code>TG_API_HASH</code> 后重启。",
+                    buttons=[[Button.inline("📱 扫码登录微信", f"{WX_AUTH_CALLBACK_PREFIX}manual")]],
+                )
         if tokens and tokens[0] in ("tg", "telegram", "user"):
             sub = tokens[1] if len(tokens) > 1 else ""
             if not sub and self.core.user_ready:
@@ -741,7 +763,11 @@ class CommandRouter(ForumCommandsMixin):
                 f"溢出 <code>{drop_stats['overflow']}</code>"
             )
         packs_n = len(store.list_sticker_packs())
-        tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
+        if self.core.config.bot_only:
+            tg_mode_line = "• TG 接入：<code>HTTP Bot API（免 API_ID）</code>"
+        else:
+            tg_user_ok = "✅" if self.core.user_ready else "⚠️ 未登录"
+            tg_mode_line = f"• TG 个人号：{tg_user_ok}"
         stt_status = (
             self.core.config.voice_stt_auto
             if (self.core.config.cf_account_id.strip() and self.core.config.cf_api_token.strip())
@@ -771,7 +797,7 @@ class CommandRouter(ForumCommandsMixin):
             "📊 <b>wechat-linux-tg 状态</b>\n"
             f"{wx_block}\n"
             f"• 路由模式：<code>{self.core.mode}</code>\n"
-            f"• TG 个人号：{tg_user_ok}\n"
+            f"{tg_mode_line}\n"
             f"{forums_line}"
             f"{bindings_line}"
             f"• 贴纸包自动归集：<code>{self.core.config.sticker_pack_auto}</code>（共 <code>{packs_n}</code> 个包）\n"
@@ -889,12 +915,21 @@ class CommandRouter(ForumCommandsMixin):
         name = self.core.contact_display_name(wxid, fallback=wxid)
 
         try:
-            tg_chat, tg_topic = await self.core.resolve_target(
-                wxid,
-                is_group=is_group,
-                is_official_account=is_oa,
-                fallback_name=name,
-            )
+            try:
+                tg_chat, tg_topic = await self.core.resolve_target(
+                    wxid,
+                    is_group=is_group,
+                    is_official_account=is_oa,
+                    fallback_name=name,
+                    allow_owner_fallback=False,
+                )
+            except TypeError:
+                tg_chat, tg_topic = await self.core.resolve_target(
+                    wxid,
+                    is_group=is_group,
+                    is_official_account=is_oa,
+                    fallback_name=name,
+                )
         except Exception as exc:
             return f"❌ 创建/打开会话失败：<code>{escape_html(str(exc))}</code>", None
 

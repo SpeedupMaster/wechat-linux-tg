@@ -1522,3 +1522,453 @@ class HttpBotClient:
                 status_code=resp.status_code,
             )
         return resp.content
+
+    async def get_updates(
+        self,
+        *,
+        offset: int | None = None,
+        timeout: int = 30,
+        allowed_updates: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {
+            "timeout": max(0, int(timeout)),
+            "allowed_updates": list(
+                allowed_updates
+                or ("message", "edited_message", "callback_query", "message_reaction")
+            ),
+        }
+        if offset is not None:
+            body["offset"] = int(offset)
+        res = await self._call(
+            "getUpdates",
+            json_body=body,
+            timeout=httpx.Timeout(float(timeout) + 20.0, connect=15.0),
+        )
+        return [u for u in res if isinstance(u, dict)] if isinstance(res, list) else []
+
+    async def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: str = "",
+        *,
+        show_alert: bool = False,
+    ) -> None:
+        cb_id = (callback_query_id or "").strip()
+        if not cb_id:
+            return
+        body: dict[str, Any] = {
+            "callback_query_id": cb_id,
+            "show_alert": bool(show_alert),
+        }
+        if text:
+            body["text"] = text[:200]
+        with contextlib.suppress(Exception):
+            await self._call("answerCallbackQuery", json_body=body)
+
+
+class BotApiMessageEvent:
+    """Duck-typed message event matching Telethon `events.NewMessage.Event` / `MessageEdited.Event`."""
+
+    def __init__(self, bot: HttpBotClient, message: BotApiMessage) -> None:
+        self.bot = bot
+        self.message = message
+        self.chat_id = message.chat_id
+        self.sender_id = message.sender_id
+        self.raw_text = message.raw_text
+        self.is_private = (message.chat.type == "private") or (message.chat_id > 0)
+
+    async def get_chat(self) -> BotApiChat:
+        return self.message.chat
+
+    async def get_reply_message(self) -> BotApiMessage | None:
+        from .utils.tg_helpers import extract_topic_and_reply
+
+        _topic_id, reply_msg_id = extract_topic_and_reply(self.message)
+        if reply_msg_id is None:
+            return None
+        if self.message.reply_to_message is not None and self.message.reply_to_message.id == int(reply_msg_id):
+            return self.message.reply_to_message
+        res = await self.bot.get_messages(self.chat_id, ids=int(reply_msg_id))
+        return res if isinstance(res, BotApiMessage) else None
+
+    async def delete(self) -> None:
+        if self.message.id > 0:
+            await self.bot.delete_messages(self.chat_id, [self.message.id])
+
+
+_IGNORED_BOT_SERVICE_KEYS = frozenset(
+    {
+        "forum_topic_created",
+        "forum_topic_closed",
+        "forum_topic_reopened",
+        "general_forum_topic_hidden",
+        "general_forum_topic_unhidden",
+        "pinned_message",
+        "new_chat_photo",
+        "delete_chat_photo",
+        "new_chat_members",
+        "left_chat_member",
+        "group_chat_created",
+        "supergroup_chat_created",
+        "channel_chat_created",
+    }
+)
+
+
+class BotApiPoller:
+    """Concurrent per-chat FIFO `getUpdates` long-polling dispatcher with at-most-once offset persistence."""
+
+    def __init__(
+        self,
+        bot: HttpBotClient,
+        core: Any,
+        *,
+        poll_timeout_sec: int = 30,
+    ) -> None:
+        self.bot = bot
+        self.core = core
+        self.poll_timeout_sec = max(0, int(poll_timeout_sec))
+
+        raw_offset = self.core.store.get("bot_api_update_offset")
+        self._next_offset: int | None = (
+            int(raw_offset) if (isinstance(raw_offset, str) and raw_offset.strip().isdigit()) else None
+        )
+        self._chat_queues: dict[int, asyncio.Queue[tuple[str, dict[str, Any]]]] = {}
+        self._chat_workers: dict[int, asyncio.Task[None]] = {}
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    def _spawn_bg(self, coro: Any, *, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _enqueue_chat_item(self, chat_id: int, kind: str, payload: dict[str, Any]) -> None:
+        cid = int(chat_id)
+        queue = self._chat_queues.get(cid)
+        if queue is None:
+            queue = asyncio.Queue()
+            self._chat_queues[cid] = queue
+        queue.put_nowait((kind, payload))
+        worker = self._chat_workers.get(cid)
+        if worker is None or worker.done():
+            t = asyncio.create_task(self._run_chat_lane(cid, queue), name=f"botapi-lane-{cid}")
+            self._chat_workers[cid] = t
+
+    async def _run_chat_lane(
+        self,
+        chat_id: int,
+        queue: asyncio.Queue[tuple[str, dict[str, Any]]],
+    ) -> None:
+        try:
+            while not queue.empty():
+                kind, payload = await queue.get()
+                try:
+                    if kind == "message":
+                        await self._handle_message_dict(payload)
+                    elif kind == "edited_message":
+                        await self._handle_edited_message_dict(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("Unhandled error in BotApiPoller chat lane %s (%s)", chat_id, kind)
+                finally:
+                    queue.task_done()
+        finally:
+            if self._chat_workers.get(chat_id) is asyncio.current_task():
+                self._chat_workers.pop(chat_id, None)
+            if queue.empty() and self._chat_queues.get(chat_id) is queue:
+                self._chat_queues.pop(chat_id, None)
+            elif not queue.empty() and chat_id not in self._chat_workers:
+                t = asyncio.create_task(self._run_chat_lane(chat_id, queue), name=f"botapi-lane-{chat_id}")
+                self._chat_workers[chat_id] = t
+
+    async def process_updates(self, updates: Sequence[dict[str, Any]]) -> int:
+        """Claim a batch of Bot API updates, persist at-most-once offset immediately, and dispatch concurrently."""
+        dispatched = 0
+        ordered = sorted(
+            (u for u in updates if isinstance(u, dict) and isinstance(u.get("update_id"), int)),
+            key=lambda u: int(u["update_id"]),
+        )
+        for upd in ordered:
+            uid = int(upd["update_id"])
+            if self._next_offset is not None and uid < self._next_offset:
+                continue
+            self._next_offset = uid + 1
+            self.core.store.set("bot_api_update_offset", str(self._next_offset))
+            dispatched += 1
+
+            if isinstance(upd.get("callback_query"), dict):
+                self._spawn_bg(
+                    self._handle_callback_query(upd["callback_query"]),
+                    name=f"botapi-cb-{uid}",
+                )
+            elif isinstance(upd.get("message_reaction"), dict):
+                self._spawn_bg(
+                    self._handle_message_reaction(upd["message_reaction"]),
+                    name=f"botapi-react-{uid}",
+                )
+            elif isinstance(upd.get("message"), dict):
+                msg_d = upd["message"]
+                cid = int((msg_d.get("chat") or {}).get("id") or 0)
+                self._enqueue_chat_item(cid, "message", msg_d)
+            elif isinstance(upd.get("edited_message"), dict):
+                edit_d = upd["edited_message"]
+                cid = int((edit_d.get("chat") or {}).get("id") or 0)
+                self._enqueue_chat_item(cid, "edited_message", edit_d)
+        return dispatched
+
+    async def drain(self) -> None:
+        """Wait for all currently queued per-chat lanes and concurrent callback/reaction tasks to finish."""
+        while self._chat_workers or self._bg_tasks:
+            active = list(self._chat_workers.values()) + list(self._bg_tasks)
+            if not active:
+                break
+            await asyncio.gather(*active, return_exceptions=True)
+
+    async def run_forever(self, stop_event: asyncio.Event) -> None:
+        fail_streak = 0
+        try:
+            while not stop_event.is_set():
+                try:
+                    updates = await self.bot.get_updates(
+                        offset=self._next_offset,
+                        timeout=self.poll_timeout_sec,
+                    )
+                    fail_streak = 0
+                    if updates:
+                        await self.process_updates(updates)
+                except asyncio.CancelledError:
+                    raise
+                except BotApiFloodWaitError as exc:
+                    wait_s = float(exc.seconds) + 1.0
+                    log.warning("Bot API getUpdates rate-limited (429); sleeping %.1fs", wait_s)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
+                except BotApiError as exc:
+                    fail_streak += 1
+                    if exc.status_code == 409:
+                        wait_s = min(15.0, 2.0 * (1.5 ** min(fail_streak - 1, 5)))
+                        log.warning(
+                            "Bot API getUpdates 409 Conflict (another poller or rolling restart active); retrying in %.1fs",
+                            wait_s,
+                        )
+                    else:
+                        wait_s = min(15.0, 1.0 * (2.0 ** min(fail_streak - 1, 4)))
+                        log.warning("Bot API getUpdates error (%s); retrying in %.1fs", exc, wait_s)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
+                except Exception as exc:
+                    fail_streak += 1
+                    wait_s = min(15.0, 1.0 * (2.0 ** min(fail_streak - 1, 4)))
+                    log.warning("Bot API getUpdates transport error (%s); retrying in %.1fs", exc, wait_s)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
+        finally:
+            await self.drain()
+
+    async def _handle_message_dict(self, raw_msg: dict[str, Any]) -> None:
+        from .utils.tg_helpers import extract_topic_and_reply
+
+        chat_d = raw_msg.get("chat") if isinstance(raw_msg.get("chat"), dict) else {}
+        cid = int(chat_d.get("id") or 0)
+        if not cid:
+            return
+
+        # 1. Service messages: group migrations & manual group/topic title edits
+        if raw_msg.get("migrate_to_chat_id"):
+            self.core.handle_chat_migration(cid, int(raw_msg["migrate_to_chat_id"]))
+            return
+        if raw_msg.get("migrate_from_chat_id"):
+            self.core.handle_chat_migration(int(raw_msg["migrate_from_chat_id"]), cid)
+            return
+        if isinstance(raw_msg.get("new_chat_title"), str) and raw_msg["new_chat_title"].strip():
+            self.core.note_telegram_title_edited(cid, raw_msg["new_chat_title"].strip(), topic_id=0)
+            return
+        if isinstance(raw_msg.get("forum_topic_edited"), dict):
+            edited_name = str(raw_msg["forum_topic_edited"].get("name") or "").strip()
+            tid = int(raw_msg.get("message_thread_id") or raw_msg.get("message_id") or 0)
+            if edited_name and tid > 0:
+                self.core.note_telegram_title_edited(cid, edited_name, topic_id=tid)
+            return
+        if any(k in raw_msg for k in _IGNORED_BOT_SERVICE_KEYS):
+            return
+
+        msg = self.bot.remember_message(BotApiMessage.from_dict(raw_msg))
+        event = BotApiMessageEvent(self.bot, msg)
+        raw_text = (msg.raw_text or "").strip()
+
+        # 2. Private friend-accept remark text reply
+        if event.is_private and raw_text and not raw_text.startswith("/"):
+            if await self.core.handle_private_friend_remark_input(
+                sender_id=msg.sender_id,
+                chat_id=msg.chat_id,
+                text=raw_text,
+            ):
+                return
+
+        # 3. Non-forwarded slash commands
+        if msg.fwd_from is None and raw_text.startswith("/") and not raw_text.startswith("//"):
+            topic_id, reply_msg_id = extract_topic_and_reply(msg)
+            cmd_token = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            if not event.is_private and cmd_token in ("/recall", "/revoke"):
+                owner = self.core.store.owner
+                if owner is not None and msg.sender_id is not None and int(msg.sender_id) == int(owner):
+                    await self.core.handle_recall_command(
+                        tg_chat=msg.chat_id,
+                        cmd_msg_id=msg.id,
+                        tg_topic=topic_id,
+                        reply_to_msg_id=reply_msg_id,
+                        side="bot",
+                    )
+                return
+
+            reply_media_bytes: bytes | None = None
+            reply_media_mime = ""
+            if cmd_token == "/addsticker" and reply_msg_id:
+                cached = self.core._recent_stickers.get((msg.chat_id, int(reply_msg_id)))
+                if cached is None:
+                    replied = await event.get_reply_message()
+                    if replied is not None and replied._file_id:
+                        with contextlib.suppress(Exception):
+                            reply_media_bytes = bytes(await self.bot.download_media(replied, file=bytes))
+                            reply_media_mime = str(getattr(replied.file, "mime_type", "") or "")
+
+            await self.core.commands.handle_command(
+                text=raw_text,
+                chat_id=msg.chat_id,
+                sender_id=int(msg.sender_id or 0),
+                topic_id=topic_id,
+                is_private=event.is_private,
+                is_forum=msg.chat.forum,
+                cmd_msg_id=msg.id,
+                reply_to_msg_id=reply_msg_id,
+                reply_media_bytes=reply_media_bytes,
+                reply_media_mime=reply_media_mime,
+            )
+            return
+
+        # 4. Outgoing group / supergroup / forum topic message -> WeChat
+        if not event.is_private:
+            try:
+                await self.core.handle_telethon_outgoing_event(event, via_bot=True)
+            except BotApiFileTooBigError:
+                fname = escape_html(str(getattr(msg.file, "name", "") or "文件"))
+                await self.bot.send_message(
+                    msg.chat_id,
+                    f"⚠️ 无法下载 <code>{fname}</code>：该文件超过 Telegram 官方 Bot API 的 <b>20 MB</b> 下载上限，未能发往微信。\n"
+                    "• 请拆分为较小文件，或在 <code>config.toml</code> 配置自建 Local Bot API（<code>[telegram].bot_api_base_url</code>）。",
+                    reply_to=msg.id,
+                    parse_mode="html",
+                )
+
+    async def _handle_edited_message_dict(self, raw_msg: dict[str, Any]) -> None:
+        msg = self.bot.remember_message(BotApiMessage.from_dict(raw_msg))
+        event = BotApiMessageEvent(self.bot, msg)
+        if event.is_private:
+            return
+        await self.core.handle_telethon_edit_event(event, via_bot=True)
+
+    async def _handle_callback_query(self, cb: dict[str, Any]) -> None:
+        from .client import format_wechatd_unreachable_notice, is_wechatd_unreachable_error
+        from .commands import UI_CALLBACK_PREFIX
+        from .core import (
+            ALBUM_RETRY_CALLBACK_PREFIX,
+            FRIEND_REQ_CALLBACK_PREFIX,
+            MEDIA_FETCH_CALLBACK_PREFIX,
+            PAY_CALLBACK_PREFIX,
+            VOICE_STT_CALLBACK_PREFIX,
+        )
+        from .login import NUMPAD_PREFIX, WX_AUTH_CALLBACK_PREFIX
+
+        cb_id = str(cb.get("id") or "")
+        data = str(cb.get("data") or "")
+        from_d = cb.get("from") if isinstance(cb.get("from"), dict) else {}
+        sender_id = int(from_d["id"]) if from_d.get("id") is not None else None
+        msg_d = cb.get("message") if isinstance(cb.get("message"), dict) else {}
+        if msg_d:
+            self.bot.remember_message(BotApiMessage.from_dict(msg_d))
+        msg_id = int(msg_d.get("message_id") or 0)
+        chat_d = msg_d.get("chat") if isinstance(msg_d.get("chat"), dict) else {}
+        chat_id = int(chat_d.get("id") or 0)
+
+        toast = ""
+        alert = False
+        acked = False
+
+        async def _ack_early(msg: str = "", show_alert: bool = False) -> None:
+            nonlocal acked
+            if not acked:
+                acked = True
+                await self.bot.answer_callback_query(cb_id, msg, show_alert=show_alert)
+
+        def _fmt_err(label: str, prefix: str, exc: Exception) -> tuple[str, bool]:
+            if is_wechatd_unreachable_error(exc):
+                log.warning("%s (wechatd unavailable: %s)", label, exc)
+                return format_wechatd_unreachable_notice(exc, short=True), True
+            log.exception("%s", label)
+            return f"⚠️ {prefix}：{str(exc)[:40]}", True
+
+        try:
+            if data.startswith(NUMPAD_PREFIX):
+                toast = "ℹ️ 当前为纯 HTTP Bot API 模式，如需登录 TG 个人号请先配置 TG_API_ID 与 TG_API_HASH"
+                alert = True
+            elif data.startswith(PAY_CALLBACK_PREFIX):
+                res = await self.core.handle_pay_callback(data, sender_id=sender_id, chat_id=chat_id, msg_id=msg_id)
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+            elif data.startswith(UI_CALLBACK_PREFIX):
+                res = await self.core.commands.handle_ui_callback(
+                    data,
+                    sender_id=sender_id,
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    ack_fn=_ack_early,
+                )
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+            elif data.startswith(WX_AUTH_CALLBACK_PREFIX):
+                res = await self.core.wx_login.handle_callback(data, sender_id=sender_id, chat_id=chat_id, msg_id=msg_id)
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+            elif data.startswith(ALBUM_RETRY_CALLBACK_PREFIX):
+                res = await self.core.handle_album_retry_callback(data, sender_id=sender_id, chat_id=chat_id, msg_id=msg_id)
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+            elif data.startswith(VOICE_STT_CALLBACK_PREFIX):
+                res = await self.core.handle_voice_stt_callback(data, sender_id=sender_id, chat_id=chat_id, msg_id=msg_id)
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+            elif data.startswith(MEDIA_FETCH_CALLBACK_PREFIX):
+                res = await self.core.handle_media_fetch_callback(data, sender_id=sender_id, chat_id=chat_id, msg_id=msg_id)
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+            elif data.startswith(FRIEND_REQ_CALLBACK_PREFIX):
+                res = await self.core.handle_friend_request_callback(data, sender_id=sender_id, chat_id=chat_id, msg_id=msg_id)
+                toast, alert = str(res.get("toast") or ""), bool(res.get("alert"))
+        except Exception as exc:
+            toast, alert = _fmt_err("Bot API callback handler failed", "操作失败", exc)
+        finally:
+            if not acked:
+                await self.bot.answer_callback_query(cb_id, toast, show_alert=alert)
+
+    async def _handle_message_reaction(self, upd: dict[str, Any]) -> None:
+        chat_d = upd.get("chat") if isinstance(upd.get("chat"), dict) else {}
+        chat_id = int(chat_d.get("id") or 0)
+        msg_id = int(upd.get("message_id") or 0)
+        if not chat_id or msg_id <= 0:
+            return
+        user_d = upd.get("user") if isinstance(upd.get("user"), dict) else {}
+        actor_id = int(user_d["id"]) if user_d.get("id") is not None else None
+
+        old_emojis = {
+            str(r.get("emoji") or "")
+            for r in (upd.get("old_reaction") or ())
+            if isinstance(r, dict) and r.get("type") == "emoji"
+        }
+        for r_item in upd.get("new_reaction") or ():
+            if not isinstance(r_item, dict) or r_item.get("type") != "emoji":
+                continue
+            emo = str(r_item.get("emoji") or "")
+            if emo == "👋" and emo not in old_emojis:
+                await self.core.handle_tg_reaction(
+                    tg_chat=chat_id,
+                    tg_msg_id=msg_id,
+                    emoji=emo,
+                    sender_id=actor_id,
+                )
+                return
+
