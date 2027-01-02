@@ -2,7 +2,7 @@
 
 # wechat-linux-tg
 
-**官方原版 Linux 微信 4.x ↔ Telegram MTProto 独立双向桥接服务**
+**官方原版 Linux 微信 4.x ↔ Telegram（纯 Bot API 免 `API_ID` / MTProto 双模）独立双向桥接服务**
 
 零进程注入 · `2 GiB+` VPS 轻量常驻 · `amd64 / arm64` 双架构 · 防发错群双重闭环
 
@@ -32,8 +32,8 @@
 ### 前置准备
 
 - **服务器**：`x86_64`（`linux/amd64`）或 `aarch64`（`linux/arm64`）Linux VPS，建议内存 `≥ 2 GiB`，已安装 Docker 与 Docker Compose v2。
-- **Telegram API**：前往 [my.telegram.org/apps](https://my.telegram.org/apps) 获取 `TG_API_ID` 与 `TG_API_HASH`。
-- **Telegram Bot**：私聊 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 获取 `TG_BOT_TOKEN`。
+- **Telegram Bot（必填）**：私聊 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 获取 `TG_BOT_TOKEN`（**仅填此项即可直接启动纯 HTTP Bot API 话题模式，免申请 `API_ID`**）。
+- **Telegram API（可选进阶）**：前往 [my.telegram.org/apps](https://my.telegram.org/apps) 获取 `TG_API_ID` 与 `TG_API_HASH`，启用个人号 MTProto 增强（解锁自动新建独立群组、手机端自发消息右对齐、删消息联动撤回；后续随时补填也可无损平滑升级）。
 
 > [!IMPORTANT]
 > 创建 Bot 后，务必在 `@BotFather` 中发送 `/setprivacy` → 选择你的 Bot → **`Disable`**（关闭群组隐私模式），否则机器人在群聊中无法接收普通消息。
@@ -46,12 +46,13 @@ cd wechat-linux-tg
 chmod +x setup.sh && ./setup.sh
 ```
 
-编辑生成的 `.env`（权限已自动设为 `0600`），填入三项必填凭据：
+编辑生成的 `.env`（权限已自动设为 `0600`），至少填入 `TG_BOT_TOKEN`（`TG_API_ID` 与 `TG_API_HASH` 可留空走纯 Bot API 模式，或一并填入启用 MTProto 双客户端）：
 
 ```dotenv
-TG_API_ID=12345678
-TG_API_HASH=0123456789abcdef0123456789abcdef
 TG_BOT_TOKEN=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij
+# 可选：留空 = 纯 HTTP Bot API 模式（默认 topics）；填入 = 启用 Telethon 个人号增强
+TG_API_ID=
+TG_API_HASH=
 ```
 
 ### 2. 启动容器
@@ -78,7 +79,7 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build
    ```bash
    docker compose logs tg-bridge | grep "PAIRING CODE"
    ```
-2. **登录 Telegram 个人号**：私聊 Bot 发送 `/login tg`（内联数字键盘输入，聊天不留明文），或发送 `/login tg qr` 用手机 TG 扫码授权。
+2. **（仅配置了 `TG_API_ID` 时）登录 Telegram 个人号**：私聊 Bot 发送 `/login tg`（内联数字键盘输入，聊天不留明文），或发送 `/login tg qr` 用手机 TG 扫码授权；纯 Bot API 模式下跳过此步。
 3. **扫码登录微信**：私聊 Bot 发送 `/login`，用手机微信扫描返回的二维码（已登录过会自动点击「进入微信」重登）。完成后发 `/status` 即可查看就绪状态。
 
 <details>
@@ -90,7 +91,7 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
 ```
 
-随后在本机浏览器访问 `http://127.0.0.1:6080/vnc.html`。
+随后在机器人私聊中发送 `/vnc` 获取带一次性鉴权 `token` 的本地浏览器访问链接（`http://127.0.0.1:6080/?token=...`）。
 
 </details>
 
@@ -130,14 +131,14 @@ ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
 
 | 模式 | 组织方式 | 核心特点 | 推荐人群 |
 | :--- | :--- | :--- | :--- |
-| **`groups`**（默认） | 每个活跃好友/微信群对应一个独立 **TG 普通群** | 不占 500 超级群配额上限；独立同步微信头像；手动升级超级群自动无损迁移 | 喜欢原生 IM 独立会话列表、自由置顶与归档的大多数用户 |
-| **`topics`** | 所有会话收纳于同一个开启 **Topics（话题）** 的超级群 | TG 主列表仅占一个入口；按私聊/群聊/公众号着不同图标色；删话题来信自动重建 | 微信会话极多、希望统一收纳在单工作台的用户 |
-| **`/oaforum`**（推荐叠加） | 所有 `gh_*` 公众号推送集中路由至独立话题超级群 | 与 `groups` / `topics` 均可并存，彻底防止几十个公众号推送瞬间批量建群 | **所有用户均强烈建议启用** |
+| **`groups`**（配置 `API_ID` 时默认） | 每个活跃好友/微信群对应一个独立 **TG 普通群** | 不占 500 超级群配额上限；独立同步微信头像；手动升级超级群自动无损迁移 | 喜欢原生 IM 独立会话列表、已配置 `TG_API_ID` 的用户 |
+| **`topics`（`Main + Archive` 双群分流，纯 Bot 默认）** | 支持 **Main 主话题群**（开通知）+ **Archive 归档话题群**（静音兜底） | 免个人号自动建群；配合 `/linkmany` 多选批量挑人入主群，其余会话静默归档；删话题自动保级重建 | 纯 Bot 免 `API_ID` 用户，或微信群极多、追求零噪音收件箱的用户 |
+| **`/oaforum`**（推荐叠加） | 所有 `gh_*` 公众号推送集中路由至独立话题超级群 | 与 `groups` / `topics` 均可并存（显式选入 `Main` 的重要服务号仍留在主群） | **所有用户均强烈建议启用** |
 
 > [!TIP]
-> - **开启公众号聚合**：新建一个开启 **Topics（话题）** 的 TG 超级群 → 拉入 Bot 并赋予管理员权限（勾选 `Manage Topics`）→ 在群内发送 `/oaforum`。
-> - **切换为单群全话题模式**：在目标话题超级群内发送 `/forum` 设为总群 → 发送 `/mode topics`。
-> - **topics 模式下按需拆出独立群**：对高频好友或重要微信群，可在对应话题内直接发送 `/togroup`（或私聊 Bot 发 `/togroup 关键词`）自动创建独立群组、同步头像并关闭原话题保留历史；也可以手动建群拉入 Bot 后发 `/link`。随时可在该独立群发 `/totopic` 迁回话题。
+> - **推荐 `Main + Archive` 双论坛零噪音工作流**：新建两个开启 **Topics（话题）** 的 TG 超级群，均拉入 Bot 设为管理员（勾选 `Manage Topics`）→ 在主群发 `/mainforum`（保持通知开启），在归档群发 `/forum`（整个群设为静音）→ 发送 `/linkmany` 多选勾选核心亲友和工作群一键迁入主群！日常随时用 `/tomain` 与 `/toarchive` 单键升降级。
+> - **开启公众号聚合**：另建一个开启 **Topics** 的超级群 → 拉入 Bot 赋予 `Manage Topics` 管理员权限 → 在群内发送 `/oaforum`。
+> - **topics 模式下按需拆出独立群**：已登录 TG 个人号时可在话题内发 `/togroup` 自动新建独立群；纯 Bot 模式下也可手动建群拉入 Bot 设为管理员后发 `/link` 绑定，随时发 `/totopic` 迁回话题。
 
 ---
 
@@ -181,7 +182,9 @@ Bot 会自动按「私聊」与「群聊/话题」注册快捷 `/` 菜单，仅�
 | `/avatar` | — | 重新拉取微信头像并同步为当前独立群头像 |
 | `/sync` | — | 批量同步所有已绑定会话的最新标题与头像 |
 | `/link [关键词\|wxid]` | — | 在当前群/话题内弹出候选列表交互式绑定，或指定 `wxid` 绑定（`topics` 模式下在独立群内绑定会自动同步头像并关闭旧话题） |
+| `/linkmany [关键词]` | — | 弹出多选分页勾选面板（支持好友/群聊/已在归档/公众号筛选与拼音检索），批量创建或迁移会话至 `Main` 主话题群 |
 | `/unlink` | — | 解除当前群或子话题与微信会话的绑定 |
+| `/tomain` / `/toarchive` | — | 在 `topics` 模式下将当前或指定会话一键升入 `Main` 主话题群，或归档回默认 `Archive`（公众号回 `oaforum`），自动关闭旧话题保留历史 |
 | `/togroup [关键词\|wxid]` | — | `topics` 模式下按需将当前话题或指定会话自动拆出为独立群组（同步标题与头像，关闭旧话题保留历史） |
 | `/totopic [关键词\|wxid]` | — | `topics` 模式下将独立群绑定的会话迁回默认话题群（公众号自动回 `oaforum`） |
 
@@ -190,13 +193,15 @@ Bot 会自动按「私聊」与「群聊/话题」注册快捷 `/` 菜单，仅�
 | 命令 | 别名 | 说明 |
 | :--- | :--- | :--- |
 | `/login` | `/wxlogin` | 微信扫码登录或已登录设备一键重登（首次配对发送 `/login <配对码>`） |
-| `/login tg [qr]` | — | 授权 TG 个人号：默认启动零明文数字键盘；加 `qr` 生成二维码供手机 TG 扫码 |
-| `/mode [groups\|topics]` | — | 查看或切换 `groups`（独立普通群）与 `topics`（单群多话题）模式 |
-| `/forum` | — | 在话题超级群内执行，将其绑定为 `topics` 模式默认总群 |
+| `/login tg [qr]` | — | 授权 TG 个人号（需配置 `TG_API_ID`）：默认启动零明文数字键盘；加 `qr` 扫码 |
+| `/mode [groups\|topics]` | — | 查看或切换 `groups`（独立普通群）与 `topics`（超级群多话题）模式 |
+| `/mainforum [off]` | — | 在话题超级群内执行，将其绑定为开启通知的 `Main` 主话题群（传 `off` 关闭分流） |
+| `/forum` | — | 在话题超级群内执行，将其绑定为 `topics` 模式默认 / `Archive` 归档总群 |
 | `/oaforum [off]` | — | 在话题超级群内执行，设为 `gh_*` 公众号聚合群（传 `off` 取消） |
-| `/status` | — | 查看微信进程 PID、登录态、数据库解密、虚拟麦克风与绑定统计 |
+| `/revoke_web [all]` | — | 一键轮换签名盐作废已泄露的朋友圈/通讯录 Mini App 链接（加 `all` 含历史记录页） |
+| `/status` | — | 查看微信进程 PID、登录态、数据库解密、虚拟麦克风与双论坛绑定统计 |
 | `/screen` | — | 实时截取虚拟桌面完整 PNG 发回 Telegram 秒级排障 |
-| `/vnc` | — | 查看本地 SSH 隧道访问 `noVNC` 应急桌面的命令 |
+| `/vnc` | — | 在机器人私聊获取带一次性鉴权 `token` 的本地 SSH 隧道 `noVNC` 访问链接 |
 | `/help` | — | 查看完整命令帮助 |
 
 ---
@@ -211,8 +216,8 @@ Bot 会自动按「私聊」与「群聊/话题」注册快捷 `/` 菜单，仅�
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `TG_API_ID` / `TG_API_HASH` | *必填* | Telegram MTProto 应用凭据（从 [my.telegram.org](https://my.telegram.org/apps) 获取） |
-| `TG_BOT_TOKEN` | *必填* | Telegram Bot Token（从 `@BotFather` 获取） |
+| `TG_BOT_TOKEN` | *必填* | Telegram Bot Token（从 `@BotFather` 获取；仅填此项即可运行纯 HTTP Bot API 模式） |
+| `TG_API_ID` / `TG_API_HASH` | *空（纯 Bot 模式）* | 可选：Telegram MTProto 凭据（从 [my.telegram.org](https://my.telegram.org/apps) 获取，填入后启用个人号增强） |
 | `TG_PROXY` | *空（直连）* | `tg-bridge` 连 TG 代理，支持 `socks5://user:pass@host:port` 或 `http://host:port` |
 | `WECHAT_PROXY` | *空（直连）* | `wechat-box` 网卡层透明 SOCKS5 代理（`hev-socks5-tunnel` 接管，零进程注入） |
 | `CF_ACCOUNT_ID` / `CF_API_TOKEN` | *空（关闭）* | 填入后启用 Cloudflare Workers AI（`whisper-large-v3-turbo`）微信语音转文字 |
@@ -227,7 +232,9 @@ Bot 会自动按「私聊」与「群聊/话题」注册快捷 `/` 菜单，仅�
 
 | 键名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `bridge.mode` | `"groups"` | 默认路由模式：`"groups"`（独立普通群）或 `"topics"`（单超级群多话题） |
+| `bridge.mode` | `"auto"` | 默认路由模式：`"auto"`（配了 `API_ID` 时为 `"groups"`，纯 Bot 下为 `"topics"`）、`"groups"` 或 `"topics"` |
+| `bridge.main_forum_chat` / `forum_chat` / `oa_forum_chat` | *未预设* | 可选：静态预置 `Main` 主话题群、`Archive` 归档群、`OA` 公众号群的负数超级群 ID（亦可用群内命令绑定） |
+| `telegram.transport` / `bot_api_base_url` / `bot_api_max_upload_mb` | `"auto"` / 官方 API / `50` | 可选：强制指定传输层（`"auto"\|"bot_api"\|"mtproto"`）或接入自建 `telegram-bot-api` 解锁 `2000 MB` 大文件 |
 | `bridge.title_direct` / `title_group` | `"{name}"` / `"👥 {name}"` | 私聊与群聊对应的 Telegram 群名/话题名模板 |
 | `bridge.skip_threads` | `["weixin"]` | 忽略不桥接的系统会话 ID 列表 |
 | `bridge.render_image_cards` | `true` | 使用 Pillow 渲染 800px 微信风高清分享、合并转发、名片与红包转账卡片 |

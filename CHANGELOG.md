@@ -3,6 +3,22 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2027-01-02
+
+### Added
+- **Pure HTTP Bot-Only Mode without `TG_API_ID` / `TG_API_HASH`**: Allow deploying `tg-bridge` with **only `TG_BOT_TOKEN`** over pure HTTP Telegram Bot API (`httpx`, zero `TelegramClient` instances and zero `.session` files). Includes `HttpBotClient` (four-way Forum Topic `reply_to` disambiguation into `message_thread_id` + `reply_parameters`, Telethon 1.46+ inline & persistent Mini App `web_app` keyboard serialization, `sendMediaGroup` albums with partial oversize sibling preservation, smart `editMessageText` / `editMessageCaption` / `editMessageMedia` auto-fallback, and Local Bot API `bot_api_base_url` / `bot_api_max_upload_mb` support) and `BotApiPoller` (per-chat FIFO lanes + concurrent callbacks/reactions + at-most-once `kv` offset persistence). Default `bridge.mode = "auto"` selects `topics` in Bot-only mode and persists across progressive upgrades to MTProto when `TG_API_ID` / `TG_API_HASH` are added later.
+- **`Main + Archive` Dual-Forum Supergroup Routing & `/linkmany` Batch Picker**: Added `main_forum_chat` (`/mainforum [off]`), `/tomain`, `/toarchive`, and `/linkmany` interactive multi-select paginated contact/group picker (5 filter tabs, pinyin search, `<= 24`-byte callback protocol, early `CallbackQuery` ack, and `FloodWait`-resilient checkpoint retry) plus `config.toml`-only `[bridge]` static slot pre-seeding (`main_forum_chat`, `forum_chat`, `oa_forum_chat`).
+- **WebView Credential Revocation (`/revoke_web [all]`)**: Added one-command HMAC signature salt rotation to immediately invalidate leaked Moments, Contacts, Profile Mini App links and temporary WebView session cookies (`all` also rotates historical `/history/*` links) while refreshing the private reply keyboard.
+
+### Security
+- **noVNC WebSocket Token & Origin Authentication**: Require constant-time `?token=` verification (printed via `/vnc` in private chat) and loopback `Origin` checks on the built-in aiohttp noVNC WebSocket proxy.
+- **Dial-Layer Public IP Pinning (DNS Rebinding SSRF Protection)**: Enforce connect-time resolved-IP validation across shared public HTTP clients and link/cover fetchers, and harden `wechatd` `/v1/media/{uid}/fetch` `thread_id` ownership verification.
+- **Strict Fail-Closed Callback Ownership & Container Privilege Drop**: Enforce strict `is_strict_owner` gating across all inline button callbacks (`wxpay:`, `wxmb:`, `wxstt:`, `wxmf:`, `wxfr:`, `wxui:`) and `/addsticker` media downloads; drop `tg-bridge` container privileges to non-root `10001:10001` via `setpriv` with `2770`/`0660` UDS isolation and read-only `config.toml` staging fallback.
+
+### Fixed
+- **Container Hygiene & Linux Runtime Stability**: Isolate `PulseAudio` runtime `HOME` to `/var/lib/wechat`, persist a stable 32-hex `/etc/machine-id` across container rebuilds, gate idle VoIP AT-SPI polling on active calls, and preserve untitled WeChat dialog slots during renderer reaping.
+- **Outbound UI Reliability & Quote Backfill**: Decouple `UIQueue` wait vs. execution timeouts, scrub X11 clipboard immediately after paste, verify caption input focus before typing media captions, eliminate duplicate `@mention` paste and support `@所有人` / `@all`, enforce `>= 3` humanized pointer motion frames, backfill delayed outbound `svr_id`, and summarize non-XML sticker quotes cleanly.
+
 ## [1.1.5] - 2027-01-01
 
 ### Fixed

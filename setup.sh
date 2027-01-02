@@ -91,7 +91,7 @@ init_config_files() {
   if [[ ! -f .env ]]; then
     cp .env.example .env
     chmod 600 .env
-    log_info "已从 .env.example 生成 .env（权限 600），请编辑填入 TG_API_ID / TG_API_HASH / TG_BOT_TOKEN。"
+    log_info "已从 .env.example 生成 .env（权限 600），请编辑填入 TG_BOT_TOKEN（可选填入 TG_API_ID / TG_API_HASH）。"
   else
     log_info "检测到已有 .env，跳过覆盖。"
   fi
@@ -229,14 +229,13 @@ main() {
 
 ================================================================================
 下一步操作指引:
-  1. 编辑 .env，填写 TG_API_ID、TG_API_HASH、TG_BOT_TOKEN（可选 WECHAT_PROXY）。
+  1. 编辑 .env，填写必填项 TG_BOT_TOKEN（留空 TG_API_ID / TG_API_HASH 自动走纯 Bot API 话题模式，一并填入则启用个人号增强；可选 WECHAT_PROXY）。
   2. 拉取 GitHub Actions 预构建镜像并启动双容器（免本地编译，推荐 2GB VPS 使用）:
        docker compose pull && docker compose up -d
      （如需在本地从源码构建镜像：docker compose -f compose.yaml -f compose.build.yaml up -d --build）
-  3. 通过 Telegram 私聊 Bot 发送 /login 扫码或一键重登微信。
-  4. 如需应急查看容器桌面，请在本地通过 SSH 隧道映射 127.0.0.1:6080:
+  3. 通过 Telegram 私聊 Bot 发送 /login <配对码> 完成绑定，再发 /login 扫码登录微信。
+  4. 如需应急查看容器桌面，请在本地通过 SSH 隧道映射 127.0.0.1:6080 并私聊机器人发送 /vnc 获取一次性鉴权链接:
        ssh -L 6080:127.0.0.1:6080 <user>@<vps-ip>
-     随后浏览器打开 http://127.0.0.1:6080/vnc.html
   5. Phase 0 进程纯净度与 AT-SPI2 自检:
        docker compose exec wechat-box python /app/scripts/inspect_atspi.py --check-purity --dump-atspi
 ================================================================================
