@@ -2149,12 +2149,34 @@ def read_selected_session_title(root: AtspiNode) -> str | None:
     return selected_titles[0] if len(selected_titles) == 1 else None
 
 
+def _has_open_mention_popup(root: AtspiNode | None) -> bool:
+    if root is None:
+        return False
+    for node in root.iter_descendants():
+        if not node.is_visible:
+            continue
+        name_l = node.name.lower()
+        if node.role in {"popup menu", "menu"}:
+            return True
+        if node.role in {"list", "panel", "table"} and any(
+            k in name_l for k in ("@", "mention", "提醒", "at_popup", "at-popup", "选择")
+        ):
+            return True
+    return False
+
+
+_MENTION_ALL_POPUP_LABELS: frozenset[str] = frozenset(
+    {"所有人", "全体成员", "all", "@所有人", "@all", "所有人 (all)", "all members"}
+)
+
+
 def find_mention_popup_candidates(root: AtspiNode, display_name: str) -> AtspiNode | None:
     """Locate matching member item in the group '@' mention selection popup."""
     target = display_name.strip()
     if not target:
         return None
     target_l = target.lower()
+    is_all_target = target in {"所有人", "全体成员"} or target_l == "all"
 
     popup_items: list[AtspiNode] = []
     fallback_items: list[AtspiNode] = []
@@ -2175,16 +2197,33 @@ def find_mention_popup_candidates(root: AtspiNode, display_name: str) -> AtspiNo
             if node.display_text:
                 fallback_items.append(node)
 
+    if is_all_target:
+        for pool in (popup_items, fallback_items):
+            for item in pool:
+                dt = item.display_text.strip()
+                first_l = dt.splitlines()[0].strip().lower() if dt else ""
+                if dt.lower() in _MENTION_ALL_POPUP_LABELS or first_l in _MENTION_ALL_POPUP_LABELS:
+                    return item
+        return None
+
     for pool in (popup_items, fallback_items):
         for item in pool:
-            if item.display_text == target:
+            if item.display_text.strip() == target:
                 return item
         for item in pool:
-            if item.display_text.lower() == target_l:
+            first_line = item.display_text.splitlines()[0].strip()
+            if first_line == target:
                 return item
         for item in pool:
-            if target_l in item.display_text.lower():
+            if item.display_text.strip().lower() == target_l:
                 return item
+        for item in pool:
+            first_line_l = item.display_text.splitlines()[0].strip().lower()
+            if first_line_l == target_l:
+                return item
+        sub_hits = [item for item in pool if target_l in item.display_text.lower()]
+        if sub_hits:
+            return min(sub_hits, key=lambda n: len(n.display_text.strip()))
 
     return None
 

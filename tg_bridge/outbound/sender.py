@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -129,34 +130,70 @@ class OutboundSenderMixin:
                 return
 
     async def _extract_group_mentions(self, thread_id: str, text: str) -> list[dict[str, str]]:
-        if not thread_id.endswith("@chatroom") or "@" not in text:
-            return []
-        members = await self.get_group_members(thread_id)
-        if not members:
+        if not thread_id.endswith(("@chatroom", "@im.chatroom")) or "@" not in text:
             return []
 
-        mentions: list[dict[str, str]] = []
-        seen: set[str] = set()
-        candidates = sorted(
-            members,
-            key=lambda m: max(len(str(m.get("display_name") or "")), len(str(m.get("nickname") or ""))),
-            reverse=True,
-        )
-        for m in candidates:
-            wxid = str(m.get("wxid") or "").strip()
-            if not wxid or wxid in seen:
-                continue
-            disp = str(m.get("display_name") or m.get("nickname") or "").strip()
-            nick = str(m.get("nickname") or "").strip()
-            matched_name = ""
-            if disp and f"@{disp}" in text:
-                matched_name = disp
-            elif nick and f"@{nick}" in text:
-                matched_name = nick
-            if matched_name:
-                seen.add(wxid)
-                mentions.append({"wxid": wxid, "display_name": disp or matched_name})
-        return mentions
+        found: list[tuple[int, dict[str, str]]] = []
+        occupied: list[tuple[int, int]] = []
+        seen_wxids: set[str] = set()
+
+        all_re = re.compile(r"(?<![A-Za-z0-9._%+-])@(所有人|全体成员|[Aa][Ll][Ll](?![A-Za-z0-9_.-]))")
+        m_all = all_re.search(text)
+        if m_all is not None:
+            raw_tok = m_all.group(1)
+            occupied.append((m_all.start(), m_all.end()))
+            seen_wxids.add("notify@all")
+            all_entry: dict[str, str] = {"wxid": "notify@all", "display_name": "所有人"}
+            if raw_tok != "所有人":
+                all_entry["matched_token"] = raw_tok
+            found.append((m_all.start(), all_entry))
+
+        members = await self.get_group_members(thread_id)
+        if members:
+            token_candidates: list[tuple[str, str, str]] = []
+            for m in members:
+                wxid = str(m.get("wxid") or "").strip()
+                if not wxid:
+                    continue
+                disp = str(m.get("display_name") or m.get("nickname") or "").strip()
+                nick = str(m.get("nickname") or "").strip()
+                if disp:
+                    token_candidates.append((disp, wxid, disp))
+                if nick and nick != disp:
+                    token_candidates.append((nick, wxid, disp or nick))
+
+            token_candidates.sort(key=lambda item: len(item[0]), reverse=True)
+            for tok, wxid, disp in token_candidates:
+                if wxid in seen_wxids:
+                    continue
+                needle = f"@{tok}"
+                start = 0
+                while True:
+                    idx = text.find(needle, start)
+                    if idx < 0:
+                        break
+                    end = idx + len(needle)
+                    start = idx + 1
+                    if idx > 0 and text[idx - 1].isascii() and (
+                        text[idx - 1].isalnum() or text[idx - 1] in "._%+-"
+                    ):
+                        continue
+                    if tok.isascii() and tok[-1].isalnum() and end < len(text):
+                        nxt = text[end]
+                        if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
+                            continue
+                    if any(idx < oe and end > os for os, oe in occupied):
+                        continue
+                    occupied.append((idx, end))
+                    seen_wxids.add(wxid)
+                    m_entry: dict[str, str] = {"wxid": wxid, "display_name": disp}
+                    if tok != disp:
+                        m_entry["matched_token"] = tok
+                    found.append((idx, m_entry))
+                    break
+
+        found.sort(key=lambda item: item[0])
+        return [entry for _pos, entry in found]
 
     def _build_reply_quote_prefix(
         self,

@@ -24,7 +24,7 @@ import struct
 import tempfile
 import time
 import wave
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +37,7 @@ from wechat_box.ui.atspi_driver import (
 )
 from wechat_box.ui.locators_chat import (
     _WINDOW_CONTROL_LABELS,
+    _has_open_mention_popup,
     _resolve_main_workspace_frame,
     classify_ui_window_context,
     compute_row_bubble_anchor,
@@ -1187,12 +1188,15 @@ class UIQueue:
         _ = find_send_button(root)
         await self._press_key_audited("Return", reason="submit_chat_composer", root=root)
 
-    async def _type_group_mentions(self, mentions: Sequence[dict[str, str]]) -> None:
-        """Type `@display_name` and select each real mention from WeChat's group popup."""
-        for mention in mentions:
-            display_name = str(mention.get("display_name") or "").strip()
-            if not display_name:
-                continue
+    async def _type_single_group_mention(self, mention: Mapping[str, Any]) -> None:
+        display_name = str(mention.get("display_name") or "").strip()
+        if not display_name:
+            return
+        raw_token = str(mention.get("matched_token") or display_name).strip() or display_name
+        wxid = str(mention.get("wxid") or "").strip()
+        is_all = wxid == "notify@all" or display_name in {"所有人", "全体成员"} or raw_token.lower() == "all"
+
+        if display_name.isascii() and not is_all:
             await self._x11.type_text(f"@{display_name}")
             await self._settle(self._mention_settle_sec)
             popup_root = await self._get_root()
@@ -1203,8 +1207,56 @@ class UIQueue:
                 clicked = await self._click_node_or_coords(candidate)
                 if not clicked:
                     await self._x11.key_press("Return")
+            elif raw_token != display_name:
+                for _ in range(len(display_name)):
+                    await self._x11.key_press("BackSpace")
+                await self._set_clipboard_text(f"{raw_token} ")
+                await self._x11.hotkey("ctrl", "v")
             else:
                 await self._x11.type_text(" ")
+            return
+
+        # CJK / Emoji / @all: type pure ASCII '@' via XTEST (avoiding fragile `xdotool type "@中文"`),
+        # optionally filter via clipboard paste if popup is open, and fall back losslessly if absent.
+        await self._x11.type_text("@")
+        await self._settle(self._mention_settle_sec)
+        popup_root = await self._get_root()
+        candidate = (
+            find_mention_popup_candidates(popup_root, display_name) if popup_root is not None else None
+        )
+        pasted_filter = False
+        if candidate is None and not is_all and _has_open_mention_popup(popup_root):
+            await self._set_clipboard_text(display_name)
+            await self._x11.hotkey("ctrl", "v")
+            pasted_filter = True
+            await self._settle(self._mention_settle_sec)
+            popup_root = await self._get_root()
+            candidate = (
+                find_mention_popup_candidates(popup_root, display_name) if popup_root is not None else None
+            )
+
+        if candidate is not None:
+            clicked = await self._click_node_or_coords(candidate)
+            if not clicked:
+                await self._x11.key_press("Return")
+            return
+
+        # Lossless fallback (e.g. non-admin @all or member absent from popup): leave exact `@{raw_token} `
+        if not pasted_filter:
+            await self._set_clipboard_text(f"{raw_token} ")
+            await self._x11.hotkey("ctrl", "v")
+        elif raw_token == display_name:
+            await self._x11.type_text(" ")
+        else:
+            for _ in range(len(display_name)):
+                await self._x11.key_press("BackSpace")
+            await self._set_clipboard_text(f"{raw_token} ")
+            await self._x11.hotkey("ctrl", "v")
+
+    async def _type_group_mentions(self, mentions: Sequence[dict[str, str]]) -> None:
+        """Select each group mention from WeChat's '@' popup without losing characters on fallback."""
+        for mention in mentions:
+            await self._type_single_group_mention(mention)
 
     async def _locate_chat_bubble_with_diag(
         self,
@@ -2105,6 +2157,89 @@ class UIQueue:
             cursor_id = max(cursor_id, int(one["local_id"]))
         return confirmed
 
+    @staticmethod
+    def _plan_group_mention_segments(
+        text: str,
+        mentions: Sequence[dict[str, str]] | None,
+    ) -> tuple[list[dict[str, str]], list[tuple[str, Any]]]:
+        """Split `text` around matched `@token` occurrences so mentions are never pasted twice.
+
+        Returns `(unmatched_leading_mentions, ordered_segments)` where each segment is
+        `("text", str)` or `("mention", dict)`.
+        """
+        if not mentions:
+            return [], [("text", text)] if text else []
+        if not text:
+            return list(mentions), []
+
+        unmatched: list[dict[str, str]] = []
+        spans: list[tuple[int, int, dict[str, str]]] = []
+        occupied: list[tuple[int, int]] = []
+
+        for m in mentions:
+            disp = str(m.get("display_name") or "").strip()
+            raw_tok = str(m.get("matched_token") or "").strip()
+            wxid = str(m.get("wxid") or "").strip()
+            cand_tokens: list[str] = []
+            for t in (raw_tok, disp):
+                if t and t not in cand_tokens:
+                    cand_tokens.append(t)
+            if wxid == "notify@all" or disp in {"所有人", "全体成员"}:
+                for extra in ("所有人", "全体成员", "all"):
+                    if extra not in cand_tokens:
+                        cand_tokens.append(extra)
+
+            hit_span: tuple[int, int] | None = None
+            for tok in cand_tokens:
+                case_insens = tok.lower() == "all"
+                hay = text.lower() if case_insens else text
+                needle = f"@{tok.lower()}" if case_insens else f"@{tok}"
+                start = 0
+                while True:
+                    idx = hay.find(needle, start)
+                    if idx < 0:
+                        break
+                    end = idx + len(needle)
+                    start = idx + 1
+                    if idx > 0 and text[idx - 1].isascii() and (
+                        text[idx - 1].isalnum() or text[idx - 1] in "._%+-"
+                    ):
+                        continue
+                    if tok.isascii() and tok[-1].isalnum() and end < len(text):
+                        nxt = text[end]
+                        if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
+                            continue
+                    if any(idx < oe and end > os for os, oe in occupied):
+                        continue
+                    # Consume at most one trailing space since WeChat's popup selection appends `\u2005`
+                    if end < len(text) and text[end] in (" ", "\u2005", "\u00a0"):
+                        end += 1
+                    hit_span = (idx, end)
+                    break
+                if hit_span is not None:
+                    break
+
+            if hit_span is not None:
+                occupied.append(hit_span)
+                spans.append((hit_span[0], hit_span[1], m))
+            else:
+                unmatched.append(m)
+
+        if not spans:
+            return unmatched, [("text", text)] if text else []
+
+        spans.sort(key=lambda item: item[0])
+        segments: list[tuple[str, Any]] = []
+        cursor = 0
+        for s_start, s_end, m_obj in spans:
+            if s_start > cursor:
+                segments.append(("text", text[cursor:s_start]))
+            segments.append(("mention", m_obj))
+            cursor = s_end
+        if cursor < len(text):
+            segments.append(("text", text[cursor:]))
+        return unmatched, segments
+
     async def _paste_and_send_text_in_active_chat(
         self,
         root: AtspiNode,
@@ -2116,21 +2251,65 @@ class UIQueue:
         quote_prefix: str = "",
         mentions: list[dict[str, str]] | None = None,
     ) -> dict[str, Any] | None:
-        if is_group and mentions:
-            await self._type_group_mentions(mentions)
-
-        body = text
-        if quote_prefix:
-            if quote_prefix.endswith("\n") or not body:
-                body = f"{quote_prefix}{body}"
-            else:
-                body = f"{quote_prefix}\n{body}"
-
         confirmed: dict[str, Any] | None = None
         try:
-            if body:
-                await self._set_clipboard_text(body)
-                await self._x11.hotkey("ctrl", "v")
+            if is_group and mentions:
+                leading_unmatched, segments = self._plan_group_mention_segments(text, mentions)
+                if leading_unmatched:
+                    await self._type_group_mentions(leading_unmatched)
+
+                lead_idx = 0
+                while lead_idx < len(segments) and segments[lead_idx][0] == "mention":
+                    await self._type_single_group_mention(segments[lead_idx][1])
+                    lead_idx += 1
+
+                tail_segments = segments[lead_idx:]
+                if not tail_segments:
+                    if quote_prefix:
+                        await self._set_clipboard_text(quote_prefix)
+                        await self._x11.hotkey("ctrl", "v")
+                elif len(tail_segments) == 1 and tail_segments[0][0] == "text":
+                    rem_body = str(tail_segments[0][1])
+                    if quote_prefix:
+                        rem_body = (
+                            f"{quote_prefix}{rem_body}"
+                            if (quote_prefix.endswith("\n") or not rem_body)
+                            else f"{quote_prefix}\n{rem_body}"
+                        )
+                    if rem_body:
+                        await self._set_clipboard_text(rem_body)
+                        await self._x11.hotkey("ctrl", "v")
+                else:
+                    if quote_prefix:
+                        if tail_segments[0][0] == "text":
+                            first_txt = str(tail_segments[0][1])
+                            merged_first = (
+                                f"{quote_prefix}{first_txt}"
+                                if (quote_prefix.endswith("\n") or not first_txt)
+                                else f"{quote_prefix}\n{first_txt}"
+                            )
+                            tail_segments = [("text", merged_first), *tail_segments[1:]]
+                        else:
+                            q_prefix = quote_prefix if quote_prefix.endswith("\n") else f"{quote_prefix}\n"
+                            await self._set_clipboard_text(q_prefix)
+                            await self._x11.hotkey("ctrl", "v")
+                    for seg_kind, seg_val in tail_segments:
+                        if seg_kind == "text":
+                            if seg_val:
+                                await self._set_clipboard_text(str(seg_val))
+                                await self._x11.hotkey("ctrl", "v")
+                        else:
+                            await self._type_single_group_mention(seg_val)
+            else:
+                body = text
+                if quote_prefix:
+                    if quote_prefix.endswith("\n") or not body:
+                        body = f"{quote_prefix}{body}"
+                    else:
+                        body = f"{quote_prefix}\n{body}"
+                if body:
+                    await self._set_clipboard_text(body)
+                    await self._x11.hotkey("ctrl", "v")
 
             await self._trigger_send_key(root)
             confirmed = await self._watcher.wait_for_outbound_message(
