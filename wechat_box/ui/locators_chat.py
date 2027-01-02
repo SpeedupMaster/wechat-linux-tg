@@ -3640,7 +3640,7 @@ def find_visible_chat_row_for_targets(
         if at_bottom and not has_text and int(tgt.get("total_offset") or 0) >= num_rows:
             continue
         matching_rows: list[tuple[int, int]] = []
-        for ri, row in enumerate(rows):
+        for ri in range(num_rows):
             sc = _score_multiselect_row(row_texts[ri], tgt, self_nickname_l=self_l)
             if sc <= 0:
                 continue

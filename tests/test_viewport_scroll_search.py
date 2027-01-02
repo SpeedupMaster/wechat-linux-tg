@@ -929,3 +929,228 @@ async def test_trigger_media_download_and_pat_scroll_up_nudge_top_clip_and_resto
     assert pat_harness.patted_lids == [8]
     assert pat_harness.view_start == pat_harness.max_start
 
+
+# ---------------------------------------------------------------------------
+# Task 3: End-to-End WeChatdServer + WeChatdClient + BridgeCore Integration
+# ---------------------------------------------------------------------------
+
+
+async def test_e2e_bridge_media_fetch_callback_and_compound_replace_text_over_http(tmp_path: Path) -> None:
+    from tg_bridge.client import WeChatdClient
+    from tg_bridge.core import MEDIA_FETCH_CALLBACK_PREFIX, BridgeConfig, BridgeCore
+    from tg_bridge.store import Store
+    from wechat_box.server import WeChatdServer
+    from wechat_box.ui.queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    landed_zip = tmp_path / "季度数据归档.zip"
+    zip_payload = b"PK\x03\x04quarterly-archive-payload-2027"
+
+    msgs = _build_32_chat_messages()
+    # Prepend an ancient beyond-budget message with chronological local_id=0 and total_offset=95
+    msgs.insert(
+        0,
+        {
+            "local_id": 0,
+            "svr_id": "8000",
+            "msg_uid": "999@chatroom:0",
+            "msg_type": "file",
+            "is_outbound": False,
+            "sender_name": "远古群友",
+            "text": "去年归档.tar.gz",
+            "filename": "去年归档.tar.gz",
+            "side_offset": 90,
+            "total_offset": 95,
+        },
+    )
+
+    harness = _SlidingChatHarness(msgs)
+    watcher = _HarnessWatcher(msgs)
+
+    async def _wait_for_media_landing_on_click(
+        thread_id: str,
+        *,
+        msg_uid: str = "",
+        svr_id: str = "",
+        timeout: float = 0.0,
+        **kw: Any,
+    ) -> dict[str, Any] | None:
+        _ = (thread_id, svr_id, kw)
+        if msg_uid == "999@chatroom:5" and (5 in harness.downloaded_lids or landed_zip.is_file()):
+            if not landed_zip.is_file():
+                landed_zip.write_bytes(zip_payload)
+            return {
+                "path": landed_zip,
+                "filename": "季度数据归档.zip",
+                "mime": "application/zip",
+                "size": len(zip_payload),
+                "declared_size": len(zip_payload),
+                "quality": "original",
+                "is_original": True,
+                "is_dat": False,
+                "msg_uid": "999@chatroom:5",
+            }
+        if timeout > 0:
+            return None
+        return None
+
+    def _resolve_media_from_disk(msg_uid: str, *, tier: str = "full") -> dict[str, Any] | None:
+        _ = tier
+        if msg_uid == "999@chatroom:5" and landed_zip.is_file():
+            return {
+                "path": landed_zip,
+                "filename": "季度数据归档.zip",
+                "mime": "application/zip",
+                "size": len(zip_payload),
+                "is_dat": False,
+            }
+        return None
+
+    watcher.wait_for_media_landing = _wait_for_media_landing_on_click  # type: ignore[method-assign]
+    watcher.resolve_media = _resolve_media_from_disk  # type: ignore[attr-defined]
+
+    atspi = _HarnessAtspi(harness)
+    ui = UIQueue(
+        atspi=atspi,
+        x11=_HarnessX11(harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+        history_max_offset=80,
+        history_max_scroll_steps=8,
+    )
+    server = WeChatdServer(
+        token="e2e-scroll-token",
+        watcher=watcher,
+        ui_queue=ui,
+        atspi=atspi,
+        host="127.0.0.1",
+        port=0,
+        staging_dir=tmp_path / "staging",
+    )
+    await server.start()
+
+    sent_files: list[dict[str, Any]] = []
+    edited_msgs: list[dict[str, Any]] = []
+    deleted_msgs: list[tuple[int, list[int]]] = []
+
+    class _FakeBot:
+        async def edit_message(self, chat_id: int, msg_id: int, text: str, **kw: Any) -> Any:
+            edited_msgs.append({"chat_id": chat_id, "msg_id": msg_id, "text": text, **kw})
+            return type("_Msg", (), {"id": msg_id})()
+
+        async def send_file(self, chat_id: int, file: Any, **kw: Any) -> Any:
+            data = file.read() if hasattr(file, "read") else Path(file).read_bytes()
+            sent_files.append({"chat_id": chat_id, "data": data, **kw})
+            return type("_Msg", (), {"id": 777})()
+
+        async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> None:
+            deleted_msgs.append((chat_id, list(msg_ids)))
+
+    try:
+        async with WeChatdClient(
+            base_url=f"http://127.0.0.1:{server.bound_port}",
+            token="e2e-scroll-token",
+        ) as client:
+            cfg = BridgeConfig(
+                tg_api_id=None,
+                tg_api_hash="",
+                tg_bot_token="123456:ABCDEF",
+                tg_transport="bot_api",
+                bridge_mode="topics",
+                wechatd_url=f"http://127.0.0.1:{server.bound_port}",
+                wechatd_token="e2e-scroll-token",
+                data_dir=tmp_path / "bridge_data",
+                album_window_sec=0.0,
+            )
+            store = Store(cfg.resolved_db_path)
+            store.owner = 42
+            tg_chat = -100555666777
+            store.forum_chat = tg_chat
+            store.link_topic("999@chatroom", tg_chat, 11, "测试项目群")
+            store.map_message(tg_chat, "bot", 501, "999@chatroom", "999@chatroom:5", "8005")
+            store.map_message(tg_chat, "bot", 502, "999@chatroom", "999@chatroom:0", "8000")
+
+            core = BridgeCore(cfg, store, client, _FakeBot(), None)
+            core._remember_unlanded_media(
+                tg_chat,
+                501,
+                msg_type="file",
+                filename="季度数据归档.zip",
+                base_text="📎 <b>鲍勃</b> 发送了未落地大文件：<code>季度数据归档.zip</code>",
+                has_media=False,
+            )
+            core._remember_unlanded_media(
+                tg_chat,
+                502,
+                msg_type="file",
+                filename="去年归档.tar.gz",
+                base_text="📎 <b>远古群友</b> 发送了未落地大文件：<code>去年归档.tar.gz</code>",
+                has_media=False,
+            )
+
+            # A. Beyond history_max_offset (total_offset=95 > 80) -> 422 media_out_of_view with 0 scroll clicks!
+            cb_far = await core.handle_media_fetch_callback(
+                f"{MEDIA_FETCH_CALLBACK_PREFIX}run",
+                sender_id=42,
+                chat_id=tg_chat,
+                msg_id=502,
+            )
+            assert cb_far["status"] == "error"
+            assert cb_far["error"] == "media_out_of_view"
+            assert harness.wheel_up_clicks == 0
+
+            # B. Scrolled-out unlanded file (local_id=5, total_offset=27) -> scrolls up, clicks 下载,
+            # restores Messages viewport to bottom, streams file back to Telegram, and deletes placeholder!
+            cb_ok = await core.handle_media_fetch_callback(
+                f"{MEDIA_FETCH_CALLBACK_PREFIX}run",
+                sender_id=42,
+                chat_id=tg_chat,
+                msg_id=501,
+            )
+            assert cb_ok["status"] == "delivered"
+            assert len(sent_files) == 1
+            assert sent_files[0]["data"] == zip_payload
+            assert (tg_chat, [501]) in deleted_msgs
+            assert harness.downloaded_lids == [5]
+            assert harness.view_start == harness.max_start
+
+            # C. Compound `/v1/replace_text` where BOTH revoked message (local_id=6, total_offset=26)
+            # AND quoted target (local_id=7, total_offset=25) require independent upward scrolls & bottom restores!
+            harness.escape_presses = 0
+            rep_res = await client.replace_text(
+                "999@chatroom",
+                "修正后的周五晚十点上线通知",
+                msg_uid="999@chatroom:6",
+                quote_prefix="「爱丽丝：请确认周五上线窗口」\n- - - - -\n",
+                reply_msg_uid="999@chatroom:7",
+            )
+            assert rep_res["ok"] is True
+            assert rep_res["replaced"] is True
+            assert rep_res["native_quote"] is True
+            assert harness.revoked_lids == [6]
+            assert harness.escape_presses == 0
+            assert harness.sent_texts == [("修正后的周五晚十点上线通知", 7)]
+            assert harness.view_start == harness.max_start
+
+            # D. Passive inbound hooks (`recover_channels_decode_key` & `hydrate_chat_history_media`)
+            # keep fast single-screen skip (0 wheel clicks) when total_offset > 15 (Spec §2 Non-Goals).
+            before_up = harness.wheel_up_clicks
+            ch_key = await ui.recover_channels_decode_key(
+                "999@chatroom",
+                msg_uid="999@chatroom:7",
+                scan_fn=lambda **_kw: "passive-scan-only",
+            )
+            assert ch_key == "passive-scan-only"
+            hyd = await ui.hydrate_chat_history_media(
+                "999@chatroom",
+                msg_uid="999@chatroom:7",
+                probe_fn=lambda: None,
+            )
+            assert hyd is None
+            assert harness.wheel_up_clicks == before_up
+            store.close()
+    finally:
+        await server.stop()
+
+
