@@ -1554,6 +1554,7 @@ class UIQueue:
         is_group: bool,
         scroll_state: _HistoricalScrollState,
         require_unambiguous: bool = False,
+        require_top_visible: bool = False,
         pass0_fallback: Callable[
             [AtspiNode, tuple[int, int, int, int]],
             Awaitable[tuple[AtspiNode | None, list[tuple[int, int]], str, tuple[int, int, int, int]]],
@@ -1589,40 +1590,44 @@ class UIQueue:
             *,
             at_bottom: bool,
         ) -> tuple[AtspiNode, AtspiNode, tuple[int, int, int, int]]:
-            if not cur_row.has_bounds:
-                return cur_root, cur_row, cur_vp
-            vis_top = max(cur_row.y, cur_vp[1])
-            vis_bot = min(cur_row.bottom, cur_vp[3])
-            vis_h = vis_bot - vis_top
-            min_vis_h = min(44, max(24, cur_row.height // 2))
-            if cur_row.y >= cur_vp[1] + 4 or vis_h >= min_vis_h:
-                return cur_root, cur_row, cur_vp
-            vp_cx = (cur_vp[0] + cur_vp[2]) // 2
-            vp_cy = (cur_vp[1] + cur_vp[3]) // 2
-            await self._x11.click(vp_cx, vp_cy, button=4, clicks=2)
-            scroll_state.scrolled_up_clicks += 2
-            scroll_state.scroll_steps += 1
-            if self._switch_settle_sec > 0:
-                await self._settle(min(self._switch_settle_sec, 0.10))
-            nudged_root = await self._get_workspace_root(include_messages=True, include_chats_list=False)
-            if nudged_root is None:
-                nudged_root = await self._get_root()
-            if nudged_root is None:
-                return cur_root, cur_row, cur_vp
-            nudged_vp = detect_messages_viewport_bounds(nudged_root)
-            scroll_state.viewport = nudged_vp
-            nudged_rows = list_chat_message_rows(nudged_root)
-            nudged_hit = find_visible_chat_row_for_targets(
-                nudged_rows,
-                [meta],
-                self_nickname=self_nick,
-                at_bottom=at_bottom and scroll_state.scrolled_up_clicks == 0,
-                window_messages=window_messages,
-                require_unambiguous=require_unambiguous,
-            )
-            if nudged_hit is not None:
-                return nudged_root, nudged_hit[0], nudged_vp
-            return nudged_root, cur_row, nudged_vp
+            for _nudge_try in range(2 if require_top_visible else 1):
+                if not cur_row.has_bounds:
+                    return cur_root, cur_row, cur_vp
+                vis_top = max(cur_row.y, cur_vp[1])
+                vis_bot = min(cur_row.bottom, cur_vp[3])
+                vis_h = vis_bot - vis_top
+                min_vis_h = min(44, max(24, cur_row.height // 2))
+                if cur_row.y >= cur_vp[1] + 4:
+                    return cur_root, cur_row, cur_vp
+                if not require_top_visible and vis_h >= min_vis_h:
+                    return cur_root, cur_row, cur_vp
+                vp_cx = (cur_vp[0] + cur_vp[2]) // 2
+                vp_cy = (cur_vp[1] + cur_vp[3]) // 2
+                await self._x11.click(vp_cx, vp_cy, button=4, clicks=2)
+                scroll_state.scrolled_up_clicks += 2
+                scroll_state.scroll_steps += 1
+                if self._switch_settle_sec > 0:
+                    await self._settle(min(self._switch_settle_sec, 0.10))
+                nudged_root = await self._get_workspace_root(include_messages=True, include_chats_list=False)
+                if nudged_root is None:
+                    nudged_root = await self._get_root()
+                if nudged_root is None:
+                    return cur_root, cur_row, cur_vp
+                nudged_vp = detect_messages_viewport_bounds(nudged_root)
+                scroll_state.viewport = nudged_vp
+                nudged_rows = list_chat_message_rows(nudged_root)
+                nudged_hit = find_visible_chat_row_for_targets(
+                    nudged_rows,
+                    [meta],
+                    self_nickname=self_nick,
+                    at_bottom=at_bottom and scroll_state.scrolled_up_clicks == 0,
+                    window_messages=window_messages,
+                    require_unambiguous=require_unambiguous,
+                )
+                if nudged_hit is None:
+                    return nudged_root, cur_row, nudged_vp
+                cur_root, cur_row, cur_vp = nudged_root, nudged_hit[0], nudged_vp
+            return cur_root, cur_row, cur_vp
 
         # 1. Pass 0 (`at_bottom=True`, 0 wheel clicks)
         visible_rows = list_chat_message_rows(root)
@@ -1678,6 +1683,7 @@ class UIQueue:
         if (
             not visible_rows
             or self._history_max_scroll_steps <= 0
+            or self._history_max_offset <= 15
             or total_offset > self._history_max_offset
         ):
             return _HistoricalLocateResult(
@@ -6365,6 +6371,7 @@ class UIQueue:
                 meta=meta,
                 is_group=is_group,
                 scroll_state=scroll_state,
+                require_top_visible=True,
                 pass0_fallback=_pat_pass0_fallback,
             )
             root = loc.root
@@ -6383,11 +6390,16 @@ class UIQueue:
                 if (bubble is not None and bubble.has_bounds and bubble.width < int(pane_w * 0.72))
                 else None
             )
+            avatar_ref_coords = b_coords
+            if narrow_bubble is None and bubble is not None and bubble.has_bounds:
+                top_av_y = max(vp[1] + 14, min(vp[3] - 14, bubble.y + (24 if is_group else 18)))
+                ref_x = b_coords[0] if b_coords is not None else bubble.center[0]
+                avatar_ref_coords = (ref_x, top_av_y)
 
             _av_node, av_coords = find_message_avatar_coords(
                 root,
                 bubble_node=narrow_bubble,
-                bubble_coords=b_coords,
+                bubble_coords=avatar_ref_coords,
                 is_outbound=is_outbound,
                 sender_name=str(meta.get("sender_name") or ""),
             )

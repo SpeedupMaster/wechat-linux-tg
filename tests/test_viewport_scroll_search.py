@@ -1154,3 +1154,337 @@ async def test_e2e_bridge_media_fetch_callback_and_compound_replace_text_over_ht
         await server.stop()
 
 
+# ---------------------------------------------------------------------------
+# Final Review Fixes: RED -> GREEN reproduction tests for all 5 findings
+# ---------------------------------------------------------------------------
+
+
+def test_review_fix_1_system_rows_do_not_undercount_offsets_or_truncate_window_tail(tmp_path: Path) -> None:
+    watcher, pool, now_ts = _setup_watcher_with_messages(tmp_path, total_messages=2)
+    try:
+        t_alice = f"Msg_{hashlib.md5(b'wxid_alice').hexdigest()}"
+        m0 = tmp_path / "wxid_me_scroll" / "db_storage" / "message" / "message_0.db"
+        conn = sqlite3.connect(str(m0))
+        # local_id=3: self-sent image (type=3) within 2-min recall window
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (3, 6003, 3, ?, 1, ?, NULL)',
+            (now_ts - 25, "<msg><img length=\"102400\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></msg>"),
+        )
+        # local_id=4..38: 35 system/pat/recall rows (10000 and 10002)
+        for lid in range(4, 39):
+            sys_type = 10000 if lid % 2 == 0 else 10002
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (?, ?, ?, ?, 0, ?, NULL)',
+                (lid, 6000 + lid, sys_type, now_ts - 20, "系统提示"),
+            )
+        # local_id=39..67: 29 incoming text rows + local_id=68: brand-new self-sent image at bottom (total 30 non-system rows after lid=3)
+        for lid in range(39, 68):
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (?, ?, 1, ?, 0, ?, NULL)',
+                (lid, 6000 + lid, now_ts - 10, f"普通消息-{lid}"),
+            )
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (68, 6068, 3, ?, 1, ?, NULL)',
+            (now_ts - 2, "<msg><img length=\"204800\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" /></msg>"),
+        )
+        conn.commit()
+        conn.close()
+
+        rev = watcher.inspect_revocable_message(
+            "wxid_alice",
+            msg_uid="wxid_alice:3",
+            now_ts=now_ts,
+            max_offset=40,
+        )
+        assert rev is not None
+        assert rev["total_offset"] == 30
+        assert rev["outbound_offset"] == 1
+
+        win = watcher.list_recent_messages_window(
+            "wxid_alice",
+            min_local_id=3,
+            context_before=2,
+            limit=35,
+        )
+        win_lids = [int(m["local_id"]) for m in win]
+        assert 3 in win_lids
+        assert 68 in win_lids
+        assert win_lids[-1] == 68
+    finally:
+        pool.close()
+
+
+def test_review_fix_2_real_wcdb_synthetic_media_filenames_and_voice_row_matching(tmp_path: Path) -> None:
+    from wechat_box.ui.locators_chat import _target_has_distinctive_text
+
+    watcher, pool, now_ts = _setup_watcher_with_messages(tmp_path, total_messages=2)
+    try:
+        t_alice = f"Msg_{hashlib.md5(b'wxid_alice').hexdigest()}"
+        m0 = tmp_path / "wxid_me_scroll" / "db_storage" / "message" / "message_0.db"
+        conn = sqlite3.connect(str(m0))
+        # local_id=3: incoming image (parse_wcdb_message synthesizes filename "<md5>.jpg")
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (3, 7003, 3, ?, 0, ?, NULL)',
+            (now_ts - 40, "<msg><img length=\"81920\" md5=\"11223344556677889900aabbccddeeff\" /></msg>"),
+        )
+        # local_id=4: incoming voice (type=34, parse_wcdb_message synthesizes filename "voice_7004.silk")
+        conn.execute(
+            f'INSERT INTO "{t_alice}" VALUES (4, 7004, 34, ?, 0, ?, NULL)',
+            (now_ts - 35, "<msg><voicemsg voicelength=\"5000\" /></msg>"),
+        )
+        for lid in range(5, 28):
+            conn.execute(
+                f'INSERT INTO "{t_alice}" VALUES (?, ?, 1, ?, 0, ?, NULL)',
+                (lid, 7000 + lid, now_ts - 15, f"后续文本-{lid}"),
+            )
+        conn.commit()
+        conn.close()
+
+        img_meta = watcher.inspect_target_message("wxid_alice", msg_uid="wxid_alice:3", max_offset=40)
+        voice_meta = watcher.inspect_target_message("wxid_alice", msg_uid="wxid_alice:4", max_offset=40)
+        assert img_meta is not None and img_meta["filename"].endswith(".jpg")
+        assert voice_meta is not None and voice_meta["filename"].endswith(".silk")
+
+        # Synthetic filenames for image/voice MUST NOT count as distinctive UI text!
+        assert _target_has_distinctive_text(img_meta) is False
+        assert _target_has_distinctive_text(voice_meta) is False
+
+        # Pass-0 generic-media guard blocks real WCDB image when total_offset > len(rows) + 2
+        bottom_rows = [
+            _make_row("爱丽丝备注 [图片]", 200),
+            _make_row("爱丽丝备注 [图片]", 270),
+            _make_row("爱丽丝备注 [图片]", 340),
+        ]
+        fake_tail_win = [
+            img_meta,
+            {"local_id": 25, "msg_type": "unknown", "is_outbound": False, "sender_name": "Bob", "text": "", "filename": ""},
+            {"local_id": 26, "msg_type": "unknown", "is_outbound": False, "sender_name": "Bob", "text": "", "filename": ""},
+            {"local_id": 27, "msg_type": "unknown", "is_outbound": False, "sender_name": "Bob", "text": "", "filename": ""},
+        ]
+        assert (
+            find_visible_chat_row_for_targets(
+                bottom_rows,
+                [img_meta],
+                self_nickname="我的昵称",
+                at_bottom=True,
+                window_messages=fake_tail_win,
+            )
+            is None
+        )
+
+        # Voice rows match `[语音]` / `Voice` tokens when scrolled into view!
+        scrolled_voice_rows = [
+            _make_row("爱丽丝备注 [图片]", 200),
+            _make_row("爱丽丝备注 [语音] 5\"", 270),
+            _make_row("爱丽丝备注 后续文本-5", 340),
+        ]
+        win_full = watcher.list_recent_messages_window("wxid_alice", min_local_id=3, context_before=1, limit=40)
+        voice_hit = find_visible_chat_row_for_targets(
+            scrolled_voice_rows,
+            [voice_meta],
+            self_nickname="我的昵称",
+            at_bottom=False,
+            window_messages=win_full,
+        )
+        assert voice_hit is not None
+        assert voice_hit[0] is scrolled_voice_rows[1]
+    finally:
+        pool.close()
+
+
+async def test_review_fix_3_pat_tall_row_top_aligned_avatar_and_top_clip_nudge() -> None:
+    from wechat_box.ui.queue import UIQueue
+    from wechat_box.x11_input import JitterConfig
+
+    msgs = _build_32_chat_messages()
+    # Turn local_id=8 (total_offset=24) into a 190px tall image row
+    msgs[7] = {
+        "local_id": 8,
+        "svr_id": "8008",
+        "msg_uid": "999@chatroom:8",
+        "msg_type": "image",
+        "is_outbound": False,
+        "sender_name": "爱丽丝",
+        "text": "[图片]",
+        "filename": "8008.jpg",
+        "side_offset": 22,
+        "total_offset": 24,
+    }
+
+    class _TallAvatarHarness(_SlidingChatHarness):
+        def build_root(self) -> AtspiNode:
+            self._row_bounds_by_lid.clear()
+            self._avatar_bounds_by_lid.clear()
+            slice_msgs = self.messages[self.view_start : self.view_start + self.visible_count]
+            row_nodes: list[AtspiNode] = []
+            extra_children: list[AtspiNode] = []
+            y = 112
+            for idx, m in enumerate(slice_msgs):
+                lid = int(m["local_id"])
+                h = 190 if lid == 8 else 62
+                if idx == 0 and self.clip_top_lid == lid and not self._clip_nudged:
+                    # Top-clipped 190px image row at y=60: vis_h = 250 - 96 = 154 >= 44,
+                    # YET its top-aligned 36x36 avatar at y=68..104 is clipped above VIEWPORT_TOP=96!
+                    row_y = 60
+                    y = 256
+                else:
+                    row_y = y
+                    y += h + 6
+                bounds = (310, row_y, 940, h)
+                self._row_bounds_by_lid[lid] = bounds
+                row_nodes.append(
+                    AtspiNode(
+                        role="list item",
+                        name=self._row_text(m),
+                        text=self._row_text(m),
+                        bounds=bounds,
+                    )
+                )
+                # Real WeChat 4.x avatar sits near the TOP of the 190px row (row_y + 8), NOT at row center (row_y + 95)!
+                av_y = row_y + 8
+                if av_y >= self.VIEWPORT_TOP:
+                    av_x = 1205 if m.get("is_outbound") else 332
+                    av_bounds = (av_x, av_y, 36, 36)
+                    self._avatar_bounds_by_lid[lid] = av_bounds
+                    extra_children.append(
+                        AtspiNode(
+                            role="image",
+                            name=f"{m.get('sender_name') or '爱丽丝'} 头像",
+                            bounds=av_bounds,
+                        )
+                    )
+            saved_rows = dict(self._row_bounds_by_lid)
+            saved_avatars = dict(self._avatar_bounds_by_lid)
+            base_root = super().build_root()
+            self._row_bounds_by_lid = saved_rows
+            self._avatar_bounds_by_lid = saved_avatars
+            # Replace list rows & avatar children with our tall top-aligned layout
+            frame = base_root.children[0]
+            new_frame_children = [
+                c
+                for c in frame.children
+                if not (c.role == "image" and "头像" in c.name) and not (c.role == "list" and c.name == "消息")
+            ]
+            new_frame_children.insert(
+                3,
+                AtspiNode(
+                    role="list",
+                    name="消息",
+                    bounds=(310, self.VIEWPORT_TOP, 950, self.VIEWPORT_BOTTOM - self.VIEWPORT_TOP),
+                    children=row_nodes,
+                ),
+            )
+            new_frame_children[4:4] = extra_children
+            new_frame = AtspiNode(
+                role=frame.role,
+                name=frame.name,
+                bounds=frame.bounds,
+                states=frame.states,
+                children=new_frame_children,
+            )
+            return AtspiNode(
+                role="application",
+                name="wechat",
+                bounds=(0, 0, 1280, 800),
+                children=[new_frame, *base_root.children[1:]],
+            )
+
+    # Set visible_count=8 and view_start=24; after 4 steps of 4 rows -> view_start=8 (`lid=9..16`),
+    # wait: to make lid=8 land at idx==0 (`view_start=7`), use 31 messages (`max_start=23`, 4 steps * 4 = 16 -> `23 - 16 = 7` = index of lid=8)!
+    msgs_31 = msgs[:31]
+    for m in msgs_31:
+        m["total_offset"] = 31 - int(m["local_id"])
+    tall_harness = _TallAvatarHarness(msgs_31, clip_top_lid=8)
+    watcher = _HarnessWatcher(msgs_31)
+    ui = UIQueue(
+        atspi=_HarnessAtspi(tall_harness),
+        x11=_HarnessX11(tall_harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+    )
+    pat_res = await ui.pat_message("999@chatroom", msg_uid="999@chatroom:8")
+    assert pat_res["ok"] is True
+    assert pat_res["patted"] is True
+    assert tall_harness._clip_nudged is True
+    assert tall_harness.patted_lids == [8]
+    assert tall_harness.view_start == tall_harness.max_start
+
+
+def test_review_fix_4_missing_window_messages_refuses_scrolled_generic_media_and_ties() -> None:
+    generic_sticker = {
+        "local_id": 5,
+        "msg_uid": "wxid_alice:5",
+        "msg_type": "sticker",
+        "is_outbound": True,
+        "sender_name": "我的昵称",
+        "text": "[动画表情]",
+        "filename": "5.gif",
+        "side_offset": 8,
+        "total_offset": 18,
+    }
+    single_newer_sticker_row = [_make_row("我的昵称 [动画表情]", 240)]
+
+    # Without window_messages, scrolled pass (`at_bottom=False`) MUST NOT match a single newer generic sticker!
+    assert (
+        find_visible_chat_row_for_targets(
+            single_newer_sticker_row,
+            [generic_sticker],
+            self_nickname="我的昵称",
+            at_bottom=False,
+            window_messages=None,
+        )
+        is None
+    )
+
+    # `match_multiselect_checkboxes(..., window_messages=None, require_unambiguous=True)` MUST drop tied rows!
+    two_tied_rows = [
+        _make_row("我的昵称 [动画表情]", 200),
+        _make_row("我的昵称 [动画表情]", 280),
+    ]
+    assert (
+        match_multiselect_checkboxes(
+            two_tied_rows,
+            [generic_sticker],
+            self_nickname="我的昵称",
+            window_messages=None,
+            require_unambiguous=True,
+        )
+        == {}
+    )
+
+
+async def test_review_fix_5_history_max_offset_le_15_disables_upward_scrolling() -> None:
+    import pytest
+
+    from wechat_box.ui.queue import UIQueue, UIQueueError
+    from wechat_box.x11_input import JitterConfig
+
+    msgs = _build_32_chat_messages()
+    # Target local_id=20 has total_offset = 12 (<= 15), but sits above the 8-row bottom viewport (`25..32`)
+    harness = _SlidingChatHarness(msgs)
+    watcher = _HarnessWatcher(msgs)
+    ui_single = UIQueue(
+        atspi=_HarnessAtspi(harness),
+        x11=_HarnessX11(harness),
+        watcher=watcher,
+        jitter=JitterConfig(min_ms=0.0, max_ms=0.0),
+        switch_settle_sec=0.0,
+        history_max_offset=15,
+        history_max_scroll_steps=8,
+    )
+    res_q = await ui_single.send_text(
+        "999@chatroom",
+        "单屏模式不滚轮",
+        quote_prefix="「群友甲：讨论消息-20」\n- - - - -\n",
+        reply_msg_uid="999@chatroom:20",
+    )
+    assert res_q["native_quote"] is False
+    assert harness.wheel_up_clicks == 0
+
+    with pytest.raises(UIQueueError):
+        await ui_single.trigger_media_download("999@chatroom", msg_uid="999@chatroom:20")
+    assert harness.wheel_up_clicks == 0
+
+
+

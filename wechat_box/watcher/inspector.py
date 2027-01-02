@@ -278,10 +278,11 @@ class MessageInspector:
         side_offset = 0
         total_offset = 0
         eff_limit = max(1, int(max_offset or _VIEWPORT_OFFSET_LIMIT))
+        non_sys_sql = f' AND ("{type_col}" & 4294967295) NOT IN (10000, 10002)' if type_col else ""
         try:
             later_rows = self._w.pool.query(
                 db_rel,
-                f'SELECT {col_sql} FROM "{table_name}" WHERE local_id > ? ORDER BY local_id ASC LIMIT ?',
+                f'SELECT {col_sql} FROM "{table_name}" WHERE local_id > ?{non_sys_sql} ORDER BY local_id ASC LIMIT ?',
                 (int(local_id), eff_limit),
             )
             for lrow in later_rows:
@@ -1553,11 +1554,12 @@ class MessageInspector:
         try:
             cols = self._w._table_columns(db_rel, table_name)
             type_col = next((c for c in ("local_type", "type", "Type") if c in cols), "")
+            non_sys_sql = f' AND ("{type_col}" & 4294967295) NOT IN (10000, 10002)' if type_col else ""
             before_rows: list[dict[str, Any]] = []
             if context_before > 0 and min_local_id > 0:
                 raw_before = self._w.pool.query(
                     db_rel,
-                    f'SELECT * FROM "{table_name}" WHERE local_id < ? ORDER BY local_id DESC LIMIT ?',
+                    f'SELECT * FROM "{table_name}" WHERE local_id < ?{non_sys_sql} ORDER BY local_id DESC LIMIT ?',
                     (int(min_local_id), max(1, int(context_before) * 3)),
                 )
                 for row in raw_before:
@@ -1569,11 +1571,18 @@ class MessageInspector:
                         break
                 before_rows.reverse()
 
-            after_rows = self._w.pool.query(
-                db_rel,
-                f'SELECT * FROM "{table_name}" WHERE local_id >= ? ORDER BY local_id ASC LIMIT ?',
-                (int(min_local_id), max(1, int(limit))),
+            after_cap = max(200, int(limit) * 2)
+            after_rows = list(
+                self._w.pool.query(
+                    db_rel,
+                    f'SELECT * FROM "{table_name}" WHERE local_id >= ?{non_sys_sql} ORDER BY local_id DESC LIMIT ?',
+                    (int(min_local_id), after_cap),
+                )
             )
+            after_rows.reverse()
+            if len(after_rows) >= after_cap and int(after_rows[0].get("local_id") or 0) > int(min_local_id):
+                # More than `after_cap` non-system rows exist between `min_local_id` and latest; refuse gapped window.
+                return []
         except Exception:
             return []
 

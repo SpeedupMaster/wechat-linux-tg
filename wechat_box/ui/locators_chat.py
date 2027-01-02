@@ -3370,9 +3370,10 @@ _FORWARD_PICKER_LIST_NAMES: frozenset[str] = frozenset(
     {"select contacts to add", "选择要添加的联系人", "选择联系人", "最近聊天", "recent chats"}
 )
 _MSG_CHECKBOX_MEDIA_TOKENS: dict[str, tuple[str, ...]] = {
-    "image": ("image", "图片", "[图片]"),
+    "image": ("image", "图片", "[图片]", "photo", "[photo]"),
     "sticker": ("animated stickers", "animated sticker", "sticker", "动画表情", "[动画表情]"),
     "video": ("video", "视频", "[视频]"),
+    "voice": ("voice", "语音", "[语音]", "[voice]", "语音消息"),
     "file": ("file", "文件", "[文件]"),
     "link": ("link", "链接", "[链接]", "mini program", "小程序"),
     "chat_history": ("chat history", "聊天记录", "[聊天记录]"),
@@ -3382,6 +3383,7 @@ _MSG_CHECKBOX_MEDIA_TOKENS: dict[str, tuple[str, ...]] = {
     "channels_live": ("channels", "视频号", "直播", "live"),
     "note": ("note", "笔记", "[笔记]"),
 }
+_SYNTHETIC_FILENAME_MEDIA_TYPES: frozenset[str] = frozenset({"image", "video", "sticker", "voice"})
 
 
 def is_node_checked(node: AtspiNode | None) -> bool:
@@ -3532,8 +3534,9 @@ def _score_multiselect_row(
     )
     row_body = row_text_l[len(matched_sender_prefix) + 1 :].strip() if matched_sender_prefix else row_text_l
 
+    hint_keys = ("text", "channels_title") if mtype in _SYNTHETIC_FILENAME_MEDIA_TYPES else ("text", "channels_title", "filename")
     text_hints: list[str] = []
-    for key in ("text", "channels_title", "filename"):
+    for key in hint_keys:
         val = _norm_ws_lower(str(target.get(key) or ""))
         if val and val not in {"[图片]", "[动画表情]", "[视频]", "[文件]", "[语音]", "[链接]", "[聊天记录]"}:
             text_hints.append(val)
@@ -3576,7 +3579,9 @@ def _score_multiselect_row(
 
 
 def _target_has_distinctive_text(target: dict[str, Any]) -> bool:
-    for key in ("text", "channels_title", "filename"):
+    mtype = str(target.get("msg_type") or "text").strip().lower()
+    hint_keys = ("text", "channels_title") if mtype in _SYNTHETIC_FILENAME_MEDIA_TYPES else ("text", "channels_title", "filename")
+    for key in hint_keys:
         val = _norm_ws_lower(str(target.get(key) or ""))
         if val and val not in {"[图片]", "[动画表情]", "[视频]", "[文件]", "[语音]", "[链接]", "[聊天记录]"}:
             return True
@@ -3637,8 +3642,15 @@ def find_visible_chat_row_for_targets(
     best: tuple[int, int, int, int, AtspiNode, dict[str, Any]] | None = None
     for ti, tgt in enumerate(eff_targets):
         has_text = _target_has_distinctive_text(tgt)
-        if at_bottom and not has_text and int(tgt.get("total_offset") or 0) >= num_rows:
-            continue
+        if not has_text:
+            if not at_bottom:
+                continue
+            if int(tgt.get("total_offset") or 0) >= num_rows:
+                continue
+            if require_unambiguous and (
+                int(tgt.get("total_offset") or 0) > 0 or int(tgt.get("side_offset") or 0) > 0
+            ):
+                continue
         matching_rows: list[tuple[int, int]] = []
         for ri in range(num_rows):
             sc = _score_multiselect_row(row_texts[ri], tgt, self_nickname_l=self_l)
@@ -3889,18 +3901,70 @@ def match_multiselect_checkboxes(
             choice[ti][ri] = best_ch
 
     result: dict[int, AtspiNode] = {}
+    matched_t_pairs: dict[int, tuple[int, int]] = {}
     ti, ri = 0, 0
     while ti < num_t and ri < num_r:
         ch = choice[ti][ri]
         if ch == 2:
             lid = int(targets[ti]["local_id"])
             result[lid] = rows[ri]
+            matched_t_pairs[lid] = (ti, ri)
             ti += 1
             ri += 1
         elif ch == 1:
             ri += 1
         else:
             ti += 1
+
+    if require_unambiguous and result and dp[0][0][0] > 0:
+        ways_dp: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_t + 1)]
+        for r_end in range(num_r + 1):
+            ways_dp[num_t][r_end] = 1
+        for t_end in range(num_t + 1):
+            ways_dp[t_end][num_r] = 1
+        for ti_i in range(num_t - 1, -1, -1):
+            for ri_i in range(num_r - 1, -1, -1):
+                cur_best = dp[ti_i][ri_i]
+                w_c = 0
+                if dp[ti_i + 1][ri_i] == cur_best:
+                    w_c += ways_dp[ti_i + 1][ri_i]
+                if dp[ti_i][ri_i + 1] == cur_best:
+                    w_c += ways_dp[ti_i][ri_i + 1]
+                sc_i = scores[ti_i][ri_i]
+                if sc_i > 0:
+                    nxt_c, nxt_s = dp[ti_i + 1][ri_i + 1]
+                    if (nxt_c + 1, nxt_s + sc_i) == cur_best:
+                        w_c += ways_dp[ti_i + 1][ri_i + 1]
+                ways_dp[ti_i][ri_i] = w_c
+
+        pref_dp: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_t + 1)]
+        pref_dp[0][0] = 1
+        edge_ways_dp: dict[tuple[int, int], int] = {}
+        for ti_i in range(num_t):
+            for ri_i in range(num_r):
+                p_h = pref_dp[ti_i][ri_i]
+                if p_h <= 0:
+                    continue
+                cur_best = dp[ti_i][ri_i]
+                if dp[ti_i + 1][ri_i] == cur_best:
+                    pref_dp[ti_i + 1][ri_i] += p_h
+                if dp[ti_i][ri_i + 1] == cur_best:
+                    pref_dp[ti_i][ri_i + 1] += p_h
+                sc_i = scores[ti_i][ri_i]
+                if sc_i > 0:
+                    nxt_c, nxt_s = dp[ti_i + 1][ri_i + 1]
+                    if (nxt_c + 1, nxt_s + sc_i) == cur_best:
+                        pref_dp[ti_i + 1][ri_i + 1] += p_h
+                        edge_ways_dp[(ti_i, ri_i)] = (
+                            edge_ways_dp.get((ti_i, ri_i), 0) + p_h * ways_dp[ti_i + 1][ri_i + 1]
+                        )
+
+        total_ways_dp = ways_dp[0][0]
+        if total_ways_dp > 0:
+            for lid, pair in list(matched_t_pairs.items()):
+                if edge_ways_dp.get(pair, 0) < total_ways_dp:
+                    result.pop(lid, None)
+
     return result
 
 
