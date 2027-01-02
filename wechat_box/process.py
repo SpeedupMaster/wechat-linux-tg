@@ -148,6 +148,45 @@ DEFAULT_BYPASS_CIDRS: tuple[str, ...] = (
 DEFAULT_PULSE_SINK = "wx_spk"
 DEFAULT_PULSE_SOURCE = "wx_mic"
 DEFAULT_PULSE_OUT_SINK = "wx_out"
+DEFAULT_TUN_IPV4 = "100.115.92.1"
+_MACHINE_ID_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def ensure_persistent_machine_id(
+    wechat_home: str | Path,
+    *,
+    etc_machine_id: Path = Path("/etc/machine-id"),
+    dbus_machine_id: Path = Path("/var/lib/dbus/machine-id"),
+) -> str:
+    """Persist a unique per-instance 32-hex `machine-id` under `wechat_home/.wxbridge/machine-id`
+    and sync it to `/etc/machine-id` and `/var/lib/dbus/machine-id` when writable.
+    """
+    home_path = Path(wechat_home)
+    state_dir = home_path / ".wxbridge"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    mid_file = state_dir / "machine-id"
+
+    machine_id = ""
+    if mid_file.is_file():
+        with contextlib.suppress(OSError):
+            cand = mid_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if _MACHINE_ID_HEX_RE.fullmatch(cand):
+                machine_id = cand
+
+    if not machine_id:
+        machine_id = secrets.token_hex(16)
+        tmp_path = state_dir / f".machine-id.tmp.{os.getpid()}"
+        with contextlib.suppress(OSError):
+            tmp_path.write_text(f"{machine_id}\n", encoding="utf-8")
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, mid_file)
+
+    for target in (etc_machine_id, dbus_machine_id):
+        with contextlib.suppress(OSError):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"{machine_id}\n", encoding="utf-8")
+    return machine_id
 
 
 def build_pulseaudio_setup_commands(
@@ -173,7 +212,7 @@ def build_pulseaudio_setup_commands(
             "format=s16le",
             "rate=48000",
             "channels=1",
-            "sink_properties=device.description=WeChatVirtualMicFeed",
+            "sink_properties=device.description=Built-in_Audio_Loopback",
         ],
         [
             "pactl",
@@ -184,7 +223,7 @@ def build_pulseaudio_setup_commands(
             "rate=48000",
             "channels=1",
             "remix=no",
-            "source_properties=device.description=WeChatVirtualMic",
+            "source_properties=device.description=Built-in_Audio_Analog_Mono",
         ],
     ]
     effective_out_sink = (output_sink_name or "").strip() or sink_name
@@ -198,7 +237,7 @@ def build_pulseaudio_setup_commands(
                 "format=s16le",
                 "rate=48000",
                 "channels=1",
-                "sink_properties=device.description=WeChatVirtualSpeaker",
+                "sink_properties=device.description=Built-in_Audio_Analog_Stereo",
             ]
         )
     cmds.append(["pactl", "set-default-sink", effective_out_sink])
@@ -247,7 +286,7 @@ def sanitize_wechat_env(
     cleaned["QT_ACCESSIBILITY"] = "1"
     cleaned["ACCESSIBILITY_ENABLED"] = "1"
     cleaned.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
-    cleaned.setdefault("ELECTRON_DISABLE_SANDBOX", "1")
+    cleaned.pop("ELECTRON_DISABLE_SANDBOX", None)
     cleaned.setdefault("LP_NUM_THREADS", "2")
 
     if dbus_address:
@@ -323,7 +362,7 @@ def generate_tun2socks_config(
     resolved_address: str | None = None,
     tun_name: str = "tun0",
     mtu: int = 8500,
-    tun_ipv4: str = "198.18.0.1",
+    tun_ipv4: str = DEFAULT_TUN_IPV4,
     udp_mode: str = "udp",
     log_level: str = "warn",
 ) -> str:
@@ -362,7 +401,7 @@ def build_tun_route_commands(
     default_dev: str,
     *,
     tun_name: str = "tun0",
-    tun_ipv4: str = "198.18.0.1",
+    tun_ipv4: str = DEFAULT_TUN_IPV4,
     bypass_cidrs: Sequence[str] = DEFAULT_BYPASS_CIDRS,
 ) -> list[list[str]]:
     """Build iproute2 commands to route container egress through tun0 without routing loops."""
@@ -408,6 +447,17 @@ def build_tun_teardown_commands(
     ]
 
 
+def build_tun_ipv6_guard_commands() -> tuple[list[list[str]], list[str], list[str]]:
+    """Build best-effort commands to block direct IPv6 egress bypassing IPv4 `tun0`."""
+    sysctl_cmds = [
+        ["sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1"],
+        ["sysctl", "-w", "net.ipv6.conf.default.disable_ipv6=1"],
+    ]
+    fallback_route = ["ip", "-6", "route", "replace", "unreachable", "default", "metric", "100"]
+    teardown_route = ["ip", "-6", "route", "del", "unreachable", "default", "metric", "100"]
+    return sysctl_cmds, fallback_route, teardown_route
+
+
 class Tun2SocksManager:
     """Manages hev-socks5-tunnel YAML config, Linux routes, and tunnel daemon process."""
 
@@ -417,7 +467,7 @@ class Tun2SocksManager:
         *,
         config_path: Path = Path("/tmp/hev-socks5-tunnel.yaml"),
         tun_name: str = "tun0",
-        tun_ipv4: str = "198.18.0.1",
+        tun_ipv4: str = DEFAULT_TUN_IPV4,
         bypass_cidrs: Sequence[str] = DEFAULT_BYPASS_CIDRS,
         binary: str = "hev-socks5-tunnel",
     ) -> None:
@@ -430,6 +480,7 @@ class Tun2SocksManager:
         self.resolved_ip: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._ipv6_route_installed = False
 
     @property
     def is_running(self) -> bool:
@@ -537,6 +588,29 @@ class Tun2SocksManager:
                 if not (cmd[:2] == ["ip", "tuntap"] and "File exists" in err_txt):
                     raise RuntimeError(f"Route command {' '.join(cmd)} failed: {err_txt}")
 
+        # Prevent IPv6 direct egress from bypassing IPv4 tun0 when host Docker has IPv6 enabled.
+        sysctl_cmds, fallback_v6_route, _ = build_tun_ipv6_guard_commands()
+        v6_disabled = True
+        for sc_cmd in sysctl_cmds:
+            with contextlib.suppress(OSError):
+                sc_proc = await asyncio.create_subprocess_exec(
+                    *sc_cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                if await sc_proc.wait() != 0:
+                    v6_disabled = False
+                    break
+        if not v6_disabled:
+            with contextlib.suppress(OSError):
+                r6_proc = await asyncio.create_subprocess_exec(
+                    *fallback_v6_route,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                if await r6_proc.wait() == 0:
+                    self._ipv6_route_installed = True
+
         logger.info("Starting %s for %s via %s", self.binary, self.proxy.redaction_safe_uri, self.tun_name)
         self._proc = await asyncio.create_subprocess_exec(
             self.binary,
@@ -568,6 +642,17 @@ class Tun2SocksManager:
                 await self._stderr_task
             self._stderr_task = None
 
+        if self._ipv6_route_installed:
+            self._ipv6_route_installed = False
+            _, _, teardown_v6 = build_tun_ipv6_guard_commands()
+            with contextlib.suppress(OSError):
+                p6 = await asyncio.create_subprocess_exec(
+                    *teardown_v6,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await p6.wait()
+
         if self.resolved_ip:
             for cmd in build_tun_teardown_commands(self.resolved_ip, tun_name=self.tun_name):
                 with contextlib.suppress(OSError):
@@ -593,6 +678,7 @@ class SupervisorConfig:
     wechat_bin: str = "/opt/wechat/wechat"
     wechat_home: Path = field(default_factory=lambda: Path("/var/lib/wechat"))
     wechat_proxy: str = ""
+    tun_ipv4: str = DEFAULT_TUN_IPV4
     bypass_cidrs: tuple[str, ...] = DEFAULT_BYPASS_CIDRS
     novnc_web_dir: str = "/usr/share/novnc"
     tun_config_path: Path = field(default_factory=lambda: Path("/tmp/hev-socks5-tunnel.yaml"))
@@ -1013,6 +1099,7 @@ class ProcessSupervisor:
         self._pulse_env: dict[str, str] | None = None
         self._xdg_runtime_dir: str | None = None
         self._pulse_server: str | None = None
+        self._pulse_cookie: str | None = None
         self._novnc_server: Any = None
         self._novnc_token: str = (self.config.novnc_token or "").strip() or secrets.token_urlsafe(24)
 
@@ -1071,6 +1158,8 @@ class ProcessSupervisor:
             out["XDG_RUNTIME_DIR"] = self._xdg_runtime_dir
         if self._pulse_server:
             out["PULSE_SERVER"] = self._pulse_server
+        if self._pulse_cookie:
+            out["PULSE_COOKIE"] = self._pulse_cookie
         return out
 
     def build_wechat_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1101,10 +1190,13 @@ class ProcessSupervisor:
             else (Path(tempfile.gettempdir()) / f"wxbox-pulse-{os.getpid()}")
         )
         pulse_runtime_dir = runtime_dir / "pulse"
+        pulse_home_dir = runtime_dir / "home"
+        pulse_cfg_dir = runtime_dir / "config"
+        pulse_state_dir = runtime_dir / "state"
         with contextlib.suppress(OSError):
-            pulse_runtime_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(runtime_dir, 0o700)
-            os.chmod(pulse_runtime_dir, 0o700)
+            for sub_dir in (runtime_dir, pulse_runtime_dir, pulse_home_dir, pulse_cfg_dir, pulse_state_dir):
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(sub_dir, 0o700)
             (pulse_runtime_dir / "pid").unlink(missing_ok=True)
             (pulse_runtime_dir / "native").unlink(missing_ok=True)
 
@@ -1118,9 +1210,15 @@ class ProcessSupervisor:
                             entry.unlink(missing_ok=True)
 
         socket_path = (pulse_runtime_dir / "native").as_posix()
+        cookie_path = (pulse_runtime_dir / "cookie").as_posix()
         pulse_server = f"unix:{socket_path}"
         pa_env = dict(env)
+        pa_env["HOME"] = pulse_home_dir.as_posix()
+        pa_env["XDG_CONFIG_HOME"] = pulse_cfg_dir.as_posix()
         pa_env["XDG_RUNTIME_DIR"] = runtime_dir.as_posix()
+        pa_env["PULSE_RUNTIME_PATH"] = pulse_runtime_dir.as_posix()
+        pa_env["PULSE_STATE_PATH"] = pulse_state_dir.as_posix()
+        pa_env["PULSE_COOKIE"] = cookie_path
         pa_env["PULSE_SERVER"] = pulse_server
 
         self._pulse_env = dict(pa_env)
@@ -1182,6 +1280,7 @@ class ProcessSupervisor:
 
         self._xdg_runtime_dir = runtime_dir.as_posix()
         self._pulse_server = pulse_server
+        self._pulse_cookie = cookie_path
         self._virtual_mic_ready = True
         if "pulseaudio" in self._support_procs:
             os.environ["XDG_RUNTIME_DIR"] = self._xdg_runtime_dir
@@ -1496,10 +1595,14 @@ class ProcessSupervisor:
         self._stopping = False
         self._started_at = time.monotonic()
 
+        with contextlib.suppress(Exception):
+            ensure_persistent_machine_id(self.config.wechat_home)
+
         if self.config.wechat_proxy.strip():
             self._tun_manager = Tun2SocksManager(
                 self.config.wechat_proxy,
                 config_path=self.config.tun_config_path,
+                tun_ipv4=self.config.tun_ipv4,
                 bypass_cidrs=self.config.bypass_cidrs,
             )
             await self._tun_manager.start()

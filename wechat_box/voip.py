@@ -69,16 +69,28 @@ class VoipManager:
         supervisor: Any | None = None,
         poll_interval: float = 0.4,
         idle_miss_threshold: int = 2,
+        online: bool = True,
+        visible_windows_fn: Any | None = None,
     ) -> None:
         self._atspi = atspi
         self._watcher = watcher
         self._supervisor = supervisor
         self._poll_interval = max(0.05, float(poll_interval))
         self._idle_miss_threshold = max(1, int(idle_miss_threshold))
+        self._online = bool(online)
+        self._visible_windows_fn = visible_windows_fn
+        self._last_single_main_window = False
         self._current: IncomingCall | None = None
         self._op_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._poll_task: asyncio.Task[None] | None = None
+
+    def set_online(self, online: bool) -> None:
+        prev = self._online
+        self._online = bool(online)
+        if not prev and self._online:
+            self._wake_event.set()
 
     @property
     def current_call(self) -> IncomingCall | None:
@@ -170,6 +182,28 @@ class VoipManager:
                     self._finish_call("wechat_offline")
                 return
 
+            if not self._online:
+                self._last_single_main_window = False
+                if self._current is not None:
+                    self._finish_call("wechat_logged_out")
+                return
+
+            if self._current is None and callable(self._visible_windows_fn):
+                try:
+                    vis = await asyncio.to_thread(self._visible_windows_fn)
+                except Exception:
+                    vis = None
+                if vis is not None:
+                    _pids, titles = vis
+                    if len(titles) == 0 or (
+                        len(titles) == 1 and (titles[0] or "").strip().lower() in {"微信", "wechat"}
+                    ):
+                        self._last_single_main_window = True
+                        return
+                self._last_single_main_window = False
+            else:
+                self._last_single_main_window = False
+
             root = await async_get_voip_window_root(self._atspi)
             snap: VoipWindowSnapshot = inspect_voip_window(root)
 
@@ -232,20 +266,37 @@ class VoipManager:
                 self._emit("call.updated", call.to_event_payload())
 
     def _next_poll_interval(self) -> float:
+        if not self._online:
+            return max(self._poll_interval, 1.5)
         if self._current is not None and self._current.idle_misses > 0:
             return min(self._poll_interval, 0.18)
+        if self._current is None and self._last_single_main_window:
+            return max(self._poll_interval, 1.0)
         return self._poll_interval
 
     async def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             try:
                 await self.poll_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Incoming call poll iteration failed")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self._next_poll_interval())
+            stop_wait = asyncio.create_task(self._stop_event.wait())
+            wake_wait = asyncio.create_task(self._wake_event.wait())
+            try:
+                await asyncio.wait(
+                    {stop_wait, wake_wait},
+                    timeout=self._next_poll_interval(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for t in (stop_wait, wake_wait):
+                    if not t.done():
+                        t.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await t
 
     async def start(self) -> None:
         self._stop_event.clear()

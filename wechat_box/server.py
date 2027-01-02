@@ -1921,6 +1921,12 @@ class WeChatdServer:
             await site.start()
             with contextlib.suppress(OSError):
                 os.chmod(self.sock_path, 0o660)
+            chown_fn = getattr(os, "chown", None)
+            if callable(chown_fn):
+                with contextlib.suppress(OSError):
+                    parent_gid = int(getattr(self.sock_path.parent.stat(), "st_gid", 0) or 0)
+                    if parent_gid > 0:
+                        chown_fn(self.sock_path, -1, parent_gid)
             self._site = site
             logger.info("wechatd listening on unix://%s", self.sock_path)
         else:

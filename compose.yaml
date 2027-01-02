@@ -9,13 +9,15 @@ services:
       - -eu
       - -c
       - |
-        umask 077
+        umask 027
         mkdir -p /run/wxbridge/staging
-        chmod 700 /run/wxbridge/staging
+        chown root:10001 /run/wxbridge /run/wxbridge/staging
+        chmod 2770 /run/wxbridge /run/wxbridge/staging
         if [ ! -s /run/wxbridge/token ]; then
           od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /run/wxbridge/token
         fi
-        chmod 600 /run/wxbridge/token
+        chown root:10001 /run/wxbridge/token
+        chmod 640 /run/wxbridge/token
 
   wechat-box:
     # Prebuilt by GitHub Actions (.github/workflows/image.yml).

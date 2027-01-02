@@ -150,9 +150,10 @@ def test_compose_topology_security_and_memory_budget() -> None:
     # Stable customizable WeChat login device hostname
     assert "hostname: ${WECHAT_HOSTNAME:-wechat-linux}" in compose_text
 
-    # Token & staging directory hardening (never rm wechatd.sock in token-init: recreating tg-bridge must not unlink a live wechat-box socket)
-    assert "chmod 600 /run/wxbridge/token" in compose_text
-    assert "chmod 700 /run/wxbridge/staging" in compose_text
+    # Token & staging directory hardening (shared with unprivileged tg-bridge gid=10001, zero world permissions;
+    # never rm wechatd.sock in token-init: recreating tg-bridge must not unlink a live wechat-box socket)
+    assert "chmod 640 /run/wxbridge/token" in compose_text
+    assert "chmod 2770 /run/wxbridge /run/wxbridge/staging" in compose_text
     assert "/run/wxbridge/staging" in compose_text
     assert "rm -f /run/wxbridge/wechatd.sock" not in compose_text
 

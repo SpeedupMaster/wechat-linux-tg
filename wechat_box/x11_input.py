@@ -262,13 +262,56 @@ def clamp_viewport_coords(x: int, y: int, viewport: tuple[int, int]) -> tuple[in
 class _XTestDriver:
     """Thread-safe in-process X11 XTEST driver eliminating `xdotool` subprocess forks & `--sync` hangs."""
 
-    def __init__(self, display: str, *, fallback_viewport: tuple[int, int] = (1280, 800)) -> None:
+    def __init__(
+        self,
+        display: str,
+        *,
+        fallback_viewport: tuple[int, int] = (1280, 800),
+        humanize: bool = False,
+    ) -> None:
         self._display = display
         self._fallback_viewport = fallback_viewport
+        self._humanize = bool(humanize)
         self._lock = threading.Lock()
         self._dpy: int | None = None
         self._screen: int = 0
         self._viewport: tuple[int, int] = fallback_viewport
+        self._last_pos: tuple[int, int] | None = None
+
+    def _move_pointer_locked(
+        self,
+        libx11: Any,
+        libxtst: Any,
+        dpy: int,
+        target_x: int,
+        target_y: int,
+        vp: tuple[int, int],
+    ) -> bool:
+        if not self._humanize:
+            if not libxtst.XTestFakeMotionEvent(dpy, self._screen, target_x, target_y, 0):
+                return False
+            self._last_pos = (target_x, target_y)
+            return True
+
+        start_x, start_y = self._last_pos if self._last_pos is not None else (
+            max(0, min(vp[0] - 1, target_x + random.choice((-28, -18, 18, 28)))),
+            max(0, min(vp[1] - 1, target_y + random.choice((-22, -14, 14, 22)))),
+        )
+        steps = random.randint(2, 4)
+        for i in range(1, steps):
+            frac = i / float(steps)
+            ix = int(round(start_x + (target_x - start_x) * frac + random.randint(-2, 2)))
+            iy = int(round(start_y + (target_y - start_y) * frac + random.randint(-2, 2)))
+            ix, iy = clamp_viewport_coords(ix, iy, vp)
+            if not libxtst.XTestFakeMotionEvent(dpy, self._screen, ix, iy, 0):
+                return False
+            libx11.XFlush(dpy)
+            time.sleep(random.uniform(0.003, 0.006))
+
+        if not libxtst.XTestFakeMotionEvent(dpy, self._screen, target_x, target_y, 0):
+            return False
+        self._last_pos = (target_x, target_y)
+        return True
 
     def close(self) -> None:
         with self._lock:
@@ -347,24 +390,29 @@ class _XTestDriver:
                 return False
             libx11, libxtst, dpy = handles
             vp = self._refresh_viewport_locked(libx11, dpy)
-            cx, cy = clamp_viewport_coords(x, y, vp)
+            if self._humanize:
+                ox = x + random.randint(-1, 1)
+                oy = y + random.randint(-1, 1)
+                cx, cy = clamp_viewport_coords(ox, oy, vp)
+            else:
+                cx, cy = clamp_viewport_coords(x, y, vp)
             btn = max(1, int(button))
             reps = max(1, int(clicks))
             try:
-                if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
+                if not self._move_pointer_locked(libx11, libxtst, dpy, cx, cy, vp):
                     return False
                 libx11.XFlush(dpy)
-                time.sleep(0.008)
+                time.sleep(random.uniform(0.007, 0.018) if self._humanize else 0.008)
                 for idx in range(reps):
                     if not libxtst.XTestFakeButtonEvent(dpy, btn, 1, 0):
                         return False
                     libx11.XFlush(dpy)
-                    time.sleep(0.012)
+                    time.sleep(random.uniform(0.024, 0.058) if self._humanize else 0.012)
                     if not libxtst.XTestFakeButtonEvent(dpy, btn, 0, 0):
                         return False
                     if idx + 1 < reps:
                         libx11.XFlush(dpy)
-                        time.sleep(0.015)
+                        time.sleep(random.uniform(0.045, 0.085) if self._humanize else 0.015)
                 libx11.XSync(dpy, 0)
                 return True
             except Exception:
@@ -380,7 +428,7 @@ class _XTestDriver:
             vp = self._refresh_viewport_locked(libx11, dpy)
             cx, cy = clamp_viewport_coords(x, y, vp)
             try:
-                if not libxtst.XTestFakeMotionEvent(dpy, self._screen, cx, cy, 0):
+                if not self._move_pointer_locked(libx11, libxtst, dpy, cx, cy, vp):
                     return False
                 libx11.XSync(dpy, 0)
                 return True
@@ -485,6 +533,9 @@ class _XTestDriver:
                 for kc in keycodes:
                     if not libxtst.XTestFakeKeyEvent(dpy, kc, 1, 0):
                         return False
+                if self._humanize:
+                    libx11.XFlush(dpy)
+                    time.sleep(random.uniform(0.022, 0.055))
                 for kc in reversed(keycodes):
                     if not libxtst.XTestFakeKeyEvent(dpy, kc, 0, 0):
                         return False
@@ -692,7 +743,11 @@ class LinuxX11Backend:
         if xtest_driver is not None:
             self._xtest: Any | None = xtest_driver
         elif use_xtest:
-            self._xtest = _XTestDriver(display, fallback_viewport=self._viewport)
+            self._xtest = _XTestDriver(
+                display,
+                fallback_viewport=self._viewport,
+                humanize=bool(self.jitter.enabled),
+            )
         else:
             self._xtest = None
 

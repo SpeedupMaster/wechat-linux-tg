@@ -25,7 +25,11 @@ from wechat_box.config import (
     resolve_bearer_token,
 )
 from wechat_box.mem import maybe_trim_memory_async, schedule_trim_memory
-from wechat_box.process import ProcessSupervisor, SupervisorConfig
+from wechat_box.process import (
+    ProcessSupervisor,
+    SupervisorConfig,
+    query_visible_x11_windows_with_pids,
+)
 from wechat_box.server import WeChatdServer
 from wechat_box.ui_queue import UIQueue
 from wechat_box.voip import VoipManager
@@ -58,6 +62,7 @@ class WeChatBoxDaemon:
                 wechat_bin=config.wechat_bin,
                 wechat_home=config.wechat_home,
                 wechat_proxy=config.wechat_proxy,
+                tun_ipv4=config.tun_ipv4,
                 bypass_cidrs=config.bypass_cidrs,
             )
         )
@@ -99,11 +104,14 @@ class WeChatBoxDaemon:
             send_timeout_s=config.send_timeout_s,
             wechat_running_fn=lambda: self.supervisor.is_wechat_running,
         )
+        self._vis_win_cache: tuple[float, tuple[set[int], list[str]] | None] = (0.0, None)
         self.voip = VoipManager(
             atspi=self.atspi,
             watcher=self._watcher,
             supervisor=self.supervisor,
             poll_interval=config.voip_poll_interval,
+            online=False,
+            visible_windows_fn=self._probe_visible_x11_windows_cached,
         )
 
         token = resolve_bearer_token(config)
@@ -325,9 +333,21 @@ class WeChatBoxDaemon:
         elif hasattr(self._pool, "keys"):
             self._pool.keys.update(keys)
 
+    def _probe_visible_x11_windows_cached(self) -> tuple[set[int], list[str]] | None:
+        import time as _time_mod
+
+        now = _time_mod.monotonic()
+        cached_at, cached_val = self._vis_win_cache
+        if (now - cached_at) < 0.35:
+            return cached_val
+        fresh = query_visible_x11_windows_with_pids(self.config.display)
+        self._vis_win_cache = (now, fresh)
+        return fresh
+
     async def _auth_poll_loop(self) -> None:
         last_signature: tuple[str, str, str, str] | None = None
         while not self._stop_event.is_set():
+            next_wait = self.config.auth_poll_interval
             if self.ui_queue.queue_depth == 0:
                 try:
                     running = self.supervisor.is_wechat_running
@@ -345,6 +365,9 @@ class WeChatBoxDaemon:
                     logout_reason = detect_logout_reason(root)
                     wxid = str(getattr(self._watcher, "self_wxid", "") or "")
                     nickname = str(getattr(self._watcher, "self_nickname", "") or "")
+                    self.voip.set_online(state == "online")
+                    if state == "online" and wxid:
+                        next_wait = max(self.config.auth_poll_interval, 5.0)
                     sig = (state, wxid, nickname, logout_reason)
                     if sig != last_signature:
                         last_signature = sig
@@ -364,7 +387,7 @@ class WeChatBoxDaemon:
                     logger.exception("Auth state poll iteration failed")
 
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.auth_poll_interval)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=next_wait)
 
     async def _memory_hygiene_loop(self, interval_sec: float = 300.0) -> None:
         """Periodically close idle DB handles, shrink SQLite page caches, and trim glibc arenas."""

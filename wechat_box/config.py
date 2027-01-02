@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from wechat_box.process import DEFAULT_BYPASS_CIDRS
+from wechat_box.process import DEFAULT_BYPASS_CIDRS, DEFAULT_TUN_IPV4
 
 logger = logging.getLogger("wechat_box")
 
@@ -30,6 +30,7 @@ class DaemonConfig:
     wechat_bin: str = "/opt/wechat/wechat"
     wechat_home: Path = Path("/var/lib/wechat")
     wechat_proxy: str = ""
+    tun_ipv4: str = DEFAULT_TUN_IPV4
     bypass_cidrs: tuple[str, ...] = DEFAULT_BYPASS_CIDRS
     sock_path: Path | None = Path("/run/wxbridge/wechatd.sock")
     tcp_host: str | None = None
@@ -243,6 +244,7 @@ def load_daemon_config(
         wechat_bin=source.get("WECHAT_BIN", str(box_cfg.get("wechat_bin") or "/opt/wechat/wechat")),
         wechat_home=wechat_home,
         wechat_proxy=source.get("WECHAT_PROXY", "").strip(),
+        tun_ipv4=str(source.get("WECHAT_TUN_IPV4") or box_cfg.get("tun_ipv4") or DEFAULT_TUN_IPV4).strip(),
         bypass_cidrs=bypass_cidrs,
         sock_path=Path(sock_raw) if (sock_raw and tcp_host is None) else None,
         tcp_host=tcp_host,
