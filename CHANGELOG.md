@@ -3,6 +3,18 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2027-01-02
+
+### Added
+- **Historical Upward-Scroll Chat Bubble Locator & Automatic Bottom Restore**: Added contiguous WCDB window DP alignment with X11 wheel-up (`button=4`) scrolling, top-edge micro-nudge unclipping, strict ambiguity rejection (`require_unambiguous=True` for destructive recalls/edits), and guaranteed bottom viewport restoration (`button=5`) across native quote replies, recalls, edit-replaces (`/v1/replace_text`), pats (`拍一拍`), and on-demand media fetches (`[ui]` `history_max_offset` / `history_scroll_max_pages` / `history_scroll_wheel_clicks`).
+
+### Fixed
+- **Video & Large File On-Demand Download Reliability (`[📥 让微信下载并回传]`)**:
+  - Trigger `video` (`43`/`62`) and `file` (`49/6`) downloads by **left-clicking** the message bubble/card first instead of opening a right-click `QMenu` context menu (whose Qt6 X11 pointer grab previously swallowed subsequent `Button1` clicks when WeChat 4.x had no `"下载"` menu item), falling back to right-click menu probing only for unlanded `file` cards when no viewer opened.
+  - Extend `/v1/media/{uid}/fetch` landing waits for `video` and `file` past the `2.0s` image fast-bailout (up to `30s` initial + automatic renewal up to `timeout` while bytes grow on disk), index `<videomsg rawmd5>`, avoid premature `1.2s` `Escape` termination of streaming video players, and automatically dismiss any auto-opened Video Player window once the `.mp4` lands.
+  - Preserve group sender headers on in-place video replacement and display explicit `⚠️` failure reasons in the Telegram caption on `WeChatdError` instead of wiping the warning line.
+- **Temporary Download Suffix Filtering & Partial Chunk-Flush Guard**: Ignore in-progress temporary files (`.temp`, `.tmp`, `.part`, `.crdownload`, `.downloading`, `.aria2`, `.dl`) in `MediaFileLocator` so `*.temp` stems never shadow real filenames, and wait across mid-download TCP stalls whenever a `>= 64 KiB` `file`/`video` on disk is still `< 95%` of its declared `<totallen>`/`length`.
+
 ## [1.2.0] - 2027-01-02
 
 ### Added
