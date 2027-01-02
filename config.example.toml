@@ -29,8 +29,8 @@ skip_threads = ["weixin"]
 # 体验与功能偏好
 # 使用 Pillow 渲染 800px 微信风格高清分享卡片（链接/小程序/合并转发/名片/转账红包）
 render_image_cards = true
-# 收到微信语音时自动使用 Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo) 转文字：
-# "off" / "direct" / "non_muted"（默认）/ "all"（需在 .env 配置 CF_ACCOUNT_ID 与 CF_API_TOKEN，未配置时自动停用）
+# 收到微信语音时自动转文字（默认支持阿里云百炼国内站 qwen-audio-4-asr 与 Cloudflare Whisper）：
+# "off" / "direct" / "non_muted"（默认）/ "all"（需在 .env 配置 STT_API_KEY 或 CF_ACCOUNT_ID + CF_API_TOKEN，未配置时自动停用）
 voice_stt_auto = "non_muted"
 # 将 TG 发出的常见 Unicode Emoji 反向转为微信小黄脸代码（如 🙂 -> [微笑]）
 emoji_to_wechat = false
@@ -57,6 +57,15 @@ native_voice_out = true
 original_grace_s = 0.0
 # 允许对手机等其他设备同步来的自发图片主动触发原图下载（内置三重 TG 出站回显防循环保护）
 auto_fetch_self_images = true
+
+# 可选：通用语音转文字（STT）组件进阶参数（默认按 .env 已填密钥自动选用百炼 qwen-audio-4-asr 或 Cloudflare Whisper）
+# [stt]
+# provider = "auto"                           # "auto"（默认：百炼优先于 CF）| "dashscope" | "cloudflare" | "openai" | "off"
+# model = ""                                  # 留空使用对应引擎默认模型（dashscope 默认为 "qwen-audio-4-asr"）
+# base_url = ""                               # 留空使用国内站默认 https://dashscope.aliyuncs.com/compatible-mode/v1（亦可填百炼业务空间域名或自建 vLLM 地址）
+# language = ""                               # 可选语种代码（如 "zh"、"en"；留空启用模型自动多语种/方言检测）
+# prompt = ""                                 # 可选热词或领域上下文（注入百炼 system 上下文或 Whisper initial_prompt）
+# enable_itn = true                           # 启用逆文本标准化（将口语数字、日期规范化）
 
 # 可选：微信桌面 UI 历史视口受限上滚检索预算（用于原生引用、撤回、未落地大文件/视频/原图回传与拍一拍）
 # [ui]

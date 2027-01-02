@@ -105,6 +105,8 @@ services:
       TG_API_HASH: ${TG_API_HASH:-}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}
       TG_PROXY: ${TG_PROXY:-}
+      STT_API_KEY: ${STT_API_KEY:-}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
       CF_API_TOKEN: ${CF_API_TOKEN:-}
       NOVNC_PORT: ${NOVNC_PORT:-6080}

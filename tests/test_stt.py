@@ -390,3 +390,128 @@ async def test_cloudflare_whisper_and_openai_providers_and_custom_registry() -> 
         assert unconf_err.code == "not_configured"
     finally:
         _PROVIDER_REGISTRY.pop("custom_asr", None)
+
+
+def test_config_stt_section_env_precedence_auto_priority_and_validation(tmp_path: Any) -> None:
+    from tg_bridge.config import load_config
+    from tg_bridge.stt import (
+        CloudflareWhisperProvider,
+        DashScopeASRProvider,
+        OpenAITranscriptionsProvider,
+        resolve_stt_provider,
+    )
+
+    base_env = {"TG_BOT_TOKEN": "123:tok"}
+
+    # 1. Legacy [bridge] + [cloudflare] TOML remains 100% compatible under default `provider = "auto"`
+    legacy_toml = tmp_path / "legacy.toml"
+    legacy_toml.write_text(
+        """
+[bridge]
+voice_stt_auto = "direct"
+voice_stt_language = "zh"
+voice_stt_prompt = "微信语音"
+
+[cloudflare]
+account_id = "toml_acc"
+api_token = "toml_tok"
+""",
+        encoding="utf-8",
+    )
+    cfg_legacy = load_config(env=base_env, dotenv_path=None, toml_path=legacy_toml)
+    assert cfg_legacy.voice_stt_provider == "auto"
+    assert cfg_legacy.voice_stt_auto == "direct"
+    assert cfg_legacy.voice_stt_language == "zh"
+    assert cfg_legacy.voice_stt_prompt == "微信语音"
+    p_legacy = resolve_stt_provider(cfg_legacy)
+    assert isinstance(p_legacy, CloudflareWhisperProvider)
+    assert p_legacy.is_configured is True
+
+    # 2. Setting STT_API_KEY or DASHSCOPE_API_KEY under `provider = "auto"` prefers Bailian `qwen-audio-4-asr` over CF!
+    cfg_auto_ds = load_config(
+        env={**base_env, "DASHSCOPE_API_KEY": "sk-dash-only"},
+        dotenv_path=None,
+        toml_path=legacy_toml,
+    )
+    p_ds = resolve_stt_provider(cfg_auto_ds)
+    assert isinstance(p_ds, DashScopeASRProvider)
+    assert p_ds.api_key == "sk-dash-only"
+    assert p_ds.model == "qwen-audio-4-asr"
+    assert p_ds.language == "zh"
+    assert p_ds.prompt == "微信语音"
+
+    # STT_API_KEY takes precedence over DASHSCOPE_API_KEY
+    cfg_both_keys = load_config(
+        env={**base_env, "STT_API_KEY": "sk-primary", "DASHSCOPE_API_KEY": "sk-secondary"},
+        dotenv_path=None,
+        toml_path=legacy_toml,
+    )
+    p_both = resolve_stt_provider(cfg_both_keys)
+    assert isinstance(p_both, DashScopeASRProvider)
+    assert p_both.api_key == "sk-primary"
+
+    # 3. `[stt]` section overrides `[bridge].voice_stt_*`, and env vars override `[stt]`
+    stt_toml = tmp_path / "stt.toml"
+    stt_toml.write_text(
+        """
+[bridge]
+voice_stt_auto = "off"
+voice_stt_language = "en"
+
+[stt]
+provider = "bailian"
+auto = "all"
+button = false
+model = "qwen-audio-4-asr"
+base_url = "https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/"
+language = "zh"
+prompt = "专有名词热词"
+enable_itn = false
+timeout_sec = 45.0
+""",
+        encoding="utf-8",
+    )
+    cfg_stt = load_config(env={**base_env, "STT_API_KEY": "sk-bailian"}, dotenv_path=None, toml_path=stt_toml)
+    assert cfg_stt.voice_stt_provider == "dashscope"
+    assert cfg_stt.voice_stt_auto == "all"
+    assert cfg_stt.voice_stt_button is False
+    assert cfg_stt.voice_stt_model == "qwen-audio-4-asr"
+    assert cfg_stt.voice_stt_base_url == "https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    assert cfg_stt.voice_stt_language == "zh"
+    assert cfg_stt.voice_stt_prompt == "专有名词热词"
+    assert cfg_stt.voice_stt_enable_itn is False
+    assert cfg_stt.voice_stt_timeout_sec == pytest.approx(45.0)
+
+    # Explicit `provider = "openai"` with local vLLM base_url
+    cfg_oa = load_config(
+        env={
+            **base_env,
+            "VOICE_STT_PROVIDER": "vllm",
+            "VOICE_STT_BASE_URL": "http://127.0.0.1:8000/v1/",
+            "VOICE_STT_MODEL": "Qwen/Qwen3-ASR-0.6B",
+        },
+        dotenv_path=None,
+        toml_path=stt_toml,
+    )
+    assert cfg_oa.voice_stt_provider == "openai"
+    p_oa = resolve_stt_provider(cfg_oa)
+    assert isinstance(p_oa, OpenAITranscriptionsProvider)
+    assert p_oa.is_configured is True
+    assert p_oa.endpoint_url == "http://127.0.0.1:8000/v1/audio/transcriptions"
+
+    # Explicit `provider = "off"` disables STT even when keys are present
+    cfg_off = load_config(
+        env={**base_env, "STT_API_KEY": "sk-bailian", "VOICE_STT_PROVIDER": "off"},
+        dotenv_path=None,
+        toml_path=legacy_toml,
+    )
+    assert cfg_off.voice_stt_provider == "off"
+    assert resolve_stt_provider(cfg_off) is None
+
+    # 4. Invalid provider or malformed base_url fails fast at startup with ValueError
+    with pytest.raises(ValueError, match="provider"):
+        load_config(env={**base_env, "VOICE_STT_PROVIDER": "unknown_engine"}, dotenv_path=None, toml_path=None)
+
+    with pytest.raises(ValueError, match="base_url"):
+        load_config(env={**base_env, "VOICE_STT_BASE_URL": "ftp://bad.host/v1"}, dotenv_path=None, toml_path=None)
+

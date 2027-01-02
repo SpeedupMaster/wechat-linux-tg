@@ -97,10 +97,17 @@ class BridgeConfig:
     voice_out_format: str = "m4a"
     native_voice_out: bool = True
     native_voice_max_sec: float = 120.0
+    voice_stt_provider: str = "auto"
+    stt_api_key: str = ""
+    dashscope_api_key: str = ""
+    voice_stt_model: str = ""
+    voice_stt_base_url: str = ""
     voice_stt_button: bool = True
     voice_stt_auto: str = "off"
     voice_stt_language: str = ""
     voice_stt_prompt: str = ""
+    voice_stt_enable_itn: bool = True
+    voice_stt_timeout_sec: float = 60.0
     cf_account_id: str = ""
     cf_api_token: str = ""
     auto_revoke_on_delete: bool = True
@@ -211,6 +218,7 @@ def load_config(
     media_sec = toml_data.get("media", {}) if isinstance(toml_data.get("media"), dict) else {}
     ob_sec = toml_data.get("outbox", {}) if isinstance(toml_data.get("outbox"), dict) else {}
     transfer_sec = toml_data.get("transfer", {}) if isinstance(toml_data.get("transfer"), dict) else {}
+    stt_sec = toml_data.get("stt", {}) if isinstance(toml_data.get("stt"), dict) else {}
     cf_sec = toml_data.get("cloudflare", {}) if isinstance(toml_data.get("cloudflare"), dict) else {}
     log_sec = toml_data.get("logging", {}) if isinstance(toml_data.get("logging"), dict) else {}
 
@@ -348,10 +356,35 @@ def load_config(
     if sticker_auto not in ("off", "direct", "all"):
         sticker_auto = "off"
 
+    from .stt import normalize_stt_provider_name
+
+    raw_stt_provider = _get(
+        "VOICE_STT_PROVIDER",
+        _first_val(stt_sec.get("provider"), br_sec.get("voice_stt_provider")),
+        "auto",
+    )
+    voice_stt_provider = normalize_stt_provider_name(raw_stt_provider)
+
+    raw_stt_base_url = (
+        _get(
+            "VOICE_STT_BASE_URL",
+            _first_val(stt_sec.get("base_url"), br_sec.get("voice_stt_base_url")),
+            "",
+        )
+        .strip()
+        .rstrip("/")
+    )
+    if raw_stt_base_url:
+        parsed_stt_url = urlparse(raw_stt_base_url)
+        if (parsed_stt_url.scheme or "").lower() not in ("http", "https") or not parsed_stt_url.netloc:
+            raise ValueError(
+                f"[stt].base_url must be a valid http:// or https:// URL, got {raw_stt_base_url!r}"
+            )
+
     voice_stt_auto_raw = (
         _get(
             "VOICE_STT_AUTO",
-            _first_val(br_sec.get("voice_stt_auto"), media_sec.get("voice_stt_auto")),
+            _first_val(stt_sec.get("auto"), br_sec.get("voice_stt_auto"), media_sec.get("voice_stt_auto")),
             "non_muted",
         )
         .strip()
@@ -451,23 +484,52 @@ def load_config(
                 "120.0",
             )
         ),
+        voice_stt_provider=voice_stt_provider,
+        stt_api_key=_get("STT_API_KEY", stt_sec.get("api_key"), "").strip(),
+        dashscope_api_key=_get("DASHSCOPE_API_KEY", "", "").strip(),
+        voice_stt_model=_get(
+            "VOICE_STT_MODEL",
+            _first_val(stt_sec.get("model"), br_sec.get("voice_stt_model")),
+            "",
+        ).strip(),
+        voice_stt_base_url=raw_stt_base_url,
         voice_stt_button=_get(
             "VOICE_STT_BUTTON",
-            _first_val(br_sec.get("voice_stt_button"), media_sec.get("voice_stt_button")),
+            _first_val(stt_sec.get("button"), br_sec.get("voice_stt_button"), media_sec.get("voice_stt_button")),
             "1",
         ).lower()
         in ("1", "true", "yes", "on"),
         voice_stt_auto=voice_stt_auto,
         voice_stt_language=_get(
             "VOICE_STT_LANGUAGE",
-            _first_val(br_sec.get("voice_stt_language"), media_sec.get("voice_stt_language")),
+            _first_val(stt_sec.get("language"), br_sec.get("voice_stt_language"), media_sec.get("voice_stt_language")),
             "",
         ).strip(),
         voice_stt_prompt=_get(
             "VOICE_STT_PROMPT",
-            _first_val(br_sec.get("voice_stt_prompt"), media_sec.get("voice_stt_prompt")),
+            _first_val(stt_sec.get("prompt"), br_sec.get("voice_stt_prompt"), media_sec.get("voice_stt_prompt")),
             "",
         ).strip(),
+        voice_stt_enable_itn=_get(
+            "VOICE_STT_ENABLE_ITN",
+            _first_val(stt_sec.get("enable_itn"), br_sec.get("voice_stt_enable_itn")),
+            "1",
+        ).lower()
+        in ("1", "true", "yes", "on"),
+        voice_stt_timeout_sec=max(
+            5.0,
+            float(
+                _get(
+                    "VOICE_STT_TIMEOUT_SEC",
+                    _first_val(
+                        stt_sec.get("timeout_sec"),
+                        stt_sec.get("timeout_s"),
+                        br_sec.get("voice_stt_timeout_sec"),
+                    ),
+                    "60.0",
+                )
+            ),
+        ),
         cf_account_id=_get(
             "CF_ACCOUNT_ID",
             _first_val(cf_sec.get("account_id"), br_sec.get("cf_account_id")),

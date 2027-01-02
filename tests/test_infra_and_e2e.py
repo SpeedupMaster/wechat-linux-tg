@@ -73,6 +73,7 @@ def test_env_and_config_examples() -> None:
         "TZ",
         "WECHAT_DEB_URL",
         "WECHAT_DEB_SHA256",
+        "STT_API_KEY",
         "CF_ACCOUNT_ID",
         "CF_API_TOKEN",
         "CLOUDFLARE_TUNNEL_TOKEN",
@@ -99,6 +100,9 @@ def test_env_and_config_examples() -> None:
         "telegram.api_id",
         "telegram.api_hash",
         "telegram.bot_token",
+        "stt.api_key",
+        "bridge.stt_api_key",
+        "bridge.dashscope_api_key",
     ):
         assert forbidden_dup not in flat_toml_keys, f"Duplicate setting {forbidden_dup} found in config.example.toml"
 
@@ -212,8 +216,12 @@ def test_compose_topology_security_and_memory_budget() -> None:
         "CALL_RING_TIMEOUT_SEC:",
         "LOG_LEVEL:",
         "WECHATD_SOCK:",
+        "VOICE_STT_AUTO:",
+        "VOICE_STT_PROVIDER:",
     ):
         assert shadowed not in compose_text, f"compose.yaml should not shadow config.toml via {shadowed}"
+    assert "STT_API_KEY: ${STT_API_KEY:-}" in compose_text
+    assert "DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}" in compose_text
 
 
 def _split_dockerfile_stages(df_text: str) -> list[str]:
