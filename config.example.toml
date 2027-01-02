@@ -58,6 +58,11 @@ original_grace_s = 0.0
 # 允许对手机等其他设备同步来的自发图片主动触发原图下载（内置三重 TG 出站回显防循环保护）
 auto_fetch_self_images = true
 
+# 可选：微信桌面 UI 历史视口受限上滚检索预算（用于原生引用、撤回、未落地大文件/视频/原图回传与拍一拍）
+# [ui]
+# history_max_offset = 80                     # 允许向上滚屏回溯的最大非系统消息偏移条数（设为 <= 15 退化为单屏模式）
+# history_max_scroll_steps = 8                # 单次操作最多向上滚轮步数（设为 0 禁用向上滚屏）
+
 [logging]
 # 双容器日志级别："DEBUG" / "INFO" / "WARNING" / "ERROR"
 level = "INFO"

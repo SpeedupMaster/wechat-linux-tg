@@ -49,6 +49,8 @@ class DaemonConfig:
     db_confirm_timeout: float = 12.0
     send_timeout_s: float = 30.0
     queue_wait_timeout_s: float = 150.0
+    history_max_offset: int = 80
+    history_max_scroll_steps: int = 8
     media_wait_timeout: float = 15.0
     media_original_grace_s: float = 0.0
     wait_backoff_s: tuple[float, ...] = DEFAULT_MEDIA_WAIT_BACKOFF_S
@@ -211,6 +213,8 @@ def load_daemon_config(
             )
         ),
     )
+    history_max_offset = max(0, int(_pick_first(ui_cfg, ("history_max_offset",), 80)))
+    history_max_scroll_steps = max(0, int(_pick_first(ui_cfg, ("history_max_scroll_steps",), 8)))
     media_wait_timeout = float(
         source.get(
             "MEDIA_WAIT_TIMEOUT",
@@ -275,6 +279,8 @@ def load_daemon_config(
         db_confirm_timeout=db_confirm_timeout,
         send_timeout_s=send_timeout_s,
         queue_wait_timeout_s=queue_wait_timeout_s,
+        history_max_offset=history_max_offset,
+        history_max_scroll_steps=history_max_scroll_steps,
         media_wait_timeout=media_wait_timeout,
         media_original_grace_s=media_original_grace_s,
         wait_backoff_s=wait_backoff_s,

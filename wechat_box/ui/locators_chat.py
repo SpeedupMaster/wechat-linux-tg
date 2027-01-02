@@ -3590,6 +3590,7 @@ def find_visible_chat_row_for_targets(
     self_nickname: str = "",
     at_bottom: bool = True,
     window_messages: Sequence[dict[str, Any]] | None = None,
+    require_unambiguous: bool = False,
 ) -> tuple[AtspiNode, dict[str, Any]] | None:
     """Find the best visible `list item` message row matching any target (preferring text matches & newest rows).
 
@@ -3598,16 +3599,28 @@ def find_visible_chat_row_for_targets(
     """
     if not rows or not targets:
         return None
+    eff_targets = [
+        t
+        for t in targets
+        if not (
+            at_bottom
+            and not _target_has_distinctive_text(t)
+            and int(t.get("total_offset") or 0) > len(rows) + 2
+        )
+    ]
+    if not eff_targets:
+        return None
     if window_messages:
         aligned = match_multiselect_checkboxes(
             rows,
-            targets,
+            eff_targets,
             self_nickname=self_nickname,
             window_messages=window_messages,
+            require_unambiguous=require_unambiguous,
         )
         if not aligned:
             return None
-        tgt_by_lid = {int(t["local_id"]): t for t in targets}
+        tgt_by_lid = {int(t["local_id"]): t for t in eff_targets}
         best_win: tuple[int, int, AtspiNode, dict[str, Any]] | None = None
         for lid, rnode in aligned.items():
             tgt = tgt_by_lid.get(lid)
@@ -3622,17 +3635,26 @@ def find_visible_chat_row_for_targets(
     row_texts = [_norm_ws_lower(" ".join(_collect_visible_texts(r)) or r.display_text or r.name) for r in rows]
     num_rows = len(rows)
     best: tuple[int, int, int, int, AtspiNode, dict[str, Any]] | None = None
-    for ti, tgt in enumerate(targets):
+    for ti, tgt in enumerate(eff_targets):
         has_text = _target_has_distinctive_text(tgt)
         if at_bottom and not has_text and int(tgt.get("total_offset") or 0) >= num_rows:
             continue
+        matching_rows: list[tuple[int, int]] = []
         for ri, row in enumerate(rows):
             sc = _score_multiselect_row(row_texts[ri], tgt, self_nickname_l=self_l)
             if sc <= 0:
                 continue
+            matching_rows.append((sc, ri))
+        if not matching_rows:
+            continue
+        if require_unambiguous and len(matching_rows) > 1:
+            max_sc = max(sc for sc, _ in matching_rows)
+            if sum(1 for sc, _ in matching_rows if sc == max_sc) > 1:
+                continue
+        for sc, ri in matching_rows:
             rank = (1 if has_text else 0, sc, ri, ti)
             if best is None or rank > (best[0], best[1], best[2], best[3]):
-                best = (rank[0], rank[1], rank[2], rank[3], row, tgt)
+                best = (rank[0], rank[1], rank[2], rank[3], rows[ri], tgt)
     return (best[4], best[5]) if best is not None else None
 
 
@@ -3643,6 +3665,7 @@ def match_multiselect_checkboxes(
     self_nickname: str = "",
     checked_lids: set[int] | frozenset[int] | None = None,
     window_messages: Sequence[dict[str, Any]] | None = None,
+    require_unambiguous: bool = False,
 ) -> dict[int, AtspiNode]:
     """Monotonically match chronological WCDB `targets` to top-to-bottom visible `[check box]` rows.
 
@@ -3739,6 +3762,7 @@ def match_multiselect_checkboxes(
                 ch_s0[mi][ri] = best0_ch
 
         result_w: dict[int, AtspiNode] = {}
+        matched_pairs: dict[int, tuple[int, int]] = {}
         mi, ri, started = 0, 0, 0
         while mi < num_m and ri < num_r:
             ch = ch_s1[mi][ri] if started else ch_s0[mi][ri]
@@ -3746,6 +3770,7 @@ def match_multiselect_checkboxes(
                 lid = int(seq_msgs[mi]["local_id"])
                 if lid in target_lids:
                     result_w[lid] = rows[ri]
+                    matched_pairs[lid] = (mi, ri)
                 mi += 1
                 ri += 1
                 started = 1
@@ -3755,6 +3780,73 @@ def match_multiselect_checkboxes(
                 mi += 1
             else:
                 break
+
+        if require_unambiguous and result_w and dp_s0[0][0][0] > 0:
+            best_overall = dp_s0[0][0]
+            # Suffix count: number of optimal `started=1` continuations from `(mi, ri)` to span end
+            ways_s1: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_m + 1)]
+            for r_end in range(num_r + 1):
+                ways_s1[num_m][r_end] = 1 if dp_s1[num_m][r_end] == (0, 0) else 0
+            for m_end in range(num_m + 1):
+                ways_s1[m_end][num_r] = 1 if dp_s1[m_end][num_r] == (0, 0) else 0
+            for mi_i in range(num_m - 1, -1, -1):
+                for ri_i in range(num_r - 1, -1, -1):
+                    target_val = dp_s1[mi_i][ri_i]
+                    w_cnt = 0
+                    if target_val == (0, 0):
+                        w_cnt += 1
+                    skip_m_val = dp_s1[mi_i + 1][ri_i]
+                    if skip_m_val[0] > 0 and (skip_m_val[0], skip_m_val[1] - gap_pen) == target_val:
+                        w_cnt += ways_s1[mi_i + 1][ri_i]
+                    skip_r_val = dp_s1[mi_i][ri_i + 1]
+                    if skip_r_val[0] > 0 and (skip_r_val[0], skip_r_val[1] - gap_pen) == target_val:
+                        w_cnt += ways_s1[mi_i][ri_i + 1]
+                    sc_i = scores_w[mi_i][ri_i]
+                    if sc_i > 0:
+                        nxt_val = dp_s1[mi_i + 1][ri_i + 1]
+                        if (nxt_val[0] + 1, nxt_val[1] + sc_i) == target_val:
+                            w_cnt += ways_s1[mi_i + 1][ri_i + 1]
+                    ways_s1[mi_i][ri_i] = w_cnt
+
+            # Prefix count: number of optimal span prefixes reaching `(mi, ri)` in `started=1`
+            pref_s1: list[list[int]] = [[0] * (num_r + 1) for _ in range(num_m + 1)]
+            total_opt_spans = 0
+            edge_opt_spans: dict[tuple[int, int], int] = {}
+            for mi_i in range(num_m):
+                for ri_i in range(num_r):
+                    sc_i = scores_w[mi_i][ri_i]
+                    # Span starting right at `(mi_i, ri_i)` (`started: 0 -> 1`)
+                    if sc_i > 0:
+                        nxt_val = dp_s1[mi_i + 1][ri_i + 1]
+                        if (nxt_val[0] + 1, nxt_val[1] + sc_i) == best_overall:
+                            start_ways = ways_s1[mi_i + 1][ri_i + 1]
+                            total_opt_spans += start_ways
+                            pref_s1[mi_i + 1][ri_i + 1] += 1
+                            edge_opt_spans[(mi_i, ri_i)] = edge_opt_spans.get((mi_i, ri_i), 0) + start_ways
+
+                    p_here = pref_s1[mi_i][ri_i]
+                    if p_here <= 0:
+                        continue
+                    cur_val = dp_s1[mi_i][ri_i]
+                    skip_m_val = dp_s1[mi_i + 1][ri_i]
+                    if skip_m_val[0] > 0 and (skip_m_val[0], skip_m_val[1] - gap_pen) == cur_val:
+                        pref_s1[mi_i + 1][ri_i] += p_here
+                    skip_r_val = dp_s1[mi_i][ri_i + 1]
+                    if skip_r_val[0] > 0 and (skip_r_val[0], skip_r_val[1] - gap_pen) == cur_val:
+                        pref_s1[mi_i][ri_i + 1] += p_here
+                    if sc_i > 0:
+                        nxt_val = dp_s1[mi_i + 1][ri_i + 1]
+                        if (nxt_val[0] + 1, nxt_val[1] + sc_i) == cur_val:
+                            pref_s1[mi_i + 1][ri_i + 1] += p_here
+                            edge_opt_spans[(mi_i, ri_i)] = (
+                                edge_opt_spans.get((mi_i, ri_i), 0) + p_here * ways_s1[mi_i + 1][ri_i + 1]
+                            )
+
+            if total_opt_spans > 0:
+                for lid, pair in list(matched_pairs.items()):
+                    if edge_opt_spans.get(pair, 0) < total_opt_spans:
+                        result_w.pop(lid, None)
+
         return result_w
 
     num_t = len(targets)

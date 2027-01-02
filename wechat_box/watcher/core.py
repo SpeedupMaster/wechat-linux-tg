@@ -2983,9 +2983,14 @@ class DBWatcher:
         msg_uid: str = "",
         svr_id: str = "",
         now_ts: float | int | None = None,
+        max_offset: int = 25,
     ) -> dict[str, Any] | None:
         return self._inspector.inspect_revocable_message(
-            thread_id, msg_uid=msg_uid, svr_id=svr_id, now_ts=now_ts
+            thread_id,
+            msg_uid=msg_uid,
+            svr_id=svr_id,
+            now_ts=now_ts,
+            max_offset=max_offset,
         )
 
     async def wait_for_revoke_confirm(
