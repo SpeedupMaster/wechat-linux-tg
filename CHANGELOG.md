@@ -3,6 +3,12 @@
 All notable changes to `wechat-linux-tg` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2027-01-03
+
+### Added
+- **Pluggable Speech-to-Text (`tg_bridge/stt.py`) & Alibaba Cloud Bailian `qwen-audio-4-asr`**: Replaced single-model `tg_bridge/whisper.py` with a vendor-neutral STT subsystem (`STTProvider` protocol, provider registry, magic-byte container sniffer `PreparedAudio`, `[stt]` config section, and dedicated direct `_get_stt_http_client()`). Added native support for **Alibaba Cloud Bailian (domestic DashScope) `qwen-audio-4-asr`** (`STT_API_KEY` / `DASHSCOPE_API_KEY`, auto-adapting across shared `/compatible-mode/v1`, `{WorkspaceId}.cn-beijing.maas.aliyuncs.com` bare/compatible workspace domains, and native `/api/v1/.../multimodal-generation/generation` routes, with ITN and `system` hotword/context biasing), alongside built-in generic `OpenAITranscriptionsProvider` (`[stt].provider = "openai"` for self-hosted `vLLM` / OpenAI-compatible `/audio/transcriptions`), dynamic `/status` engine labels, and 100% backward-compatible `CloudflareWhisperProvider` (`CF_ACCOUNT_ID` / `CF_API_TOKEN`) fallback with cross-provider `base_url` isolation.
+- **Size-Capped Automatic Download for Incoming WeChat Videos & Files**: Added `[media]` `auto_fetch_video_max_mb` (default `50` MiB) and `auto_fetch_file_max_mb` (default `20` MiB, set `0` to disable) to automatically trigger background WeChat downloads and deliver full streaming videos (`supports_streaming=True`) and files (including eligible multi-item album videos without duplicate retry clicks on UI failure), while automatically capping against Bot API `max_upload_bytes` and skipping self-sent messages, Official Accounts (`gh_*`), unknown-size (`0 B`) items, and unmentioned messages in `Archive` forum supergroups.
+
 ## [1.2.1] - 2027-01-02
 
 ### Added

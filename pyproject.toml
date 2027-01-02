@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wechat-linux-tg"
-version = "1.2.1"
+version = "1.2.2"
 description = "Official Linux WeChat 4.x to Telegram MTProto / Bot API bidirectional bridge (zero injection, read-only SQLCipher + AT-SPI2/X11 UI)"
 readme = "README.md"
 requires-python = ">=3.12"
